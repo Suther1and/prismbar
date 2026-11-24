@@ -16,6 +16,8 @@ import { swapLayout } from './layoutMap';
 import type {
   BatchRenamePair,
   BatchRenameResult,
+  ContextMenuExtras,
+  ContextShellVerb,
   ExplorerFavorite,
   ExplorerPaneSession,
   ExplorerSearchFilter,
@@ -27,6 +29,7 @@ import type {
   FolderSizeUpdate,
   ItemInspectorDetails,
   ItemPropertiesDetails,
+  OpenWithApp,
   Sha256Result,
   TransferConflictAction,
   TransferConflictInfo,
@@ -34,6 +37,8 @@ import type {
   TransferRequest,
   UndoResult,
   UndoStatus,
+  ZipCompressRequest,
+  ZipExtractRequest,
 } from './ipc';
 import {
   isSameOrDescendantPath,
@@ -2591,4 +2596,581 @@ export function searchMockSubfolders(
     }
   }
   return out;
+}
+
+// ======================= STORY 2.4: MOCK ZIP & CONTEXT MENU EXTRAS =======================
+
+export function mockCompressToZip(
+  req: ZipCompressRequest,
+  onProgress: (ev: TransferProgressEvent) => void,
+): string {
+  if (!req.sources || req.sources.length === 0) {
+    throw new Error('Не выбраны объекты для сжатия в ZIP');
+  }
+  for (const s of req.sources) {
+    if (isVirtualLocation(s)) {
+      throw new Error('Сжатие в ZIP недоступно для виртуальных разделов');
+    }
+    if (/^[a-zA-Z]:\\?$/.test(s.trim())) {
+      throw new Error('Нельзя сжать корневой диск целиком');
+    }
+  }
+
+  const overlay = ensureMockOverlay();
+  const firstParent = req.targetDir?.trim() || mockParentOf(req.sources[0]);
+  if (!firstParent || isVirtualLocation(firstParent)) {
+    throw new Error('Не удалось определить папку назначения для ZIP-архива');
+  }
+  const targetKey = normalizeLocationKey(firstParent);
+  const dstList = overlay.get(targetKey);
+  if (!dstList) {
+    throw new Error(`Папка назначения не найдена: ${firstParent}`);
+  }
+
+  const resolvedSources = req.sources
+    .map((p) => findMockEntryByPath(p))
+    .filter((e): e is FileEntry => e !== null);
+  if (resolvedSources.length === 0) {
+    throw new Error('Исходные объекты не найдены');
+  }
+
+  const requestedBase = req.archiveName?.trim();
+  let baseName: string;
+  if (requestedBase) {
+    baseName = requestedBase.toLowerCase().endsWith('.zip') ? requestedBase : `${requestedBase}.zip`;
+  } else if (resolvedSources.length === 1) {
+    const only = resolvedSources[0];
+    const dot = !only.isDir ? only.name.lastIndexOf('.') : -1;
+    const stem = dot > 0 ? only.name.slice(0, dot) : only.name;
+    baseName = `${stem}.zip`;
+  } else {
+    const parentLabel = deriveTabLabel(firstParent).replace(/[\\/:*?"<>|]/g, '_') || 'archive';
+    baseName = `${parentLabel}.zip`;
+  }
+
+  const finalName = dstList.some((e) => e.name.toLowerCase() === baseName.toLowerCase())
+    ? nextUniqueMockName(
+        dstList.map((e) => e.name),
+        baseName,
+        false,
+        'create',
+      )
+    : baseName;
+  const finalPath = mockJoinPath(firstParent, finalName);
+  const totalBytes = Math.max(
+    1024,
+    resolvedSources.reduce((acc, e) => acc + (e.isDir ? 32_768 : Math.max(512, e.sizeBytes)), 0),
+  );
+
+  mockTransferSeq += 1;
+  const jobId = `mock-zip-${mockTransferSeq}`;
+
+  void (async () => {
+    await Promise.resolve();
+    const archiveEntry: FileEntry = {
+      name: finalName,
+      path: finalPath,
+      isDir: false,
+      isHidden: false,
+      sizeBytes: Math.max(1024, Math.round(totalBytes * 0.62)),
+      modifiedMs: Date.now(),
+      extension: 'zip',
+      category: 'archive',
+      hasPreview: false,
+    };
+    dstList.push(archiveEntry);
+    onProgress({
+      jobId,
+      operation: 'zip',
+      status: 'completed',
+      visible: false,
+      currentItem: finalName,
+      sourceDir: firstParent,
+      targetDir: firstParent,
+      totalItems: resolvedSources.length,
+      completedItems: resolvedSources.length,
+      totalBytes,
+      transferredBytes: totalBytes,
+      speedBytesPerSec: totalBytes,
+      etaSeconds: 0,
+      conflict: null,
+      completedPaths: [finalPath],
+      affectedDirs: [firstParent],
+      error: null,
+    });
+  })();
+
+  return jobId;
+}
+
+export function mockExtractZip(
+  req: ZipExtractRequest,
+  onProgress: (ev: TransferProgressEvent) => void,
+): string {
+  if (!req.archivePath || isVirtualLocation(req.archivePath)) {
+    throw new Error('Распаковка недоступна для виртуального раздела');
+  }
+  const archiveEntry = findMockEntryByPath(req.archivePath);
+  if (!archiveEntry || archiveEntry.isDir || !archiveEntry.name.toLowerCase().endsWith('.zip')) {
+    throw new Error('Выбранный файл не является ZIP-архивом');
+  }
+
+  const overlay = ensureMockOverlay();
+  const targetDir = req.targetDir?.trim() || mockParentOf(req.archivePath);
+  if (!targetDir || isVirtualLocation(targetDir)) {
+    throw new Error('Не удалось определить папку распаковки');
+  }
+  const targetKey = normalizeLocationKey(targetDir);
+  const dstList = overlay.get(targetKey);
+  if (!dstList) {
+    throw new Error(`Папка назначения не найдена: ${targetDir}`);
+  }
+
+  const stem = archiveEntry.name.replace(/\.zip$/i, '') || 'archive';
+  mockTransferSeq += 1;
+  const jobId = `mock-unzip-${mockTransferSeq}`;
+  const handle: MockTransferHandle = {
+    jobId,
+    paused: false,
+    canceled: false,
+    applyAll: null,
+    pendingConflictResolve: null,
+    resumeWaiters: [],
+  };
+  mockActiveTransfers.set(jobId, handle);
+
+  void (async () => {
+    await Promise.resolve();
+    try {
+      let folderName = stem;
+      const existingIdx = dstList.findIndex(
+        (e) => e.name.toLowerCase() === folderName.toLowerCase(),
+      );
+      if (existingIdx >= 0) {
+        const existing = dstList[existingIdx];
+        const resolvedDecision = await new Promise<{
+          action: TransferConflictAction;
+          applyToAll: boolean;
+        }>((res) => {
+          handle.pendingConflictResolve = res;
+          onProgress({
+            jobId,
+            operation: 'unzip',
+            status: 'conflict',
+            visible: true,
+            currentItem: folderName,
+            sourceDir: targetDir,
+            targetDir,
+            totalItems: 3,
+            completedItems: 0,
+            totalBytes: archiveEntry.sizeBytes,
+            transferredBytes: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            conflict: {
+              sourcePath: `${archiveEntry.path}\\${folderName}`,
+              targetPath: existing.path,
+              itemName: folderName,
+              isDir: existing.isDir,
+              sourceSize: archiveEntry.sizeBytes,
+              targetSize: existing.sizeBytes,
+              sourceModifiedMs: archiveEntry.modifiedMs,
+              targetModifiedMs: existing.modifiedMs,
+              remainingItems: 1,
+            },
+            completedPaths: [],
+            affectedDirs: [targetDir],
+            error: null,
+          });
+        });
+        const decision = resolvedDecision.action;
+
+        if (handle.canceled || decision === 'cancel') {
+          onProgress({
+            jobId,
+            operation: 'unzip',
+            status: 'canceled',
+            visible: true,
+            currentItem: folderName,
+            sourceDir: targetDir,
+            targetDir,
+            totalItems: 3,
+            completedItems: 0,
+            totalBytes: archiveEntry.sizeBytes,
+            transferredBytes: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            conflict: null,
+            completedPaths: [],
+            affectedDirs: [targetDir],
+            error: null,
+          });
+          return;
+        }
+        if (decision === 'skip') {
+          onProgress({
+            jobId,
+            operation: 'unzip',
+            status: 'completed',
+            visible: false,
+            currentItem: folderName,
+            sourceDir: targetDir,
+            targetDir,
+            totalItems: 3,
+            completedItems: 3,
+            totalBytes: archiveEntry.sizeBytes,
+            transferredBytes: archiveEntry.sizeBytes,
+            speedBytesPerSec: archiveEntry.sizeBytes,
+            etaSeconds: 0,
+            conflict: null,
+            completedPaths: [],
+            affectedDirs: [targetDir],
+            error: null,
+          });
+          return;
+        }
+        if (decision === 'keep_both') {
+          folderName = nextUniqueMockName(
+            dstList.map((e) => e.name),
+            stem,
+            true,
+            'create',
+          );
+        } else if (decision === 'replace') {
+          const [old] = dstList.splice(existingIdx, 1);
+          if (old.isDir) mockDeleteSubtree(overlay, old.path);
+        }
+      }
+
+      const folderPath = mockJoinPath(targetDir, folderName);
+      const now = Date.now();
+      dstList.push({
+        name: folderName,
+        path: folderPath,
+        isDir: true,
+        isHidden: false,
+        sizeBytes: 0,
+        modifiedMs: now,
+        extension: '',
+        category: 'folder',
+        hasPreview: false,
+      });
+      overlay.set(normalizeLocationKey(folderPath), [
+        mkMockEntry(folderPath, 'README.md', {
+          category: 'document',
+          extension: 'md',
+          sizeBytes: 2_480,
+          modifiedMs: now,
+        }),
+        mkMockEntry(folderPath, 'manifest.json', {
+          category: 'code',
+          extension: 'json',
+          sizeBytes: 1_120,
+          modifiedMs: now,
+        }),
+        mkMockEntry(folderPath, 'payload.bin', {
+          category: 'file',
+          extension: 'bin',
+          sizeBytes: Math.max(4_096, Math.round(archiveEntry.sizeBytes * 0.7)),
+          modifiedMs: now,
+        }),
+      ]);
+
+      onProgress({
+        jobId,
+        operation: 'unzip',
+        status: 'completed',
+        visible: false,
+        currentItem: folderName,
+        sourceDir: targetDir,
+        targetDir,
+        totalItems: 3,
+        completedItems: 3,
+        totalBytes: archiveEntry.sizeBytes,
+        transferredBytes: archiveEntry.sizeBytes,
+        speedBytesPerSec: archiveEntry.sizeBytes,
+        etaSeconds: 0,
+        conflict: null,
+        completedPaths: [folderPath],
+        affectedDirs: [targetDir],
+        error: null,
+      });
+    } catch (err) {
+      onProgress({
+        jobId,
+        operation: 'unzip',
+        status: 'error',
+        visible: true,
+        currentItem: stem,
+        sourceDir: targetDir,
+        targetDir,
+        totalItems: 1,
+        completedItems: 0,
+        totalBytes: 0,
+        transferredBytes: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        conflict: null,
+        completedPaths: [],
+        affectedDirs: [targetDir],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      mockActiveTransfers.delete(jobId);
+    }
+  })();
+
+  return jobId;
+}
+
+export function mockGetContextMenuExtras(
+  paths: readonly string[],
+  dirPath?: string | null,
+): ContextMenuExtras {
+  const defaultEditors: ContextShellVerb[] = [
+    {
+      id: 'editor:vscode',
+      label: 'Открыть в VS Code',
+      verb: 'vscode',
+      command: 'C:\\Users\\Artyom\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe',
+      source: 'editor',
+      iconData: null,
+    },
+    {
+      id: 'editor:cursor',
+      label: 'Открыть в Cursor',
+      verb: 'cursor',
+      command: 'C:\\Users\\Artyom\\AppData\\Local\\Programs\\cursor\\Cursor.exe',
+      source: 'editor',
+      iconData: null,
+    },
+    {
+      id: 'editor:notepad',
+      label: 'Открыть в Блокноте',
+      verb: 'notepad',
+      command: 'C:\\Windows\\System32\\notepad.exe',
+      source: 'editor',
+      iconData: null,
+    },
+  ];
+
+  // Empty canvas (directory background)
+  if (paths.length === 0) {
+    if (!dirPath || isVirtualLocation(dirPath)) {
+      return { openWith: [], editors: [], shellVerbs: [], fromCache: false };
+    }
+    return {
+      openWith: [],
+      editors: defaultEditors.slice(0, 2),
+      shellVerbs: [
+        {
+          id: 'reg:git_bash',
+          label: 'Git Bash Here',
+          verb: 'git_shell',
+          command: 'C:\\Program Files\\Git\\git-bash.exe',
+          source: 'registry',
+          iconData: null,
+        },
+      ],
+      fromCache: false,
+    };
+  }
+
+  if (paths.some((p) => isVirtualLocation(p))) {
+    return { openWith: [], editors: [], shellVerbs: [], fromCache: false };
+  }
+
+  if (paths.length > 1) {
+    return {
+      openWith: [],
+      editors: [],
+      shellVerbs: [
+        {
+          id: 'shell:7zip-add',
+          label: '7-Zip — Добавить в архив…',
+          verb: '7zip.add',
+          command: null,
+          source: 'shell',
+          iconData: null,
+        },
+      ],
+      fromCache: false,
+    };
+  }
+
+  const singlePath = paths[0];
+  const entry = findMockEntryByPath(singlePath);
+  const isDir = entry ? entry.isDir : !singlePath.includes('.');
+  if (isDir) {
+    return {
+      openWith: [],
+      editors: defaultEditors.slice(0, 2),
+      shellVerbs: [
+        {
+          id: 'reg:git_bash',
+          label: 'Git Bash Here',
+          verb: 'git_shell',
+          command: 'C:\\Program Files\\Git\\git-bash.exe',
+          source: 'registry',
+          iconData: null,
+        },
+      ],
+      fromCache: false,
+    };
+  }
+
+  const dot = singlePath.lastIndexOf('.');
+  const ext = dot > 0 ? singlePath.slice(dot + 1).toLowerCase() : '';
+
+  const openWithByExt: Record<string, OpenWithApp[]> = {
+    pdf: [
+      {
+        id: 'app:pdfelement',
+        name: 'Wondershare PDFelement',
+        exePath: 'C:\\Program Files\\Wondershare\\PDFelement\\PDFelement.exe',
+        iconData: null,
+        recommended: true,
+      },
+      {
+        id: 'app:edge',
+        name: 'Microsoft Edge',
+        exePath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+        iconData: null,
+        recommended: true,
+      },
+      {
+        id: 'app:acrobat',
+        name: 'Adobe Acrobat Reader',
+        exePath: 'C:\\Program Files\\Adobe\\Acrobat\\Acrobat.exe',
+        iconData: null,
+        recommended: false,
+      },
+    ],
+    zip: [
+      {
+        id: 'app:7zip',
+        name: '7-Zip File Manager',
+        exePath: 'C:\\Program Files\\7-Zip\\7zFM.exe',
+        iconData: null,
+        recommended: true,
+      },
+      {
+        id: 'app:explorer',
+        name: 'Проводник Windows',
+        exePath: 'C:\\Windows\\explorer.exe',
+        iconData: null,
+        recommended: false,
+      },
+    ],
+    png: [
+      {
+        id: 'app:photos',
+        name: 'Фотографии Windows',
+        exePath: null,
+        iconData: null,
+        recommended: true,
+      },
+      {
+        id: 'app:paint',
+        name: 'Paint',
+        exePath: 'C:\\Windows\\System32\\mspaint.exe',
+        iconData: null,
+        recommended: false,
+      },
+    ],
+    mp4: [
+      {
+        id: 'app:vlc',
+        name: 'VLC media player',
+        exePath: 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe',
+        iconData: null,
+        recommended: true,
+      },
+      {
+        id: 'app:media',
+        name: 'Медиаплеер Windows',
+        exePath: null,
+        iconData: null,
+        recommended: false,
+      },
+    ],
+  };
+
+  const defaultOpenWith: OpenWithApp[] = [
+    {
+      id: 'app:vscode',
+      name: 'Visual Studio Code',
+      exePath: 'C:\\Users\\Artyom\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe',
+      iconData: null,
+      recommended: true,
+    },
+    {
+      id: 'app:cursor',
+      name: 'Cursor',
+      exePath: 'C:\\Users\\Artyom\\AppData\\Local\\Programs\\cursor\\Cursor.exe',
+      iconData: null,
+      recommended: true,
+    },
+    {
+      id: 'app:notepadpp',
+      name: 'Notepad++',
+      exePath: 'C:\\Program Files\\Notepad++\\notepad++.exe',
+      iconData: null,
+      recommended: false,
+    },
+    {
+      id: 'app:notepad',
+      name: 'Блокнот',
+      exePath: 'C:\\Windows\\System32\\notepad.exe',
+      iconData: null,
+      recommended: false,
+    },
+  ];
+
+  const shellVerbs: ContextShellVerb[] = [];
+  if (ext === 'pdf') {
+    shellVerbs.push(
+      {
+        id: 'shell:pdfelement-edit',
+        label: 'Редактировать в Wondershare PDFelement',
+        verb: 'pdfelement.edit',
+        command: null,
+        source: 'shell',
+        iconData: null,
+      },
+      {
+        id: 'shell:pdfelement-convert',
+        label: 'Конвертировать PDF в Word',
+        verb: 'pdfelement.convert',
+        command: null,
+        source: 'shell',
+        iconData: null,
+      },
+    );
+  } else if (ext === 'zip') {
+    shellVerbs.push({
+      id: 'shell:7zip-test',
+      label: '7-Zip — Проверить архив',
+      verb: '7zip.test',
+      command: null,
+      source: 'shell',
+      iconData: null,
+    });
+  } else if (ext === 'png' || ext === 'webp' || ext === 'jpg') {
+    shellVerbs.push({
+      id: 'shell:set-wallpaper',
+      label: 'Сделать фоновым изображением рабочего стола',
+      verb: 'setdesktopwallpaper',
+      command: null,
+      source: 'shell',
+      iconData: null,
+    });
+  }
+
+  return {
+    openWith: openWithByExt[ext] ?? defaultOpenWith,
+    editors: defaultEditors,
+    shellVerbs,
+    fromCache: false,
+  };
 }

@@ -46,12 +46,24 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
 
   const title = (() => {
     if (isConflict) return 'Конфликт имён';
-    if (isPaused) return 'Перенос на паузе';
+    if (isPaused) {
+      if (transfer.operation === 'zip') return 'Сжатие на паузе';
+      if (transfer.operation === 'unzip') return 'Распаковка на паузе';
+      return 'Перенос на паузе';
+    }
     if (transfer.status === 'completed') {
+      if (transfer.operation === 'zip') return 'Сжатие завершено';
+      if (transfer.operation === 'unzip') return 'Распаковка завершена';
       return transfer.operation === 'move' ? 'Перемещение завершено' : 'Копирование завершено';
     }
     if (transfer.status === 'canceled') return 'Операция отменена';
-    if (transfer.status === 'error') return 'Ошибка переноса';
+    if (transfer.status === 'error') {
+      if (transfer.operation === 'zip') return 'Ошибка сжатия';
+      if (transfer.operation === 'unzip') return 'Ошибка распаковки';
+      return 'Ошибка переноса';
+    }
+    if (transfer.operation === 'zip') return 'Сжатие в ZIP…';
+    if (transfer.operation === 'unzip') return 'Распаковка ZIP…';
     return transfer.operation === 'move' ? 'Перемещение…' : 'Копирование…';
   })();
 

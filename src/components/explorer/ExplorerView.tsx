@@ -52,10 +52,13 @@ import {
   mockBatchRename,
   mockCancelTransfer,
   mockClearClipboardIfCut,
+  mockCompressToZip,
   mockCreateFile,
   mockCreateFolder,
   mockDeletePermanent,
+  mockExtractZip,
   mockGetClipboardFiles,
+  mockGetContextMenuExtras,
   mockGetProperties,
   mockGetUndoStatus,
   mockPauseTransfer,
@@ -116,6 +119,11 @@ import {
   type DragDropTargetKind,
   type DragDropTargetResolution,
 } from '../../lib/explorerFileOpsLogic';
+import {
+  isRealFsPath,
+  type ContextMenuActionItem,
+  type ContextMenuTargetKind,
+} from '../../lib/explorerContextMenuLogic';
 import { formatIpcError } from '../../lib/flyoutLogic';
 import {
   consumePendingHandoff,
@@ -129,22 +137,30 @@ import {
   fsCancelSha256,
   fsCancelTransfer,
   fsClearClipboardIfCut,
+  fsCompressToZip,
   fsComputeSha256,
   fsCreateFile,
   fsCreateFolder,
   fsDeletePermanent,
+  fsExtractZip,
   fsGetClipboardFiles,
+  fsGetContextMenuExtras,
   fsGetItemInspector,
   fsGetProperties,
   fsGetUndoStatus,
+  fsInvokeShellVerb,
   fsOpenInExplorer,
   fsOpenItem,
   fsOpenNativeProperties,
+  fsOpenWithApp,
+  fsOpenWithDialog,
   fsPauseTransfer,
   fsRenameItem,
   fsResolveTransferConflict,
+  fsRunAsAdmin,
   fsSetAttributes,
   fsSetClipboardFiles,
+  fsShowNativeContextMenu,
   fsStartOutboundDrag,
   fsStartTransfer,
   fsTrashItems,
@@ -160,10 +176,12 @@ import {
   minimizeShellWindow,
   onEvent,
   openStyleStudio,
+  openTerminalAt,
   saveExplorerSession,
   startFramelessResize,
   toggleMaximizeShellWindow,
   type BatchRenamePair,
+  type ContextMenuExtras,
   type ExplorerFavorite,
   type ExplorerFsChangedEvent,
   type ExplorerSearchBatchEvent,
@@ -217,6 +235,7 @@ import {
   TrashIcon,
 } from '../Icons';
 import { BatchRenameModal } from './BatchRenameModal';
+import { ExplorerContextMenu } from './ExplorerContextMenu';
 import { FileInspector } from './FileInspector';
 import { MillerColumnsView, type MillerColumnRecord } from './MillerColumnsView';
 import { PermanentDeleteModal } from './PermanentDeleteModal';
@@ -299,6 +318,19 @@ interface FilePointerDragState {
   target: DragDropTargetResolution;
   targetPane: ExplorerPaneId | null;
   outboundTriggered: boolean;
+}
+
+interface ExplorerContextMenuState {
+  anchorX: number;
+  anchorY: number;
+  pane: ExplorerPaneId;
+  tabId: string;
+  targetKind: ContextMenuTargetKind;
+  dirPath: string;
+  entries: FileEntry[];
+  hasClipboardFiles: boolean;
+  extras: ContextMenuExtras | null;
+  extrasLoading: boolean;
 }
 
 const EMPTY_DROP_TARGET: DragDropTargetResolution = {
@@ -670,6 +702,18 @@ interface ExplorerPaneSurfaceProps {
     e: React.PointerEvent<HTMLElement>,
   ) => void;
   onCreateFolderInEmpty: (dirPath: string) => void;
+  onItemContextMenu: (
+    pane: ExplorerPaneId,
+    tabId: string,
+    entry: FileEntry,
+    e: React.MouseEvent<HTMLElement>,
+  ) => void;
+  onCanvasContextMenu: (
+    pane: ExplorerPaneId,
+    tabId: string,
+    dirPath: string,
+    e: React.MouseEvent<HTMLElement>,
+  ) => void;
 }
 
 const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
@@ -720,6 +764,8 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   dropTargetKind,
   onItemPointerDown,
   onCreateFolderInEmpty,
+  onItemContextMenu,
+  onCanvasContextMenu,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
@@ -977,6 +1023,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
           setLocalScrollTop(top);
           onScrollChange(paneId, activeTab.id, top);
         }}
+        onContextMenu={(e) => onCanvasContextMenu(paneId, activeTab.id, activeTab.path, e)}
         onWheel={handleWheel}
         style={{ '--exp-row-h': `${rowHeight}px` } as React.CSSProperties}
       >
@@ -1176,6 +1223,12 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                   onPointerDown={(e) => {
                     if (!isRenaming) onItemPointerDown(paneId, activeTab.id, entry, e);
                   }}
+                  onContextMenu={(e) => {
+                    e.stopPropagation();
+                    if (!isRenaming) {
+                      onItemContextMenu(paneId, activeTab.id, entry, e);
+                    }
+                  }}
                   onMouseDown={(e) => {
                     if (e.button === 1 && entry.isDir) {
                       e.preventDefault();
@@ -1275,6 +1328,12 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                     }}
                     onPointerDown={(e) => {
                       if (!isRenaming) onItemPointerDown(paneId, activeTab.id, entry, e);
+                    }}
+                    onContextMenu={(e) => {
+                      e.stopPropagation();
+                      if (!isRenaming) {
+                        onItemContextMenu(paneId, activeTab.id, entry, e);
+                      }
                     }}
                     onMouseDown={(e) => {
                       if (e.button === 1 && entry.isDir) {
@@ -1428,6 +1487,11 @@ export const ExplorerView: React.FC = () => {
   // Story 2.3: Creation menu, Cut clipboard visual state, Undo status, Inline/Batch Rename,
   // Permanent Delete, Properties modal, Transfer Progress Card, & 3-path Drag-and-Drop
   const [createMenuPos, setCreateMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<ExplorerContextMenuState | null>(null);
+  const contextMenuRef = useRef<ExplorerContextMenuState | null>(null);
+  contextMenuRef.current = contextMenu;
+  const contextExtrasSeqRef = useRef(0);
+  const clipboardHasFilesRef = useRef(false);
   const [cutPathSet, setCutPathSet] = useState<Set<string>>(() => new Set());
   const [undoStatus, setUndoStatus] = useState<UndoStatus>({
     canUndo: false,
@@ -2000,6 +2064,8 @@ export const ExplorerView: React.FC = () => {
             setMoreMenuPos(null);
             setFilterPopoverPos(null);
             setCreateMenuPos(null);
+            contextExtrasSeqRef.current += 1;
+            setContextMenu(null);
             setRenameState(null);
             setOsDropTarget(null);
             setPathEditing(false);
@@ -3259,9 +3325,16 @@ export const ExplorerView: React.FC = () => {
     [fetchMillerColumn],
   );
 
-  // Close popovers on outside click
+  const closeContextMenu = useCallback(() => {
+    contextExtrasSeqRef.current += 1;
+    setContextMenu(null);
+  }, []);
+
+  // Close popovers & 1-level context menu on outside click / pane scroll
   useEffect(() => {
-    if (!crumbDropdown && !moreMenuPos && !filterPopoverPos && !createMenuPos) return;
+    if (!crumbDropdown && !moreMenuPos && !filterPopoverPos && !createMenuPos && !contextMenu) {
+      return;
+    }
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -3269,16 +3342,35 @@ export const ExplorerView: React.FC = () => {
           '.exp-popover, .exp-crumb-chevron, [data-more-trigger="true"], [data-filter-trigger="true"], [data-create-trigger="true"]',
         )
       ) {
+        if (contextMenuRef.current) {
+          closeContextMenu();
+        }
+        return;
+      }
+      if (target?.closest('.exp-ctx-menu')) {
         return;
       }
       setCrumbDropdown(null);
       setMoreMenuPos(null);
       setFilterPopoverPos(null);
       setCreateMenuPos(null);
+      if (contextMenuRef.current) {
+        closeContextMenu();
+      }
+    };
+    const onScrollCapture = (e: Event) => {
+      if (!contextMenuRef.current) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('.exp-ctx-menu')) return;
+      closeContextMenu();
     };
     window.addEventListener('pointerdown', onPointerDown);
-    return () => window.removeEventListener('pointerdown', onPointerDown);
-  }, [crumbDropdown, moreMenuPos, filterPopoverPos, createMenuPos]);
+    window.addEventListener('scroll', onScrollCapture, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('scroll', onScrollCapture, true);
+    };
+  }, [crumbDropdown, moreMenuPos, filterPopoverPos, createMenuPos, contextMenu, closeContextMenu]);
 
   // Auto-scroll breadcrumb strip to end on path change
   const millerDeepestPath = isMillerView && !isSubfolderSearchMode
@@ -3451,6 +3543,7 @@ export const ExplorerView: React.FC = () => {
     setMoreMenuPos(null);
     setFilterPopoverPos(null);
     setCreateMenuPos(null);
+    closeContextMenu();
     setRenameState(null);
     setOsDropTarget(null);
     fileDragRef.current = null;
@@ -3467,6 +3560,7 @@ export const ExplorerView: React.FC = () => {
     cancelActiveSubSearch,
     cancelActiveSha256,
     cancelActiveInspectorFolderSize,
+    closeContextMenu,
   ]);
 
   const handleResizeStart = useCallback(
@@ -4143,6 +4237,7 @@ export const ExplorerView: React.FC = () => {
       void fsGetClipboardFiles()
         .then((clip) => {
           if (!mountedRef.current) return;
+          clipboardHasFilesRef.current = clip.paths.length > 0 && clip.operation !== 'none';
           if (clip.operation === 'cut' && clip.paths.length > 0) {
             setCutPathSet(new Set(clip.paths.map(normalizeLocationKey)));
           } else {
@@ -4152,6 +4247,7 @@ export const ExplorerView: React.FC = () => {
         .catch(() => {});
     } else {
       const clip = mockGetClipboardFiles();
+      clipboardHasFilesRef.current = clip.paths.length > 0 && clip.operation !== 'none';
       if (clip.operation === 'cut' && clip.paths.length > 0) {
         setCutPathSet(new Set(clip.paths.map(normalizeLocationKey)));
       } else {
@@ -4602,6 +4698,7 @@ export const ExplorerView: React.FC = () => {
 
   const clearCutClipboardAndState = useCallback(() => {
     setCutPathSet(new Set());
+    clipboardHasFilesRef.current = false;
     if (tauriEnv) {
       void fsClearClipboardIfCut().catch(() => {});
     } else {
@@ -4670,8 +4767,15 @@ export const ExplorerView: React.FC = () => {
             return next;
           });
           if (ev.status === 'completed' && ev.completedPaths.length > 0) {
-            const verb = ev.operation === 'move' ? 'Перемещено' : 'Скопировано';
-            showToast(`${verb}: ${formatCountRu(ev.completedPaths.length)}`);
+            if (ev.operation === 'zip') {
+              const name = ev.completedPaths[0]?.split('\\').pop() || 'архив';
+              showToast(`Архив создан: ${name}`);
+            } else if (ev.operation === 'unzip') {
+              showToast(`Архив распакован: ${formatCountRu(ev.completedPaths.length)}`);
+            } else {
+              const verb = ev.operation === 'move' ? 'Перемещено' : 'Скопировано';
+              showToast(`${verb}: ${formatCountRu(ev.completedPaths.length)}`);
+            }
           }
         }
         return;
@@ -4782,6 +4886,7 @@ export const ExplorerView: React.FC = () => {
             mockSetClipboardFiles(paths, operation);
           }
           if (!mountedRef.current) return;
+          clipboardHasFilesRef.current = true;
           if (operation === 'cut') {
             setCutPathSet(new Set(paths.map(normalizeLocationKey)));
             showToast(`Вырезано: ${formatCountRu(paths.length)}`);
@@ -5173,6 +5278,704 @@ export const ExplorerView: React.FC = () => {
       void fsOpenNativeProperties(paths).catch((err) => showToast(formatIpcError(err)));
     },
     [tauriEnv, showToast],
+  );
+
+  // ======================= STORY 2.4: 1-LEVEL CONTEXT MENU, WINDOWS VERBS & ZIP ACTIONS =======================
+
+  const startZipCompress = useCallback(
+    (sources: string[], targetDir?: string | null) => {
+      const clean = sources.filter((p) => isRealFsPath(p));
+      if (clean.length === 0) {
+        showToast('Сжатие в ZIP недоступно для виртуальных разделов');
+        return;
+      }
+      void (async () => {
+        try {
+          if (tauriEnv) {
+            await fsCompressToZip({ sources: clean, targetDir: targetDir ?? null });
+          } else {
+            mockCompressToZip({ sources: clean, targetDir: targetDir ?? null }, (ev) => {
+              handleTransferEventRef.current(ev);
+            });
+          }
+        } catch (err) {
+          showToast(formatIpcError(err));
+        }
+      })();
+    },
+    [tauriEnv, showToast],
+  );
+
+  const startZipExtract = useCallback(
+    (archivePath: string, targetDir?: string | null) => {
+      if (!isRealFsPath(archivePath)) {
+        showToast('Распаковка недоступна для виртуального раздела');
+        return;
+      }
+      void (async () => {
+        try {
+          if (tauriEnv) {
+            await fsExtractZip({ archivePath, targetDir: targetDir ?? null });
+          } else {
+            mockExtractZip({ archivePath, targetDir: targetDir ?? null }, (ev) => {
+              handleTransferEventRef.current(ev);
+            });
+          }
+        } catch (err) {
+          showToast(formatIpcError(err));
+        }
+      })();
+    },
+    [tauriEnv, showToast],
+  );
+
+  const openNativeShellContextMenu = useCallback(
+    (paths: string[], dirPath: string, clientX?: number, clientY?: number) => {
+      closeContextMenu();
+      const realPaths = paths.filter((p) => isRealFsPath(p));
+      const realDir = isRealFsPath(dirPath) ? dirPath : (extractParentPathLocal(realPaths[0] ?? '') ?? '');
+      if (realPaths.length === 0 && !realDir) {
+        showToast('Системное меню Windows недоступно для виртуального раздела');
+        return;
+      }
+      if (!tauriEnv) {
+        showToast('Системное меню Windows (Shift+ПКМ) доступно в настольном приложении PrismBar');
+        return;
+      }
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      void fsShowNativeContextMenu({
+        paths: realPaths,
+        dirPath: realDir,
+        x: typeof clientX === 'number' ? Math.round(clientX * dpr) : null,
+        y: typeof clientY === 'number' ? Math.round(clientY * dpr) : null,
+        extended: true,
+      })
+        .then((res) => {
+          if (mountedRef.current && res.invoked && realDir) {
+            void refreshDirectoriesAfterMutation([realDir]);
+          }
+        })
+        .catch((err) => showToast(formatIpcError(err)));
+    },
+    [closeContextMenu, tauriEnv, refreshDirectoriesAfterMutation, showToast],
+  );
+
+  const openExplorerContextMenu = useCallback(
+    (params: {
+      anchorX: number;
+      anchorY: number;
+      pane: ExplorerPaneId;
+      tabId: string;
+      targetKind: ContextMenuTargetKind;
+      dirPath: string;
+      entries: FileEntry[];
+    }) => {
+      setCreateMenuPos(null);
+      setMoreMenuPos(null);
+      setCrumbDropdown(null);
+      setFilterPopoverPos(null);
+      setPathEditing(false);
+
+      const realPaths = params.entries.filter((it) => isRealFsPath(it.path)).map((it) => it.path);
+      const canHydrate =
+        params.targetKind === 'item' ? realPaths.length > 0 : isRealFsPath(params.dirPath);
+      const initialClipHasFiles = tauriEnv
+        ? clipboardHasFilesRef.current
+        : mockGetClipboardFiles().paths.length > 0 && mockGetClipboardFiles().operation !== 'none';
+
+      contextExtrasSeqRef.current += 1;
+      const seq = contextExtrasSeqRef.current;
+
+      // Open immediately (<= 30ms) with built-in actions; hydrate Windows verbs & Open With asynchronously
+      setContextMenu({
+        anchorX: params.anchorX,
+        anchorY: params.anchorY,
+        pane: params.pane,
+        tabId: params.tabId,
+        targetKind: params.targetKind,
+        dirPath: params.dirPath,
+        entries: params.entries,
+        hasClipboardFiles: initialClipHasFiles,
+        extras: null,
+        extrasLoading: canHydrate,
+      });
+
+      if (tauriEnv) {
+        void fsGetClipboardFiles()
+          .then((clip) => {
+            const has = clip.paths.length > 0 && clip.operation !== 'none';
+            clipboardHasFilesRef.current = has;
+            if (!mountedRef.current || contextExtrasSeqRef.current !== seq) return;
+            setContextMenu((prev) =>
+              prev && prev.hasClipboardFiles !== has ? { ...prev, hasClipboardFiles: has } : prev,
+            );
+          })
+          .catch(() => {});
+      }
+
+      if (!canHydrate) return;
+
+      const reqPaths = params.targetKind === 'item' ? realPaths : [];
+      const reqDir = isRealFsPath(params.dirPath) ? params.dirPath : null;
+
+      void (async () => {
+        try {
+          const extras = tauriEnv
+            ? await fsGetContextMenuExtras(reqPaths, reqDir)
+            : await Promise.resolve(mockGetContextMenuExtras(reqPaths, reqDir));
+          if (!mountedRef.current || contextExtrasSeqRef.current !== seq) return;
+          setContextMenu((prev) => (prev ? { ...prev, extras, extrasLoading: false } : null));
+        } catch {
+          if (!mountedRef.current || contextExtrasSeqRef.current !== seq) return;
+          setContextMenu((prev) => (prev ? { ...prev, extrasLoading: false } : null));
+        }
+      })();
+    },
+    [tauriEnv],
+  );
+
+  const handlePaneItemContextMenu = useCallback(
+    (
+      pane: ExplorerPaneId,
+      tabId: string,
+      entry: FileEntry,
+      e: React.MouseEvent<HTMLElement>,
+    ) => {
+      e.preventDefault();
+      const ws = workspaceRef.current;
+      const tab = getPaneState(ws, pane).tabs.find((t) => t.id === tabId);
+      if (!tab) return;
+
+      const paneEntries =
+        (ws.dualPane ? ws.activePane : 'left') === pane
+          ? activeDisplayEntriesRef.current
+          : (tabRecordsRef.current[tabId]?.listing?.entries ?? []);
+
+      const clickedKey = normalizeLocationKey(entry.path);
+      const alreadySelected = tab.selectedPaths.some(
+        (p) => normalizeLocationKey(p) === clickedKey,
+      );
+
+      let targetEntries: FileEntry[];
+      if (alreadySelected && tab.selectedPaths.length > 0) {
+        const selKeys = new Set(tab.selectedPaths.map(normalizeLocationKey));
+        const matched = paneEntries.filter((it) => selKeys.has(normalizeLocationKey(it.path)));
+        targetEntries = matched.length > 0 ? matched : [entry];
+        if (ws.activePane !== pane) {
+          updateWorkspace((prev) => setActivePane(prev, pane), false);
+        }
+      } else {
+        targetEntries = [entry];
+        updateWorkspace(
+          (prev) =>
+            updateTabInPane(setActivePane(prev, pane), pane, tabId, (t) => ({
+              ...t,
+              selectedPaths: [entry.path],
+              anchorPath: entry.path,
+            })),
+          false,
+        );
+      }
+
+      if (e.shiftKey) {
+        openNativeShellContextMenu(
+          targetEntries.map((it) => it.path),
+          tab.path,
+          e.clientX,
+          e.clientY,
+        );
+        return;
+      }
+
+      openExplorerContextMenu({
+        anchorX: e.clientX,
+        anchorY: e.clientY,
+        pane,
+        tabId,
+        targetKind: 'item',
+        dirPath: tab.path,
+        entries: targetEntries,
+      });
+    },
+    [updateWorkspace, openNativeShellContextMenu, openExplorerContextMenu],
+  );
+
+  const handlePaneCanvasContextMenu = useCallback(
+    (
+      pane: ExplorerPaneId,
+      tabId: string,
+      dirPath: string,
+      e: React.MouseEvent<HTMLElement>,
+    ) => {
+      e.preventDefault();
+      if (workspaceRef.current.activePane !== pane) {
+        updateWorkspace((prev) => setActivePane(prev, pane), false);
+      }
+      if (e.shiftKey) {
+        openNativeShellContextMenu([], dirPath, e.clientX, e.clientY);
+        return;
+      }
+      openExplorerContextMenu({
+        anchorX: e.clientX,
+        anchorY: e.clientY,
+        pane,
+        tabId,
+        targetKind: 'canvas',
+        dirPath,
+        entries: [],
+      });
+    },
+    [updateWorkspace, openNativeShellContextMenu, openExplorerContextMenu],
+  );
+
+  const handleMillerItemContextMenu = useCallback(
+    (
+      colIndex: number,
+      dirPath: string,
+      entry: FileEntry,
+      e: React.MouseEvent<HTMLElement>,
+    ) => {
+      e.preventDefault();
+      handleMillerSelectItem(colIndex, entry);
+      if (e.shiftKey) {
+        openNativeShellContextMenu([entry.path], dirPath, e.clientX, e.clientY);
+        return;
+      }
+      const leftTab = getActiveTab(workspaceRef.current, 'left');
+      openExplorerContextMenu({
+        anchorX: e.clientX,
+        anchorY: e.clientY,
+        pane: 'left',
+        tabId: leftTab.id,
+        targetKind: 'item',
+        dirPath,
+        entries: [entry],
+      });
+    },
+    [handleMillerSelectItem, openNativeShellContextMenu, openExplorerContextMenu],
+  );
+
+  const handleMillerColumnContextMenu = useCallback(
+    (colIndex: number, dirPath: string, e: React.MouseEvent<HTMLElement>) => {
+      e.preventDefault();
+      handleMillerFocusColumn(colIndex);
+      if (e.shiftKey) {
+        openNativeShellContextMenu([], dirPath, e.clientX, e.clientY);
+        return;
+      }
+      const leftTab = getActiveTab(workspaceRef.current, 'left');
+      openExplorerContextMenu({
+        anchorX: e.clientX,
+        anchorY: e.clientY,
+        pane: 'left',
+        tabId: leftTab.id,
+        targetKind: 'canvas',
+        dirPath,
+        entries: [],
+      });
+    },
+    [handleMillerFocusColumn, openNativeShellContextMenu, openExplorerContextMenu],
+  );
+
+  const openContextMenuFromKeyboard = useCallback(() => {
+    const ws = workspaceRef.current;
+    const pane = ws.dualPane ? ws.activePane : 'left';
+    const tab = getActiveTab(ws, pane);
+    const selected = inspectorSelectedEntriesRef.current;
+    const isItem = selected.length > 0;
+    const dirPath = getEffectiveCurrentPath();
+
+    let anchorX = Math.round(window.innerWidth * 0.44);
+    let anchorY = Math.round(window.innerHeight * 0.36);
+
+    if (isItem && typeof document !== 'undefined') {
+      const targetKey = normalizeLocationKey(selected[0].path);
+      const candidates = document.querySelectorAll<HTMLElement>('[data-entry-path]');
+      for (const el of candidates) {
+        if (normalizeLocationKey(el.dataset.entryPath ?? '') === targetKey) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            anchorX = Math.round(rect.left + Math.min(rect.width * 0.5, 160));
+            anchorY = Math.round(rect.bottom + 4);
+            break;
+          }
+        }
+      }
+    }
+
+    openExplorerContextMenu({
+      anchorX,
+      anchorY,
+      pane,
+      tabId: tab.id,
+      targetKind: isItem ? 'item' : 'canvas',
+      dirPath,
+      entries: isItem ? [...selected] : [],
+    });
+  }, [getEffectiveCurrentPath, openExplorerContextMenu]);
+
+  const handleTogglePinFolderPath = useCallback(
+    (folderPath: string) => {
+      if (!isRealFsPath(folderPath)) {
+        showToast('Виртуальные разделы уже закреплены в боковой панели');
+        return;
+      }
+      const key = normalizeLocationKey(folderPath);
+      const existing = workspaceRef.current.favorites.find(
+        (f) => normalizeLocationKey(f.path) === key,
+      );
+      const label = deriveTabLabel(folderPath);
+      if (existing) {
+        updateWorkspace((prev) => ({
+          ...prev,
+          favorites: unpinFavorite(prev.favorites, existing.id),
+        }));
+        showToast(`Откреплено из избранного: ${existing.label}`);
+      } else {
+        updateWorkspace((prev) => ({
+          ...prev,
+          favorites: pinFavorite(prev.favorites, folderPath, label),
+        }));
+        showToast(`Закреплено в избранном: ${label}`);
+      }
+    },
+    [updateWorkspace, showToast],
+  );
+
+  const handleCopySelectedOrCurrentPath = useCallback(() => {
+    const selected = inspectorSelectedEntriesRef.current;
+    if (selected.length > 0) {
+      const text = selected.map((e) => e.path).join('\n');
+      handleCopyText(text, selected.length > 1 ? `пути (${selected.length})` : 'путь');
+      return;
+    }
+    const cur = getEffectiveCurrentPath();
+    if (cur) {
+      handleCopyText(cur, 'путь папки');
+    }
+  }, [getEffectiveCurrentPath, handleCopyText]);
+
+  const handleContextMenuAction = useCallback(
+    (item: ContextMenuActionItem) => {
+      const menu = contextMenuRef.current;
+      if (!menu) return;
+      closeContextMenu();
+
+      const entries = menu.entries;
+      const single = entries.length === 1 ? entries[0] : null;
+      const paths = entries.map((e) => e.path);
+
+      if (item.appPayload && single) {
+        const app = item.appPayload;
+        if (!tauriEnv) {
+          showToast(`Открытие в «${app.name}»: ${single.name}`);
+          return;
+        }
+        void fsOpenWithApp({
+          path: single.path,
+          appId: app.id,
+          exePath: app.exePath,
+        }).catch((err) => showToast(formatIpcError(err)));
+        return;
+      }
+
+      if (item.verbPayload) {
+        const verb = item.verbPayload;
+        if (!tauriEnv) {
+          showToast(`Команда выполнена: ${verb.label}`);
+          return;
+        }
+        void fsInvokeShellVerb({
+          paths: menu.targetKind === 'item' ? paths : [],
+          dirPath: isRealFsPath(menu.dirPath) ? menu.dirPath : null,
+          source: verb.source,
+          verb: verb.verb,
+          command: verb.command,
+          label: verb.label,
+        })
+          .then(() => {
+            if (mountedRef.current && isRealFsPath(menu.dirPath)) {
+              void refreshDirectoriesAfterMutation([menu.dirPath]);
+            }
+          })
+          .catch((err) => showToast(formatIpcError(err)));
+        return;
+      }
+
+      switch (item.id) {
+        case 'open': {
+          if (single) {
+            handleOpenEntry(menu.pane, menu.tabId, single);
+          } else {
+            for (const entry of entries) {
+              if (!entry.isDir) {
+                handleOpenEntry(menu.pane, menu.tabId, entry);
+              }
+            }
+          }
+          return;
+        }
+        case 'open-new-tab': {
+          if (single?.isDir) {
+            handleNewTabAction(menu.pane, single.path);
+          }
+          return;
+        }
+        case 'run-as-admin': {
+          if (!single) return;
+          if (!tauriEnv) {
+            showToast(`Запуск от имени администратора: ${single.name}`);
+            return;
+          }
+          void fsRunAsAdmin(single.path).catch((err) => showToast(formatIpcError(err)));
+          return;
+        }
+        case 'open-with-dialog': {
+          if (!single) return;
+          if (!tauriEnv) {
+            showToast(`Системный выбор приложения для «${single.name}» доступен в приложении PrismBar`);
+            return;
+          }
+          void fsOpenWithDialog(single.path).catch((err) => showToast(formatIpcError(err)));
+          return;
+        }
+        case 'cut':
+        case 'copy': {
+          const op: 'copy' | 'cut' = item.id;
+          const clean = paths.filter((p) => isRealFsPath(p));
+          if (clean.length === 0) return;
+          void (async () => {
+            try {
+              if (tauriEnv) {
+                await fsSetClipboardFiles(clean, op);
+              } else {
+                mockSetClipboardFiles(clean, op);
+              }
+              if (!mountedRef.current) return;
+              clipboardHasFilesRef.current = true;
+              if (op === 'cut') {
+                setCutPathSet(new Set(clean.map(normalizeLocationKey)));
+                showToast(`Вырезано: ${formatCountRu(clean.length)}`);
+              } else {
+                setCutPathSet(new Set());
+                showToast(`Скопировано в буфер: ${formatCountRu(clean.length)}`);
+              }
+            } catch (err) {
+              showToast(formatIpcError(err));
+            }
+          })();
+          return;
+        }
+        case 'paste':
+        case 'paste-into': {
+          const targetDir = item.id === 'paste-into' && single?.isDir ? single.path : menu.dirPath;
+          if (!isRealFsPath(targetDir)) {
+            showToast('Вставка недоступна в виртуальном разделе');
+            return;
+          }
+          void (async () => {
+            try {
+              const clip = tauriEnv ? await fsGetClipboardFiles() : mockGetClipboardFiles();
+              if (!mountedRef.current || clip.paths.length === 0 || clip.operation === 'none') {
+                return;
+              }
+              startExplorerTransfer(
+                {
+                  sources: clip.paths,
+                  targetDir,
+                  mode: clip.operation === 'cut' ? 'move' : 'copy',
+                },
+                clip.operation === 'cut',
+              );
+            } catch (err) {
+              showToast(formatIpcError(err));
+            }
+          })();
+          return;
+        }
+        case 'rename': {
+          if (entries.length === 1) {
+            startSingleRename(entries[0], false);
+          } else if (entries.length > 1) {
+            const realEntries = entries.filter((e) => isRealFsPath(e.path));
+            if (realEntries.length >= 2) {
+              setBatchRenameError(null);
+              setBatchRenameEntries(realEntries);
+            }
+          }
+          return;
+        }
+        case 'zip-compress': {
+          startZipCompress(paths);
+          return;
+        }
+        case 'zip-extract': {
+          if (single) {
+            startZipExtract(single.path, null);
+          }
+          return;
+        }
+        case 'copy-path': {
+          const text = paths.join('\n');
+          handleCopyText(text, paths.length > 1 ? `пути (${paths.length})` : 'путь');
+          return;
+        }
+        case 'copy-dir-path': {
+          handleCopyText(menu.dirPath, 'путь папки');
+          return;
+        }
+        case 'open-terminal': {
+          const targetDir = menu.targetKind === 'item' && single?.isDir ? single.path : menu.dirPath;
+          if (!isRealFsPath(targetDir)) return;
+          if (!tauriEnv) {
+            showToast(`Терминал открыт в: ${targetDir}`);
+            return;
+          }
+          void openTerminalAt(targetDir).catch((err) => showToast(formatIpcError(err)));
+          return;
+        }
+        case 'toggle-pin': {
+          if (single?.isDir) {
+            handleTogglePinFolderPath(single.path);
+          }
+          return;
+        }
+        case 'toggle-pin-dir': {
+          handleTogglePinFolderPath(menu.dirPath);
+          return;
+        }
+        case 'copy-to-other-pane': {
+          const ws = workspaceRef.current;
+          if (!ws.dualPane) return;
+          const otherPane: ExplorerPaneId = menu.pane === 'left' ? 'right' : 'left';
+          const otherTab = getActiveTab(ws, otherPane);
+          if (!isRealFsPath(otherTab.path)) {
+            showToast('Вторая панель открыта на виртуальном разделе');
+            return;
+          }
+          startExplorerTransfer({
+            sources: paths,
+            targetDir: otherTab.path,
+            mode: 'copy',
+          });
+          return;
+        }
+        case 'properties': {
+          loadPropertiesForPaths(paths);
+          return;
+        }
+        case 'dir-properties': {
+          loadPropertiesForPaths([menu.dirPath]);
+          return;
+        }
+        case 'trash': {
+          trashPaths(paths);
+          return;
+        }
+        case 'native-shell': {
+          openNativeShellContextMenu(
+            menu.targetKind === 'item' ? paths : [],
+            menu.dirPath,
+            menu.anchorX,
+            menu.anchorY,
+          );
+          return;
+        }
+        case 'create-folder': {
+          handleCreateItem('folder', menu.dirPath);
+          return;
+        }
+        case 'create-file-txt': {
+          handleCreateItem('txt', menu.dirPath);
+          return;
+        }
+        case 'create-file-md': {
+          handleCreateItem('md', menu.dirPath);
+          return;
+        }
+        case 'create-file-custom': {
+          handleCreateItem('custom', menu.dirPath);
+          return;
+        }
+        case 'refresh': {
+          handleRefreshActive();
+          return;
+        }
+        case 'sort-name':
+        case 'sort-date':
+        case 'sort-type':
+        case 'sort-size': {
+          const field = item.id.slice(5) as ExplorerSortBy;
+          updateWorkspace((prev) =>
+            updateTabInPane(prev, menu.pane, menu.tabId, (tab) => ({
+              ...tab,
+              sortBy: field,
+              sortDir: tab.sortBy === field ? tab.sortDir : defaultSortDirForField(field),
+            })),
+          );
+          return;
+        }
+        case 'sort-asc':
+        case 'sort-desc': {
+          const dir: ExplorerSortDir = item.id === 'sort-asc' ? 'asc' : 'desc';
+          updateWorkspace((prev) =>
+            updateTabInPane(prev, menu.pane, menu.tabId, (tab) => ({
+              ...tab,
+              sortDir: dir,
+            })),
+          );
+          return;
+        }
+        case 'view-list': {
+          handleViewModeChange('list');
+          return;
+        }
+        case 'view-grid': {
+          handleViewModeChange('grid');
+          return;
+        }
+        case 'view-columns': {
+          handleViewModeChange('columns');
+          return;
+        }
+        case 'toggle-hidden': {
+          handleToggleHidden();
+          return;
+        }
+        case 'open-in-explorer': {
+          if (!tauriEnv) {
+            showToast(`Штатный Проводник: ${menu.dirPath}`);
+            return;
+          }
+          void fsOpenInExplorer(menu.dirPath).catch((err) => showToast(formatIpcError(err)));
+          return;
+        }
+        default:
+          return;
+      }
+    },
+    [
+      closeContextMenu,
+      tauriEnv,
+      showToast,
+      refreshDirectoriesAfterMutation,
+      handleOpenEntry,
+      handleNewTabAction,
+      startExplorerTransfer,
+      startSingleRename,
+      startZipCompress,
+      startZipExtract,
+      handleCopyText,
+      handleTogglePinFolderPath,
+      loadPropertiesForPaths,
+      trashPaths,
+      openNativeShellContextMenu,
+      handleCreateItem,
+      handleRefreshActive,
+      updateWorkspace,
+      handleViewModeChange,
+      handleToggleHidden,
+    ],
   );
 
   // Three-Path Drag-and-Drop (AD-9 §4): shared DOM hit-tester for Pointer Events & OS Inbound Drops
@@ -5669,6 +6472,11 @@ export const ExplorerView: React.FC = () => {
           setFileDrag(null);
           return;
         }
+        if (contextMenuRef.current) {
+          e.preventDefault();
+          closeContextMenu();
+          return;
+        }
         if (createMenuPos || crumbDropdown || moreMenuPos || filterPopoverPos) {
           e.preventDefault();
           setCreateMenuPos(null);
@@ -5741,6 +6549,7 @@ export const ExplorerView: React.FC = () => {
 
       if (editing) return;
       if (permanentDeleteEntries || batchRenameEntries || propertiesPaths) return;
+      if (contextMenuRef.current) return;
 
       // Story 2.3 keyboard shortcuts: Ctrl+Shift+N, F2, Ctrl+C/X/V, Ctrl+Z, Del/Shift+Del, Alt+Enter
       if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyN') {
@@ -5752,6 +6561,40 @@ export const ExplorerView: React.FC = () => {
       if (e.key === 'F2' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         handleTriggerRename();
+        return;
+      }
+
+      if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyC') {
+        e.preventDefault();
+        handleCopySelectedOrCurrentPath();
+        return;
+      }
+
+      if (
+        (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        openContextMenuFromKeyboard();
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'Digit1') {
+        e.preventDefault();
+        handleViewModeChange('list');
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'Digit2') {
+        e.preventDefault();
+        handleViewModeChange('grid');
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'Digit3') {
+        e.preventDefault();
+        handleViewModeChange('columns');
         return;
       }
 
@@ -6089,6 +6932,10 @@ export const ExplorerView: React.FC = () => {
     handleTrashSelected,
     handleRequestPermanentDelete,
     openPropertiesForCurrent,
+    closeContextMenu,
+    handleCopySelectedOrCurrentPath,
+    openContextMenuFromKeyboard,
+    handleViewModeChange,
   ]);
 
   // Status bar summary
@@ -6895,6 +7742,8 @@ export const ExplorerView: React.FC = () => {
                 dropTargetPath={activeDropTargetPath}
                 dropTargetKind={activeDropTargetKind}
                 onItemPointerDown={handleMillerItemPointerDown}
+                onItemContextMenu={handleMillerItemContextMenu}
+                onColumnContextMenu={handleMillerColumnContextMenu}
               />
             ) : (
               <>
@@ -6961,6 +7810,8 @@ export const ExplorerView: React.FC = () => {
                     }
                     onItemPointerDown={handlePaneItemPointerDown}
                     onCreateFolderInEmpty={(dir) => handleCreateItem('folder', dir)}
+                    onItemContextMenu={handlePaneItemContextMenu}
+                    onCanvasContextMenu={handlePaneCanvasContextMenu}
                   />
 
                   {workspace.dualPane && rightActiveTab && (
@@ -7026,6 +7877,8 @@ export const ExplorerView: React.FC = () => {
                       }
                       onItemPointerDown={handlePaneItemPointerDown}
                       onCreateFolderInEmpty={(dir) => handleCreateItem('folder', dir)}
+                      onItemContextMenu={handlePaneItemContextMenu}
+                      onCanvasContextMenu={handlePaneCanvasContextMenu}
                     />
                   )}
                 </div>
@@ -7292,6 +8145,47 @@ export const ExplorerView: React.FC = () => {
             </span>
           </button>
         </div>
+      )}
+
+      {/* 1-Level Sliding-Track Context Menu (Story 2.4) */}
+      {contextMenu && (
+        <ExplorerContextMenu
+          anchorX={contextMenu.anchorX}
+          anchorY={contextMenu.anchorY}
+          targetKind={contextMenu.targetKind}
+          dirPath={contextMenu.dirPath}
+          entries={contextMenu.entries}
+          hasClipboardFiles={contextMenu.hasClipboardFiles}
+          dualPane={workspace.dualPane}
+          isPinnedFolder={workspace.favorites.some(
+            (f) =>
+              normalizeLocationKey(f.path) ===
+              normalizeLocationKey(
+                contextMenu.targetKind === 'item' &&
+                  contextMenu.entries.length === 1 &&
+                  contextMenu.entries[0].isDir
+                  ? contextMenu.entries[0].path
+                  : contextMenu.dirPath,
+              ),
+          )}
+          showHidden={workspace.showHidden}
+          sortBy={
+            (getPaneState(workspace, contextMenu.pane).tabs.find((t) => t.id === contextMenu.tabId) ??
+              activeTab).sortBy
+          }
+          sortDir={
+            (getPaneState(workspace, contextMenu.pane).tabs.find((t) => t.id === contextMenu.tabId) ??
+              activeTab).sortDir
+          }
+          viewMode={
+            (getPaneState(workspace, contextMenu.pane).tabs.find((t) => t.id === contextMenu.tabId) ??
+              activeTab).viewMode
+          }
+          extras={contextMenu.extras}
+          extrasLoading={contextMenu.extrasLoading}
+          onAction={handleContextMenuAction}
+          onClose={closeContextMenu}
+        />
       )}
 
       {/* Compact Bottom-Right Non-Blocking Transfer Progress & Conflict Card */}

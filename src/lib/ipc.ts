@@ -679,7 +679,7 @@ export interface TransferConflictInfo {
 
 export interface TransferProgressEvent {
   jobId: string;
-  operation: 'copy' | 'move';
+  operation: 'copy' | 'move' | 'zip' | 'unzip';
   status: TransferStatus;
   visible: boolean;
   currentItem: string;
@@ -695,6 +695,70 @@ export interface TransferProgressEvent {
   completedPaths: string[];
   affectedDirs: string[];
   error: string | null;
+}
+
+export interface OpenWithApp {
+  id: string;
+  name: string;
+  exePath: string | null;
+  iconData: string | null;
+  recommended: boolean;
+}
+
+export interface ContextShellVerb {
+  id: string;
+  label: string;
+  verb: string | null;
+  command: string | null;
+  source: 'editor' | 'registry' | 'shell' | string;
+  iconData: string | null;
+}
+
+export interface ContextMenuExtras {
+  openWith: OpenWithApp[];
+  editors: ContextShellVerb[];
+  shellVerbs: ContextShellVerb[];
+  fromCache: boolean;
+}
+
+export interface NativeMenuRequest {
+  paths: string[];
+  dirPath: string;
+  x?: number | null;
+  y?: number | null;
+  extended?: boolean;
+}
+
+export interface NativeMenuResult {
+  invoked: boolean;
+  verb: string | null;
+  canceled: boolean;
+}
+
+export interface ZipCompressRequest {
+  sources: string[];
+  targetDir?: string | null;
+  archiveName?: string | null;
+}
+
+export interface ZipExtractRequest {
+  archivePath: string;
+  targetDir?: string | null;
+}
+
+export interface InvokeShellVerbRequest {
+  paths: string[];
+  dirPath?: string | null;
+  source: string;
+  verb?: string | null;
+  command?: string | null;
+  label?: string | null;
+}
+
+export interface OpenWithInvokeRequest {
+  path: string;
+  appId: string;
+  exePath?: string | null;
 }
 
 export interface BatchRenamePair {
@@ -1932,6 +1996,50 @@ export function fsOpenNativeProperties(paths: string[]): Promise<void> {
 
 export function fsStartOutboundDrag(paths: string[]): Promise<string> {
   return ipc<string>('fs_start_outbound_drag', { paths });
+}
+
+export function fsCompressToZip(request: ZipCompressRequest): Promise<string> {
+  return ipc<string>('fs_compress_to_zip', { request });
+}
+
+export function fsExtractZip(request: ZipExtractRequest): Promise<string> {
+  return ipc<string>('fs_extract_zip', { request });
+}
+
+export function fsRunAsAdmin(path: string): Promise<void> {
+  return ipc<void>('fs_run_as_admin', { path });
+}
+
+export function fsGetContextMenuExtras(
+  paths: string[],
+  dirPath?: string | null,
+): Promise<ContextMenuExtras> {
+  return ipc<ContextMenuExtras>('fs_get_context_menu_extras', {
+    paths,
+    dirPath: dirPath ?? null,
+  });
+}
+
+export function fsOpenWithApp(request: OpenWithInvokeRequest): Promise<void> {
+  return ipc<void>('fs_open_with_app', { request });
+}
+
+export function fsOpenWithDialog(path: string): Promise<void> {
+  return ipc<void>('fs_open_with_dialog', { path });
+}
+
+export function fsInvokeShellVerb(request: InvokeShellVerbRequest): Promise<void> {
+  return ipc<void>('fs_invoke_shell_verb', { request });
+}
+
+export function fsShowNativeContextMenu(
+  request: NativeMenuRequest,
+): Promise<NativeMenuResult> {
+  return ipc<NativeMenuResult>('fs_show_native_context_menu', { request });
+}
+
+export function openTerminalAt(path: string): Promise<void> {
+  return ipc<void>('open_terminal_at', { path });
 }
 
 export function fsOpenInExplorer(path: string): Promise<void> {

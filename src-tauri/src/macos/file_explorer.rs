@@ -3576,6 +3576,592 @@ pub fn start_outbound_drag_macos(_paths: Vec<String>) -> Result<String, String> 
     Ok("unsupported".to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Story 2.4: Context Menu Extras, ZIP Compress/Extract & Shell Fallback (macOS)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWithApp {
+    pub id: String,
+    pub name: String,
+    pub exe_path: Option<String>,
+    pub icon_data: Option<String>,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextShellVerb {
+    pub id: String,
+    pub label: String,
+    pub verb: Option<String>,
+    pub command: Option<String>,
+    pub source: String,
+    pub icon_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextMenuExtras {
+    pub open_with: Vec<OpenWithApp>,
+    pub editors: Vec<ContextShellVerb>,
+    pub shell_verbs: Vec<ContextShellVerb>,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMenuRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub dir_path: String,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub extended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMenuResult {
+    pub invoked: bool,
+    pub verb: Option<String>,
+    pub canceled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZipCompressRequest {
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub archive_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZipExtractRequest {
+    pub archive_path: String,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeShellVerbRequest {
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub dir_path: Option<String>,
+    pub source: String,
+    #[serde(default)]
+    pub verb: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWithInvokeRequest {
+    pub path: String,
+    pub app_id: String,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+}
+
+fn sanitize_posix_zip_rel(raw_name: &str) -> Result<Option<PathBuf>, String> {
+    if raw_name.is_empty() {
+        return Err("Архив содержит запись с пустым путём".to_string());
+    }
+    if raw_name.contains('\0') {
+        return Err("Архив содержит небезопасный путь".to_string());
+    }
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err("Архив содержит абсолютный путь".to_string());
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Архив содержит пустой путь".to_string());
+    }
+    let mut out = PathBuf::new();
+    let mut saw_dot = false;
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." {
+            return Err("Архив содержит путь выхода за пределы каталога".to_string());
+        }
+        if seg == "." {
+            saw_dot = true;
+            continue;
+        }
+        out.push(seg);
+    }
+    if out.as_os_str().is_empty() {
+        if saw_dot {
+            return Ok(None);
+        }
+        return Err("Архив содержит пустой путь".to_string());
+    }
+    Ok(Some(out))
+}
+
+impl ExplorerTransferManager {
+    pub fn start_zip_compress<F>(&self, req: ZipCompressRequest, emit: F) -> Result<String, String>
+    where
+        F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+    {
+        if req.sources.is_empty() {
+            return Err("Не выбраны объекты для сжатия".to_string());
+        }
+        let mut sources = Vec::new();
+        for raw in &req.sources {
+            if is_virtual_uri(raw) {
+                return Err("Сжатие недоступно для виртуальных разделов".to_string());
+            }
+            let norm = normalize_posix_path(raw)?;
+            if norm == "/" {
+                return Err("Нельзя сжать корневой каталог".to_string());
+            }
+            sources.push(norm);
+        }
+        let parent_dir = match req.target_dir {
+            Some(ref d) if !d.trim().is_empty() => normalize_posix_path(d)?,
+            _ => compute_posix_parent_path(&sources[0])
+                .ok_or_else(|| "Не удалось определить папку назначения".to_string())?,
+        };
+        let base_stem = if sources.len() == 1 {
+            let p = Path::new(&sources[0]);
+            if p.is_dir() {
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("archive").to_string()
+            } else {
+                p.file_stem().and_then(|s| s.to_str()).unwrap_or("archive").to_string()
+            }
+        } else {
+            Path::new(&parent_dir)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive")
+                .to_string()
+        };
+        let requested_name = if let Some(raw_name) = req
+            .archive_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean = validate_posix_filename(raw_name)?;
+            if clean.to_ascii_lowercase().ends_with(".zip") {
+                clean
+            } else {
+                format!("{clean}.zip")
+            }
+        } else {
+            format!("{base_stem}.zip")
+        };
+        let mut final_path = if parent_dir == "/" {
+            format!("/{requested_name}")
+        } else {
+            format!("{parent_dir}/{requested_name}")
+        };
+        if fs::symlink_metadata(&final_path).is_ok() {
+            final_path = posix_unique_child(&parent_dir, &requested_name, false);
+        }
+
+        let job_id = format!("zip-{}", self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1);
+        let ctrl = Arc::new(MacTransferControl {
+            state: Mutex::new((false, false, false, None)),
+            cvar: Condvar::new(),
+        });
+        lock_unpoisoned(&self.jobs).insert(job_id.clone(), Arc::clone(&ctrl));
+        let jobs = Arc::clone(&self.jobs);
+        let jid = job_id.clone();
+        let fsize = Arc::clone(&self.folder_sizes);
+        thread::spawn(move || {
+            let pid = std::process::id();
+            let temp_path = if parent_dir == "/" {
+                format!("/.__prismbar_zip_{pid}_{jid}.tmp")
+            } else {
+                format!("{parent_dir}/.__prismbar_zip_{pid}_{jid}.tmp")
+            };
+            let mut was_canceled = false;
+            let mut added_any = false;
+            let res: Result<(), String> = (|| {
+                let file = fs::File::create(&temp_path)
+                    .map_err(|e| format!("Не удалось создать архив: {e}"))?;
+                let mut writer = zip::ZipWriter::new(file);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                for src in &sources {
+                    if ctrl.wait_if_paused() || ctrl.is_canceled() {
+                        was_canceled = true;
+                        return Ok(());
+                    }
+                    if src == &temp_path || src == &final_path {
+                        continue;
+                    }
+                    let p = Path::new(src);
+                    let meta = fs::symlink_metadata(p)
+                        .map_err(|e| format!("Исходный объект не найден ({src}): {e}"))?;
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let root_name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("item")
+                        .to_string();
+                    if meta.is_dir() {
+                        let mut stack = vec![(p.to_path_buf(), root_name)];
+                        while let Some((dir, rel)) = stack.pop() {
+                            if ctrl.wait_if_paused() || ctrl.is_canceled() {
+                                was_canceled = true;
+                                return Ok(());
+                            }
+                            let _ = writer.add_directory(format!("{rel}/"), opts);
+                            added_any = true;
+                            if let Ok(rd) = fs::read_dir(&dir) {
+                                for entry in rd.flatten() {
+                                    if ctrl.wait_if_paused() || ctrl.is_canceled() {
+                                        was_canceled = true;
+                                        return Ok(());
+                                    }
+                                    if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false) {
+                                        continue;
+                                    }
+                                    let child = entry.path();
+                                    let child_str = child.to_string_lossy();
+                                    if child_str == temp_path || child_str == final_path {
+                                        continue;
+                                    }
+                                    let cname = entry.file_name().to_string_lossy().to_string();
+                                    let child_rel = format!("{rel}/{cname}");
+                                    if child.is_dir() {
+                                        stack.push((child, child_rel));
+                                    } else if let Ok(mut f) = fs::File::open(&child) {
+                                        writer
+                                            .start_file(&child_rel, opts)
+                                            .map_err(|e| format!("Ошибка записи ZIP: {e}"))?;
+                                        std::io::copy(&mut f, &mut writer)
+                                            .map_err(|e| format!("Ошибка сжатия: {e}"))?;
+                                        added_any = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let mut f = fs::File::open(p)
+                            .map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+                        writer
+                            .start_file(&root_name, opts)
+                            .map_err(|e| format!("Ошибка записи ZIP: {e}"))?;
+                        std::io::copy(&mut f, &mut writer)
+                            .map_err(|e| format!("Ошибка сжатия: {e}"))?;
+                        added_any = true;
+                    }
+                }
+                if !added_any {
+                    return Err("Нет доступных файлов или папок для сжатия в ZIP-архив".to_string());
+                }
+                writer
+                    .finish()
+                    .map_err(|e| format!("Не удалось завершить архив: {e}"))?;
+                fs::rename(&temp_path, &final_path)
+                    .map_err(|e| format!("Не удалось сохранить архив: {e}"))?;
+                Ok(())
+            })();
+            if was_canceled || res.is_err() {
+                let _ = fs::remove_file(&temp_path);
+            }
+            fsize.invalidate_path_and_ancestors(&parent_dir);
+            let status = if was_canceled {
+                "canceled"
+            } else if res.is_ok() {
+                "completed"
+            } else {
+                "error"
+            };
+            emit(TransferProgressEvent {
+                job_id: jid.clone(),
+                operation: "zip".to_string(),
+                status: status.to_string(),
+                visible: false,
+                current_item: String::new(),
+                source_dir: parent_dir.clone(),
+                target_dir: parent_dir.clone(),
+                total_items: sources.len(),
+                completed_items: if status == "completed" { sources.len() } else { 0 },
+                total_bytes: 0,
+                transferred_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                conflict: None,
+                completed_paths: if status == "completed" {
+                    vec![final_path]
+                } else {
+                    Vec::new()
+                },
+                affected_dirs: vec![parent_dir],
+                error: if was_canceled { None } else { res.err() },
+            });
+            lock_unpoisoned(&jobs).remove(&jid);
+        });
+        Ok(job_id)
+    }
+
+    pub fn start_zip_extract<F>(&self, req: ZipExtractRequest, emit: F) -> Result<String, String>
+    where
+        F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+    {
+        if is_virtual_uri(&req.archive_path) {
+            return Err("Распаковка недоступна для виртуального раздела".to_string());
+        }
+        let archive_norm = normalize_posix_path(&req.archive_path)?;
+        let target_dir = match req.target_dir {
+            Some(ref d) if !d.trim().is_empty() => normalize_posix_path(d)?,
+            _ => compute_posix_parent_path(&archive_norm)
+                .ok_or_else(|| "Не удалось определить папку назначения".to_string())?,
+        };
+        let job_id = format!("unzip-{}", self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1);
+        let ctrl = Arc::new(MacTransferControl {
+            state: Mutex::new((false, false, false, None)),
+            cvar: Condvar::new(),
+        });
+        lock_unpoisoned(&self.jobs).insert(job_id.clone(), Arc::clone(&ctrl));
+        let jobs = Arc::clone(&self.jobs);
+        let jid = job_id.clone();
+        let fsize = Arc::clone(&self.folder_sizes);
+        thread::spawn(move || {
+            let pid = std::process::id();
+            let mut extracted = Vec::new();
+            let mut was_canceled = false;
+            let mut apply_all: Option<String> = None;
+            let res: Result<(), String> = (|| {
+                let file = fs::File::open(&archive_norm)
+                    .map_err(|e| format!("Не удалось открыть архив: {e}"))?;
+                let mut archive = zip::ZipArchive::new(file)
+                    .map_err(|e| format!("Повреждённый или неподдерживаемый ZIP-архив: {e}"))?;
+                let total_entries = archive.len();
+                let mut rels: Vec<(usize, Option<PathBuf>, bool, u64)> =
+                    Vec::with_capacity(total_entries);
+                for idx in 0..total_entries {
+                    let entry = archive
+                        .by_index(idx)
+                        .map_err(|e| format!("Ошибка чтения ZIP: {e}"))?;
+                    if entry.enclosed_name().is_none() {
+                        return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+                    }
+                    let raw_name = entry
+                        .name()
+                        .map_err(|e| format!("Ошибка чтения имени ZIP: {e}"))?;
+                    let rel = sanitize_posix_zip_rel(raw_name.as_ref())?;
+                    if rel.is_none() && !entry.is_dir() {
+                        return Err("Архив содержит некорректный путь".to_string());
+                    }
+                    rels.push((idx, rel, entry.is_dir(), entry.size()));
+                }
+                for (pos, (idx, rel_opt, is_dir, entry_size)) in rels.into_iter().enumerate() {
+                    if ctrl.wait_if_paused() || ctrl.is_canceled() {
+                        was_canceled = true;
+                        return Ok(());
+                    }
+                    let Some(rel) = rel_opt else {
+                        continue;
+                    };
+                    let mut out_path = Path::new(&target_dir).join(&rel);
+                    if is_dir {
+                        let _ = fs::create_dir_all(&out_path);
+                        continue;
+                    }
+                    let parent = out_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new(&target_dir))
+                        .to_path_buf();
+                    fs::create_dir_all(&parent)
+                        .map_err(|e| format!("Ошибка создания папки: {e}"))?;
+
+                    let mut replace_existing = false;
+                    if fs::symlink_metadata(&out_path).is_ok() {
+                        let item_name = out_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        let decision = if let Some(ref d) = apply_all {
+                            d.clone()
+                        } else {
+                            let dst_meta = fs::symlink_metadata(&out_path).ok();
+                            let conflict = TransferConflictInfo {
+                                source_path: format!("{archive_norm}/{}", rel.display()),
+                                target_path: out_path.to_string_lossy().to_string(),
+                                item_name: item_name.clone(),
+                                is_dir: false,
+                                source_size: entry_size,
+                                target_size: dst_meta
+                                    .as_ref()
+                                    .map(|m| if m.is_dir() { 0 } else { m.len() })
+                                    .unwrap_or(0),
+                                source_modified_ms: 0,
+                                target_modified_ms: 0,
+                                remaining_items: total_entries.saturating_sub(pos),
+                            };
+                            ctrl.prepare_conflict();
+                            emit(TransferProgressEvent {
+                                job_id: jid.clone(),
+                                operation: "unzip".to_string(),
+                                status: "conflict".to_string(),
+                                visible: true,
+                                current_item: item_name.clone(),
+                                source_dir: target_dir.clone(),
+                                target_dir: target_dir.clone(),
+                                total_items: total_entries,
+                                completed_items: extracted.len(),
+                                total_bytes: 0,
+                                transferred_bytes: 0,
+                                speed_bytes_per_sec: 0,
+                                eta_seconds: None,
+                                conflict: Some(conflict),
+                                completed_paths: extracted.clone(),
+                                affected_dirs: vec![target_dir.clone()],
+                                error: None,
+                            });
+                            let (dec, all) = ctrl.wait_for_conflict_decision();
+                            if all && !dec.eq_ignore_ascii_case("cancel") {
+                                apply_all = Some(dec.clone());
+                            }
+                            dec
+                        };
+                        match decision.to_lowercase().as_str() {
+                            "cancel" => {
+                                was_canceled = true;
+                                return Ok(());
+                            }
+                            "skip" => continue,
+                            "keep_both" => {
+                                let parent_str = parent.to_string_lossy().to_string();
+                                out_path = PathBuf::from(posix_unique_child(
+                                    &parent_str,
+                                    &item_name,
+                                    false,
+                                ));
+                            }
+                            "replace" => {
+                                replace_existing = true;
+                            }
+                            _ => continue,
+                        }
+                    }
+
+                    let tmp_path = parent.join(format!(".__prismbar_unzip_{pid}_{jid}_{idx}.tmp"));
+                    let write_res: Result<(), String> = (|| {
+                        let mut entry = archive
+                            .by_index(idx)
+                            .map_err(|e| format!("Ошибка чтения ZIP: {e}"))?;
+                        let mut out_file = fs::File::create(&tmp_path)
+                            .map_err(|e| format!("Ошибка создания файла: {e}"))?;
+                        std::io::copy(&mut entry, &mut out_file)
+                            .map_err(|e| format!("Ошибка распаковки файла: {e}"))?;
+                        out_file
+                            .flush()
+                            .map_err(|e| format!("Ошибка записи файла: {e}"))?;
+                        Ok(())
+                    })();
+                    if let Err(e) = write_res {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                    if replace_existing && fs::symlink_metadata(&out_path).is_ok() {
+                        let _ = posix_remove_path(&out_path);
+                    }
+                    if let Err(e) = fs::rename(&tmp_path, &out_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(format!("Ошибка сохранения файла: {e}"));
+                    }
+                    extracted.push(out_path.to_string_lossy().to_string());
+                }
+                Ok(())
+            })();
+            fsize.invalidate_path_and_ancestors(&target_dir);
+            let status = if was_canceled {
+                "canceled"
+            } else if res.is_ok() {
+                "completed"
+            } else {
+                "error"
+            };
+            emit(TransferProgressEvent {
+                job_id: jid.clone(),
+                operation: "unzip".to_string(),
+                status: status.to_string(),
+                visible: false,
+                current_item: String::new(),
+                source_dir: target_dir.clone(),
+                target_dir: target_dir.clone(),
+                total_items: extracted.len(),
+                completed_items: extracted.len(),
+                total_bytes: 0,
+                transferred_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                conflict: None,
+                completed_paths: extracted,
+                affected_dirs: vec![target_dir],
+                error: if was_canceled { None } else { res.err() },
+            });
+            lock_unpoisoned(&jobs).remove(&jid);
+        });
+        Ok(job_id)
+    }
+}
+
+pub fn fs_run_as_admin(_path: &str) -> Result<(), String> {
+    Err("Запуск от имени администратора поддерживается только на Windows".to_string())
+}
+
+pub fn fs_get_context_menu_extras(
+    _paths: Vec<String>,
+    _dir_path: Option<String>,
+) -> Result<ContextMenuExtras, String> {
+    Ok(ContextMenuExtras::default())
+}
+
+pub fn fs_open_with_app(req: OpenWithInvokeRequest) -> Result<(), String> {
+    let norm = normalize_posix_path(&req.path)?;
+    if let Some(app) = req.exe_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        Command::new("open")
+            .args(["-a", app, &norm])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось открыть файл: {e}"))
+    } else {
+        Command::new("open")
+            .arg(&norm)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось открыть файл: {e}"))
+    }
+}
+
+pub fn open_with_dialog_macos(_path: String) -> Result<(), String> {
+    Err("Системный диалог «Открыть с помощью» Windows доступен только на Windows".to_string())
+}
+
+pub fn fs_invoke_shell_verb_macos(_req: InvokeShellVerbRequest) -> Result<(), String> {
+    Err("Расширения контекстного меню Windows доступны только на Windows".to_string())
+}
+
+pub fn show_native_context_menu_macos(_req: NativeMenuRequest) -> Result<NativeMenuResult, String> {
+    Err("Системное контекстное меню Windows доступно только на Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

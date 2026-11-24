@@ -6793,6 +6793,131 @@ async fn fs_start_outbound_drag(app: AppHandle, paths: Vec<String>) -> Result<St
 }
 
 #[tauri::command]
+fn fs_compress_to_zip(
+    app: AppHandle,
+    state: State<AppState>,
+    request: file_explorer::ZipCompressRequest,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .transfers
+        .start_zip_compress(request, move |ev| {
+            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+        })
+}
+
+#[tauri::command]
+fn fs_extract_zip(
+    app: AppHandle,
+    state: State<AppState>,
+    request: file_explorer::ZipExtractRequest,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .transfers
+        .start_zip_extract(request, move |ev| {
+            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+        })
+}
+
+#[tauri::command]
+async fn fs_run_as_admin(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || file_explorer::fs_run_as_admin(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_get_context_menu_extras(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    dir_path: Option<String>,
+) -> Result<file_explorer::ContextMenuExtras, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        services.fs_get_context_menu_extras(paths, dir_path)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn fs_open_with_app(
+    request: file_explorer::OpenWithInvokeRequest,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || file_explorer::fs_open_with_app(request))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_open_with_dialog(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<(), String> {
+    let owner_hwnd = win_hwnd(&window).unwrap_or(0);
+    let h = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let st = h.state::<AppState>();
+        let _modal_guard = ModalPickerGuard::acquire(&st.coordinator);
+        let res = file_explorer::open_with_dialog_on_sta(owner_hwnd, path);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
+    rx.await
+        .map_err(|_| "Диалог «Открыть с помощью» прерван".to_string())?
+}
+
+#[tauri::command]
+async fn fs_invoke_shell_verb(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request: file_explorer::InvokeShellVerbRequest,
+) -> Result<(), String> {
+    if request.source == "shell" {
+        let owner_hwnd = win_hwnd(&window).unwrap_or(0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let res = file_explorer::invoke_shell_verb_on_sta(owner_hwnd, request);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
+        rx.await
+            .map_err(|_| "Команда расширения Windows прервана".to_string())?
+    } else {
+        tauri::async_runtime::spawn_blocking(move || {
+            file_explorer::fs_invoke_non_com_shell_verb(request)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+    }
+}
+
+#[tauri::command]
+async fn fs_show_native_context_menu(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request: file_explorer::NativeMenuRequest,
+) -> Result<file_explorer::NativeMenuResult, String> {
+    let owner_hwnd = win_hwnd(&window).unwrap_or(0);
+    let h = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let st = h.state::<AppState>();
+        let _modal_guard = ModalPickerGuard::acquire(&st.coordinator);
+        let res = file_explorer::show_native_context_menu_on_sta(owner_hwnd, request);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
+    rx.await
+        .map_err(|_| "Системное меню Windows прервано".to_string())?
+}
+
+#[tauri::command]
 async fn fs_open_in_explorer(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || file_explorer::fs_open_in_explorer(&path))
         .await
@@ -7483,6 +7608,14 @@ pub fn run(hide_native: bool) {
             fs_set_attributes,
             fs_open_native_properties,
             fs_start_outbound_drag,
+            fs_compress_to_zip,
+            fs_extract_zip,
+            fs_run_as_admin,
+            fs_get_context_menu_extras,
+            fs_open_with_app,
+            fs_open_with_dialog,
+            fs_invoke_shell_verb,
+            fs_show_native_context_menu,
             fs_open_in_explorer,
             list_subfolders,
             eject_drive,
@@ -10078,6 +10211,29 @@ mod integration_tests {
         assert!(src.contains("explorer-transfer-progress"));
         assert!(src.contains("open_native_properties_on_sta"));
         assert!(src.contains("start_outbound_ole_drag_on_sta"));
+    }
+
+    #[test]
+    fn story24_explorer_context_menu_and_zip_invariants() {
+        let src = include_str!("lib.rs");
+        for cmd in [
+            "fs_compress_to_zip",
+            "fs_extract_zip",
+            "fs_run_as_admin",
+            "fs_get_context_menu_extras",
+            "fs_open_with_app",
+            "fs_open_with_dialog",
+            "fs_invoke_shell_verb",
+            "fs_show_native_context_menu",
+        ] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 2.4 command `{cmd}`"
+            );
+        }
+        assert!(src.contains("show_native_context_menu_on_sta"));
+        assert!(src.contains("open_with_dialog_on_sta"));
+        assert!(src.contains("invoke_shell_verb_on_sta"));
     }
 }
 }

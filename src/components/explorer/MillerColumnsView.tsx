@@ -77,6 +77,17 @@ export interface MillerColumnsViewProps {
   dropTargetPath?: string | null;
   dropTargetKind?: DragDropTargetKind;
   onItemPointerDown?: (entry: FileEntry, e: React.PointerEvent<HTMLElement>) => void;
+  onItemContextMenu?: (
+    colIndex: number,
+    dirPath: string,
+    entry: FileEntry,
+    e: React.MouseEvent<HTMLElement>,
+  ) => void;
+  onColumnContextMenu?: (
+    colIndex: number,
+    dirPath: string,
+    e: React.MouseEvent<HTMLElement>,
+  ) => void;
 }
 
 const MILLER_OVERSCAN = 6;
@@ -135,6 +146,17 @@ interface MillerColumnPaneProps {
   dropTargetPath?: string | null;
   dropTargetKind?: DragDropTargetKind;
   onItemPointerDown?: (entry: FileEntry, e: React.PointerEvent<HTMLElement>) => void;
+  onItemContextMenu?: (
+    colIndex: number,
+    dirPath: string,
+    entry: FileEntry,
+    e: React.MouseEvent<HTMLElement>,
+  ) => void;
+  onColumnContextMenu?: (
+    colIndex: number,
+    dirPath: string,
+    e: React.MouseEvent<HTMLElement>,
+  ) => void;
 }
 
 const MillerInlineRenameInput: React.FC<{
@@ -225,6 +247,8 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   dropTargetPath,
   dropTargetKind = 'none',
   onItemPointerDown,
+  onItemContextMenu,
+  onColumnContextMenu,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [viewportHeight, setViewportHeight] = useState(460);
@@ -305,6 +329,11 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
       data-miller-path={dirPath}
       data-drop-col-path={dirPath}
       onMouseDown={() => onFocusColumn(colIndex)}
+      onContextMenu={(e) => {
+        if (onColumnContextMenu) {
+          onColumnContextMenu(colIndex, dirPath, e);
+        }
+      }}
     >
       <div className="exp-miller-col-head" title={dirPath}>
         <span className="exp-miller-col-title">{deriveTabLabel(dirPath)}</span>
@@ -385,6 +414,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                     aria-selected={isSelected}
                     data-entry-path={entry.path}
                     className={`exp-miller-item is-active is-renaming${entry.isHidden ? ' is-hidden-entry' : ''}`}
+                    onContextMenu={(e) => e.stopPropagation()}
                   >
                     <span className="exp-miller-item-left">
                       {thumbUri ? (
@@ -420,6 +450,12 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                   onClick={() => onSelectItem(colIndex, entry)}
                   onDoubleClick={() => onOpenEntry(entry)}
                   onPointerDown={(e) => onItemPointerDown?.(entry, e)}
+                  onContextMenu={(e) => {
+                    e.stopPropagation();
+                    if (onItemContextMenu) {
+                      onItemContextMenu(colIndex, dirPath, entry, e);
+                    }
+                  }}
                 >
                   <span className="exp-miller-item-left">
                     {thumbUri ? (
@@ -496,6 +532,8 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   dropTargetPath,
   dropTargetKind,
   onItemPointerDown,
+  onItemContextMenu,
+  onColumnContextMenu,
 }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -514,7 +552,19 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
     filteredColIndex ?? Math.max(0, trail.columnPaths.length - 1);
 
   return (
-    <div ref={wrapRef} className="exp-miller-wrap" data-view-mode="columns">
+    <div
+      ref={wrapRef}
+      className="exp-miller-wrap"
+      data-view-mode="columns"
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('.exp-miller-col, .exp-inspector')) return;
+        e.preventDefault();
+        if (onColumnContextMenu && deepestPath) {
+          onColumnContextMenu(Math.max(0, trail.columnPaths.length - 1), deepestPath, e);
+        }
+      }}
+    >
       {trail.columnPaths.map((dirPath, idx) => {
         const key = normalizeLocationKey(dirPath);
         const rec: MillerColumnRecord = columnRecords[key] ?? {
@@ -553,6 +603,8 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
             dropTargetPath={dropTargetPath}
             dropTargetKind={dropTargetKind}
             onItemPointerDown={onItemPointerDown}
+            onItemContextMenu={onItemContextMenu}
+            onColumnContextMenu={onColumnContextMenu}
           />
         );
       })}

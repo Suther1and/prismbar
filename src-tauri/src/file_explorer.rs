@@ -16,16 +16,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOr
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::{implement, Interface, HRESULT, PCWSTR, PWSTR};
+use windows::core::{implement, Interface, HRESULT, PCSTR, PCWSTR, PSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, BOOL, BOOLEAN, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
-    DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE,
-    OLE_E_ADVISENOTSUPPORTED, POINT, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK,
+    CloseHandle, GetLastError, GlobalFree, BOOL, BOOLEAN, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
+    DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, ERROR_CANCELLED,
+    E_NOTIMPL, GENERIC_READ, GENERIC_WRITE, HANDLE, HGLOBAL, HINSTANCE, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, OLE_E_ADVISENOTSUPPORTED, POINT, RPC_E_CHANGED_MODE,
+    SIZE, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    ClientToScreen, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
@@ -48,14 +49,15 @@ use windows::Win32::System::Ioctl::{
     FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_STORAGE_EJECT_MEDIA,
     IOCTL_STORAGE_MEDIA_REMOVAL, PREVENT_MEDIA_REMOVAL,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GHND};
 use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE,
     DROPEFFECT_NONE,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT,
+    HKEY_CURRENT_USER, KEY_READ, RRF_RT_ANY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS, SFGAO_FOLDER};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -63,17 +65,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, BHID_EnumItems, FOLDERID_RecycleBinFolder, FileOperation, IEnumShellItems,
-    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-    IShellItemImageFactory, IShellLinkW, ILFree, SHCreateItemFromParsingName,
-    SHCreateShellItemArrayFromIDLists, SHFileOperationW, SHGetKnownFolderItem,
-    SHMultiFileProperties, SHObjectProperties, SHParseDisplayName, ShellExecuteW, ShellLink,
-    DROPFILES, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FO_DELETE, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHOP_FILEPATH, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
-    SIIGBF_THUMBNAILONLY,
+    BHID_DataObject, BHID_EnumItems, BHID_SFObject, BHID_SFUIObject, FOLDERID_RecycleBinFolder,
+    FileOperation, IAssocHandler, IContextMenu, IContextMenu2, IContextMenu3, IEnumShellItems,
+    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellFolder,
+    IShellItem, IShellItemImageFactory, IShellLinkW, ILFree, SHAssocEnumHandlers,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHFileOperationW,
+    SHGetKnownFolderItem, SHLoadIndirectString, SHMultiFileProperties, SHObjectProperties,
+    SHOpenWithDialog, SHParseDisplayName, ShellExecuteW, ShellLink, ASSOC_FILTER_NONE,
+    ASSOC_FILTER_RECOMMENDED, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO,
+    CMINVOKECOMMANDINFOEX, DROPFILES, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, GCS_VERBW, KF_FLAG_DEFAULT, OAIF_ALLOW_REGISTRATION,
+    OAIF_EXEC, OPENASINFO, SEE_MASK_UNICODE, SHFILEOPSTRUCTW, SHOP_FILEPATH,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, GetCursorPos, GetMenuItemCount, GetMenuItemInfoW, GetWindowLongPtrW,
+    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx,
+    ASFW_ANY, GWLP_USERDATA, HMENU, MENUITEMINFOW, MFS_DISABLED, MFT_SEPARATOR, MIIM_FTYPE,
+    MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SW_SHOW, SW_SHOWNORMAL, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    WM_NULL, WNDCLASSEXW, WS_POPUP,
+};
 
 use crate::win_shell::wide;
 use crate::windows_tracker::bgra_to_rgba;
@@ -4276,6 +4290,7 @@ pub struct ExplorerRuntimeServices {
     sha256_cache: Mutex<Sha256LruCache>,
     sha256_active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     sha256_seq: AtomicU64,
+    context_extras_cache: Mutex<ContextExtrasCache>,
     suspended: Arc<AtomicBool>,
     pub watcher: ExplorerWatcherManager,
     pub search: ExplorerSearchManager,
@@ -4311,6 +4326,7 @@ impl ExplorerRuntimeServices {
             sha256_cache: Mutex::new(Sha256LruCache::new(SHA256_CACHE_CAPACITY)),
             sha256_active: Arc::new(Mutex::new(HashMap::new())),
             sha256_seq: AtomicU64::new(0),
+            context_extras_cache: Mutex::new(ContextExtrasCache::new()),
             watcher: ExplorerWatcherManager::with_suspended(Arc::clone(&suspended)),
             search: ExplorerSearchManager::with_suspended(Arc::clone(&suspended)),
             folder_sizes,
@@ -4330,6 +4346,7 @@ impl ExplorerRuntimeServices {
         self.search.cancel_all();
         self.folder_sizes.cancel_all();
         self.cancel_sha256_request(None);
+        lock_unpoisoned(&self.context_extras_cache).clear();
     }
 
     pub fn cancel_sha256_request(&self, request_id: Option<&str>) {
@@ -6915,6 +6932,3440 @@ pub fn start_outbound_ole_drag_on_sta(paths: Vec<String>) -> Result<String, Stri
     }
 }
 
+// ======================= STORY 2.4: ZIP, OPEN WITH, SHELL VERBS & NATIVE ICONTEXTMENU =======================
+
+const CONTEXT_EXTRAS_CACHE_TTL_SECS: u64 = 60;
+const CONTEXT_EXTRAS_CACHE_CAPACITY: usize = 64;
+const CONTEXT_SHELL_VERB_MAX: usize = 6;
+const CONTEXT_OPEN_WITH_MAX: usize = 12;
+const CONTEXT_SHELL_PROBE_TIMEOUT_MS: u64 = 350;
+const ZIP_EXTRACT_MAX_ENTRIES: usize = 100_000;
+const CMIC_MASK_PTINVOKE: u32 = 0x2000_0000;
+const HRESULT_WIN32_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+
+static NATIVE_CTX_MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_CTX_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+static DETECTED_EDITORS_CACHE: OnceLock<Vec<DetectedEditorEntry>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+struct DetectedEditorEntry {
+    id: &'static str,
+    label: &'static str,
+    exe_path: String,
+    supports_folder: bool,
+    supports_file: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWithApp {
+    pub id: String,
+    pub name: String,
+    pub exe_path: Option<String>,
+    pub icon_data: Option<String>,
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextShellVerb {
+    pub id: String,
+    pub label: String,
+    pub verb: Option<String>,
+    pub command: Option<String>,
+    pub source: String,
+    pub icon_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextMenuExtras {
+    pub open_with: Vec<OpenWithApp>,
+    pub editors: Vec<ContextShellVerb>,
+    pub shell_verbs: Vec<ContextShellVerb>,
+    pub from_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMenuRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub dir_path: String,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default = "default_true")]
+    pub extended: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMenuResult {
+    pub invoked: bool,
+    pub verb: Option<String>,
+    pub canceled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZipCompressRequest {
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub archive_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZipExtractRequest {
+    pub archive_path: String,
+    #[serde(default)]
+    pub target_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeShellVerbRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub dir_path: Option<String>,
+    pub source: String,
+    #[serde(default)]
+    pub verb: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWithInvokeRequest {
+    pub path: String,
+    pub app_id: String,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ContextExtrasCacheItem {
+    stored_at: Instant,
+    last_used: u64,
+    open_with: Vec<OpenWithApp>,
+    shell_verbs: Vec<ContextShellVerb>,
+}
+
+#[derive(Debug)]
+struct ContextExtrasCache {
+    tick: u64,
+    entries: HashMap<String, ContextExtrasCacheItem>,
+}
+
+impl ContextExtrasCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::with_capacity(16),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&mut self, key: &str) -> Option<(Vec<OpenWithApp>, Vec<ContextShellVerb>)> {
+        let ttl = Duration::from_secs(CONTEXT_EXTRAS_CACHE_TTL_SECS);
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.stored_at.elapsed() > ttl);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some((entry.open_with.clone(), entry.shell_verbs.clone()))
+    }
+
+    fn put(
+        &mut self,
+        key: String,
+        open_with: Vec<OpenWithApp>,
+        shell_verbs: Vec<ContextShellVerb>,
+    ) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let ttl = Duration::from_secs(CONTEXT_EXTRAS_CACHE_TTL_SECS);
+        self.entries.retain(|_, v| v.stored_at.elapsed() <= ttl);
+        while self.entries.len() >= CONTEXT_EXTRAS_CACHE_CAPACITY {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            ContextExtrasCacheItem {
+                stored_at: Instant::now(),
+                last_used: tick,
+                open_with,
+                shell_verbs,
+            },
+        );
+    }
+}
+
+/// Pure helper: checks whether a path points to a Windows executable or script eligible for `runas`.
+pub fn is_executable_or_script_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "exe" | "bat" | "cmd" | "msi" | "ps1" | "lnk" | "com" | "scr"
+    )
+}
+
+fn is_code_or_text_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "html"
+            | "htm"
+            | "svg"
+            | "py"
+            | "pyw"
+            | "go"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cc"
+            | "cs"
+            | "java"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "rb"
+            | "php"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "lua"
+            | "vue"
+            | "svelte"
+            | "zig"
+            | "gitignore"
+            | "dockerfile"
+            | "lock"
+    )
+}
+
+/// Computes a collision-free `.zip` filename inside `parent_dir` for 1+ selected sources.
+pub fn compute_zip_archive_name(sources: &[String], parent_dir: &Path) -> Result<String, String> {
+    if sources.is_empty() {
+        return Err("Не выбраны объекты для сжатия".to_string());
+    }
+    let base_stem = if sources.len() == 1 {
+        let p = Path::new(&sources[0]);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Архив")
+            .trim();
+        let is_dir = fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+        let (stem, _) = split_stem_and_ext(name, is_dir);
+        let clean = stem.trim().trim_end_matches('.');
+        if clean.is_empty() {
+            "Архив".to_string()
+        } else {
+            clean.to_string()
+        }
+    } else {
+        let folder_name = parent_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Архив");
+        let clean = folder_name.trim_end_matches('.');
+        if clean.is_empty() {
+            "Архив".to_string()
+        } else {
+            clean.to_string()
+        }
+    };
+
+    let desired = format!("{base_stem}.zip");
+    match generate_unique_child_name(parent_dir, &desired, false) {
+        Ok(name) => Ok(name),
+        Err(_) => generate_unique_child_name(parent_dir, "Архив.zip", false),
+    }
+}
+
+/// Strict Zip-Slip & Windows filename guard for archive entry relative paths.
+/// Returns `Ok(None)` for benign standalone root directory entries such as `"."` or `"./"`.
+pub fn sanitize_zip_entry_relative_path(raw_name: &str) -> Result<Option<PathBuf>, String> {
+    if raw_name.is_empty() {
+        return Err("Архив содержит запись с пустым путём".to_string());
+    }
+    if raw_name.contains('\0') {
+        return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+    }
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        return Err("Архив содержит небезопасный абсолютный путь (Zip-Slip)".to_string());
+    }
+    let bytes = raw_name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err("Архив содержит небезопасный путь с буквой диска (Zip-Slip)".to_string());
+    }
+
+    let trimmed = raw_name.trim_end_matches(|c| c == '/' || c == '\\');
+    if trimmed.is_empty() {
+        return Err("Архив содержит запись с пустым путём".to_string());
+    }
+
+    let mut out = PathBuf::new();
+    let mut saw_dot_seg = false;
+    for seg in trimmed.split(|c| c == '/' || c == '\\') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." {
+            return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+        }
+        if seg == "." {
+            saw_dot_seg = true;
+            continue;
+        }
+        let valid_seg = validate_windows_filename(seg)
+            .map_err(|e| format!("Небезопасное имя в архиве «{seg}»: {e}"))?;
+        out.push(valid_seg);
+    }
+
+    if out.as_os_str().is_empty() {
+        if saw_dot_seg {
+            return Ok(None);
+        }
+        return Err("Архив содержит некорректный путь".to_string());
+    }
+    Ok(Some(out))
+}
+
+/// Resolves Windows MUI indirect strings (`@dll,-id`) and strips Win32 mnemonic `&` / hotkey tabs.
+pub fn parse_mui_verb_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let resolved = if trimmed.starts_with('@') {
+        let src_w = wide(trimmed);
+        let mut buf = vec![0u16; 512];
+        let ok = unsafe { SHLoadIndirectString(PCWSTR(src_w.as_ptr()), &mut buf, None).is_ok() };
+        if !ok {
+            return String::new();
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..nul])
+    } else {
+        trimmed.to_string()
+    };
+
+    let before_tab = resolved.split('\t').next().unwrap_or(&resolved);
+    let mut cleaned = String::with_capacity(before_tab.len());
+    let mut chars = before_tab.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                cleaned.push('&');
+            }
+            // Otherwise drop single Win32 accelerator mnemonic prefix
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+/// Filters out built-in Explorer verbs already rendered natively in Obsidian Explorer's 1-level menu.
+pub fn filter_shell_verb_candidate(label: &str, canonical_verb: Option<&str>) -> bool {
+    let clean_label = label.trim();
+    if clean_label.is_empty() || clean_label.chars().count() > 72 {
+        return false;
+    }
+
+    if let Some(verb) = canonical_verb {
+        let v = verb.trim().to_ascii_lowercase();
+        if matches!(
+            v.as_str(),
+            "open"
+                | "opennewprocess"
+                | "opennewwindow"
+                | "openas"
+                | "runas"
+                | "runasuser"
+                | "cut"
+                | "copy"
+                | "paste"
+                | "link"
+                | "delete"
+                | "rename"
+                | "properties"
+                | "find"
+                | "explore"
+                | "print"
+                | "printto"
+                | "copyaspath"
+                | "pintohome"
+                | "pintostartscreen"
+                | "taskbarpin"
+                | "taskbarunpin"
+                | "extract"
+                | "extractall"
+                | "compress"
+                | "sendto"
+                | "windows.share"
+                | "windows.modernshare"
+                | "sharing"
+                | "restorepreviousversions"
+                | "preview"
+                | "powershell"
+                | "cmd"
+                | "windowsterminal"
+                | "wt"
+                | "openinwindowsterminal"
+                | "windows.compress"
+                | "windows.compress.zip"
+                | "windows.extractall"
+                | "windows.openwith"
+                | "windows.copyaspath"
+                | "windows.delete"
+                | "windows.rename"
+                | "windows.properties"
+        ) {
+            return false;
+        }
+    }
+
+    let low = clean_label
+        .to_lowercase()
+        .replace('…', "")
+        .replace("...", "")
+        .trim()
+        .to_string();
+
+    if matches!(
+        low.as_str(),
+        "open"
+            | "open with"
+            | "open in new window"
+            | "open in new tab"
+            | "open in terminal"
+            | "open in windows terminal"
+            | "run as administrator"
+            | "cut"
+            | "copy"
+            | "paste"
+            | "delete"
+            | "rename"
+            | "properties"
+            | "copy as path"
+            | "create shortcut"
+            | "send to"
+            | "share"
+            | "pin to quick access"
+            | "pin to start"
+            | "pin to taskbar"
+            | "unpin from quick access"
+            | "unpin from start"
+            | "unpin from taskbar"
+            | "extract all"
+            | "compress to"
+            | "compress to zip file"
+            | "show more options"
+            | "restore previous versions"
+            | "include in library"
+            | "give access to"
+            | "print"
+            | "открыть"
+            | "открыть с помощью"
+            | "открыть в новом окне"
+            | "открыть в новой вкладке"
+            | "закрепить на панели задач"
+            | "открепить от панели задач"
+            | "закрепить на начальном экране"
+            | "открепить от начального экрана"
+            | "закрепить на панели быстрого доступа"
+            | "открепить от панели быстрого доступа"
+            | "открыть в терминале"
+            | "открыть в терминале windows"
+            | "запуск от имени администратора"
+            | "запустить от имени администратора"
+            | "вырезать"
+            | "копировать"
+            | "вставить"
+            | "удалить"
+            | "переименовать"
+            | "свойства"
+            | "копировать как путь"
+            | "создать ярлык"
+            | "отправить"
+            | "поделиться"
+            | "извлечь все"
+            | "сжать в"
+            | "сжать в zip-файл"
+            | "показать дополнительные параметры"
+            | "восстановить прежнюю версию"
+            | "добавить в библиотеку"
+            | "предоставить доступ"
+            | "печать"
+    ) {
+        return false;
+    }
+
+    if low.starts_with("compress to ") || low.starts_with("сжать в ") {
+        return false;
+    }
+
+    true
+}
+
+fn canonical_path_is_inside_dir(candidate: &Path, canonical_root: &Path) -> bool {
+    let Ok(canon) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    let root_s = canonical_root
+        .to_string_lossy()
+        .to_lowercase()
+        .trim_end_matches('\\')
+        .to_string();
+    let cand_s = canon
+        .to_string_lossy()
+        .to_lowercase()
+        .trim_end_matches('\\')
+        .to_string();
+    cand_s == root_s || cand_s.starts_with(&format!("{root_s}\\"))
+}
+
+fn format_zip_error(err: zip::result::ZipError) -> String {
+    match err {
+        zip::result::ZipError::InvalidArchive(msg) => {
+            format!("Файл повреждён или не является корректным ZIP-архивом ({msg})")
+        }
+        zip::result::ZipError::UnsupportedArchive(msg) => {
+            let low = msg.to_ascii_lowercase();
+            if low.contains("password") || low.contains("encrypt") || low.contains("aes") {
+                "Архив защищён паролем — распаковка зашифрованных ZIP не поддерживается".to_string()
+            } else {
+                format!("Неподдерживаемый формат ZIP-архива ({msg})")
+            }
+        }
+        zip::result::ZipError::Io(io_err) => format!("Ошибка чтения/записи архива: {io_err}"),
+        other => format!("Ошибка обработки ZIP-архива: {other}"),
+    }
+}
+
+fn zip_datetime_to_unix_ms(dt: Option<zip::DateTime>) -> u64 {
+    let Some(d) = dt else {
+        return 0;
+    };
+    // Approximate UTC epoch calculation for conflict comparison display (sufficient for UI)
+    let year = d.year() as i64;
+    let month = d.month() as i64;
+    let day = d.day() as i64;
+    if !(1970..=2107).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return 0;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days
+        .saturating_mul(86_400)
+        .saturating_add((d.hour() as i64) * 3600)
+        .saturating_add((d.minute() as i64) * 60)
+        .saturating_add(d.second() as i64);
+    if secs <= 0 {
+        0
+    } else {
+        (secs as u64).saturating_mul(1000)
+    }
+}
+
+struct ZipPlanEntry {
+    src_path: Option<PathBuf>,
+    zip_name: String,
+    is_dir: bool,
+    size_bytes: u64,
+}
+
+#[inline]
+fn should_skip_zip_reparse_entry(is_dir: bool, file_attributes: u32) -> bool {
+    is_dir && (file_attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn collect_zip_compress_plan(
+    sources: &[String],
+    skip_norm_lowers: &[String],
+) -> Result<(Vec<ZipPlanEntry>, u64), String> {
+    let mut entries: Vec<ZipPlanEntry> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for raw_src in sources {
+        let src_path = Path::new(raw_src);
+        let meta = fs::symlink_metadata(src_path)
+            .map_err(|e| format!("Исходный объект не найден ({raw_src}): {e}"))?;
+        if should_skip_zip_reparse_entry(meta.is_dir(), meta.file_attributes()) {
+            continue;
+        }
+        let base_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("Некорректное имя объекта: {raw_src}"))?
+            .to_string();
+
+        if !meta.is_dir() {
+            let low = raw_src.to_lowercase();
+            if skip_norm_lowers.iter().any(|s| s == &low) {
+                continue;
+            }
+            let sz = meta.len();
+            total_bytes = total_bytes.saturating_add(sz);
+            entries.push(ZipPlanEntry {
+                src_path: Some(src_path.to_path_buf()),
+                zip_name: base_name,
+                is_dir: false,
+                size_bytes: sz,
+            });
+            continue;
+        }
+
+        // Iterative walk of directory skipping directory reparse-point loops and output archive
+        let mut stack: Vec<(PathBuf, String)> = vec![(src_path.to_path_buf(), base_name)];
+        let mut visited = 0usize;
+        while let Some((cur_dir, rel_prefix)) = stack.pop() {
+            visited += 1;
+            if visited > ZIP_EXTRACT_MAX_ENTRIES {
+                return Err("Слишком много объектов для сжатия в один ZIP-архив".to_string());
+            }
+            let dir_zip_name = format!("{rel_prefix}/");
+            entries.push(ZipPlanEntry {
+                src_path: None,
+                zip_name: dir_zip_name,
+                is_dir: true,
+                size_bytes: 0,
+            });
+
+            let iter = fs::read_dir(&cur_dir).map_err(|e| {
+                format!("Нет доступа к папке «{}»: {e}", cur_dir.display())
+            })?;
+            let mut children: Vec<PathBuf> = Vec::new();
+            for item in iter {
+                let child = item.map_err(|e| format!("Ошибка чтения папки: {e}"))?;
+                children.push(child.path());
+            }
+            children.sort_by(|a, b| {
+                let na = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let nb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                natural_cmp(na, nb)
+            });
+
+            for child_path in children {
+                let child_norm = child_path.to_string_lossy().to_lowercase();
+                if skip_norm_lowers.iter().any(|s| s == &child_norm) {
+                    continue;
+                }
+                let Ok(cmeta) = fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                if should_skip_zip_reparse_entry(cmeta.is_dir(), cmeta.file_attributes()) {
+                    continue;
+                }
+                let Some(cname) = child_path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let child_rel = format!("{rel_prefix}/{cname}");
+                if cmeta.is_dir() {
+                    stack.push((child_path, child_rel));
+                } else {
+                    let sz = cmeta.len();
+                    total_bytes = total_bytes.saturating_add(sz);
+                    entries.push(ZipPlanEntry {
+                        src_path: Some(child_path),
+                        zip_name: child_rel,
+                        is_dir: false,
+                        size_bytes: sz,
+                    });
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return Err("Нет доступных файлов или папок для сжатия в ZIP-архив".to_string());
+    }
+
+    Ok((entries, total_bytes))
+}
+
+impl ExplorerTransferManager {
+    /// Compresses 1+ selected files/folders atomically into a uniquely named `.zip` archive,
+    /// streaming progress (`> 400 ms` card), Pause, and Cancel through `TransferProgressEvent`.
+    pub fn start_zip_compress<F>(
+        &self,
+        req: ZipCompressRequest,
+        emit: F,
+    ) -> Result<String, String>
+    where
+        F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+    {
+        if req.sources.is_empty() {
+            return Err("Не выбраны объекты для сжатия".to_string());
+        }
+        let mut sources = Vec::with_capacity(req.sources.len());
+        let mut seen = HashSet::new();
+        for raw in &req.sources {
+            if normalize_virtual_location(raw).is_some() {
+                return Err("Нельзя сжимать виртуальные разделы".to_string());
+            }
+            let norm = normalize_windows_path(raw)?;
+            if is_root_path(&norm) {
+                return Err(format!("Нельзя сжать корневой диск: {norm}"));
+            }
+            if fs::symlink_metadata(&norm).is_err() {
+                return Err(format!("Исходный объект не найден: {norm}"));
+            }
+            if seen.insert(norm.to_lowercase()) {
+                sources.push(norm);
+            }
+        }
+
+        let target_dir = if let Some(ref td) = req.target_dir {
+            if normalize_virtual_location(td).is_some() {
+                return Err("Нельзя создать архив в виртуальном разделе".to_string());
+            }
+            normalize_windows_path(td)?
+        } else {
+            compute_parent_path(&sources[0])
+                .ok_or_else(|| "Не удалось определить папку для создания архива".to_string())?
+        };
+        let target_dir_path = Path::new(&target_dir);
+        if !target_dir_path.is_dir() {
+            return Err(format!("Папка назначения не найдена: {target_dir}"));
+        }
+
+        let archive_name = if let Some(ref explicit) = req.archive_name {
+            let trimmed = explicit.trim();
+            let with_ext = if trimmed.to_ascii_lowercase().ends_with(".zip") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.zip")
+            };
+            generate_unique_child_name(target_dir_path, &with_ext, false)?
+        } else {
+            compute_zip_archive_name(&sources, target_dir_path)?
+        };
+        let final_archive_path = join_windows_child(&target_dir, &archive_name);
+
+        let job_id = format!(
+            "zip-{}",
+            self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1
+        );
+        let ctrl = Arc::new(TransferJobControl::new());
+        lock_unpoisoned(&self.jobs).insert(job_id.clone(), Arc::clone(&ctrl));
+
+        let jobs_arc = Arc::clone(&self.jobs);
+        let folder_sizes_arc = Arc::clone(&self.folder_sizes);
+        let job_id_thread = job_id.clone();
+        let vis_threshold = Duration::from_millis(
+            self.visibility_threshold_ms.load(AtomicOrdering::Acquire),
+        );
+
+        thread::Builder::new()
+            .name(format!("explorer-{job_id_thread}"))
+            .spawn(move || {
+                struct JobCleanup {
+                    map: Arc<Mutex<HashMap<String, Arc<TransferJobControl>>>>,
+                    id: String,
+                }
+                impl Drop for JobCleanup {
+                    fn drop(&mut self) {
+                        lock_unpoisoned(&self.map).remove(&self.id);
+                    }
+                }
+                let _cleanup = JobCleanup {
+                    map: jobs_arc,
+                    id: job_id_thread.clone(),
+                };
+
+                run_zip_compress_job(
+                    job_id_thread,
+                    sources,
+                    target_dir,
+                    archive_name,
+                    final_archive_path,
+                    ctrl,
+                    folder_sizes_arc,
+                    vis_threshold,
+                    emit,
+                );
+            })
+            .map_err(|e| format!("Не удалось запустить сжатие в ZIP: {e}"))?;
+
+        Ok(job_id)
+    }
+
+    /// Safely extracts a `.zip` archive into `target_dir` (or archive's parent folder)
+    /// with strict Zip-Slip protection, atomic temp-file writes, and interactive conflict resolution.
+    pub fn start_zip_extract<F>(
+        &self,
+        req: ZipExtractRequest,
+        emit: F,
+    ) -> Result<String, String>
+    where
+        F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+    {
+        if normalize_virtual_location(&req.archive_path).is_some() {
+            return Err("Нельзя распаковывать виртуальные разделы".to_string());
+        }
+        let archive_norm = normalize_windows_path(&req.archive_path)?;
+        if is_root_path(&archive_norm) {
+            return Err("Нельзя распаковать корневой диск".to_string());
+        }
+        let archive_meta = fs::metadata(&archive_norm)
+            .map_err(|e| format!("Архив не найден ({archive_norm}): {e}"))?;
+        if archive_meta.is_dir() {
+            return Err("Указанный путь является папкой, а не ZIP-архивом".to_string());
+        }
+
+        let target_dir = if let Some(ref td) = req.target_dir {
+            if normalize_virtual_location(td).is_some() {
+                return Err("Нельзя распаковывать в виртуальный раздел".to_string());
+            }
+            normalize_windows_path(td)?
+        } else {
+            compute_parent_path(&archive_norm)
+                .ok_or_else(|| "Не удалось определить папку назначения для распаковки".to_string())?
+        };
+        if !Path::new(&target_dir).is_dir() {
+            return Err(format!("Папка назначения не найдена: {target_dir}"));
+        }
+
+        // Upfront archive open & full Zip-Slip pre-scan so corrupt or malicious archives fail immediately
+        let file = open_file_non_locking(Path::new(&archive_norm))
+            .map_err(|e| format!("Не удалось открыть архив «{archive_norm}»: {e}"))?;
+        let mut archive = zip::ZipArchive::new(file).map_err(format_zip_error)?;
+        let entry_count = archive.len();
+        if entry_count > ZIP_EXTRACT_MAX_ENTRIES {
+            return Err("Архив содержит слишком много записей для безопасной распаковки".to_string());
+        }
+        for i in 0..entry_count {
+            let entry = archive.by_index_raw(i).map_err(format_zip_error)?;
+            if entry.enclosed_name().is_none() {
+                return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+            }
+            let raw_name = entry.name().map_err(format_zip_error)?;
+            if sanitize_zip_entry_relative_path(raw_name.as_ref())?.is_none() && !entry.is_dir() {
+                return Err("Архив содержит некорректный путь".to_string());
+            }
+        }
+        drop(archive);
+
+        let job_id = format!(
+            "unzip-{}",
+            self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1
+        );
+        let ctrl = Arc::new(TransferJobControl::new());
+        lock_unpoisoned(&self.jobs).insert(job_id.clone(), Arc::clone(&ctrl));
+
+        let jobs_arc = Arc::clone(&self.jobs);
+        let folder_sizes_arc = Arc::clone(&self.folder_sizes);
+        let job_id_thread = job_id.clone();
+        let vis_threshold = Duration::from_millis(
+            self.visibility_threshold_ms.load(AtomicOrdering::Acquire),
+        );
+
+        thread::Builder::new()
+            .name(format!("explorer-{job_id_thread}"))
+            .spawn(move || {
+                struct JobCleanup {
+                    map: Arc<Mutex<HashMap<String, Arc<TransferJobControl>>>>,
+                    id: String,
+                }
+                impl Drop for JobCleanup {
+                    fn drop(&mut self) {
+                        lock_unpoisoned(&self.map).remove(&self.id);
+                    }
+                }
+                let _cleanup = JobCleanup {
+                    map: jobs_arc,
+                    id: job_id_thread.clone(),
+                };
+
+                run_zip_extract_job(
+                    job_id_thread,
+                    archive_norm,
+                    target_dir,
+                    ctrl,
+                    folder_sizes_arc,
+                    vis_threshold,
+                    emit,
+                );
+            })
+            .map_err(|e| format!("Не удалось запустить распаковку ZIP: {e}"))?;
+
+        Ok(job_id)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_zip_compress_job<F>(
+    job_id: String,
+    sources: Vec<String>,
+    target_dir: String,
+    archive_name: String,
+    final_archive_path: String,
+    ctrl: Arc<TransferJobControl>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+    visibility_threshold: Duration,
+    emit: F,
+) where
+    F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+{
+    let pid = std::process::id();
+    let temp_name = format!(".__prismbar_zip_{pid}_{job_id}.tmp");
+    let temp_path = join_windows_child(&target_dir, &temp_name);
+    let skip_list = vec![temp_path.to_lowercase(), final_archive_path.to_lowercase()];
+
+    let started_at = Instant::now();
+    let mut active_duration = Duration::ZERO;
+    let mut last_tick = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut became_visible = false;
+    let source_dir = compute_parent_path(&sources[0]).unwrap_or_else(|| target_dir.clone());
+    let affected_dirs = vec![target_dir.clone()];
+
+    let (plan, total_bytes) = match collect_zip_compress_plan(&sources, &skip_list) {
+        Ok(res) => res,
+        Err(msg) => {
+            emit(TransferProgressEvent {
+                job_id,
+                operation: "zip".to_string(),
+                status: "error".to_string(),
+                visible: true,
+                current_item: archive_name,
+                source_dir,
+                target_dir,
+                total_items: sources.len(),
+                completed_items: 0,
+                total_bytes: 0,
+                transferred_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                conflict: None,
+                completed_paths: Vec::new(),
+                affected_dirs,
+                error: Some(msg),
+            });
+            return;
+        }
+    };
+
+    let total_items = plan.len().max(1);
+    let mut completed_items = 0usize;
+    let mut transferred_bytes = 0u64;
+    let mut current_item: String;
+
+    let mut emit_state = |status: &str,
+                          force: bool,
+                          cur_item: &str,
+                          comp_items: usize,
+                          xfer_bytes: u64,
+                          active_dur: Duration,
+                          comp_paths: Vec<String>,
+                          err: Option<String>| {
+        if started_at.elapsed() >= visibility_threshold || status == "paused" {
+            became_visible = true;
+        }
+        let is_terminal = matches!(status, "completed" | "canceled" | "error");
+        if !force
+            && !is_terminal
+            && (!became_visible
+                || last_emit.elapsed() < Duration::from_millis(TRANSFER_PROGRESS_EMIT_INTERVAL_MS))
+        {
+            return;
+        }
+        last_emit = Instant::now();
+        let secs = active_dur.as_secs_f64();
+        let (speed, eta) = if secs > 0.005 && xfer_bytes > 0 {
+            let sp = (xfer_bytes as f64 / secs) as u64;
+            if sp > 0 {
+                let rem = total_bytes.saturating_sub(xfer_bytes);
+                (sp, Some(rem.saturating_add(sp - 1) / sp))
+            } else {
+                (0, None)
+            }
+        } else {
+            (0, None)
+        };
+        emit(TransferProgressEvent {
+            job_id: job_id.clone(),
+            operation: "zip".to_string(),
+            status: status.to_string(),
+            visible: became_visible,
+            current_item: cur_item.to_string(),
+            source_dir: source_dir.clone(),
+            target_dir: target_dir.clone(),
+            total_items,
+            completed_items: comp_items,
+            total_bytes,
+            transferred_bytes: xfer_bytes,
+            speed_bytes_per_sec: speed,
+            eta_seconds: eta,
+            conflict: None,
+            completed_paths: comp_paths,
+            affected_dirs: affected_dirs.clone(),
+            error: err,
+        });
+    };
+
+    let tmp_file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            emit_state(
+                "error",
+                true,
+                &archive_name,
+                0,
+                0,
+                active_duration,
+                Vec::new(),
+                Some(format!("Не удалось создать временный архив: {e}")),
+            );
+            return;
+        }
+    };
+
+    let mut writer = zip::ZipWriter::new(tmp_file);
+    let file_opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let dir_opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+
+    let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
+    let mut was_canceled = false;
+    let mut zip_err: Option<String> = None;
+
+    for item in &plan {
+        let now = Instant::now();
+        active_duration += now.saturating_duration_since(last_tick);
+        last_tick = now;
+        current_item = item.zip_name.clone();
+
+        let mut pause_cb = |paused_now: bool| {
+            let t = Instant::now();
+            if paused_now {
+                active_duration += t.saturating_duration_since(last_tick);
+                emit_state(
+                    "paused",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    Vec::new(),
+                    None,
+                );
+            } else {
+                last_tick = t;
+                emit_state(
+                    "running",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    Vec::new(),
+                    None,
+                );
+            }
+        };
+        if ctrl.wait_if_paused(&mut pause_cb) {
+            was_canceled = true;
+            break;
+        }
+
+        if item.is_dir {
+            if let Err(e) = writer.add_directory(&item.zip_name, dir_opts) {
+                zip_err = Some(format_zip_error(e));
+                break;
+            }
+            completed_items += 1;
+            continue;
+        }
+
+        let Some(ref src_path) = item.src_path else {
+            completed_items += 1;
+            continue;
+        };
+        let mut reader = match open_file_non_locking(src_path) {
+            Ok(f) => f,
+            Err(e) => {
+                zip_err = Some(format!(
+                    "Не удалось открыть «{}» для сжатия: {e}",
+                    src_path.display()
+                ));
+                break;
+            }
+        };
+        let opts = if item.size_bytes >= 4 * 1024 * 1024 * 1024 {
+            file_opts.large_file(true)
+        } else {
+            file_opts
+        };
+        if let Err(e) = writer.start_file(&item.zip_name, opts) {
+            zip_err = Some(format_zip_error(e));
+            break;
+        }
+
+        loop {
+            let mut pause_chunk_cb = |paused_now: bool| {
+                let t = Instant::now();
+                if paused_now {
+                    active_duration += t.saturating_duration_since(last_tick);
+                    emit_state(
+                        "paused",
+                        true,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        Vec::new(),
+                        None,
+                    );
+                } else {
+                    last_tick = t;
+                    emit_state(
+                        "running",
+                        true,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        Vec::new(),
+                        None,
+                    );
+                }
+            };
+            if ctrl.wait_if_paused(&mut pause_chunk_cb) {
+                was_canceled = true;
+                break;
+            }
+
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = writer.write_all(&buf[..n]) {
+                        zip_err = Some(format!("Ошибка записи в ZIP-архив: {e}"));
+                        break;
+                    }
+                    transferred_bytes = transferred_bytes.saturating_add(n as u64);
+                    let t = Instant::now();
+                    active_duration += t.saturating_duration_since(last_tick);
+                    last_tick = t;
+                    emit_state(
+                        "running",
+                        false,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        Vec::new(),
+                        None,
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    zip_err = Some(format!(
+                        "Ошибка чтения «{}»: {e}",
+                        src_path.display()
+                    ));
+                    break;
+                }
+            }
+        }
+        if was_canceled || zip_err.is_some() {
+            break;
+        }
+        completed_items += 1;
+        emit_state(
+            "running",
+            false,
+            &current_item,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            Vec::new(),
+            None,
+        );
+    }
+
+    if was_canceled || zip_err.is_some() {
+        drop(writer);
+        let _ = fs::remove_file(&temp_path);
+        if was_canceled {
+            emit_state(
+                "canceled",
+                true,
+                &archive_name,
+                completed_items,
+                transferred_bytes,
+                active_duration,
+                Vec::new(),
+                None,
+            );
+        } else {
+            emit_state(
+                "error",
+                true,
+                &archive_name,
+                completed_items,
+                transferred_bytes,
+                active_duration,
+                Vec::new(),
+                zip_err,
+            );
+        }
+        return;
+    }
+
+    match writer.finish() {
+        Ok(mut f) => {
+            let _ = f.flush();
+            drop(f);
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&temp_path);
+            emit_state(
+                "error",
+                true,
+                &archive_name,
+                completed_items,
+                transferred_bytes,
+                active_duration,
+                Vec::new(),
+                Some(format_zip_error(e)),
+            );
+            return;
+        }
+    }
+
+    if let Err(e) = fs::rename(&temp_path, &final_archive_path) {
+        let _ = fs::remove_file(&temp_path);
+        emit_state(
+            "error",
+            true,
+            &archive_name,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            Vec::new(),
+            Some(format!("Не удалось сохранить ZIP-архив «{archive_name}»: {e}")),
+        );
+        return;
+    }
+
+    folder_sizes.invalidate_path_and_ancestors(&final_archive_path);
+    emit_state(
+        "completed",
+        true,
+        &archive_name,
+        total_items,
+        total_bytes.max(transferred_bytes),
+        active_duration,
+        vec![final_archive_path],
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_zip_extract_job<F>(
+    job_id: String,
+    archive_norm: String,
+    target_dir: String,
+    ctrl: Arc<TransferJobControl>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+    visibility_threshold: Duration,
+    emit: F,
+) where
+    F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+{
+    let started_at = Instant::now();
+    let mut active_duration = Duration::ZERO;
+    let mut last_tick = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut became_visible = false;
+    let source_dir = compute_parent_path(&archive_norm).unwrap_or_else(|| target_dir.clone());
+    let affected_dirs = vec![target_dir.clone()];
+
+    let target_dir_path = Path::new(&target_dir);
+    let canonical_root = match fs::canonicalize(target_dir_path) {
+        Ok(c) => c,
+        Err(e) => {
+            emit(TransferProgressEvent {
+                job_id,
+                operation: "unzip".to_string(),
+                status: "error".to_string(),
+                visible: true,
+                current_item: String::new(),
+                source_dir,
+                target_dir,
+                total_items: 0,
+                completed_items: 0,
+                total_bytes: 0,
+                transferred_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                conflict: None,
+                completed_paths: Vec::new(),
+                affected_dirs,
+                error: Some(format!("Папка назначения недоступна: {e}")),
+            });
+            return;
+        }
+    };
+
+    let file = match open_file_non_locking(Path::new(&archive_norm)) {
+        Ok(f) => f,
+        Err(e) => {
+            emit(TransferProgressEvent {
+                job_id,
+                operation: "unzip".to_string(),
+                status: "error".to_string(),
+                visible: true,
+                current_item: String::new(),
+                source_dir,
+                target_dir,
+                total_items: 0,
+                completed_items: 0,
+                total_bytes: 0,
+                transferred_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                conflict: None,
+                completed_paths: Vec::new(),
+                affected_dirs,
+                error: Some(format!("Не удалось открыть архив: {e}")),
+            });
+            return;
+        }
+    };
+
+    let mut archive = match zip::ZipArchive::new(file) {
+        Ok(a) => a,
+        Err(e) => {
+            emit(TransferProgressEvent {
+                job_id,
+                operation: "unzip".to_string(),
+                status: "error".to_string(),
+                visible: true,
+                current_item: String::new(),
+                source_dir,
+                target_dir,
+                total_items: 0,
+                completed_items: 0,
+                total_bytes: 0,
+                transferred_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                conflict: None,
+                completed_paths: Vec::new(),
+                affected_dirs,
+                error: Some(format_zip_error(e)),
+            });
+            return;
+        }
+    };
+
+    let total_items = archive.len();
+    let mut total_bytes = 0u64;
+    for i in 0..total_items {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            if !entry.is_dir() {
+                total_bytes = total_bytes.saturating_add(entry.size());
+            }
+        }
+    }
+
+    let mut completed_items = 0usize;
+    let mut transferred_bytes = 0u64;
+    let mut current_item = String::new();
+    let mut top_level_created: Vec<String> = Vec::new();
+    let mut seen_top_level: HashSet<String> = HashSet::new();
+    let mut apply_all_decision: Option<ConflictDecision> = None;
+
+    let mut emit_state = |status: &str,
+                          force: bool,
+                          cur_item: &str,
+                          comp_items: usize,
+                          xfer_bytes: u64,
+                          active_dur: Duration,
+                          conflict: Option<TransferConflictInfo>,
+                          comp_paths: &[String],
+                          err: Option<String>| {
+        if started_at.elapsed() >= visibility_threshold
+            || status == "conflict"
+            || status == "paused"
+        {
+            became_visible = true;
+        }
+        let is_terminal = matches!(status, "completed" | "canceled" | "error");
+        if !force
+            && !is_terminal
+            && (!became_visible
+                || last_emit.elapsed() < Duration::from_millis(TRANSFER_PROGRESS_EMIT_INTERVAL_MS))
+        {
+            return;
+        }
+        last_emit = Instant::now();
+        let secs = active_dur.as_secs_f64();
+        let (speed, eta) = if secs > 0.005 && xfer_bytes > 0 {
+            let sp = (xfer_bytes as f64 / secs) as u64;
+            if sp > 0 {
+                let rem = total_bytes.saturating_sub(xfer_bytes);
+                (sp, Some(rem.saturating_add(sp - 1) / sp))
+            } else {
+                (0, None)
+            }
+        } else {
+            (0, None)
+        };
+        emit(TransferProgressEvent {
+            job_id: job_id.clone(),
+            operation: "unzip".to_string(),
+            status: status.to_string(),
+            visible: became_visible,
+            current_item: cur_item.to_string(),
+            source_dir: source_dir.clone(),
+            target_dir: target_dir.clone(),
+            total_items: total_items.max(1),
+            completed_items: comp_items,
+            total_bytes,
+            transferred_bytes: xfer_bytes,
+            speed_bytes_per_sec: speed,
+            eta_seconds: eta,
+            conflict,
+            completed_paths: comp_paths.to_vec(),
+            affected_dirs: affected_dirs.clone(),
+            error: err,
+        });
+    };
+
+    let pid = std::process::id();
+    let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
+    let mut was_canceled = false;
+    let mut extract_err: Option<String> = None;
+
+    for idx in 0..total_items {
+        let now = Instant::now();
+        active_duration += now.saturating_duration_since(last_tick);
+        last_tick = now;
+
+        let mut pause_cb = |paused_now: bool| {
+            let t = Instant::now();
+            if paused_now {
+                active_duration += t.saturating_duration_since(last_tick);
+                emit_state(
+                    "paused",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    None,
+                    &top_level_created,
+                    None,
+                );
+            } else {
+                last_tick = t;
+                emit_state(
+                    "running",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    None,
+                    &top_level_created,
+                    None,
+                );
+            }
+        };
+        if ctrl.wait_if_paused(&mut pause_cb) {
+            was_canceled = true;
+            break;
+        }
+
+        let mut entry = match archive.by_index(idx) {
+            Ok(e) => e,
+            Err(e) => {
+                extract_err = Some(format_zip_error(e));
+                break;
+            }
+        };
+
+        if entry.enclosed_name().is_none() {
+            extract_err = Some("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+            break;
+        }
+        let raw_entry_name = match entry.name() {
+            Ok(n) => n,
+            Err(e) => {
+                extract_err = Some(format_zip_error(e));
+                break;
+            }
+        };
+        let rel_path = match sanitize_zip_entry_relative_path(raw_entry_name.as_ref()) {
+            Ok(Some(p)) => p,
+            Ok(None) if entry.is_dir() => {
+                completed_items += 1;
+                continue;
+            }
+            Ok(None) => {
+                extract_err = Some("Архив содержит некорректный путь".to_string());
+                break;
+            }
+            Err(msg) => {
+                extract_err = Some(msg);
+                break;
+            }
+        };
+
+        let entry_display_name = rel_path.to_string_lossy().to_string();
+        current_item = entry_display_name.clone();
+
+        let top_seg = rel_path
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let mut out_path = target_dir_path.join(&rel_path);
+        if entry.is_dir() {
+            if let Err(e) = fs::create_dir_all(&out_path) {
+                extract_err = Some(format!(
+                    "Не удалось создать папку «{}»: {e}",
+                    out_path.display()
+                ));
+                break;
+            }
+            if !canonical_path_is_inside_dir(&out_path, &canonical_root) {
+                extract_err = Some("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+                break;
+            }
+            if !top_seg.is_empty() && top_level_created.len() < 32 {
+                let top_full = join_windows_child(&target_dir, &top_seg);
+                if seen_top_level.insert(top_full.to_lowercase()) {
+                    top_level_created.push(top_full);
+                }
+            }
+            completed_items += 1;
+            continue;
+        }
+
+        let parent_dir = out_path.parent().unwrap_or(target_dir_path).to_path_buf();
+        if let Err(e) = fs::create_dir_all(&parent_dir) {
+            extract_err = Some(format!(
+                "Не удалось создать папку «{}»: {e}",
+                parent_dir.display()
+            ));
+            break;
+        }
+        if !canonical_path_is_inside_dir(&parent_dir, &canonical_root) {
+            extract_err = Some("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+            break;
+        }
+
+        let file_name = out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let entry_size = entry.size();
+        let entry_mtime_ms = zip_datetime_to_unix_ms(entry.last_modified());
+
+        // Safe interactive conflict resolution (never silently overwrite existing files)
+        let mut replace_existing = false;
+        if out_path.exists() || fs::symlink_metadata(&out_path).is_ok() {
+            let decision = if let Some(d) = apply_all_decision {
+                d
+            } else {
+                let target_meta = fs::metadata(&out_path)
+                    .or_else(|_| fs::symlink_metadata(&out_path))
+                    .ok();
+                let conflict_info = TransferConflictInfo {
+                    source_path: format!("{archive_norm}\\{entry_display_name}"),
+                    target_path: out_path.to_string_lossy().to_string(),
+                    item_name: file_name.clone(),
+                    is_dir: false,
+                    source_size: entry_size,
+                    target_size: target_meta
+                        .as_ref()
+                        .map(|m| if m.is_dir() { 0 } else { m.len() })
+                        .unwrap_or(0),
+                    source_modified_ms: entry_mtime_ms,
+                    target_modified_ms: target_meta
+                        .as_ref()
+                        .map(metadata_modified_ms)
+                        .unwrap_or(0),
+                    remaining_items: total_items.saturating_sub(idx),
+                };
+                let t = Instant::now();
+                active_duration += t.saturating_duration_since(last_tick);
+                ctrl.prepare_conflict();
+                emit_state(
+                    "conflict",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    Some(conflict_info),
+                    &top_level_created,
+                    None,
+                );
+                let (dec, all) = ctrl.wait_for_conflict_decision();
+                last_tick = Instant::now();
+                if all && dec != ConflictDecision::Cancel {
+                    apply_all_decision = Some(dec);
+                }
+                dec
+            };
+
+            match decision {
+                ConflictDecision::Cancel => {
+                    was_canceled = true;
+                    break;
+                }
+                ConflictDecision::Skip => {
+                    transferred_bytes = transferred_bytes.saturating_add(entry_size);
+                    completed_items += 1;
+                    emit_state(
+                        "running",
+                        false,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        None,
+                        &top_level_created,
+                        None,
+                    );
+                    continue;
+                }
+                ConflictDecision::KeepBoth => {
+                    match generate_unique_child_name(&parent_dir, &file_name, false) {
+                        Ok(uniq) => out_path = parent_dir.join(uniq),
+                        Err(e) => {
+                            extract_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                ConflictDecision::Replace => {
+                    replace_existing = true;
+                }
+            }
+        }
+
+        // Write entry to sibling temp file first so cancel/corrupt never leaves partial files
+        let temp_entry_path = parent_dir.join(format!(".__prismbar_unzip_{pid}_{job_id}_{idx}.tmp"));
+        let mut out_file = match fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_entry_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                extract_err = Some(format!(
+                    "Не удалось создать файл «{}»: {e}",
+                    out_path.display()
+                ));
+                break;
+            }
+        };
+
+        let mut entry_failed = false;
+        loop {
+            let mut pause_chunk_cb = |paused_now: bool| {
+                let t = Instant::now();
+                if paused_now {
+                    active_duration += t.saturating_duration_since(last_tick);
+                    emit_state(
+                        "paused",
+                        true,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        None,
+                        &top_level_created,
+                        None,
+                    );
+                } else {
+                    last_tick = t;
+                    emit_state(
+                        "running",
+                        true,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        None,
+                        &top_level_created,
+                        None,
+                    );
+                }
+            };
+            if ctrl.wait_if_paused(&mut pause_chunk_cb) {
+                was_canceled = true;
+                entry_failed = true;
+                break;
+            }
+            match entry.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = out_file.write_all(&buf[..n]) {
+                        extract_err = Some(format!(
+                            "Ошибка записи «{}»: {e}",
+                            out_path.display()
+                        ));
+                        entry_failed = true;
+                        break;
+                    }
+                    transferred_bytes = transferred_bytes.saturating_add(n as u64);
+                    let t = Instant::now();
+                    active_duration += t.saturating_duration_since(last_tick);
+                    last_tick = t;
+                    emit_state(
+                        "running",
+                        false,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        None,
+                        &top_level_created,
+                        None,
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    extract_err = Some(format!(
+                        "Ошибка распаковки «{entry_display_name}»: {e}"
+                    ));
+                    entry_failed = true;
+                    break;
+                }
+            }
+        }
+        let _ = out_file.flush();
+        drop(out_file);
+
+        if entry_failed {
+            let _ = fs::remove_file(&temp_entry_path);
+            break;
+        }
+
+        if replace_existing {
+            if let Err(e) = remove_path_permanently(&out_path) {
+                let _ = fs::remove_file(&temp_entry_path);
+                extract_err = Some(e);
+                break;
+            }
+        }
+
+        if let Err(e) = fs::rename(&temp_entry_path, &out_path) {
+            let _ = fs::remove_file(&temp_entry_path);
+            extract_err = Some(format!(
+                "Не удалось сохранить файл «{}»: {e}",
+                out_path.display()
+            ));
+            break;
+        }
+
+        {
+            let mut cache = lock_unpoisoned(thumbnail_cache());
+            cache.invalidate_path(&out_path.to_string_lossy());
+        }
+
+        let created_top = if rel_path.components().count() == 1 {
+            out_path.to_string_lossy().to_string()
+        } else if !top_seg.is_empty() {
+            join_windows_child(&target_dir, &top_seg)
+        } else {
+            String::new()
+        };
+        if !created_top.is_empty()
+            && top_level_created.len() < 32
+            && seen_top_level.insert(created_top.to_lowercase())
+        {
+            top_level_created.push(created_top);
+        }
+
+        completed_items += 1;
+        emit_state(
+            "running",
+            false,
+            &current_item,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            None,
+            &top_level_created,
+            None,
+        );
+    }
+
+    folder_sizes.invalidate_path_and_ancestors(&target_dir);
+    let final_now = Instant::now();
+    active_duration += final_now.saturating_duration_since(last_tick);
+
+    if was_canceled {
+        emit_state(
+            "canceled",
+            true,
+            &current_item,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            None,
+            &top_level_created,
+            None,
+        );
+    } else if let Some(err) = extract_err {
+        emit_state(
+            "error",
+            true,
+            &current_item,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            None,
+            &top_level_created,
+            Some(err),
+        );
+    } else {
+        emit_state(
+            "completed",
+            true,
+            &current_item,
+            total_items.max(1),
+            total_bytes.max(transferred_bytes),
+            active_duration,
+            None,
+            &top_level_created,
+            None,
+        );
+    }
+}
+
+/// Launches an executable or script elevated via Windows UAC (`ShellExecuteW` `"runas"`).
+pub fn fs_run_as_admin(path: &str) -> Result<(), String> {
+    if normalize_virtual_location(path).is_some() {
+        return Err("Запуск от имени администратора недоступен для виртуального раздела".to_string());
+    }
+    let norm = normalize_windows_path(path)?;
+    if !Path::new(&norm).exists() {
+        return Err(format!("Элемент не найден: {norm}"));
+    }
+    if !is_executable_or_script_path(&norm) {
+        return Err(
+            "Запуск от имени администратора доступен только для исполняемых файлов и скриптов"
+                .to_string(),
+        );
+    }
+    let _com = ExplorerComGuard::init_sta();
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let verb = wide("runas");
+    let target = wide(&norm);
+    let work_dir_wide =
+        crate::windows_tracker::resolve_launch_working_dir(&norm).map(|d| wide(&d));
+    let work_dir_ptr = work_dir_wide
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or_else(PCWSTR::null);
+    let code = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            work_dir_ptr,
+            SW_SHOW,
+        )
+        .0 as isize
+    };
+    if code <= 32 {
+        let last_err = unsafe { GetLastError() };
+        if last_err == ERROR_CANCELLED {
+            return Err("Запуск от имени администратора отменён".to_string());
+        }
+        return Err(format_shell_execute_error(code, &norm));
+    }
+    Ok(())
+}
+
+fn probe_detected_editors() -> &'static [DetectedEditorEntry] {
+    DETECTED_EDITORS_CACHE
+        .get_or_init(|| {
+            let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+            let program_files_x86 = std::env::var("ProgramFiles(x86)")
+                .unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+            let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+
+            let specs: Vec<(&'static str, &'static str, Vec<String>, bool, bool)> = vec![
+                (
+                    "editor:vscode",
+                    "Открыть в VS Code",
+                    vec![
+                        format!(r"{local_app_data}\Programs\Microsoft VS Code\Code.exe"),
+                        format!(r"{program_files}\Microsoft VS Code\Code.exe"),
+                    ],
+                    true,
+                    true,
+                ),
+                (
+                    "editor:cursor",
+                    "Открыть в Cursor",
+                    vec![
+                        format!(r"{local_app_data}\Programs\cursor\Cursor.exe"),
+                        format!(r"{local_app_data}\Programs\Cursor\Cursor.exe"),
+                        format!(r"{program_files}\Cursor\Cursor.exe"),
+                    ],
+                    true,
+                    true,
+                ),
+                (
+                    "editor:notepadpp",
+                    "Открыть в Notepad++",
+                    vec![
+                        format!(r"{program_files}\Notepad++\notepad++.exe"),
+                        format!(r"{program_files_x86}\Notepad++\notepad++.exe"),
+                    ],
+                    false,
+                    true,
+                ),
+                (
+                    "editor:notepad",
+                    "Открыть в Блокноте",
+                    vec![format!(r"{windir}\System32\notepad.exe")],
+                    false,
+                    true,
+                ),
+            ];
+
+            let mut out = Vec::new();
+            for (id, label, candidates, supports_folder, supports_file) in specs {
+                if let Some(found) = candidates
+                    .into_iter()
+                    .find(|p| !p.starts_with('\\') && Path::new(p).is_file())
+                {
+                    out.push(DetectedEditorEntry {
+                        id,
+                        label,
+                        exe_path: found,
+                        supports_folder,
+                        supports_file,
+                    });
+                }
+            }
+            out
+        })
+        .as_slice()
+}
+
+fn build_detected_editor_verbs(is_dir: bool, ext: &str) -> Vec<ContextShellVerb> {
+    let editors = probe_detected_editors();
+    let mut out = Vec::new();
+    for ed in editors {
+        if is_dir {
+            if !ed.supports_folder {
+                continue;
+            }
+        } else {
+            if !ed.supports_file || !is_code_or_text_extension(ext) {
+                continue;
+            }
+        }
+        out.push(ContextShellVerb {
+            id: ed.id.to_string(),
+            label: ed.label.to_string(),
+            verb: Some(ed.id.to_string()),
+            command: Some(ed.exe_path.clone()),
+            source: "editor".to_string(),
+            icon_data: None,
+        });
+    }
+    out
+}
+
+fn read_reg_string_value(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let sub_w = wide(subkey);
+    let mut hkey = HKEY::default();
+    let open_ok = unsafe {
+        RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_ok()
+    };
+    if !open_ok {
+        return None;
+    }
+    let _guard = RegKeyGuard(hkey);
+    read_reg_string_from_open_key(hkey, value_name)
+}
+
+fn read_reg_string_from_open_key(hkey: HKEY, value_name: Option<&str>) -> Option<String> {
+    let val_w = value_name.map(wide);
+    let val_ptr = val_w
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or_else(PCWSTR::null);
+    let mut bytes_len = 0u32;
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let probe = unsafe {
+        RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            val_ptr,
+            flags,
+            None,
+            None,
+            Some(&mut bytes_len),
+        )
+    };
+    if probe.is_err() || bytes_len == 0 || bytes_len > 8192 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2) + 1];
+    let read_res = unsafe {
+        RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            val_ptr,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            Some(&mut bytes_len),
+        )
+    };
+    if read_res.is_err() {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn reg_value_exists(hkey: HKEY, value_name: &str) -> bool {
+    let val_w = wide(value_name);
+    let mut bytes_len = 0u32;
+    unsafe {
+        RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            PCWSTR(val_w.as_ptr()),
+            RRF_RT_ANY,
+            None,
+            None,
+            Some(&mut bytes_len),
+        )
+        .is_ok()
+    }
+}
+
+fn collect_registry_shell_verbs_at(
+    root: HKEY,
+    shell_subkey: &str,
+    out: &mut Vec<ContextShellVerb>,
+    seen_labels: &mut HashSet<String>,
+) {
+    let sub_w = wide(shell_subkey);
+    let mut shell_key = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut shell_key).is_err() }
+    {
+        return;
+    }
+    let _shell_guard = RegKeyGuard(shell_key);
+
+    let mut index = 0u32;
+    let mut name_buf = [0u16; 256];
+    loop {
+        if out.len() >= CONTEXT_SHELL_VERB_MAX * 2 || index >= 64 {
+            break;
+        }
+        let mut name_len = name_buf.len() as u32;
+        let res = unsafe {
+            RegEnumKeyExW(
+                shell_key,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        index += 1;
+        if res.is_err() {
+            break;
+        }
+        let verb_key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if verb_key_name.trim().is_empty() {
+            continue;
+        }
+
+        let verb_w = wide(&verb_key_name);
+        let mut vkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(shell_key, PCWSTR(verb_w.as_ptr()), 0, KEY_READ, &mut vkey).is_err() }
+        {
+            continue;
+        }
+        let _vguard = RegKeyGuard(vkey);
+
+        if reg_value_exists(vkey, "LegacyDisable")
+            || reg_value_exists(vkey, "ProgrammaticAccessOnly")
+            || reg_value_exists(vkey, "Extended")
+        {
+            continue;
+        }
+
+        let cmd_sub_w = wide("command");
+        let mut ckey = HKEY::default();
+        if unsafe { RegOpenKeyExW(vkey, PCWSTR(cmd_sub_w.as_ptr()), 0, KEY_READ, &mut ckey).is_err() }
+        {
+            continue;
+        }
+        let _cguard = RegKeyGuard(ckey);
+        let Some(command) = read_reg_string_from_open_key(ckey, None) else {
+            continue;
+        };
+
+        let raw_label = read_reg_string_from_open_key(vkey, Some("MUIVerb"))
+            .or_else(|| read_reg_string_from_open_key(vkey, None))
+            .unwrap_or_else(|| verb_key_name.clone());
+        let label = parse_mui_verb_label(&raw_label);
+        if !filter_shell_verb_candidate(&label, Some(&verb_key_name)) {
+            continue;
+        }
+        let dedup_key = label.to_lowercase();
+        if !seen_labels.insert(dedup_key) {
+            continue;
+        }
+
+        out.push(ContextShellVerb {
+            id: format!("reg:{}:{}", shell_subkey.to_lowercase(), verb_key_name.to_lowercase()),
+            label,
+            verb: Some(verb_key_name),
+            command: Some(command),
+            source: "registry".to_string(),
+            icon_data: None,
+        });
+    }
+}
+
+fn collect_registry_verbs_for_background() -> Vec<ContextShellVerb> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    collect_registry_shell_verbs_at(
+        HKEY_CLASSES_ROOT,
+        r"Directory\Background\shell",
+        &mut out,
+        &mut seen,
+    );
+    collect_registry_shell_verbs_at(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\Directory\Background\shell",
+        &mut out,
+        &mut seen,
+    );
+    out
+}
+
+fn collect_registry_verbs_for_target(is_dir: bool, ext: &str) -> Vec<ContextShellVerb> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if is_dir {
+        collect_registry_shell_verbs_at(HKEY_CLASSES_ROOT, r"Directory\shell", &mut out, &mut seen);
+        collect_registry_shell_verbs_at(
+            HKEY_CURRENT_USER,
+            r"Software\Classes\Directory\shell",
+            &mut out,
+            &mut seen,
+        );
+        return out;
+    }
+
+    if !ext.is_empty() {
+        let dot_ext = format!(".{ext}");
+        // Resolve UserChoice ProgID first (Win11 default handler), then HKCR\.ext default ProgID
+        let user_choice_key = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{dot_ext}\UserChoice"
+        );
+        let prog_id = read_reg_string_value(HKEY_CURRENT_USER, &user_choice_key, Some("ProgId"))
+            .or_else(|| read_reg_string_value(HKEY_CLASSES_ROOT, &dot_ext, None));
+        if let Some(pid) = prog_id {
+            collect_registry_shell_verbs_at(
+                HKEY_CLASSES_ROOT,
+                &format!(r"{pid}\shell"),
+                &mut out,
+                &mut seen,
+            );
+        }
+        collect_registry_shell_verbs_at(
+            HKEY_CLASSES_ROOT,
+            &format!(r"SystemFileAssociations\{dot_ext}\shell"),
+            &mut out,
+            &mut seen,
+        );
+    }
+
+    collect_registry_shell_verbs_at(HKEY_CLASSES_ROOT, r"*\shell", &mut out, &mut seen);
+    out
+}
+
+fn enumerate_open_with_apps_for_ext(ext: &str) -> Vec<OpenWithApp> {
+    if ext.is_empty() {
+        return Vec::new();
+    }
+    let dot_ext = format!(".{ext}");
+    let ext_w = wide(&dot_ext);
+
+    let mut apps = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
+
+    for filter in [ASSOC_FILTER_RECOMMENDED, ASSOC_FILTER_NONE] {
+        if apps.len() >= CONTEXT_OPEN_WITH_MAX {
+            break;
+        }
+        let Ok(enumerator) = (unsafe { SHAssocEnumHandlers(PCWSTR(ext_w.as_ptr()), filter) })
+        else {
+            continue;
+        };
+
+        loop {
+            if apps.len() >= CONTEXT_OPEN_WITH_MAX {
+                break;
+            }
+            let mut batch: [Option<IAssocHandler>; 8] = Default::default();
+            let mut fetched = 0u32;
+            let res = unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) };
+            if fetched == 0 {
+                break;
+            }
+            for handler in batch.into_iter().take(fetched as usize).flatten() {
+                if apps.len() >= CONTEXT_OPEN_WITH_MAX {
+                    break;
+                }
+                let raw_id = unsafe { handler.GetName().ok() }
+                    .and_then(pwstr_to_string_and_free)
+                    .unwrap_or_default();
+                let ui_name = unsafe { handler.GetUIName().ok() }
+                    .and_then(pwstr_to_string_and_free)
+                    .unwrap_or_default();
+                if raw_id.is_empty() || ui_name.is_empty() {
+                    continue;
+                }
+                let id_key = raw_id.to_lowercase();
+                let name_key = ui_name.to_lowercase();
+                if !seen_ids.insert(id_key) || !seen_names.insert(name_key) {
+                    continue;
+                }
+                let recommended = unsafe { handler.IsRecommended() } == S_OK;
+                let exe_path = if Path::new(&raw_id).is_file() {
+                    Some(raw_id.clone())
+                } else {
+                    let mut icon_loc = PWSTR::null();
+                    let mut icon_idx = 0i32;
+                    if unsafe { handler.GetIconLocation(&mut icon_loc, &mut icon_idx).is_ok() } {
+                        pwstr_to_string_and_free(icon_loc)
+                            .filter(|p| p.to_ascii_lowercase().ends_with(".exe") && Path::new(p).is_file())
+                    } else {
+                        None
+                    }
+                };
+                let icon_data = exe_path
+                    .as_deref()
+                    .and_then(|p| extract_shell_thumbnail(p, 20, false));
+                apps.push(OpenWithApp {
+                    id: raw_id,
+                    name: ui_name,
+                    exe_path,
+                    icon_data,
+                    recommended,
+                });
+            }
+            if res.is_err() || (fetched as usize) < 8 {
+                break;
+            }
+        }
+    }
+
+    apps.sort_by(|a, b| {
+        b.recommended
+            .cmp(&a.recommended)
+            .then_with(|| natural_cmp(&a.name, &b.name))
+    });
+    apps.truncate(CONTEXT_OPEN_WITH_MAX);
+    apps
+}
+
+struct HMenuGuard(HMENU);
+
+impl Drop for HMenuGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyMenu(self.0);
+            }
+        }
+    }
+}
+
+struct HwndGuard(HWND);
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+fn bind_shell_context_menu_for_paths(
+    normalized_paths: &[String],
+    dir_path: Option<&str>,
+    owner_hwnd: HWND,
+) -> Result<IContextMenu, String> {
+    if !normalized_paths.is_empty() {
+        let mut pidls = PidlListGuard(Vec::with_capacity(normalized_paths.len()));
+        for path in normalized_paths {
+            let w = wide(path);
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            unsafe {
+                SHParseDisplayName(PCWSTR(w.as_ptr()), None::<&IBindCtx>, &mut pidl, 0, None)
+                    .map_err(|e| format!("Не удалось открыть объект оболочки ({path}): {e}"))?;
+            }
+            if pidl.is_null() {
+                return Err(format!("Не удалось разрешить PIDL для «{path}»"));
+            }
+            pidls.0.push(pidl);
+        }
+        let const_ptrs: Vec<*const ITEMIDLIST> =
+            pidls.0.iter().map(|&p| p as *const ITEMIDLIST).collect();
+        let array = unsafe {
+            SHCreateShellItemArrayFromIDLists(&const_ptrs)
+                .map_err(|e| format!("Не удалось собрать список объектов оболочки: {e}"))?
+        };
+        return unsafe {
+            array
+                .BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject)
+                .map_err(|e| format!("Не удалось получить контекстное меню Windows: {e}"))
+        };
+    }
+
+    let dir = dir_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Не указана папка для системного меню".to_string())?;
+    let dir_w = wide(dir);
+    let item: IShellItem = unsafe {
+        SHCreateItemFromParsingName(PCWSTR(dir_w.as_ptr()), None)
+            .map_err(|e| format!("Не удалось открыть папку в оболочке ({dir}): {e}"))?
+    };
+    let folder: IShellFolder = unsafe {
+        item.BindToHandler(None, &BHID_SFObject)
+            .map_err(|e| format!("Не удалось получить интерфейс папки Windows: {e}"))?
+    };
+    unsafe {
+        folder
+            .CreateViewObject::<_, IContextMenu>(owner_hwnd)
+            .map_err(|e| format!("Не удалось получить меню фона папки Windows: {e}"))
+    }
+}
+
+fn query_icontextmenu_canonical_verb(cm: &IContextMenu, cmd_offset: u32) -> Option<String> {
+    let mut buf = [0u16; 256];
+    let ok = unsafe {
+        cm.GetCommandString(
+            cmd_offset as usize,
+            GCS_VERBW,
+            None,
+            PSTR(buf.as_mut_ptr() as *mut u8),
+            buf.len() as u32,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+const CONTEXT_MULTI_PROBE_MAX_PATHS: usize = 16;
+
+fn probe_dynamic_icontextmenu_verbs_with_timeout(
+    target_paths: Vec<String>,
+    dir_path: Option<String>,
+) -> (Vec<ContextShellVerb>, bool) {
+    let (tx, rx) = mpsc::sync_channel::<Vec<ContextShellVerb>>(1);
+    let _ = thread::Builder::new()
+        .name("explorer-shell-probe".to_string())
+        .spawn(move || {
+            let com = ExplorerComGuard::init_sta();
+            if !com.is_usable() {
+                let _ = tx.send(Vec::new());
+                return;
+            }
+            let Ok(cm) = bind_shell_context_menu_for_paths(
+                &target_paths,
+                dir_path.as_deref(),
+                HWND::default(),
+            ) else {
+                let _ = tx.send(Vec::new());
+                return;
+            };
+            let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+                let _ = tx.send(Vec::new());
+                return;
+            };
+            let _menu_guard = HMenuGuard(hmenu);
+            if unsafe {
+                cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE)
+                    .is_err()
+            } {
+                let _ = tx.send(Vec::new());
+                return;
+            }
+
+            let count = unsafe { GetMenuItemCount(hmenu) };
+            let mut verbs = Vec::new();
+            let mut seen = HashSet::new();
+            for pos in 0..count.max(0) {
+                if verbs.len() >= CONTEXT_SHELL_VERB_MAX {
+                    break;
+                }
+                let mut text_buf = [0u16; 256];
+                let mut mii = MENUITEMINFOW {
+                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
+                    dwTypeData: PWSTR(text_buf.as_mut_ptr()),
+                    cch: text_buf.len() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetMenuItemInfoW(hmenu, pos as u32, true, &mut mii).is_err() } {
+                    continue;
+                }
+                if (mii.fType.0 & MFT_SEPARATOR.0) != 0
+                    || (mii.fState.0 & MFS_DISABLED.0) != 0
+                    || !mii.hSubMenu.0.is_null()
+                    || mii.wID < 1
+                {
+                    continue;
+                }
+                let raw_label = String::from_utf16_lossy(
+                    &text_buf[..(mii.cch as usize).min(text_buf.len())],
+                );
+                let label = parse_mui_verb_label(&raw_label);
+                let cmd_offset = mii.wID.saturating_sub(1);
+                let canonical = query_icontextmenu_canonical_verb(&cm, cmd_offset);
+                if !filter_shell_verb_candidate(&label, canonical.as_deref()) {
+                    continue;
+                }
+                if !seen.insert(label.to_lowercase()) {
+                    continue;
+                }
+                verbs.push(ContextShellVerb {
+                    id: format!(
+                        "shell:{}",
+                        canonical
+                            .as_deref()
+                            .unwrap_or(&label)
+                            .to_lowercase()
+                    ),
+                    label,
+                    verb: canonical,
+                    command: None,
+                    source: "shell".to_string(),
+                    icon_data: None,
+                });
+            }
+            let _ = tx.send(verbs);
+        });
+
+    match rx.recv_timeout(Duration::from_millis(CONTEXT_SHELL_PROBE_TIMEOUT_MS)) {
+        Ok(verbs) => (verbs, false),
+        Err(mpsc::RecvTimeoutError::Timeout) => (Vec::new(), true),
+        Err(mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), false),
+    }
+}
+
+impl ExplorerRuntimeServices {
+    /// Non-blocking hydration of Open With apps, detected editors, and deduplicated Shell handlers
+    /// (called on `tokio::spawn_blocking` after the custom 1-level menu has already rendered).
+    pub fn fs_get_context_menu_extras(
+        &self,
+        paths: Vec<String>,
+        dir_path: Option<String>,
+    ) -> ContextMenuExtras {
+        // Empty-canvas hydration (Directory\Background\shell + folder editors + background IContextMenu)
+        if paths.is_empty() {
+            let Some(raw_dir) = dir_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && normalize_virtual_location(s).is_none())
+            else {
+                return ContextMenuExtras::default();
+            };
+            let Ok(dir_norm) = normalize_windows_path(raw_dir) else {
+                return ContextMenuExtras::default();
+            };
+            if !Path::new(&dir_norm).is_dir() {
+                return ContextMenuExtras::default();
+            }
+
+            let editors = build_detected_editor_verbs(true, "");
+            let cache_key = "bg".to_string();
+            if let Some((cached_open_with, cached_verbs)) =
+                lock_unpoisoned(&self.context_extras_cache).get(&cache_key)
+            {
+                return ContextMenuExtras {
+                    open_with: cached_open_with,
+                    editors,
+                    shell_verbs: cached_verbs,
+                    from_cache: true,
+                };
+            }
+
+            let _com = ExplorerComGuard::init_sta();
+            let mut shell_verbs: Vec<ContextShellVerb> = Vec::new();
+            let mut seen_labels: HashSet<String> = editors
+                .iter()
+                .map(|e| e.label.to_lowercase())
+                .collect();
+
+            for v in collect_registry_verbs_for_background() {
+                if shell_verbs.len() >= CONTEXT_SHELL_VERB_MAX {
+                    break;
+                }
+                if seen_labels.insert(v.label.to_lowercase()) {
+                    shell_verbs.push(v);
+                }
+            }
+
+            let mut timed_out = false;
+            if shell_verbs.len() < CONTEXT_SHELL_VERB_MAX {
+                let (probed, probe_timed_out) =
+                    probe_dynamic_icontextmenu_verbs_with_timeout(Vec::new(), Some(dir_norm));
+                timed_out = probe_timed_out;
+                for v in probed {
+                    if shell_verbs.len() >= CONTEXT_SHELL_VERB_MAX {
+                        break;
+                    }
+                    if seen_labels.insert(v.label.to_lowercase()) {
+                        shell_verbs.push(v);
+                    }
+                }
+            }
+
+            if !timed_out {
+                lock_unpoisoned(&self.context_extras_cache).put(
+                    cache_key,
+                    Vec::new(),
+                    shell_verbs.clone(),
+                );
+            }
+
+            return ContextMenuExtras {
+                open_with: Vec::new(),
+                editors,
+                shell_verbs,
+                from_cache: false,
+            };
+        }
+
+        let mut normalized = Vec::with_capacity(paths.len());
+        for raw in &paths {
+            if normalize_virtual_location(raw).is_some() {
+                continue;
+            }
+            if let Ok(norm) = normalize_windows_path(raw) {
+                if fs::symlink_metadata(&norm).is_ok() {
+                    normalized.push(norm);
+                }
+            }
+        }
+        if normalized.is_empty() {
+            return ContextMenuExtras::default();
+        }
+
+        let single_path = if normalized.len() == 1 {
+            Some(normalized[0].as_str())
+        } else {
+            None
+        };
+        let is_dir = single_path
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let ext = if let Some(p) = single_path {
+            if is_dir {
+                String::new()
+            } else {
+                Path::new(p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default()
+            }
+        } else {
+            String::new()
+        };
+
+        let editors = if single_path.is_some() {
+            build_detected_editor_verbs(is_dir, &ext)
+        } else {
+            Vec::new()
+        };
+
+        let cache_key = if single_path.is_some() {
+            if is_dir {
+                "dir".to_string()
+            } else {
+                format!("file:.{ext}")
+            }
+        } else {
+            "multi".to_string()
+        };
+
+        if let Some((cached_open_with, cached_verbs)) =
+            lock_unpoisoned(&self.context_extras_cache).get(&cache_key)
+        {
+            return ContextMenuExtras {
+                open_with: cached_open_with,
+                editors,
+                shell_verbs: cached_verbs,
+                from_cache: true,
+            };
+        }
+
+        let _com = ExplorerComGuard::init_sta();
+
+        let open_with = if single_path.is_some() && !is_dir && !ext.is_empty() {
+            enumerate_open_with_apps_for_ext(&ext)
+        } else {
+            Vec::new()
+        };
+
+        let mut shell_verbs: Vec<ContextShellVerb> = Vec::new();
+        let mut seen_labels: HashSet<String> = editors
+            .iter()
+            .map(|e| e.label.to_lowercase())
+            .collect();
+        let mut timed_out = false;
+
+        if let Some(p) = single_path {
+            for v in collect_registry_verbs_for_target(is_dir, &ext) {
+                if shell_verbs.len() >= CONTEXT_SHELL_VERB_MAX {
+                    break;
+                }
+                if seen_labels.insert(v.label.to_lowercase()) {
+                    shell_verbs.push(v);
+                }
+            }
+            if shell_verbs.len() < CONTEXT_SHELL_VERB_MAX {
+                let (probed, probe_timed_out) =
+                    probe_dynamic_icontextmenu_verbs_with_timeout(vec![p.to_string()], None);
+                timed_out = probe_timed_out;
+                for v in probed {
+                    if shell_verbs.len() >= CONTEXT_SHELL_VERB_MAX {
+                        break;
+                    }
+                    if seen_labels.insert(v.label.to_lowercase()) {
+                        shell_verbs.push(v);
+                    }
+                }
+            }
+        } else {
+            let probe_paths: Vec<String> = normalized
+                .iter()
+                .take(CONTEXT_MULTI_PROBE_MAX_PATHS)
+                .cloned()
+                .collect();
+            let (probed, probe_timed_out) =
+                probe_dynamic_icontextmenu_verbs_with_timeout(probe_paths, None);
+            timed_out = probe_timed_out;
+            for v in probed {
+                if shell_verbs.len() >= CONTEXT_SHELL_VERB_MAX {
+                    break;
+                }
+                if seen_labels.insert(v.label.to_lowercase()) {
+                    shell_verbs.push(v);
+                }
+            }
+        }
+
+        if !timed_out {
+            lock_unpoisoned(&self.context_extras_cache).put(
+                cache_key,
+                open_with.clone(),
+                shell_verbs.clone(),
+            );
+        }
+
+        ContextMenuExtras {
+            open_with,
+            editors,
+            shell_verbs,
+            from_cache: false,
+        }
+    }
+}
+
+/// Opens a file with a specific OS `IAssocHandler` returned by `fs_get_context_menu_extras`,
+/// falling back to `ShellExecuteW` with the resolved executable path if needed.
+pub fn fs_open_with_app(req: OpenWithInvokeRequest) -> Result<(), String> {
+    if normalize_virtual_location(&req.path).is_some() {
+        return Err("Открытие в другом приложении недоступно для виртуального раздела".to_string());
+    }
+    let norm = normalize_windows_path(&req.path)?;
+    if !Path::new(&norm).exists() {
+        return Err(format!("Файл не найден: {norm}"));
+    }
+    let _com = ExplorerComGuard::init_sta();
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    let ext = Path::new(&norm)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !ext.is_empty() && !req.app_id.trim().is_empty() {
+        let dot_ext = format!(".{ext}");
+        let ext_w = wide(&dot_ext);
+        if let Ok(enumerator) =
+            unsafe { SHAssocEnumHandlers(PCWSTR(ext_w.as_ptr()), ASSOC_FILTER_NONE) }
+        {
+            loop {
+                let mut batch: [Option<IAssocHandler>; 8] = Default::default();
+                let mut fetched = 0u32;
+                let res = unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) };
+                if fetched == 0 {
+                    break;
+                }
+                for handler in batch.into_iter().take(fetched as usize).flatten() {
+                    let name = unsafe { handler.GetName().ok() }
+                        .and_then(pwstr_to_string_and_free)
+                        .unwrap_or_default();
+                    if name.eq_ignore_ascii_case(&req.app_id) {
+                        let data_obj = create_shell_data_object(&[norm.clone()])?;
+                        if unsafe { handler.Invoke(&data_obj) }.is_ok() {
+                            return Ok(());
+                        }
+                    }
+                }
+                if res.is_err() || (fetched as usize) < 8 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(ref exe) = req.exe_path {
+        if Path::new(exe).is_file() {
+            std::process::Command::new(exe)
+                .arg(&norm)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Не удалось запустить приложение «{exe}»: {e}"))?;
+            return Ok(());
+        }
+    }
+
+    Err("Выбранное приложение больше недоступно".to_string())
+}
+
+/// Opens the native Windows `SHOpenWithDialog` ("Выбрать другое приложение…") on the STA main thread.
+pub fn open_with_dialog_on_sta(owner_hwnd_raw: isize, path: String) -> Result<(), String> {
+    let _com = ExplorerComGuard::init_sta();
+    let owner_hwnd = HWND(owner_hwnd_raw as *mut std::ffi::c_void);
+    if normalize_virtual_location(&path).is_some() {
+        return Err("Выбор приложения недоступен для виртуального раздела".to_string());
+    }
+    let norm = normalize_windows_path(&path)?;
+    let meta = fs::metadata(&norm).map_err(|e| format!("Файл не найден ({norm}): {e}"))?;
+    if meta.is_dir() {
+        return Err("Диалог «Открыть с помощью» доступен только для файлов".to_string());
+    }
+    let file_w = wide(&norm);
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(file_w.as_ptr()),
+        pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+    };
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        match SHOpenWithDialog(owner_hwnd, &info) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code().0 == HRESULT_WIN32_CANCELLED => Ok(()),
+            Err(e) => Err(format!("Не удалось открыть окно «Открыть с помощью»: {e}")),
+        }
+    }
+}
+
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(var_name);
+                    out.push('%');
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn split_unquoted_registry_exe_and_args(trimmed: &str) -> (&str, &str) {
+    let low = trimmed.to_ascii_lowercase();
+    for ext in [".exe", ".com", ".bat", ".cmd", ".msc"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = low[search_from..].find(ext) {
+            let end = search_from + rel + ext.len();
+            let boundary_ok = match trimmed.as_bytes().get(end) {
+                None => true,
+                Some(b) => b.is_ascii_whitespace(),
+            };
+            if boundary_ok {
+                return (trimmed[..end].trim(), trimmed[end..].trim());
+            }
+            search_from = end;
+        }
+    }
+
+    // Fallback: resolve longest whitespace-bounded prefix that exists as a file on disk
+    let mut best_end: Option<usize> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            let cand = expand_windows_env_vars(trimmed[..idx].trim());
+            if !cand.is_empty() && Path::new(&cand).is_file() {
+                best_end = Some(idx);
+            }
+        }
+    }
+    if let Some(end) = best_end {
+        return (trimmed[..end].trim(), trimmed[end..].trim());
+    }
+
+    if let Some(sp) = trimmed.find(char::is_whitespace) {
+        (trimmed[..sp].trim(), trimmed[sp..].trim())
+    } else {
+        (trimmed, "")
+    }
+}
+
+fn parse_registry_command_line(template: &str, target_path: &str) -> Result<(String, String), String> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return Err("Пустая команда Shell-расширения".to_string());
+    }
+    let (raw_exe, raw_args) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let close = after_quote
+            .find('"')
+            .ok_or_else(|| "Некорректная строка команды в реестре".to_string())?;
+        (&after_quote[..close], after_quote[close + 1..].trim())
+    } else {
+        split_unquoted_registry_exe_and_args(trimmed)
+    };
+
+    let exe = expand_windows_env_vars(raw_exe);
+    if exe.trim().is_empty() {
+        return Err("Не удалось определить исполняемый файл команды".to_string());
+    }
+
+    let expanded_args = expand_windows_env_vars(raw_args);
+    let mut substituted = String::with_capacity(expanded_args.len() + target_path.len() + 4);
+    let mut chars = expanded_args.chars().peekable();
+    let mut in_quotes = false;
+    let mut found_placeholder = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            substituted.push(ch);
+            continue;
+        }
+        if ch == '%' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '1' | 'L' | 'l' | 'V' | 'v' | 'W' | '*') {
+                    chars.next();
+                    found_placeholder = true;
+                    if in_quotes {
+                        substituted.push_str(target_path);
+                    } else {
+                        substituted.push('"');
+                        substituted.push_str(target_path);
+                        substituted.push('"');
+                    }
+                    continue;
+                }
+            }
+        }
+        substituted.push(ch);
+    }
+
+    let final_args = if found_placeholder {
+        substituted
+    } else if expanded_args.is_empty() {
+        format!("\"{target_path}\"")
+    } else {
+        format!("{expanded_args} \"{target_path}\"")
+    };
+
+    Ok((exe, final_args))
+}
+
+/// Executes an editor or registry command verb on target paths (worker-thread safe).
+pub fn fs_invoke_non_com_shell_verb(req: InvokeShellVerbRequest) -> Result<(), String> {
+    let mut normalized = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Действие недоступно для виртуального раздела".to_string());
+        }
+        let norm = normalize_windows_path(raw)?;
+        if fs::symlink_metadata(&norm).is_err() {
+            return Err(format!("Элемент не найден: {norm}"));
+        }
+        normalized.push(norm);
+    }
+    if normalized.is_empty() {
+        if let Some(ref d) = req.dir_path {
+            if normalize_virtual_location(d).is_none() {
+                normalized.push(normalize_windows_path(d)?);
+            }
+        }
+    }
+    if normalized.is_empty() {
+        return Err("Не выбраны объекты для действия".to_string());
+    }
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    match req.source.as_str() {
+        "editor" => {
+            let exe = req
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Путь к редактору не указан".to_string())?;
+            if !Path::new(exe).is_file() {
+                return Err(format!("Редактор не найден: {exe}"));
+            }
+            std::process::Command::new(exe)
+                .args(&normalized)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Не удалось открыть в редакторе: {e}"))
+        }
+        "registry" => {
+            let cmd_tpl = req
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Команда расширения не указана".to_string())?;
+            let (exe, raw_args) = parse_registry_command_line(cmd_tpl, &normalized[0])?;
+            let _com = ExplorerComGuard::init_sta();
+            let verb_w = wide("open");
+            let exe_w = wide(&exe);
+            let args_w = wide(&raw_args);
+            let work_dir_w = compute_parent_path(&normalized[0]).map(|d| wide(&d));
+            let work_dir_ptr = work_dir_w
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or_else(PCWSTR::null);
+            let code = unsafe {
+                ShellExecuteW(
+                    HWND::default(),
+                    PCWSTR(verb_w.as_ptr()),
+                    PCWSTR(exe_w.as_ptr()),
+                    PCWSTR(args_w.as_ptr()),
+                    work_dir_ptr,
+                    SW_SHOW,
+                )
+                .0 as isize
+            };
+            if code <= 32 {
+                return Err(format_shell_execute_error(code, &exe));
+            }
+            Ok(())
+        }
+        _ => Err("Неподдерживаемый источник команды".to_string()),
+    }
+}
+
+/// Executes a hydrated dynamic `IContextMenu` Shell verb on the STA main thread.
+pub fn invoke_shell_verb_on_sta(
+    owner_hwnd_raw: isize,
+    req: InvokeShellVerbRequest,
+) -> Result<(), String> {
+    let _com = ExplorerComGuard::init_sta();
+    let owner_hwnd = HWND(owner_hwnd_raw as *mut std::ffi::c_void);
+    let mut normalized = Vec::with_capacity(req.paths.len());
+    for raw in &req.paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Расширения Windows недоступны для виртуального раздела".to_string());
+        }
+        let norm = normalize_windows_path(raw)?;
+        if fs::symlink_metadata(&norm).is_err() {
+            return Err(format!("Элемент не найден: {norm}"));
+        }
+        normalized.push(norm);
+    }
+    let dir_norm = req
+        .dir_path
+        .as_deref()
+        .filter(|s| normalize_virtual_location(s).is_none())
+        .and_then(|s| normalize_windows_path(s).ok())
+        .or_else(|| normalized.first().and_then(|p| compute_parent_path(p)));
+
+    let cm = bind_shell_context_menu_for_paths(&normalized, dir_norm.as_deref(), owner_hwnd)?;
+    let hmenu = unsafe { CreatePopupMenu() }
+        .map_err(|e| format!("Не удалось создать меню оболочки: {e}"))?;
+    let _menu_guard = HMenuGuard(hmenu);
+
+    unsafe {
+        cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE)
+            .map_err(|e| format!("Не удалось получить список расширений Windows: {e}"))?;
+    }
+
+    let wanted_verb = req
+        .verb
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let wanted_label = req
+        .label
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut matched_offset: Option<u32> = None;
+    let count = unsafe { GetMenuItemCount(hmenu) };
+    for pos in 0..count.max(0) {
+        let mut text_buf = [0u16; 256];
+        let mut mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
+            dwTypeData: PWSTR(text_buf.as_mut_ptr()),
+            cch: text_buf.len() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMenuItemInfoW(hmenu, pos as u32, true, &mut mii).is_err() } {
+            continue;
+        }
+        if (mii.fType.0 & MFT_SEPARATOR.0) != 0 || mii.wID < 1 {
+            continue;
+        }
+        let offset = mii.wID.saturating_sub(1);
+        if let Some(ref wv) = wanted_verb {
+            if let Some(cand) = query_icontextmenu_canonical_verb(&cm, offset) {
+                if cand.to_ascii_lowercase() == *wv {
+                    matched_offset = Some(offset);
+                    break;
+                }
+            }
+        }
+        if matched_offset.is_none() {
+            if let Some(ref wl) = wanted_label {
+                let raw_l = String::from_utf16_lossy(
+                    &text_buf[..(mii.cch as usize).min(text_buf.len())],
+                );
+                if parse_mui_verb_label(&raw_l).to_lowercase() == *wl {
+                    matched_offset = Some(offset);
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(offset) = matched_offset else {
+        return Err("Выбранное расширение Windows больше недоступно".to_string());
+    };
+
+    let dir_w = dir_norm.as_deref().map(wide);
+    let ici = CMINVOKECOMMANDINFOEX {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        fMask: SEE_MASK_UNICODE,
+        hwnd: owner_hwnd,
+        lpVerb: PCSTR(offset as usize as *const u8),
+        lpVerbW: PCWSTR(offset as usize as *const u16),
+        lpDirectoryW: dir_w
+            .as_ref()
+            .map(|w| PCWSTR(w.as_ptr()))
+            .unwrap_or_else(PCWSTR::null),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        cm.InvokeCommand(&ici as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)
+            .map_err(|e| format!("Не удалось выполнить команду расширения Windows: {e}"))?;
+    }
+    Ok(())
+}
+
+struct NativeCtxHostState {
+    cm2: Option<IContextMenu2>,
+    cm3: Option<IContextMenu3>,
+}
+
+unsafe extern "system" fn native_ctx_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if matches!(
+        msg,
+        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+    ) {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const NativeCtxHostState;
+        if !ptr.is_null() {
+            let st = &*ptr;
+            if let Some(ref cm3) = st.cm3 {
+                let mut lres = LRESULT(0);
+                if cm3
+                    .HandleMenuMsg2(msg, wparam, lparam, Some(&mut lres))
+                    .is_ok()
+                {
+                    return lres;
+                }
+            } else if msg != WM_MENUCHAR {
+                if let Some(ref cm2) = st.cm2 {
+                    if cm2.HandleMenuMsg(msg, wparam, lparam).is_ok() {
+                        return LRESULT(0);
+                    }
+                }
+            }
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_native_ctx_host_class(hinstance: HINSTANCE) -> Result<Vec<u16>, String> {
+    let class_name = wide("PrismBarNativeCtxHost");
+    let ok = *NATIVE_CTX_CLASS_REGISTERED.get_or_init(|| unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(native_ctx_host_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc) != 0
+    });
+    if !ok {
+        return Err("Не удалось зарегистрировать окно системного меню Windows".to_string());
+    }
+    Ok(class_name)
+}
+
+/// Displays the full native Windows Shell context menu (`IContextMenu` / `IContextMenu2` /
+/// `IContextMenu3` + `TrackPopupMenuEx`) on the live STA main thread via a short-lived hidden
+/// top-level `WS_POPUP` helper window owned by `owner_hwnd` (never `HWND_MESSAGE`).
+pub fn show_native_context_menu_on_sta(
+    owner_hwnd_raw: isize,
+    req: NativeMenuRequest,
+) -> Result<NativeMenuResult, String> {
+    let _com = ExplorerComGuard::init_sta();
+    let owner_hwnd = HWND(owner_hwnd_raw as *mut std::ffi::c_void);
+    if NATIVE_CTX_MENU_ACTIVE
+        .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        .is_err()
+    {
+        return Ok(NativeMenuResult {
+            invoked: false,
+            verb: None,
+            canceled: true,
+        });
+    }
+    struct ActiveMenuGuard;
+    impl Drop for ActiveMenuGuard {
+        fn drop(&mut self) {
+            NATIVE_CTX_MENU_ACTIVE.store(false, AtomicOrdering::Release);
+        }
+    }
+    let _active_guard = ActiveMenuGuard;
+
+    let mut normalized_paths = Vec::with_capacity(req.paths.len());
+    let mut seen = HashSet::new();
+    for raw in &req.paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Системное меню Windows недоступно для виртуальных разделов".to_string());
+        }
+        let norm = normalize_windows_path(raw)?;
+        if fs::symlink_metadata(&norm).is_err() {
+            return Err(format!("Элемент не найден: {norm}"));
+        }
+        if seen.insert(norm.to_lowercase()) {
+            normalized_paths.push(norm);
+        }
+    }
+
+    let dir_norm = if !req.dir_path.trim().is_empty() {
+        if normalize_virtual_location(&req.dir_path).is_some() {
+            return Err("Системное меню Windows недоступно для виртуальных разделов".to_string());
+        }
+        let d = normalize_windows_path(&req.dir_path)?;
+        if !Path::new(&d).is_dir() {
+            return Err(format!("Папка не найдена: {d}"));
+        }
+        d
+    } else if let Some(first) = normalized_paths.first() {
+        compute_parent_path(first).unwrap_or_else(|| first.clone())
+    } else {
+        return Err("Не указана папка для системного меню Windows".to_string());
+    };
+
+    let hinstance: HINSTANCE = unsafe {
+        GetModuleHandleW(PCWSTR::null())
+            .map(HINSTANCE::from)
+            .unwrap_or_default()
+    };
+    let class_name = ensure_native_ctx_host_class(hinstance)?;
+    let helper_hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            owner_hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("Не удалось создать вспомогательное окно меню: {e}"))?
+    };
+    let _hwnd_guard = HwndGuard(helper_hwnd);
+
+    let cm = bind_shell_context_menu_for_paths(&normalized_paths, Some(&dir_norm), helper_hwnd)?;
+    let hmenu = unsafe { CreatePopupMenu() }
+        .map_err(|e| format!("Не удалось создать системное меню Windows: {e}"))?;
+    let _menu_guard = HMenuGuard(hmenu);
+
+    let flags = CMF_NORMAL | CMF_EXPLORE | if req.extended { CMF_EXTENDEDVERBS } else { 0 };
+    unsafe {
+        cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags)
+            .map_err(|e| format!("Не удалось заполнить системное меню Windows: {e}"))?;
+    }
+
+    let host_state = Box::new(NativeCtxHostState {
+        cm2: cm.cast::<IContextMenu2>().ok(),
+        cm3: cm.cast::<IContextMenu3>().ok(),
+    });
+    struct UserDataClearGuard(HWND);
+    impl Drop for UserDataClearGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+            }
+        }
+    }
+    unsafe {
+        SetWindowLongPtrW(
+            helper_hwnd,
+            GWLP_USERDATA,
+            (&*host_state as *const NativeCtxHostState) as isize,
+        );
+    }
+    let _ud_guard = UserDataClearGuard(helper_hwnd);
+
+    let mut pt = POINT::default();
+    let got_cursor = unsafe { GetCursorPos(&mut pt).is_ok() };
+    if !got_cursor {
+        if let (Some(cx), Some(cy)) = (req.x, req.y) {
+            pt = POINT { x: cx, y: cy };
+            if !owner_hwnd.0.is_null() {
+                unsafe {
+                    let _ = ClientToScreen(owner_hwnd, &mut pt);
+                }
+            }
+        }
+    }
+
+    let cmd = unsafe {
+        let _ = SetForegroundWindow(helper_hwnd);
+        let picked = TrackPopupMenuEx(
+            hmenu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            helper_hwnd,
+            None,
+        );
+        let _ = PostMessageW(helper_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        picked.0
+    };
+
+    drop(_ud_guard);
+    drop(host_state);
+
+    if cmd <= 0 {
+        return Ok(NativeMenuResult {
+            invoked: false,
+            verb: None,
+            canceled: true,
+        });
+    }
+
+    let offset = (cmd as u32).saturating_sub(1);
+    let verb = query_icontextmenu_canonical_verb(&cm, offset);
+    let dir_w = wide(&dir_norm);
+    let ici = CMINVOKECOMMANDINFOEX {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+        hwnd: if owner_hwnd.0.is_null() {
+            helper_hwnd
+        } else {
+            owner_hwnd
+        },
+        lpVerb: PCSTR(offset as usize as *const u8),
+        lpVerbW: PCWSTR(offset as usize as *const u16),
+        lpDirectoryW: PCWSTR(dir_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ptInvoke: pt,
+        ..Default::default()
+    };
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        cm.InvokeCommand(&ici as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO)
+            .map_err(|e| format!("Не удалось выполнить системную команду Windows: {e}"))?;
+    }
+
+    Ok(NativeMenuResult {
+        invoked: true,
+        verb,
+        canceled: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8276,6 +11727,394 @@ mod tests {
         );
         assert!(dst_dir.join("clash.txt").exists());
         assert!(dst_dir.join("clash (2).txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story24_zip_slip_validation_and_malicious_archive_rejection() {
+        // Direct unit checks on sanitize_zip_entry_relative_path
+        assert_eq!(
+            sanitize_zip_entry_relative_path("docs/readme.md").unwrap(),
+            Some(PathBuf::from("docs").join("readme.md"))
+        );
+        assert_eq!(
+            sanitize_zip_entry_relative_path(r"nested\sub\file.txt").unwrap(),
+            Some(PathBuf::from("nested").join("sub").join("file.txt"))
+        );
+        assert_eq!(sanitize_zip_entry_relative_path(".").unwrap(), None);
+        assert_eq!(sanitize_zip_entry_relative_path("./").unwrap(), None);
+        assert_eq!(sanitize_zip_entry_relative_path(r".\").unwrap(), None);
+        assert_eq!(
+            sanitize_zip_entry_relative_path("./docs/ok.txt").unwrap(),
+            Some(PathBuf::from("docs").join("ok.txt"))
+        );
+        for bad in [
+            "../evil.txt",
+            "a/../../evil.txt",
+            "/etc/passwd",
+            r"\Windows\win.ini",
+            r"C:\evil.txt",
+            "C:evil.txt",
+            "sub/CON.txt",
+            "sub/nul",
+            "bad\0name.txt",
+            "",
+        ] {
+            assert!(
+                sanitize_zip_entry_relative_path(bad).is_err(),
+                "Zip-Slip / unsafe path `{bad}` MUST be rejected"
+            );
+        }
+
+        // End-to-end malicious archive with `../escape.txt` MUST abort before writing anything
+        let root = unique_test_dir("story24_zipslip");
+        let target_dir = root.join("extract_here");
+        fs::create_dir_all(&target_dir).unwrap();
+        let bad_zip = root.join("malicious.zip");
+        {
+            let file = fs::File::create(&bad_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("../escape.txt", opts).unwrap();
+            writer.write_all(b"pwned").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let services = ExplorerRuntimeServices::new();
+        let start_res = services.transfers.start_zip_extract(
+            ZipExtractRequest {
+                archive_path: bad_zip.to_string_lossy().to_string(),
+                target_dir: Some(target_dir.to_string_lossy().to_string()),
+            },
+            |_| {},
+        );
+        assert!(
+            start_res.is_err(),
+            "malicious Zip-Slip archive MUST be rejected upfront before extracting any file"
+        );
+        assert!(
+            !root.join("escape.txt").exists(),
+            "escaped file MUST NOT exist on disk"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story24_zip_compress_extract_roundtrip_conflicts_and_corrupt_rejection() {
+        let root = unique_test_dir("story24_zip_rt");
+        let src = root.join("src");
+        let sub = src.join("sub");
+        let empty_dir = sub.join("empty_sub");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let alpha = src.join("alpha.txt");
+        let beta = sub.join("beta.md");
+        fs::write(&alpha, "hello-obsidian-zip").unwrap();
+        fs::write(&beta, "# nested payload").unwrap();
+
+        let services = Arc::new(ExplorerRuntimeServices::new());
+
+        // 1) Compress single file -> alpha.zip, then compress again -> alpha (2).zip
+        let (tx1, rx1) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_compress(
+                ZipCompressRequest {
+                    sources: vec![alpha.to_string_lossy().to_string()],
+                    target_dir: None,
+                    archive_name: None,
+                },
+                move |ev| {
+                    let _ = tx1.send(ev);
+                },
+            )
+            .unwrap();
+        let mut zip1_path = String::new();
+        while let Ok(ev) = rx1.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                assert_eq!(ev.operation, "zip");
+                zip1_path = ev.completed_paths[0].clone();
+                break;
+            }
+        }
+        assert!(zip1_path.ends_with("alpha.zip"));
+        assert!(Path::new(&zip1_path).is_file());
+
+        let (tx2, rx2) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_compress(
+                ZipCompressRequest {
+                    sources: vec![alpha.to_string_lossy().to_string()],
+                    target_dir: None,
+                    archive_name: None,
+                },
+                move |ev| {
+                    let _ = tx2.send(ev);
+                },
+            )
+            .unwrap();
+        let mut zip2_path = String::new();
+        while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                zip2_path = ev.completed_paths[0].clone();
+                break;
+            }
+        }
+        assert!(zip2_path.ends_with("alpha (2).zip"));
+
+        // 2) Compress multi-select (file + folder with nested file & empty dir) -> parent folder name `src.zip`
+        let (tx3, rx3) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_compress(
+                ZipCompressRequest {
+                    sources: vec![
+                        alpha.to_string_lossy().to_string(),
+                        sub.to_string_lossy().to_string(),
+                    ],
+                    target_dir: None,
+                    archive_name: None,
+                },
+                move |ev| {
+                    let _ = tx3.send(ev);
+                },
+            )
+            .unwrap();
+        let mut bundle_zip = String::new();
+        while let Ok(ev) = rx3.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                bundle_zip = ev.completed_paths[0].clone();
+                break;
+            }
+        }
+        assert!(bundle_zip.ends_with("src.zip"));
+
+        // 3) Extract multi-entry archive into out_dir
+        let (tx4, rx4) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: bundle_zip.clone(),
+                    target_dir: Some(out_dir.to_string_lossy().to_string()),
+                },
+                move |ev| {
+                    let _ = tx4.send(ev);
+                },
+            )
+            .unwrap();
+        while let Ok(ev) = rx4.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                assert_eq!(ev.operation, "unzip");
+                break;
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(out_dir.join("alpha.txt")).unwrap(),
+            "hello-obsidian-zip"
+        );
+        assert_eq!(
+            fs::read_to_string(out_dir.join("sub").join("beta.md")).unwrap(),
+            "# nested payload"
+        );
+        assert!(out_dir.join("sub").join("empty_sub").is_dir());
+
+        // 4) Re-extract into same out_dir triggers conflict -> synchronous keep_both resolves without deadlock
+        let svc_cb = Arc::clone(&services);
+        let (tx5, rx5) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: zip1_path.clone(),
+                    target_dir: Some(out_dir.to_string_lossy().to_string()),
+                },
+                move |ev| {
+                    if ev.status == "conflict" {
+                        svc_cb
+                            .transfers
+                            .resolve_conflict(&ev.job_id, "keep_both", false)
+                            .unwrap();
+                    }
+                    let _ = tx5.send(ev);
+                },
+            )
+            .unwrap();
+        let mut saw_conflict = false;
+        let mut completed_conflict = false;
+        while let Ok(ev) = rx5.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "conflict" {
+                saw_conflict = true;
+            } else if ev.status == "completed" {
+                completed_conflict = true;
+                break;
+            }
+        }
+        assert!(saw_conflict);
+        assert!(completed_conflict);
+        assert!(out_dir.join("alpha (2).txt").is_file());
+
+        // 5) Corrupt non-ZIP file is rejected cleanly
+        let bad_file = root.join("corrupt.zip");
+        fs::write(&bad_file, b"not-a-valid-zip-header").unwrap();
+        assert!(services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: bad_file.to_string_lossy().to_string(),
+                    target_dir: Some(out_dir.to_string_lossy().to_string()),
+                },
+                |_| {}
+            )
+            .is_err());
+
+        // 6) Virtual URIs & drive roots rejected upfront
+        assert!(services
+            .transfers
+            .start_zip_compress(
+                ZipCompressRequest {
+                    sources: vec![VIRTUAL_RECENT_URI.to_string()],
+                    target_dir: None,
+                    archive_name: None,
+                },
+                |_| {}
+            )
+            .is_err());
+        assert!(services
+            .transfers
+            .start_zip_compress(
+                ZipCompressRequest {
+                    sources: vec![r"C:\".to_string()],
+                    target_dir: None,
+                    archive_name: None,
+                },
+                |_| {}
+            )
+            .is_err());
+        assert!(fs_run_as_admin(VIRTUAL_RECENT_URI).is_err());
+        assert!(fs_run_as_admin(&alpha.to_string_lossy()).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story24_verb_filtering_mui_parsing_and_executable_classifier() {
+        assert!(is_executable_or_script_path("app.exe"));
+        assert!(is_executable_or_script_path("setup.MSI"));
+        assert!(is_executable_or_script_path("build.ps1"));
+        assert!(is_executable_or_script_path("run.bat"));
+        assert!(is_executable_or_script_path("run.cmd"));
+        assert!(is_executable_or_script_path("launcher.lnk"));
+        assert!(!is_executable_or_script_path("readme.md"));
+        assert!(!is_executable_or_script_path("archive.zip"));
+
+        assert_eq!(parse_mui_verb_label("&Open with &Code"), "Open with Code");
+        assert_eq!(parse_mui_verb_label("Edit && View"), "Edit & View");
+
+        // Built-in duplicated verbs must be filtered out
+        assert!(!filter_shell_verb_candidate("Открыть", Some("open")));
+        assert!(!filter_shell_verb_candidate("Copy", Some("copy")));
+        assert!(!filter_shell_verb_candidate("Свойства", Some("properties")));
+        assert!(!filter_shell_verb_candidate("Извлечь все…", Some("extract")));
+        assert!(!filter_shell_verb_candidate("Закрепить на панели задач", None));
+
+        // Third-party verbs (PDFelement, 7-Zip, Git Bash Here) pass through
+        assert!(filter_shell_verb_candidate(
+            "Редактировать в Wondershare PDFelement",
+            Some("pdfelement.edit")
+        ));
+        assert!(filter_shell_verb_candidate("7-Zip", Some("7zip")));
+        assert!(filter_shell_verb_candidate("Git Bash Here", Some("git_shell")));
+    }
+
+    #[test]
+    fn story24_reparse_guard_dot_zip_entry_and_registry_command_parser() {
+        // 1) Reparse guard skips directories (junction loops) ONLY, never regular OneDrive Files On-Demand
+        assert!(!should_skip_zip_reparse_entry(false, WIN_FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(should_skip_zip_reparse_entry(true, WIN_FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(!should_skip_zip_reparse_entry(true, 0));
+
+        // Guard against producing empty archive when all sources are skipped
+        let root = unique_test_dir("story24_review_fixes");
+        let f = root.join("skipme.zip");
+        fs::write(&f, b"x").unwrap();
+        let f_norm = normalize_windows_path(&f.to_string_lossy()).unwrap();
+        assert!(collect_zip_compress_plan(&[f_norm.clone()], &[f_norm.to_lowercase()]).is_err());
+
+        // 2) Standard ZIP archive containing standalone "./" root directory entry extracts cleanly
+        let dot_zip = root.join("with_dot.zip");
+        let dot_out = root.join("dot_out");
+        fs::create_dir_all(&dot_out).unwrap();
+        {
+            let zf = fs::File::create(&dot_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(zf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.add_directory("./", opts).unwrap();
+            writer.start_file("./nested/ok.txt", opts).unwrap();
+            writer.write_all(b"dot-entry-ok").unwrap();
+            writer.finish().unwrap();
+        }
+        let services = ExplorerRuntimeServices::new();
+        let (tx, rx) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: dot_zip.to_string_lossy().to_string(),
+                    target_dir: Some(dot_out.to_string_lossy().to_string()),
+                },
+                move |ev| {
+                    let _ = tx.send(ev);
+                },
+            )
+            .unwrap();
+        let mut completed = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed, "ZIP containing standalone './' root dir entry must extract cleanly");
+        assert_eq!(
+            fs::read_to_string(dot_out.join("nested").join("ok.txt")).unwrap(),
+            "dot-entry-ok"
+        );
+
+        // 3) parse_registry_command_line handles unquoted spaced exes, spaced targets, env vars, and literal %V/%L paths
+        let (exe1, args1) = parse_registry_command_line(
+            r"C:\Program Files\Git\git-bash.exe --cd=%V",
+            r"D:\My Projects\App 2",
+        )
+        .unwrap();
+        assert_eq!(exe1, r"C:\Program Files\Git\git-bash.exe");
+        assert_eq!(args1, r#"--cd="D:\My Projects\App 2""#);
+
+        let (exe2, args2) = parse_registry_command_line(
+            r#""C:\Program Files\App\tool.exe" --open "%1" --log "%L""#,
+            r"D:\Work\100%V_%L\report 1.pdf",
+        )
+        .unwrap();
+        assert_eq!(exe2, r"C:\Program Files\App\tool.exe");
+        assert_eq!(
+            args2,
+            r#"--open "D:\Work\100%V_%L\report 1.pdf" --log "D:\Work\100%V_%L\report 1.pdf""#
+        );
+
+        let (exe3, args3) = parse_registry_command_line(
+            r"%SystemRoot%\System32\notepad.exe %1",
+            r"C:\Temp\my file.txt",
+        )
+        .unwrap();
+        assert!(exe3.to_ascii_lowercase().ends_with(r"\system32\notepad.exe"));
+        assert!(!exe3.contains("%SystemRoot%"));
+        assert_eq!(args3, r#""C:\Temp\my file.txt""#);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

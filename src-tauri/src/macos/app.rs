@@ -2623,6 +2623,75 @@ async fn fs_start_outbound_drag(paths: Vec<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn fs_compress_to_zip(
+    app: AppHandle,
+    state: State<MacAppState>,
+    request: file_explorer::ZipCompressRequest,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .transfers
+        .start_zip_compress(request, move |ev| {
+            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+        })
+}
+
+#[tauri::command]
+fn fs_extract_zip(
+    app: AppHandle,
+    state: State<MacAppState>,
+    request: file_explorer::ZipExtractRequest,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .transfers
+        .start_zip_extract(request, move |ev| {
+            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+        })
+}
+
+#[tauri::command]
+async fn fs_run_as_admin(path: String) -> Result<(), String> {
+    file_explorer::fs_run_as_admin(&path)
+}
+
+#[tauri::command]
+async fn fs_get_context_menu_extras(
+    paths: Vec<String>,
+    dir_path: Option<String>,
+) -> Result<file_explorer::ContextMenuExtras, String> {
+    file_explorer::fs_get_context_menu_extras(paths, dir_path)
+}
+
+#[tauri::command]
+async fn fs_open_with_app(
+    request: file_explorer::OpenWithInvokeRequest,
+) -> Result<(), String> {
+    file_explorer::fs_open_with_app(request)
+}
+
+#[tauri::command]
+async fn fs_open_with_dialog(path: String) -> Result<(), String> {
+    file_explorer::open_with_dialog_macos(path)
+}
+
+#[tauri::command]
+async fn fs_invoke_shell_verb(
+    request: file_explorer::InvokeShellVerbRequest,
+) -> Result<(), String> {
+    file_explorer::fs_invoke_shell_verb_macos(request)
+}
+
+#[tauri::command]
+async fn fs_show_native_context_menu(
+    request: file_explorer::NativeMenuRequest,
+) -> Result<file_explorer::NativeMenuResult, String> {
+    file_explorer::show_native_context_menu_macos(request)
+}
+
+#[tauri::command]
 async fn fs_open_in_explorer(app: AppHandle, path: String) -> Result<(), String> {
     hide_start_and_wait(&app, false).await;
     tauri::async_runtime::spawn_blocking(move || file_explorer::fs_open_in_explorer(&path))
@@ -3062,6 +3131,14 @@ pub fn run() {
             fs_set_attributes,
             fs_open_native_properties,
             fs_start_outbound_drag,
+            fs_compress_to_zip,
+            fs_extract_zip,
+            fs_run_as_admin,
+            fs_get_context_menu_extras,
+            fs_open_with_app,
+            fs_open_with_dialog,
+            fs_invoke_shell_verb,
+            fs_show_native_context_menu,
             fs_open_in_explorer,
             list_subfolders,
             eject_drive,
