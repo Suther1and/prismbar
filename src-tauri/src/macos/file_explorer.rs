@@ -5,11 +5,11 @@ use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::Disks;
@@ -2147,6 +2147,8 @@ pub struct ExplorerRuntimeServices {
     pub watcher: ExplorerWatcherManager,
     pub search: ExplorerSearchManager,
     pub folder_sizes: Arc<ExplorerFolderSizeManager>,
+    pub undo: Arc<ExplorerUndoStack>,
+    pub transfers: Arc<ExplorerTransferManager>,
 }
 
 impl Default for ExplorerRuntimeServices {
@@ -2164,15 +2166,23 @@ impl Drop for ExplorerRuntimeServices {
 impl ExplorerRuntimeServices {
     pub fn new() -> Self {
         let suspended = Arc::new(AtomicBool::new(false));
+        let folder_sizes = Arc::new(ExplorerFolderSizeManager::with_suspended(Arc::clone(
+            &suspended,
+        )));
+        let undo = Arc::new(ExplorerUndoStack::new(Arc::clone(&folder_sizes)));
+        let transfers = Arc::new(ExplorerTransferManager::new(
+            Arc::clone(&undo),
+            Arc::clone(&folder_sizes),
+        ));
         Self {
             sha256_cache: Mutex::new(Sha256LruCache::new(SHA256_CACHE_CAPACITY)),
             sha256_active: Arc::new(Mutex::new(HashMap::new())),
             sha256_seq: AtomicU64::new(0),
             watcher: ExplorerWatcherManager::with_suspended(Arc::clone(&suspended)),
             search: ExplorerSearchManager::with_suspended(Arc::clone(&suspended)),
-            folder_sizes: Arc::new(ExplorerFolderSizeManager::with_suspended(Arc::clone(
-                &suspended,
-            ))),
+            folder_sizes,
+            undo,
+            transfers,
             suspended,
         }
     }
@@ -2430,6 +2440,1140 @@ impl ExplorerRuntimeServices {
         self.watcher
             .set_watched_paths(paths, Arc::clone(&self.folder_sizes), on_change)
     }
+
+    pub fn undo_status(&self) -> UndoStatus {
+        self.undo.status()
+    }
+
+    pub fn undo_last(&self) -> Result<UndoResult, String> {
+        self.undo.undo_last()
+    }
+
+    pub fn record_single_rename(&self, old_path: String, new_path: String, new_name: &str) {
+        self.folder_sizes.invalidate_path_and_ancestors(&old_path);
+        self.folder_sizes.invalidate_path_and_ancestors(&new_path);
+        self.undo.push(UndoEntry::Rename {
+            label: format!("Переименование «{new_name}»"),
+            pairs: vec![UndoRenamePair { old_path, new_path }],
+        });
+    }
+
+    pub fn fs_batch_rename(&self, pairs: Vec<BatchRenamePair>) -> Result<BatchRenameResult, String> {
+        let res = execute_two_phase_batch_rename_posix(pairs)?;
+        let mut undo_pairs = Vec::with_capacity(res.old_paths.len());
+        for (old_p, new_p) in res.old_paths.iter().zip(res.new_paths.iter()) {
+            self.folder_sizes.invalidate_path_and_ancestors(old_p);
+            self.folder_sizes.invalidate_path_and_ancestors(new_p);
+            undo_pairs.push(UndoRenamePair {
+                old_path: old_p.clone(),
+                new_path: new_p.clone(),
+            });
+        }
+        if !undo_pairs.is_empty() {
+            let label = format!("Пакетное переименование ({})", undo_pairs.len());
+            self.undo.push(UndoEntry::Rename {
+                label,
+                pairs: undo_pairs,
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn fs_get_properties(&self, paths: Vec<String>) -> Result<ItemPropertiesDetails, String> {
+        if paths.is_empty() {
+            return Err("Не выбраны элементы для просмотра свойств".to_string());
+        }
+        if paths.len() == 1 && is_virtual_uri(&paths[0]) {
+            let trimmed = paths[0].trim().to_ascii_lowercase();
+            return Ok(ItemPropertiesDetails {
+                paths: vec![trimmed.clone()],
+                is_multi: false,
+                is_virtual: true,
+                name: trimmed,
+                parent_path: None,
+                is_dir: true,
+                item_count: 1,
+                file_count: 0,
+                folder_count: 1,
+                total_size_bytes: 0,
+                created_ms: 0,
+                modified_ms: 0,
+                accessed_ms: 0,
+                extension: String::new(),
+                category: "folder".to_string(),
+                is_hidden: false,
+                is_hidden_mixed: false,
+                is_readonly: true,
+                is_readonly_mixed: false,
+                is_system: false,
+                is_archive: false,
+                cached_sha256: None,
+                cached_folder_size: None,
+            });
+        }
+
+        let mut normalized = Vec::with_capacity(paths.len());
+        let mut seen = HashSet::new();
+        for raw in &paths {
+            let norm = normalize_posix_path(raw)?;
+            if seen.insert(norm.clone()) {
+                normalized.push(norm);
+            }
+        }
+        if normalized.len() == 1 {
+            let norm = normalized[0].clone();
+            let p = Path::new(&norm);
+            let meta = fs::metadata(p).map_err(|e| format!("Элемент не найден: {e}"))?;
+            let is_dir = meta.is_dir() && !is_app_bundle_name(&norm);
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| norm.clone());
+            let ext = if is_dir {
+                String::new()
+            } else {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            let (category, _) = classify_entry(is_dir, &ext);
+            let modified_ms = metadata_modified_ms(&meta);
+            let created_ms = metadata_created_ms(&meta);
+            let accessed_ms = meta
+                .accessed()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let cached_sha256 = if is_dir {
+                None
+            } else {
+                self.get_cached_sha256(&norm)
+            };
+            let cached_folder_size = if is_dir {
+                self.folder_sizes.get_cached(&norm, modified_ms)
+            } else {
+                None
+            };
+            return Ok(ItemPropertiesDetails {
+                paths: vec![norm.clone()],
+                is_multi: false,
+                is_virtual: false,
+                name: name.clone(),
+                parent_path: compute_posix_parent_path(&norm),
+                is_dir,
+                item_count: 1,
+                file_count: usize::from(!is_dir),
+                folder_count: usize::from(is_dir),
+                total_size_bytes: if is_dir { 0 } else { meta.len() },
+                created_ms,
+                modified_ms,
+                accessed_ms,
+                extension: ext,
+                category: category.to_string(),
+                is_hidden: is_hidden_posix_name(&name),
+                is_hidden_mixed: false,
+                is_readonly: meta.permissions().readonly(),
+                is_readonly_mixed: false,
+                is_system: false,
+                is_archive: false,
+                cached_sha256,
+                cached_folder_size,
+            });
+        }
+
+        let mut file_count = 0usize;
+        let mut folder_count = 0usize;
+        let mut total_size_bytes = 0u64;
+        let mut latest_modified = 0u64;
+        let mut ro_true = 0usize;
+        let mut ro_false = 0usize;
+        for norm in &normalized {
+            let meta = fs::metadata(norm).map_err(|e| format!("Элемент не найден: {e}"))?;
+            if meta.is_dir() && !is_app_bundle_name(norm) {
+                folder_count += 1;
+            } else {
+                file_count += 1;
+                total_size_bytes = total_size_bytes.saturating_add(meta.len());
+            }
+            if meta.permissions().readonly() {
+                ro_true += 1;
+            } else {
+                ro_false += 1;
+            }
+            latest_modified = latest_modified.max(metadata_modified_ms(&meta));
+        }
+        let count = normalized.len();
+        Ok(ItemPropertiesDetails {
+            paths: normalized,
+            is_multi: true,
+            is_virtual: false,
+            name: format!("Выбрано объектов: {count}"),
+            parent_path: None,
+            is_dir: file_count == 0 && folder_count > 0,
+            item_count: count,
+            file_count,
+            folder_count,
+            total_size_bytes,
+            created_ms: 0,
+            modified_ms: latest_modified,
+            accessed_ms: 0,
+            extension: String::new(),
+            category: "multi".to_string(),
+            is_hidden: false,
+            is_hidden_mixed: false,
+            is_readonly: ro_true > 0 && ro_false == 0,
+            is_readonly_mixed: ro_true > 0 && ro_false > 0,
+            is_system: false,
+            is_archive: false,
+            cached_sha256: None,
+            cached_folder_size: None,
+        })
+    }
+}
+
+// ======================= STORY 2.3 FILE OPS (macOS PARITY) =======================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileClipboardState {
+    pub paths: Vec<String>,
+    pub operation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoStatus {
+    pub can_undo: bool,
+    pub depth: usize,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoResult {
+    pub undone: bool,
+    pub label: Option<String>,
+    pub restored_paths: Vec<String>,
+    pub affected_dirs: Vec<String>,
+    pub remaining: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferRequest {
+    pub sources: Vec<String>,
+    pub target_dir: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferConflictInfo {
+    pub source_path: String,
+    pub target_path: String,
+    pub item_name: String,
+    pub is_dir: bool,
+    pub source_size: u64,
+    pub target_size: u64,
+    pub source_modified_ms: u64,
+    pub target_modified_ms: u64,
+    pub remaining_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgressEvent {
+    pub job_id: String,
+    pub operation: String,
+    pub status: String,
+    pub visible: bool,
+    pub current_item: String,
+    pub source_dir: String,
+    pub target_dir: String,
+    pub total_items: usize,
+    pub completed_items: usize,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub eta_seconds: Option<u64>,
+    pub conflict: Option<TransferConflictInfo>,
+    pub completed_paths: Vec<String>,
+    pub affected_dirs: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenamePair {
+    pub old_path: String,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenameResult {
+    pub renamed: Vec<FileEntry>,
+    pub old_paths: Vec<String>,
+    pub new_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemPropertiesDetails {
+    pub paths: Vec<String>,
+    pub is_multi: bool,
+    pub is_virtual: bool,
+    pub name: String,
+    pub parent_path: Option<String>,
+    pub is_dir: bool,
+    pub item_count: usize,
+    pub file_count: usize,
+    pub folder_count: usize,
+    pub total_size_bytes: u64,
+    pub created_ms: u64,
+    pub modified_ms: u64,
+    pub accessed_ms: u64,
+    pub extension: String,
+    pub category: String,
+    pub is_hidden: bool,
+    pub is_hidden_mixed: bool,
+    pub is_readonly: bool,
+    pub is_readonly_mixed: bool,
+    pub is_system: bool,
+    pub is_archive: bool,
+    pub cached_sha256: Option<Sha256Result>,
+    pub cached_folder_size: Option<FolderSizeUpdate>,
+}
+
+static MAC_CLIPBOARD_STATE: OnceLock<Mutex<FileClipboardState>> = OnceLock::new();
+static MAC_BATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn mac_clipboard_state() -> &'static Mutex<FileClipboardState> {
+    MAC_CLIPBOARD_STATE.get_or_init(|| {
+        Mutex::new(FileClipboardState {
+            paths: Vec::new(),
+            operation: "none".to_string(),
+        })
+    })
+}
+
+pub fn fs_create_file(
+    parent_path: &str,
+    name: &str,
+    content: Option<&str>,
+) -> Result<FileEntry, String> {
+    let parent_norm = normalize_posix_path(parent_path)?;
+    let parent = Path::new(&parent_norm);
+    if !parent.is_dir() {
+        return Err(format!("Родительская папка не найдена: {parent_norm}"));
+    }
+    let valid_name = validate_posix_filename(name)?;
+    let target_path = parent.join(&valid_name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target_path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("Элемент «{valid_name}» уже существует")
+            } else {
+                format!("Не удалось создать файл «{valid_name}»: {e}")
+            }
+        })?;
+    if let Some(text) = content {
+        if !text.is_empty() {
+            file.write_all(text.as_bytes())
+                .map_err(|e| format!("Не удалось записать файл: {e}"))?;
+        }
+    }
+    drop(file);
+    let target_norm = if parent_norm == "/" {
+        format!("/{valid_name}")
+    } else {
+        format!("{parent_norm}/{valid_name}")
+    };
+    let meta = fs::metadata(&target_path).ok();
+    Ok(build_file_entry(valid_name, target_norm, meta.as_ref(), false))
+}
+
+pub fn fs_set_clipboard_files(
+    paths: Vec<String>,
+    operation: &str,
+) -> Result<FileClipboardState, String> {
+    let op_norm = match operation.trim().to_ascii_lowercase().as_str() {
+        "copy" => "copy",
+        "cut" | "move" => "cut",
+        other => return Err(format!("Неизвестный режим буфера обмена: {other}")),
+    };
+    if paths.is_empty() {
+        return Err("Не выбраны файлы для буфера обмена".to_string());
+    }
+    let mut verified = Vec::with_capacity(paths.len());
+    for raw in &paths {
+        let norm = normalize_posix_path(raw)?;
+        if fs::symlink_metadata(&norm).is_err() && !Path::new(&norm).exists() {
+            return Err(format!("Элемент не найден: {norm}"));
+        }
+        verified.push(norm);
+    }
+    bridge_ffi::clipboard_set_files(&verified)?;
+    let st = FileClipboardState {
+        paths: verified,
+        operation: op_norm.to_string(),
+    };
+    *lock_unpoisoned(mac_clipboard_state()) = st.clone();
+    Ok(st)
+}
+
+pub fn fs_get_clipboard_files() -> Result<FileClipboardState, String> {
+    Ok(lock_unpoisoned(mac_clipboard_state()).clone())
+}
+
+pub fn fs_clear_clipboard_if_cut() -> Result<bool, String> {
+    let mut st = lock_unpoisoned(mac_clipboard_state());
+    if st.operation == "cut" {
+        st.paths.clear();
+        st.operation = "none".to_string();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub fn fs_delete_permanent(paths: Vec<String>, confirmed: bool) -> Result<usize, String> {
+    if !confirmed {
+        return Err("Необратимое удаление требует явного подтверждения пользователя".to_string());
+    }
+    if paths.is_empty() {
+        return Err("Не выбраны элементы для удаления".to_string());
+    }
+    let mut deleted = 0usize;
+    for raw in &paths {
+        let norm = normalize_posix_path(raw)?;
+        if norm == "/" {
+            return Err("Нельзя удалить корневой раздел /".to_string());
+        }
+        let p = Path::new(&norm);
+        let meta = fs::symlink_metadata(p).map_err(|_| format!("Элемент не найден: {norm}"))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(p)
+                .map_err(|e| format!("Не удалось удалить папку «{norm}»: {e}"))?;
+        } else {
+            fs::remove_file(p)
+                .map_err(|e| format!("Не удалось удалить файл «{norm}»: {e}"))?;
+        }
+        lock_unpoisoned(thumbnail_cache()).invalidate_path(&norm);
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoRenamePair {
+    pub old_path: String,
+    pub new_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoMovePair {
+    pub from_path: String,
+    pub to_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum UndoEntry {
+    Rename {
+        label: String,
+        pairs: Vec<UndoRenamePair>,
+    },
+    Move {
+        label: String,
+        pairs: Vec<UndoMovePair>,
+    },
+}
+
+pub struct ExplorerUndoStack {
+    entries: Mutex<Vec<UndoEntry>>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+}
+
+impl ExplorerUndoStack {
+    pub fn new(folder_sizes: Arc<ExplorerFolderSizeManager>) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            folder_sizes,
+        }
+    }
+
+    pub fn push(&self, entry: UndoEntry) {
+        let mut g = lock_unpoisoned(&self.entries);
+        g.push(entry);
+        if g.len() > 32 {
+            let extra = g.len() - 32;
+            g.drain(0..extra);
+        }
+    }
+
+    pub fn status(&self) -> UndoStatus {
+        let g = lock_unpoisoned(&self.entries);
+        let label = g.last().map(|e| match e {
+            UndoEntry::Rename { label, .. } | UndoEntry::Move { label, .. } => label.clone(),
+        });
+        UndoStatus {
+            can_undo: !g.is_empty(),
+            depth: g.len(),
+            label,
+        }
+    }
+
+    pub fn undo_last(&self) -> Result<UndoResult, String> {
+        let Some(entry) = lock_unpoisoned(&self.entries).pop() else {
+            return Ok(UndoResult {
+                undone: false,
+                label: None,
+                restored_paths: Vec::new(),
+                affected_dirs: Vec::new(),
+                remaining: 0,
+            });
+        };
+        let mut restored = Vec::new();
+        let mut affected = HashSet::new();
+        let label = match &entry {
+            UndoEntry::Rename { label, pairs } => {
+                let rev: Vec<BatchRenamePair> = pairs
+                    .iter()
+                    .filter_map(|p| {
+                        let name = Path::new(&p.old_path).file_name()?.to_str()?.to_string();
+                        Some(BatchRenamePair {
+                            old_path: p.new_path.clone(),
+                            new_name: name,
+                        })
+                    })
+                    .collect();
+                let res = execute_two_phase_batch_rename_posix(rev)?;
+                for p in &res.new_paths {
+                    self.folder_sizes.invalidate_path_and_ancestors(p);
+                    if let Some(par) = compute_posix_parent_path(p) {
+                        affected.insert(par);
+                    }
+                    restored.push(p.clone());
+                }
+                label.clone()
+            }
+            UndoEntry::Move { label, pairs } => {
+                for pair in pairs {
+                    if Path::new(&pair.from_path).exists() {
+                        return Err(format!("Путь уже занят: {}", pair.from_path));
+                    }
+                    fs::rename(&pair.to_path, &pair.from_path)
+                        .map_err(|e| format!("Не удалось вернуть файл: {e}"))?;
+                    self.folder_sizes.invalidate_path_and_ancestors(&pair.to_path);
+                    self.folder_sizes.invalidate_path_and_ancestors(&pair.from_path);
+                    if let Some(par) = compute_posix_parent_path(&pair.from_path) {
+                        affected.insert(par);
+                    }
+                    restored.push(pair.from_path.clone());
+                }
+                label.clone()
+            }
+        };
+        let remaining = lock_unpoisoned(&self.entries).len();
+        Ok(UndoResult {
+            undone: true,
+            label: Some(label),
+            restored_paths: restored,
+            affected_dirs: affected.into_iter().collect(),
+            remaining,
+        })
+    }
+}
+
+fn execute_two_phase_batch_rename_posix(
+    pairs: Vec<BatchRenamePair>,
+) -> Result<BatchRenameResult, String> {
+    if pairs.is_empty() {
+        return Err("Список элементов для переименования пуст".to_string());
+    }
+    let mut active = Vec::new();
+    let mut seen_old = HashSet::new();
+    let mut seen_new = HashSet::new();
+    for pair in pairs {
+        let old_norm = normalize_posix_path(&pair.old_path)?;
+        if old_norm == "/" {
+            return Err("Нельзя переименовать корневой раздел".to_string());
+        }
+        if fs::symlink_metadata(&old_norm).is_err() {
+            return Err(format!("Элемент не найден: {old_norm}"));
+        }
+        let valid = validate_posix_filename(&pair.new_name)?;
+        let parent = compute_posix_parent_path(&old_norm)
+            .ok_or_else(|| "Не удалось определить родительскую папку".to_string())?;
+        let new_norm = if parent == "/" {
+            format!("/{valid}")
+        } else {
+            format!("{parent}/{valid}")
+        };
+        if !seen_old.insert(old_norm.clone()) || !seen_new.insert(new_norm.clone()) {
+            return Err(format!("Конфликт имён: «{valid}»"));
+        }
+        if old_norm != new_norm {
+            active.push((old_norm, new_norm, valid, parent));
+        }
+    }
+    // Pre-validate against existing non-participating entries on disk
+    for (_, new_p, valid, _) in &active {
+        if !seen_old.contains(new_p) && fs::symlink_metadata(new_p).is_ok() {
+            return Err(format!("Элемент «{valid}» уже существует"));
+        }
+    }
+
+    let seq = MAC_BATCH_SEQ.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    let pid = std::process::id();
+    let mut staged: Vec<(String, String)> = Vec::with_capacity(active.len());
+    for (idx, (old_p, _, _, parent)) in active.iter().enumerate() {
+        let tmp = if parent == "/" {
+            format!("/.__prismbar_ren_{pid}_{seq}_{idx}")
+        } else {
+            format!("{parent}/.__prismbar_ren_{pid}_{seq}_{idx}")
+        };
+        if let Err(e) = fs::rename(old_p, &tmp) {
+            for (orig, t) in staged.iter().rev() {
+                let _ = fs::rename(t, orig);
+            }
+            return Err(format!("Ошибка переименования: {e}"));
+        }
+        staged.push((old_p.clone(), tmp));
+    }
+
+    let mut committed: Vec<(String, String)> = Vec::with_capacity(active.len());
+    let mut renamed = Vec::with_capacity(active.len());
+    let mut old_paths = Vec::with_capacity(active.len());
+    let mut new_paths = Vec::with_capacity(active.len());
+    for (idx, (old_p, new_p, valid, _)) in active.into_iter().enumerate() {
+        let tmp = &staged[idx].1;
+        if let Err(e) = fs::rename(tmp, &new_p) {
+            for (orig, t) in staged[idx..].iter().rev() {
+                let _ = fs::rename(t, orig);
+            }
+            for (orig, dst) in committed.iter().rev() {
+                let _ = fs::rename(dst, orig);
+            }
+            return Err(format!("Ошибка переименования: {e}"));
+        }
+        committed.push((old_p.clone(), new_p.clone()));
+        let meta = fs::metadata(&new_p).ok();
+        let is_dir = Path::new(&new_p).is_dir();
+        renamed.push(build_file_entry(valid, new_p.clone(), meta.as_ref(), is_dir));
+        old_paths.push(old_p);
+        new_paths.push(new_p);
+    }
+    Ok(BatchRenameResult {
+        renamed,
+        old_paths,
+        new_paths,
+    })
+}
+
+struct MacTransferControl {
+    state: Mutex<(bool, bool, bool, Option<(String, bool)>)>,
+    cvar: Condvar,
+}
+
+impl MacTransferControl {
+    fn is_canceled(&self) -> bool {
+        lock_unpoisoned(&self.state).1
+    }
+
+    fn wait_if_paused(&self) -> bool {
+        let mut st = lock_unpoisoned(&self.state);
+        if st.1 {
+            return true;
+        }
+        while st.0 && !st.1 {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.1
+    }
+
+    fn prepare_conflict(&self) {
+        let mut st = lock_unpoisoned(&self.state);
+        st.2 = true;
+        st.3 = None;
+    }
+
+    fn wait_for_conflict_decision(&self) -> (String, bool) {
+        let mut st = lock_unpoisoned(&self.state);
+        loop {
+            if st.1 {
+                st.2 = false;
+                return ("cancel".to_string(), false);
+            }
+            if let Some(resp) = st.3.take() {
+                st.2 = false;
+                return resp;
+            }
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn posix_remove_path(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Элемент не найден «{}»: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        fs::remove_file(path).map_err(|e| format!("Не удалось удалить «{}»: {e}", path.display()))
+    } else {
+        fs::remove_dir_all(path)
+            .map_err(|e| format!("Не удалось удалить папку «{}»: {e}", path.display()))
+    }
+}
+
+fn posix_copy_tree(
+    src: &Path,
+    dst: &Path,
+    ctrl: &MacTransferControl,
+) -> Result<bool, String> {
+    if ctrl.wait_if_paused() {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Не удалось прочитать «{}»: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        if let Ok(target) = fs::read_link(src) {
+            if std::os::unix::fs::symlink(&target, dst).is_ok() {
+                return Ok(true);
+            }
+        }
+        if meta.is_dir() {
+            fs::create_dir_all(dst)
+                .map_err(|e| format!("Не удалось создать папку «{}»: {e}", dst.display()))?;
+            return Ok(true);
+        }
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)
+            .map_err(|e| format!("Не удалось создать папку «{}»: {e}", dst.display()))?;
+        let iter = fs::read_dir(src)
+            .map_err(|e| format!("Нет доступа к папке «{}»: {e}", src.display()))?;
+        for entry_res in iter {
+            if ctrl.wait_if_paused() {
+                return Ok(false);
+            }
+            let entry = entry_res.map_err(|e| format!("Ошибка чтения папки: {e}"))?;
+            if !posix_copy_tree(&entry.path(), &dst.join(entry.file_name()), ctrl)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    let mut reader = fs::File::open(src)
+        .map_err(|e| format!("Не удалось открыть «{}»: {e}", src.display()))?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)
+        .map_err(|e| format!("Не удалось создать «{}»: {e}", dst.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if ctrl.wait_if_paused() {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Ok(false);
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = writer.write_all(&buf[..n]) {
+                    drop(writer);
+                    let _ = fs::remove_file(dst);
+                    return Err(format!("Ошибка записи «{}»: {e}", dst.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(dst);
+                return Err(format!("Ошибка чтения «{}»: {e}", src.display()));
+            }
+        }
+    }
+    let _ = writer.flush();
+    Ok(true)
+}
+
+fn posix_unique_child(target_dir: &str, name: &str, is_dir: bool) -> String {
+    let (stem, ext) = if !is_dir {
+        if let Some(dot) = name.rfind('.') {
+            if dot > 0 && dot < name.len() - 1 {
+                (&name[..dot], &name[dot..])
+            } else {
+                (name, "")
+            }
+        } else {
+            (name, "")
+        }
+    } else {
+        (name, "")
+    };
+    for i in 2usize..10_000 {
+        let cand = format!("{stem} ({i}){ext}");
+        let full = if target_dir == "/" {
+            format!("/{cand}")
+        } else {
+            format!("{target_dir}/{cand}")
+        };
+        if fs::symlink_metadata(&full).is_err() {
+            return full;
+        }
+    }
+    if target_dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{target_dir}/{name}")
+    }
+}
+
+pub struct ExplorerTransferManager {
+    jobs: Arc<Mutex<HashMap<String, Arc<MacTransferControl>>>>,
+    seq: AtomicU64,
+    undo: Arc<ExplorerUndoStack>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+}
+
+impl ExplorerTransferManager {
+    pub fn new(
+        undo: Arc<ExplorerUndoStack>,
+        folder_sizes: Arc<ExplorerFolderSizeManager>,
+    ) -> Self {
+        Self {
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            seq: AtomicU64::new(0),
+            undo,
+            folder_sizes,
+        }
+    }
+
+    pub fn pause_transfer(&self, job_id: &str, paused: bool) -> Result<(), String> {
+        let ctrl = lock_unpoisoned(&self.jobs)
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| format!("Операция не найдена: {job_id}"))?;
+        lock_unpoisoned(&ctrl.state).0 = paused;
+        ctrl.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn cancel_transfer(&self, job_id: &str) -> Result<(), String> {
+        let ctrl = lock_unpoisoned(&self.jobs)
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| format!("Операция не найдена: {job_id}"))?;
+        let mut s = lock_unpoisoned(&ctrl.state);
+        s.1 = true;
+        s.0 = false;
+        ctrl.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn resolve_conflict(
+        &self,
+        job_id: &str,
+        action: &str,
+        apply_to_all: bool,
+    ) -> Result<(), String> {
+        let ctrl = lock_unpoisoned(&self.jobs)
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| format!("Операция не найдена: {job_id}"))?;
+        let mut s = lock_unpoisoned(&ctrl.state);
+        if action.eq_ignore_ascii_case("cancel") {
+            s.1 = true;
+        } else {
+            s.3 = Some((action.to_string(), apply_to_all));
+        }
+        ctrl.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn start_transfer<F>(&self, req: TransferRequest, emit: F) -> Result<String, String>
+    where
+        F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+    {
+        if req.sources.is_empty() {
+            return Err("Не выбраны объекты для переноса".to_string());
+        }
+        let target_dir = normalize_posix_path(&req.target_dir)?;
+        if !Path::new(&target_dir).is_dir() {
+            return Err(format!("Папка назначения не найдена: {target_dir}"));
+        }
+        let op = if req.mode.eq_ignore_ascii_case("copy") {
+            "copy".to_string()
+        } else {
+            "move".to_string()
+        };
+        let job_id = format!("xfer-{}", self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1);
+        let ctrl = Arc::new(MacTransferControl {
+            state: Mutex::new((false, false, false, None)),
+            cvar: Condvar::new(),
+        });
+        lock_unpoisoned(&self.jobs).insert(job_id.clone(), Arc::clone(&ctrl));
+        let jobs = Arc::clone(&self.jobs);
+        let undo = Arc::clone(&self.undo);
+        let fsize = Arc::clone(&self.folder_sizes);
+        let jid = job_id.clone();
+        let sources = req.sources;
+        thread::spawn(move || {
+            let mut completed_paths = Vec::new();
+            let mut moved = Vec::new();
+            let mut affected_dirs = HashSet::new();
+            affected_dirs.insert(target_dir.clone());
+            let mut err_out = None;
+            let mut was_canceled = false;
+            let mut apply_all: Option<String> = None;
+            let total_items = sources.len();
+
+            for (idx, raw) in sources.iter().enumerate() {
+                if ctrl.wait_if_paused() || ctrl.is_canceled() {
+                    was_canceled = true;
+                    break;
+                }
+                let Ok(src) = normalize_posix_path(raw) else {
+                    continue;
+                };
+                let Ok(src_meta) = fs::symlink_metadata(&src) else {
+                    err_out = Some(format!("Исходный элемент не найден: {src}"));
+                    break;
+                };
+                if let Some(sp) = compute_posix_parent_path(&src) {
+                    affected_dirs.insert(sp);
+                }
+                let is_dir = src_meta.is_dir();
+                let name = Path::new(&src)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("item")
+                    .to_string();
+                let mut dst = if target_dir == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{target_dir}/{name}")
+                };
+
+                let mut replace_existing = false;
+                if fs::symlink_metadata(&dst).is_ok() {
+                    if op == "move" && src == dst {
+                        continue;
+                    }
+                    let decision = if let Some(ref d) = apply_all {
+                        d.clone()
+                    } else {
+                        let dst_meta = fs::symlink_metadata(&dst).ok();
+                        let conflict = TransferConflictInfo {
+                            source_path: src.clone(),
+                            target_path: dst.clone(),
+                            item_name: name.clone(),
+                            is_dir,
+                            source_size: if is_dir { 0 } else { src_meta.len() },
+                            target_size: dst_meta
+                                .as_ref()
+                                .map(|m| if m.is_dir() { 0 } else { m.len() })
+                                .unwrap_or(0),
+                            source_modified_ms: 0,
+                            target_modified_ms: 0,
+                            remaining_items: total_items.saturating_sub(idx),
+                        };
+                        ctrl.prepare_conflict();
+                        emit(TransferProgressEvent {
+                            job_id: jid.clone(),
+                            operation: op.clone(),
+                            status: "conflict".to_string(),
+                            visible: true,
+                            current_item: name.clone(),
+                            source_dir: compute_posix_parent_path(&src).unwrap_or_default(),
+                            target_dir: target_dir.clone(),
+                            total_items,
+                            completed_items: completed_paths.len(),
+                            total_bytes: 0,
+                            transferred_bytes: 0,
+                            speed_bytes_per_sec: 0,
+                            eta_seconds: None,
+                            conflict: Some(conflict),
+                            completed_paths: completed_paths.clone(),
+                            affected_dirs: affected_dirs.iter().cloned().collect(),
+                            error: None,
+                        });
+                        let (dec, all) = ctrl.wait_for_conflict_decision();
+                        if all && !dec.eq_ignore_ascii_case("cancel") {
+                            apply_all = Some(dec.clone());
+                        }
+                        dec
+                    };
+                    match decision.to_lowercase().as_str() {
+                        "cancel" => {
+                            was_canceled = true;
+                            break;
+                        }
+                        "skip" => continue,
+                        "keep_both" => {
+                            dst = posix_unique_child(&target_dir, &name, is_dir);
+                        }
+                        "replace" => {
+                            replace_existing = true;
+                        }
+                        _ => continue,
+                    }
+                }
+
+                if op == "move" {
+                    let mut staged_bak: Option<String> = None;
+                    let mut can_rename = true;
+                    if replace_existing {
+                        let bak = format!(
+                            "{target_dir}/.__prismbar_bak_{}_{}_{}",
+                            std::process::id(),
+                            jid,
+                            idx
+                        );
+                        if fs::rename(&dst, &bak).is_ok() {
+                            staged_bak = Some(bak);
+                        } else {
+                            can_rename = false;
+                        }
+                    }
+                    if can_rename && fs::rename(&src, &dst).is_ok() {
+                        if let Some(bak) = staged_bak.take() {
+                            let _ = posix_remove_path(Path::new(&bak));
+                        }
+                        moved.push(UndoMovePair {
+                            from_path: src.clone(),
+                            to_path: dst.clone(),
+                        });
+                    } else {
+                        if let Some(bak) = staged_bak.take() {
+                            let _ = fs::rename(&bak, &dst);
+                        }
+                        if replace_existing {
+                            if let Err(e) = posix_remove_path(Path::new(&dst)) {
+                                err_out = Some(e);
+                                break;
+                            }
+                        }
+                        match posix_copy_tree(Path::new(&src), Path::new(&dst), &ctrl) {
+                            Ok(true) => {
+                                if let Err(e) = posix_remove_path(Path::new(&src)) {
+                                    err_out = Some(e);
+                                    break;
+                                }
+                                moved.push(UndoMovePair {
+                                    from_path: src.clone(),
+                                    to_path: dst.clone(),
+                                });
+                            }
+                            Ok(false) => {
+                                was_canceled = true;
+                                break;
+                            }
+                            Err(e) => {
+                                err_out = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    if replace_existing {
+                        if let Err(e) = posix_remove_path(Path::new(&dst)) {
+                            err_out = Some(e);
+                            break;
+                        }
+                    }
+                    match posix_copy_tree(Path::new(&src), Path::new(&dst), &ctrl) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            was_canceled = true;
+                            break;
+                        }
+                        Err(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
+                    }
+                }
+                fsize.invalidate_path_and_ancestors(&src);
+                fsize.invalidate_path_and_ancestors(&dst);
+                completed_paths.push(dst);
+            }
+            if !moved.is_empty() {
+                undo.push(UndoEntry::Move {
+                    label: format!("Перемещение ({})", moved.len()),
+                    pairs: moved,
+                });
+            }
+            emit(TransferProgressEvent {
+                job_id: jid.clone(),
+                operation: op,
+                status: if was_canceled {
+                    "canceled".to_string()
+                } else if err_out.is_some() {
+                    "error".to_string()
+                } else {
+                    "completed".to_string()
+                },
+                visible: false,
+                current_item: String::new(),
+                source_dir: String::new(),
+                target_dir: target_dir.clone(),
+                total_items,
+                completed_items: completed_paths.len(),
+                total_bytes: 0,
+                transferred_bytes: 0,
+                speed_bytes_per_sec: 0,
+                eta_seconds: None,
+                conflict: None,
+                completed_paths,
+                affected_dirs: affected_dirs.into_iter().collect(),
+                error: err_out,
+            });
+            lock_unpoisoned(&jobs).remove(&jid);
+        });
+        Ok(job_id)
+    }
+}
+
+pub fn fs_set_attributes(
+    paths: Vec<String>,
+    _hidden: Option<bool>,
+    readonly: Option<bool>,
+) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Err("Не выбраны объекты".to_string());
+    }
+    let mut count = 0usize;
+    if let Some(ro) = readonly {
+        for raw in &paths {
+            let norm = normalize_posix_path(raw)?;
+            let mut perms = fs::metadata(&norm)
+                .map_err(|e| format!("Элемент не найден: {e}"))?
+                .permissions();
+            perms.set_readonly(ro);
+            fs::set_permissions(&norm, perms)
+                .map_err(|e| format!("Не удалось изменить права: {e}"))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub fn open_native_properties_macos(_paths: Vec<String>) -> Result<(), String> {
+    Err("Системные свойства Windows доступны только на Windows".to_string())
+}
+
+pub fn start_outbound_drag_macos(_paths: Vec<String>) -> Result<String, String> {
+    Ok("unsupported".to_string())
 }
 
 #[cfg(test)]

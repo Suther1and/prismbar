@@ -363,8 +363,8 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(html).toContain('2 панели');
     expect(html).toContain('Инспектор');
 
-    // Strictly ZERO dead placeholder buttons from Stories 2.3-2.5 / 3.4
-    expect(html).not.toContain('+ Создать');
+    // Live Story 2.3 "+ Создать" control is now present; Story 2.5 / 3.4 placeholders remain strictly absent
+    expect(html).toContain('Создать');
     expect(html).not.toContain('Быстрый просмотр');
     expect(html).not.toContain('Кто держит файл?');
 

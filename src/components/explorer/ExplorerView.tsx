@@ -49,6 +49,23 @@ import {
   hydrateWorkspaceFromConfig,
   isVirtualLocation,
   MOCK_DEFAULT_PATH,
+  mockBatchRename,
+  mockCancelTransfer,
+  mockClearClipboardIfCut,
+  mockCreateFile,
+  mockCreateFolder,
+  mockDeletePermanent,
+  mockGetClipboardFiles,
+  mockGetProperties,
+  mockGetUndoStatus,
+  mockPauseTransfer,
+  mockRenameItem,
+  mockResolveTransferConflict,
+  mockSetAttributes,
+  mockSetClipboardFiles,
+  mockStartTransfer,
+  mockTrashItems,
+  mockUndoLast,
   navigateTabInPane,
   normalizeLocationKey,
   openNewTab,
@@ -90,6 +107,15 @@ import {
   type ExplorerFilterState,
   type MillerTrailState,
 } from '../../lib/explorerSearchLogic';
+import {
+  computeRenameSelectionRange,
+  isSameOrDescendantPath,
+  nextUniqueMockName,
+  normalizeDragHitTarget,
+  validateWindowsFilenameClient,
+  type DragDropTargetKind,
+  type DragDropTargetResolution,
+} from '../../lib/explorerFileOpsLogic';
 import { formatIpcError } from '../../lib/flyoutLogic';
 import {
   consumePendingHandoff,
@@ -99,11 +125,30 @@ import {
   explorerComputeFolderSizes,
   explorerSetWatchedPaths,
   explorerStartSearch,
+  fsBatchRename,
   fsCancelSha256,
+  fsCancelTransfer,
+  fsClearClipboardIfCut,
   fsComputeSha256,
+  fsCreateFile,
+  fsCreateFolder,
+  fsDeletePermanent,
+  fsGetClipboardFiles,
   fsGetItemInspector,
+  fsGetProperties,
+  fsGetUndoStatus,
   fsOpenInExplorer,
   fsOpenItem,
+  fsOpenNativeProperties,
+  fsPauseTransfer,
+  fsRenameItem,
+  fsResolveTransferConflict,
+  fsSetAttributes,
+  fsSetClipboardFiles,
+  fsStartOutboundDrag,
+  fsStartTransfer,
+  fsTrashItems,
+  fsUndoLast,
   getFileThumbnails,
   getShellWindowState,
   hideShellWindow,
@@ -118,17 +163,23 @@ import {
   saveExplorerSession,
   startFramelessResize,
   toggleMaximizeShellWindow,
+  type BatchRenamePair,
   type ExplorerFavorite,
   type ExplorerFsChangedEvent,
   type ExplorerSearchBatchEvent,
   type ExplorerSearchMatch,
   type FolderSizeUpdate,
   type ItemInspectorDetails,
+  type ItemPropertiesDetails,
   type OpenLocationHandoff,
   type ResizeEdge,
   type Sha256Result,
   type ShellWindowState,
   type TestBarConfig,
+  type TransferConflictAction,
+  type TransferProgressEvent,
+  type TransferRequest,
+  type UndoStatus,
   type WindowVisibilityEvent,
 } from '../../lib/ipc';
 import { RESIZE_HANDLES, shouldApplyWindowVisibility } from '../../lib/shellHostLogic';
@@ -153,18 +204,25 @@ import {
   FileImageIcon,
   FileSvg,
   FileVideoIcon,
+  FolderPlusIcon,
   FolderSvg,
   GlobeSvg,
   HomeIcon,
   PaletteIcon,
   PlusIcon,
   RefreshIcon,
+  RenameIcon,
+  RestoreWindowsIcon,
   SearchIcon,
   TrashIcon,
 } from '../Icons';
+import { BatchRenameModal } from './BatchRenameModal';
 import { FileInspector } from './FileInspector';
 import { MillerColumnsView, type MillerColumnRecord } from './MillerColumnsView';
+import { PermanentDeleteModal } from './PermanentDeleteModal';
+import { PropertiesModal } from './PropertiesModal';
 import { SearchFilterPopover } from './SearchFilterPopover';
+import { TransferProgressCard } from './TransferProgressCard';
 
 const LIST_OVERSCAN = 6;
 const GRID_CELL_GAP = 10;
@@ -215,6 +273,165 @@ interface FavDragState {
   overId: string | null;
   position: 'before' | 'after';
 }
+
+interface InlineRenameState {
+  pane: ExplorerPaneId;
+  tabId: string;
+  path: string;
+  originalName: string;
+  isDir: boolean;
+  draft: string;
+  error: string | null;
+  selectFull: boolean;
+  committing: boolean;
+}
+
+interface FilePointerDragState {
+  sourcePaths: string[];
+  primaryName: string;
+  startX: number;
+  startY: number;
+  clientX: number;
+  clientY: number;
+  active: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  target: DragDropTargetResolution;
+  targetPane: ExplorerPaneId | null;
+  outboundTriggered: boolean;
+}
+
+const EMPTY_DROP_TARGET: DragDropTargetResolution = {
+  kind: 'none',
+  targetPath: null,
+  label: '',
+  valid: false,
+  action: 'none',
+};
+
+function extractParentPathLocal(rawPath: string): string | null {
+  const clean = rawPath.trim().replace(/\//g, '\\').replace(/\\+$/, '');
+  if (!clean || /^[a-zA-Z]:$/.test(clean) || isVirtualLocation(clean)) return null;
+  const idx = clean.lastIndexOf('\\');
+  if (idx < 0) return null;
+  if (idx === 2 && clean[1] === ':') return `${clean.slice(0, 2)}\\`;
+  return clean.slice(0, idx);
+}
+
+function transferStatusPriority(status: TransferProgressEvent['status']): number {
+  switch (status) {
+    case 'conflict':
+      return 5;
+    case 'paused':
+      return 4;
+    case 'running':
+      return 3;
+    case 'error':
+      return 2;
+    case 'completed':
+    case 'canceled':
+    default:
+      return 1;
+  }
+}
+
+function selectTopVisibleTransfer(
+  transfers: Record<string, TransferProgressEvent>,
+): TransferProgressEvent | null {
+  let best: TransferProgressEvent | null = null;
+  let bestScore = -1;
+  for (const job of Object.values(transfers)) {
+    const score = transferStatusPriority(job.status);
+    if (score > bestScore) {
+      best = job;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function rewriteRenamedPathPrefix(
+  candidatePath: string,
+  oldKey: string,
+  renamedPath: string,
+): string {
+  const norm = normalizeLocationKey(candidatePath);
+  if (norm === oldKey) return renamedPath;
+  const prefix = `${oldKey}\\`;
+  if (norm.startsWith(prefix)) {
+    const cleanCand = candidatePath.trim().replace(/\//g, '\\');
+    return `${renamedPath}${cleanCand.slice(oldKey.length)}`;
+  }
+  return candidatePath;
+}
+
+const PropertiesInfoGlyph: React.FC = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="9" />
+    <line x1="12" y1="16" x2="12" y2="12" />
+    <line x1="12" y1="8" x2="12.01" y2="8" />
+  </svg>
+);
+
+const PaneInlineRenameInput: React.FC<{
+  entry: FileEntry;
+  draft: string;
+  error: string | null;
+  selectFull: boolean;
+  onChange: (value: string) => void;
+  onCommit: (fromBlur?: boolean) => void;
+  onCancel: () => void;
+}> = ({ entry, draft, error, selectFull, onChange, onCommit, onCancel }) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const inp = inputRef.current;
+    if (!inp) return;
+    inp.focus();
+    if (selectFull) {
+      inp.setSelectionRange(0, inp.value.length);
+    } else {
+      const range = computeRenameSelectionRange(entry.name, entry.isDir);
+      inp.setSelectionRange(range.start, range.end);
+    }
+  }, [entry.path, entry.name, entry.isDir, selectFull]);
+
+  return (
+    <div
+      className="exp-rename-wrap"
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <input
+        ref={inputRef}
+        type="text"
+        className={`exp-rename-input${error ? ' is-invalid' : ''}`}
+        aria-label={`Переименовать ${entry.name}`}
+        aria-invalid={Boolean(error)}
+        value={draft}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            onCommit(false);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onCancel();
+          }
+        }}
+        onBlur={() => onCommit(true)}
+      />
+      {error && (
+        <div className="exp-rename-err" role="alert">
+          {error}
+        </div>
+      )}
+    </div>
+  );
+};
 
 function isEditableTarget(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -436,6 +653,23 @@ interface ExplorerPaneSurfaceProps {
     entries: FileEntry[],
   ) => void;
   onConsumePendingScroll: (seq: number) => void;
+  cutPathSet: ReadonlySet<string>;
+  renamingPath: string | null;
+  renameDraft: string;
+  renameError: string | null;
+  renameSelectFull: boolean;
+  onRenameDraftChange: (val: string) => void;
+  onCommitRename: (fromBlur?: boolean) => void;
+  onCancelRename: () => void;
+  dropTargetPath: string | null;
+  dropTargetKind: DragDropTargetKind;
+  onItemPointerDown: (
+    pane: ExplorerPaneId,
+    tabId: string,
+    entry: FileEntry,
+    e: React.PointerEvent<HTMLElement>,
+  ) => void;
+  onCreateFolderInEmpty: (dirPath: string) => void;
 }
 
 const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
@@ -474,6 +708,18 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   onCancelSubSearch,
   onVisibleEntriesChange,
   onConsumePendingScroll,
+  cutPathSet,
+  renamingPath,
+  renameDraft,
+  renameError,
+  renameSelectFull,
+  onRenameDraftChange,
+  onCommitRename,
+  onCancelRename,
+  dropTargetPath,
+  dropTargetKind,
+  onItemPointerDown,
+  onCreateFolderInEmpty,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
@@ -631,6 +877,11 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   };
 
   const isVirtualTab = isVirtualLocation(activeTab.path);
+  const renamingKey = renamingPath ? normalizeLocationKey(renamingPath) : '';
+  const isPaneDropTarget =
+    dropTargetKind === 'pane' &&
+    Boolean(dropTargetPath) &&
+    normalizeLocationKey(dropTargetPath) === normalizeLocationKey(activeTab.path);
 
   return (
     <section
@@ -647,6 +898,10 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
             {paneTabs.map((tab) => {
               const isTabActive = tab.id === activeTab.id;
               const isDraggingThis = tabDrag?.active && tabDrag.pane === paneId && tabDrag.fromId === tab.id;
+              const isTabDropTarget =
+                dropTargetKind === 'tab' &&
+                Boolean(dropTargetPath) &&
+                normalizeLocationKey(dropTargetPath) === normalizeLocationKey(tab.path);
               const dragCls =
                 tabDrag?.active && tabDrag.pane === paneId && tabDrag.overId === tab.id && tabDrag.fromId !== tab.id
                   ? tabDrag.position === 'after'
@@ -656,9 +911,10 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
               return (
                 <div
                   key={tab.id}
-                  className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}`}
+                  className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}${isTabDropTarget ? ' is-drop-target' : ''}`}
                   data-tab-drop-pane={paneId}
                   data-tab-drop-id={tab.id}
+                  data-tab-drop-path={tab.path}
                 >
                   <button
                     type="button"
@@ -713,8 +969,9 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
 
       <div
         ref={viewportRef}
-        className="exp-pane-viewport"
+        className={`exp-pane-viewport${isPaneDropTarget ? ' is-drop-target' : ''}`}
         data-view-mode={effectiveRenderMode}
+        data-drop-pane-path={activeTab.path}
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop;
           setLocalScrollTop(top);
@@ -819,6 +1076,16 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
               </div>
               <div className="exp-state-title">{emptyMessage}</div>
               <div className="exp-state-actions">
+                {!isVirtualTab && (
+                  <button
+                    type="button"
+                    className="exp-btn-subtle is-active"
+                    onClick={() => onCreateFolderInEmpty(activeTab.path)}
+                  >
+                    <FolderPlusIcon className="ic14" />
+                    <span>Создать папку</span>
+                  </button>
+                )}
                 {tabRecord.listing?.parentPath && (
                   <button
                     type="button"
@@ -881,7 +1148,15 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
             )}
 
             {visibleEntries.map((entry) => {
+              const entryKey = normalizeLocationKey(entry.path);
               const isSelected = selectedSet.has(entry.path);
+              const isCut = cutPathSet.has(entryKey);
+              const isRenaming = Boolean(renamingKey) && entryKey === renamingKey;
+              const isFolderDropTarget =
+                entry.isDir &&
+                dropTargetKind === 'folder' &&
+                Boolean(dropTargetPath) &&
+                normalizeLocationKey(dropTargetPath) === entryKey;
               const thumbUri = thumbMap[makeThumbKey(entry, thumbSize)];
               const relSubpath = relativeDirMap?.get(entry.path) ?? '';
               return (
@@ -890,9 +1165,17 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                   role="row"
                   aria-selected={isSelected}
                   data-entry-path={entry.path}
-                  className={`exp-file-row${isSelected ? ' is-selected' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}`}
-                  onClick={(e) => onSelectEntry(paneId, activeTab.id, entry, e)}
-                  onDoubleClick={() => onOpenEntry(paneId, activeTab.id, entry)}
+                  data-drop-folder-path={entry.isDir ? entry.path : undefined}
+                  className={`exp-file-row${isSelected ? ' is-selected' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}${isCut ? ' is-cut' : ''}${isRenaming ? ' is-renaming' : ''}${isFolderDropTarget ? ' is-drop-target' : ''}`}
+                  onClick={(e) => {
+                    if (!isRenaming) onSelectEntry(paneId, activeTab.id, entry, e);
+                  }}
+                  onDoubleClick={() => {
+                    if (!isRenaming) onOpenEntry(paneId, activeTab.id, entry);
+                  }}
+                  onPointerDown={(e) => {
+                    if (!isRenaming) onItemPointerDown(paneId, activeTab.id, entry, e);
+                  }}
                   onMouseDown={(e) => {
                     if (e.button === 1 && entry.isDir) {
                       e.preventDefault();
@@ -913,16 +1196,28 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                         {renderEntryIcon(entry, 'ic16')}
                       </span>
                     )}
-                    <div className="exp-row-name-stack">
-                      <span className="exp-row-name" title={entry.name}>
-                        {entry.name}
-                      </span>
-                      {relSubpath && (
-                        <span className="exp-row-subpath" title={relSubpath}>
-                          {relSubpath}
+                    {isRenaming ? (
+                      <PaneInlineRenameInput
+                        entry={entry}
+                        draft={renameDraft}
+                        error={renameError}
+                        selectFull={renameSelectFull}
+                        onChange={onRenameDraftChange}
+                        onCommit={onCommitRename}
+                        onCancel={onCancelRename}
+                      />
+                    ) : (
+                      <div className="exp-row-name-stack">
+                        <span className="exp-row-name" title={entry.name}>
+                          {entry.name}
                         </span>
-                      )}
-                    </div>
+                        {relSubpath && (
+                          <span className="exp-row-subpath" title={relSubpath}>
+                            {relSubpath}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <span className="exp-col-date">{formatFileDate(entry.modifiedMs)}</span>
                   <span className="exp-col-type">{getEntryTypeLabel(entry)}</span>
@@ -948,12 +1243,20 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
               }}
             >
               {visibleEntries.map((entry) => {
+                const entryKey = normalizeLocationKey(entry.path);
                 const isSelected = selectedSet.has(entry.path);
+                const isCut = cutPathSet.has(entryKey);
+                const isRenaming = Boolean(renamingKey) && entryKey === renamingKey;
+                const isFolderDropTarget =
+                  entry.isDir &&
+                  dropTargetKind === 'folder' &&
+                  Boolean(dropTargetPath) &&
+                  normalizeLocationKey(dropTargetPath) === entryKey;
                 const thumbUri = thumbMap[makeThumbKey(entry, thumbSize)];
                 const relSubpath = relativeDirMap?.get(entry.path) ?? '';
                 const dirSize =
                   entry.isDir && showFolderSizes
-                    ? folderSizeMap[normalizeLocationKey(entry.path)]
+                    ? folderSizeMap[entryKey]
                     : null;
                 return (
                   <div
@@ -961,10 +1264,18 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                     role="gridcell"
                     aria-selected={isSelected}
                     data-entry-path={entry.path}
-                    className={`exp-tile${isSelected ? ' is-selected' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}`}
+                    data-drop-folder-path={entry.isDir ? entry.path : undefined}
+                    className={`exp-tile${isSelected ? ' is-selected' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}${isCut ? ' is-cut' : ''}${isRenaming ? ' is-renaming' : ''}${isFolderDropTarget ? ' is-drop-target' : ''}`}
                     title={relSubpath ? `${entry.name} (${relSubpath})` : entry.name}
-                    onClick={(e) => onSelectEntry(paneId, activeTab.id, entry, e)}
-                    onDoubleClick={() => onOpenEntry(paneId, activeTab.id, entry)}
+                    onClick={(e) => {
+                      if (!isRenaming) onSelectEntry(paneId, activeTab.id, entry, e);
+                    }}
+                    onDoubleClick={() => {
+                      if (!isRenaming) onOpenEntry(paneId, activeTab.id, entry);
+                    }}
+                    onPointerDown={(e) => {
+                      if (!isRenaming) onItemPointerDown(paneId, activeTab.id, entry, e);
+                    }}
                     onMouseDown={(e) => {
                       if (e.button === 1 && entry.isDir) {
                         e.preventDefault();
@@ -989,9 +1300,21 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                         renderEntryIcon(entry, 'ic24')
                       )}
                     </div>
-                    <div className="exp-tile-name" title={entry.name}>
-                      {entry.name}
-                    </div>
+                    {isRenaming ? (
+                      <PaneInlineRenameInput
+                        entry={entry}
+                        draft={renameDraft}
+                        error={renameError}
+                        selectFull={renameSelectFull}
+                        onChange={onRenameDraftChange}
+                        onCommit={onCommitRename}
+                        onCancel={onCancelRename}
+                      />
+                    ) : (
+                      <div className="exp-tile-name" title={entry.name}>
+                        {entry.name}
+                      </div>
+                    )}
                     <div className="exp-tile-size">
                       {entry.isDir
                         ? dirSize && !dirSize.error
@@ -1102,6 +1425,66 @@ export const ExplorerView: React.FC = () => {
   const tabDragRef = useRef<TabDragState | null>(null);
   const favDragRef = useRef<FavDragState | null>(null);
 
+  // Story 2.3: Creation menu, Cut clipboard visual state, Undo status, Inline/Batch Rename,
+  // Permanent Delete, Properties modal, Transfer Progress Card, & 3-path Drag-and-Drop
+  const [createMenuPos, setCreateMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [cutPathSet, setCutPathSet] = useState<Set<string>>(() => new Set());
+  const [undoStatus, setUndoStatus] = useState<UndoStatus>({
+    canUndo: false,
+    depth: 0,
+    label: null,
+  });
+  const [renameState, setRenameState] = useState<InlineRenameState | null>(null);
+  const renameStateRef = useRef<InlineRenameState | null>(null);
+  renameStateRef.current = renameState;
+
+  const [batchRenameEntries, setBatchRenameEntries] = useState<FileEntry[] | null>(null);
+  const [batchRenameSubmitting, setBatchRenameSubmitting] = useState(false);
+  const [batchRenameError, setBatchRenameError] = useState<string | null>(null);
+
+  const [permanentDeleteEntries, setPermanentDeleteEntries] = useState<FileEntry[] | null>(null);
+  const [permanentDeleteSubmitting, setPermanentDeleteSubmitting] = useState(false);
+  const [permanentDeleteError, setPermanentDeleteError] = useState<string | null>(null);
+
+  const [propertiesPaths, setPropertiesPaths] = useState<string[] | null>(null);
+  const [propertiesDetails, setPropertiesDetails] = useState<ItemPropertiesDetails | null>(null);
+  const [propertiesLoading, setPropertiesLoading] = useState(false);
+  const [propertiesError, setPropertiesError] = useState<string | null>(null);
+  const [propertiesAttrSaving, setPropertiesAttrSaving] = useState(false);
+  const [propertiesSha256, setPropertiesSha256] = useState<Sha256Result | null>(null);
+  const [propertiesShaComputing, setPropertiesShaComputing] = useState(false);
+  const [propertiesShaError, setPropertiesShaError] = useState<string | null>(null);
+  const [propertiesFolderSizeComputing, setPropertiesFolderSizeComputing] = useState(false);
+
+  const [transfersById, setTransfersById] = useState<Record<string, TransferProgressEvent>>({});
+  const [fileDrag, setFileDrag] = useState<FilePointerDragState | null>(null);
+  const fileDragRef = useRef<FilePointerDragState | null>(null);
+  const [osDropTarget, setOsDropTarget] = useState<{
+    target: DragDropTargetResolution;
+    pane: ExplorerPaneId | null;
+  } | null>(null);
+  const lastOsDragPathsRef = useRef<string[]>([]);
+
+  const clearCutJobIdsRef = useRef<Set<string>>(new Set());
+  const earlyCompletedTransferIdsRef = useRef<Set<string>>(new Set());
+  const transferSourcesByIdRef = useRef<Map<string, string[]>>(new Map());
+  const transferDismissTimersRef = useRef<Map<string, number>>(new Map());
+  const propsSeqRef = useRef(0);
+  const propsShaReqIdRef = useRef<string | null>(null);
+  const propsMockShaTimerRef = useRef<number | null>(null);
+  const propsFolderReqIdRef = useRef<string | null>(null);
+  const propsMockFolderTimerRef = useRef<number | null>(null);
+  const propertiesTargetPathRef = useRef<string | null>(null);
+  const handleTransferEventRef = useRef<(ev: TransferProgressEvent) => void>(() => {});
+  const syncClipboardRef = useRef<() => void>(() => {});
+  const handleOsDragDropRef = useRef<
+    (ev: {
+      type: 'enter' | 'over' | 'drop' | 'leave';
+      paths?: string[];
+      position?: { x: number; y: number };
+    }) => void
+  >(() => {});
+
   // Shared thumbnail LRU cache
   const thumbLruRef = useRef<LruIconCache>(new LruIconCache(THUMB_CACHE_MAX));
   const failedThumbsRef = useRef<Set<string>>(new Set());
@@ -1161,6 +1544,7 @@ export const ExplorerView: React.FC = () => {
   const filterBtnRef = useRef<HTMLButtonElement>(null);
   const crumbsRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const createBtnRef = useRef<HTMLButtonElement>(null);
 
   const activePaneId = workspace.dualPane ? workspace.activePane : 'left';
   const leftActiveTab = getActiveTab(workspace, 'left');
@@ -1542,7 +1926,39 @@ export const ExplorerView: React.FC = () => {
             setInspectorFolderSizeComputing(false);
             activeInspectorFolderReqIdRef.current = null;
           }
+          if (update.requestId === propsFolderReqIdRef.current && update.done) {
+            setPropertiesFolderSizeComputing(false);
+            propsFolderReqIdRef.current = null;
+          }
         });
+
+        await register<TransferProgressEvent>('explorer-transfer-progress', (payload) => {
+          if (payload?.jobId) {
+            handleTransferEventRef.current(payload);
+          }
+        });
+
+        try {
+          const unlistenDrop = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+            const p = event.payload;
+            if (p.type === 'enter') {
+              handleOsDragDropRef.current({ type: 'enter', paths: p.paths, position: p.position });
+            } else if (p.type === 'over') {
+              handleOsDragDropRef.current({ type: 'over', position: p.position });
+            } else if (p.type === 'drop') {
+              handleOsDragDropRef.current({ type: 'drop', paths: p.paths, position: p.position });
+            } else {
+              handleOsDragDropRef.current({ type: 'leave' });
+            }
+          });
+          if (!active) {
+            unlistenDrop();
+          } else {
+            unlisteners.push(unlistenDrop);
+          }
+        } catch {
+          // ignore outside Tauri webview
+        }
 
         await register<WindowVisibilityEvent>('window-visibility', (payload) => {
           if (!shouldApplyWindowVisibility('explorer', payload)) return;
@@ -1560,6 +1976,8 @@ export const ExplorerView: React.FC = () => {
             activeSearchIdRef.current = null;
             activeShaReqIdRef.current = null;
             activeInspectorFolderReqIdRef.current = null;
+            propsShaReqIdRef.current = null;
+            propsFolderReqIdRef.current = null;
             if (searchDebounceRef.current !== null) {
               window.clearTimeout(searchDebounceRef.current);
               searchDebounceRef.current = null;
@@ -1568,18 +1986,32 @@ export const ExplorerView: React.FC = () => {
               window.clearTimeout(mockSearchTimerRef.current);
               mockSearchTimerRef.current = null;
             }
+            if (propsMockShaTimerRef.current !== null) {
+              window.clearTimeout(propsMockShaTimerRef.current);
+              propsMockShaTimerRef.current = null;
+            }
+            if (propsMockFolderTimerRef.current !== null) {
+              window.clearTimeout(propsMockFolderTimerRef.current);
+              propsMockFolderTimerRef.current = null;
+            }
             cancelAllThumbnailTimers();
             flushSessionSave();
             setCrumbDropdown(null);
             setMoreMenuPos(null);
             setFilterPopoverPos(null);
+            setCreateMenuPos(null);
+            setRenameState(null);
+            setOsDropTarget(null);
             setPathEditing(false);
             setSha256Computing(false);
             setInspectorFolderSizeComputing(false);
+            setPropertiesShaComputing(false);
+            setPropertiesFolderSizeComputing(false);
             setSubSearch((prev) => (prev.active ? { ...prev, active: false } : prev));
           } else {
             globalGenRef.current += 1;
             lastWatchedKeyRef.current = '';
+            syncClipboardRef.current();
             void (async () => {
               const recentHandoff =
                 lastHandoffSigRef.current !== null &&
@@ -1668,7 +2100,9 @@ export const ExplorerView: React.FC = () => {
     void boot();
 
     const onBeforeUnload = () => flushSessionSave();
+    const onWindowFocus = () => syncClipboardRef.current();
     window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('focus', onWindowFocus);
 
     return () => {
       active = false;
@@ -1678,6 +2112,12 @@ export const ExplorerView: React.FC = () => {
       if (mockSearchTimerRef.current !== null) window.clearTimeout(mockSearchTimerRef.current);
       if (mockShaTimerRef.current !== null) window.clearTimeout(mockShaTimerRef.current);
       if (mockFolderTimerRef.current !== null) window.clearTimeout(mockFolderTimerRef.current);
+      if (propsMockShaTimerRef.current !== null) window.clearTimeout(propsMockShaTimerRef.current);
+      if (propsMockFolderTimerRef.current !== null) window.clearTimeout(propsMockFolderTimerRef.current);
+      for (const timer of transferDismissTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      transferDismissTimersRef.current.clear();
       if (tauriEnv) {
         void explorerSetWatchedPaths([]).catch(() => {});
         void explorerCancelSearch().catch(() => {});
@@ -1686,6 +2126,7 @@ export const ExplorerView: React.FC = () => {
       }
       flushSessionSave();
       window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('focus', onWindowFocus);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       for (const fn of unlisteners) fn();
     };
@@ -2820,12 +3261,12 @@ export const ExplorerView: React.FC = () => {
 
   // Close popovers on outside click
   useEffect(() => {
-    if (!crumbDropdown && !moreMenuPos && !filterPopoverPos) return;
+    if (!crumbDropdown && !moreMenuPos && !filterPopoverPos && !createMenuPos) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
-          '.exp-popover, .exp-crumb-chevron, [data-more-trigger="true"], [data-filter-trigger="true"]',
+          '.exp-popover, .exp-crumb-chevron, [data-more-trigger="true"], [data-filter-trigger="true"], [data-create-trigger="true"]',
         )
       ) {
         return;
@@ -2833,10 +3274,11 @@ export const ExplorerView: React.FC = () => {
       setCrumbDropdown(null);
       setMoreMenuPos(null);
       setFilterPopoverPos(null);
+      setCreateMenuPos(null);
     };
     window.addEventListener('pointerdown', onPointerDown);
     return () => window.removeEventListener('pointerdown', onPointerDown);
-  }, [crumbDropdown, moreMenuPos, filterPopoverPos]);
+  }, [crumbDropdown, moreMenuPos, filterPopoverPos, createMenuPos]);
 
   // Auto-scroll breadcrumb strip to end on path change
   const millerDeepestPath = isMillerView && !isSubfolderSearchMode
@@ -2985,9 +3427,34 @@ export const ExplorerView: React.FC = () => {
     cancelActiveSubSearch(false);
     cancelActiveSha256();
     cancelActiveInspectorFolderSize();
+    if (propsMockShaTimerRef.current !== null) {
+      window.clearTimeout(propsMockShaTimerRef.current);
+      propsMockShaTimerRef.current = null;
+    }
+    if (propsMockFolderTimerRef.current !== null) {
+      window.clearTimeout(propsMockFolderTimerRef.current);
+      propsMockFolderTimerRef.current = null;
+    }
+    if (propsShaReqIdRef.current) {
+      const reqId = propsShaReqIdRef.current;
+      propsShaReqIdRef.current = null;
+      if (tauriEnv) void fsCancelSha256(reqId).catch(() => {});
+    }
+    if (propsFolderReqIdRef.current) {
+      const reqId = propsFolderReqIdRef.current;
+      propsFolderReqIdRef.current = null;
+      if (tauriEnv) void explorerCancelFolderSizes(reqId).catch(() => {});
+    }
+    setPropertiesShaComputing(false);
+    setPropertiesFolderSizeComputing(false);
     setCrumbDropdown(null);
     setMoreMenuPos(null);
     setFilterPopoverPos(null);
+    setCreateMenuPos(null);
+    setRenameState(null);
+    setOsDropTarget(null);
+    fileDragRef.current = null;
+    setFileDrag(null);
     setPathEditing(false);
     if (!tauriEnv) {
       setWinState((prev) => ({ ...prev, visible: false, idleSuspended: true }));
@@ -3654,13 +4121,1505 @@ export const ExplorerView: React.FC = () => {
     setPendingScroll((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
 
+  // ======================= STORY 2.3: FILE OPS, UNDO, TRANSFERS, PROPERTIES & 3-PATH DND =======================
+
+  const inspectorSelectedEntriesRef = useRef<FileEntry[]>([]);
+  inspectorSelectedEntriesRef.current = inspectorSelectedEntries;
+
+  const refreshUndoStatus = useCallback(() => {
+    if (tauriEnv) {
+      void fsGetUndoStatus()
+        .then((st) => {
+          if (mountedRef.current) setUndoStatus(st);
+        })
+        .catch(() => {});
+    } else {
+      setUndoStatus(mockGetUndoStatus());
+    }
+  }, [tauriEnv]);
+
+  const syncCutClipboardState = useCallback(() => {
+    if (tauriEnv) {
+      void fsGetClipboardFiles()
+        .then((clip) => {
+          if (!mountedRef.current) return;
+          if (clip.operation === 'cut' && clip.paths.length > 0) {
+            setCutPathSet(new Set(clip.paths.map(normalizeLocationKey)));
+          } else {
+            setCutPathSet((prev) => (prev.size === 0 ? prev : new Set()));
+          }
+        })
+        .catch(() => {});
+    } else {
+      const clip = mockGetClipboardFiles();
+      if (clip.operation === 'cut' && clip.paths.length > 0) {
+        setCutPathSet(new Set(clip.paths.map(normalizeLocationKey)));
+      } else {
+        setCutPathSet((prev) => (prev.size === 0 ? prev : new Set()));
+      }
+    }
+  }, [tauriEnv]);
+
+  syncClipboardRef.current = syncCutClipboardState;
+
+  useEffect(() => {
+    if (!hydrated) return;
+    refreshUndoStatus();
+    syncCutClipboardState();
+  }, [hydrated, refreshUndoStatus, syncCutClipboardState]);
+
+  const refreshDirectoriesAfterMutation = useCallback(
+    async (
+      dirs: readonly string[],
+      opts?: {
+        selectPaths?: string[] | null;
+        targetDirForSelect?: string | null;
+      },
+    ) => {
+      const dirKeys = new Set(dirs.map(normalizeLocationKey).filter(Boolean));
+      const refreshAll = dirKeys.size === 0;
+
+      setFolderSizeMap((prev) => {
+        if (refreshAll) return {};
+        let mutated = false;
+        const next: Record<string, FolderSizeUpdate> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          let hit = false;
+          for (const dk of dirKeys) {
+            if (isPathWithinDir(dk, k) || isPathWithinDir(k, dk)) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit) mutated = true;
+          else next[k] = v;
+        }
+        return mutated ? next : prev;
+      });
+      failedThumbsRef.current.clear();
+
+      const wsNow = workspaceRef.current;
+      const tasks: Array<Promise<unknown>> = [];
+      const selectList = opts?.selectPaths?.filter(Boolean) ?? [];
+      const selectTargetKey = opts?.targetDirForSelect
+        ? normalizeLocationKey(opts.targetDirForSelect)
+        : selectList[0]
+          ? normalizeLocationKey(extractParentPathLocal(selectList[0]) ?? '')
+          : '';
+
+      const leftTab = getActiveTab(wsNow, 'left');
+      const leftKey = normalizeLocationKey(leftTab.path);
+      if (refreshAll || dirKeys.has(leftKey)) {
+        tasks.push(
+          fetchListingForTab('left', leftTab.id, leftTab.path, {
+            sortBy: leftTab.sortBy,
+            sortDir: leftTab.sortDir,
+            showHidden: wsNow.showHidden,
+            silent: true,
+            selectAfterLoad:
+              selectList.length === 1 && selectTargetKey === leftKey ? selectList[0] : null,
+          }),
+        );
+      }
+
+      if (wsNow.dualPane && wsNow.right.tabs.length > 0) {
+        const rightTab = getActiveTab(wsNow, 'right');
+        const rightKey = normalizeLocationKey(rightTab.path);
+        if (refreshAll || dirKeys.has(rightKey)) {
+          tasks.push(
+            fetchListingForTab('right', rightTab.id, rightTab.path, {
+              sortBy: rightTab.sortBy,
+              sortDir: rightTab.sortDir,
+              showHidden: wsNow.showHidden,
+              silent: true,
+              selectAfterLoad:
+                selectList.length === 1 && selectTargetKey === rightKey ? selectList[0] : null,
+            }),
+          );
+        }
+      }
+
+      if (!wsNow.dualPane && leftTab.viewMode === 'columns') {
+        for (const colPath of millerTrailRef.current.columnPaths) {
+          const ck = normalizeLocationKey(colPath);
+          if (refreshAll || dirKeys.has(ck)) {
+            tasks.push(
+              fetchMillerColumn(colPath, {
+                sortBy: leftTab.sortBy,
+                sortDir: leftTab.sortDir,
+                showHidden: wsNow.showHidden,
+                silent: true,
+              }),
+            );
+          }
+        }
+      }
+
+      await Promise.all(tasks);
+      if (!mountedRef.current) return;
+
+      // Restore multi-item selection after batch rename / paste / undo
+      if (selectList.length > 1 && selectTargetKey) {
+        const wsAfter = workspaceRef.current;
+        const activePane = wsAfter.dualPane ? wsAfter.activePane : 'left';
+        const curTab = getActiveTab(wsAfter, activePane);
+        if (normalizeLocationKey(curTab.path) === selectTargetKey) {
+          updateWorkspace(
+            (prev) =>
+              updateTabInPane(prev, activePane, curTab.id, (t) => ({
+                ...t,
+                selectedPaths: selectList,
+                anchorPath: selectList[0],
+              })),
+            false,
+          );
+          scrollSeqRef.current += 1;
+          setPendingScroll({ tabId: curTab.id, path: selectList[0], seq: scrollSeqRef.current });
+        }
+      }
+
+      setInspectorRefreshNonce((n) => n + 1);
+      refreshUndoStatus();
+    },
+    [fetchListingForTab, fetchMillerColumn, updateWorkspace, refreshUndoStatus],
+  );
+
+  const getExistingNamesInDir = useCallback((dirPath: string): string[] => {
+    const key = normalizeLocationKey(dirPath);
+    const millerRec = millerRecordsRef.current[key];
+    if (millerRec?.listing) {
+      return millerRec.listing.entries.map((e) => e.name);
+    }
+    for (const rec of Object.values(tabRecordsRef.current)) {
+      if (rec?.listing && normalizeLocationKey(rec.listing.currentPath) === key) {
+        return rec.listing.entries.map((e) => e.name);
+      }
+    }
+    return [];
+  }, []);
+
+  const startSingleRename = useCallback((entry: FileEntry, selectFull = false) => {
+    if (isVirtualLocation(entry.path)) {
+      showToast('Нельзя переименовать виртуальный раздел');
+      return;
+    }
+    const ws = workspaceRef.current;
+    const pane = ws.dualPane ? ws.activePane : 'left';
+    const tab = getActiveTab(ws, pane);
+    setCreateMenuPos(null);
+    setCrumbDropdown(null);
+    setMoreMenuPos(null);
+    setFilterPopoverPos(null);
+    setRenameState({
+      pane,
+      tabId: tab.id,
+      path: entry.path,
+      originalName: entry.name,
+      isDir: entry.isDir,
+      draft: entry.name,
+      error: null,
+      selectFull,
+      committing: false,
+    });
+  }, [showToast]);
+
+  const cancelInlineRename = useCallback(() => {
+    setRenameState(null);
+  }, []);
+
+  const handleRenameDraftChange = useCallback((value: string) => {
+    setRenameState((prev) => {
+      if (!prev) return null;
+      const check = validateWindowsFilenameClient(value);
+      return {
+        ...prev,
+        draft: value,
+        error: value === prev.originalName ? null : check.error,
+      };
+    });
+  }, []);
+
+  const commitInlineRename = useCallback(
+    (fromBlur = false) => {
+      const cur = renameStateRef.current;
+      if (!cur || cur.committing) return;
+      const trimmed = cur.draft.trim();
+      if (!trimmed || trimmed === cur.originalName) {
+        setRenameState(null);
+        return;
+      }
+      const check = validateWindowsFilenameClient(trimmed);
+      if (!check.valid) {
+        if (fromBlur) {
+          setRenameState(null);
+          return;
+        }
+        setRenameState((prev) => (prev ? { ...prev, error: check.error } : null));
+        return;
+      }
+
+      setRenameState((prev) => (prev ? { ...prev, committing: true, error: null } : null));
+      void (async () => {
+        try {
+          const renamed = tauriEnv
+            ? await fsRenameItem(cur.path, check.trimmed)
+            : mockRenameItem(cur.path, check.trimmed);
+          if (!mountedRef.current) return;
+          setRenameState(null);
+          const parentDir = extractParentPathLocal(renamed.path);
+
+          // Update Miller trail (including descendant column paths when renaming a drilled-open folder)
+          const wsNow = workspaceRef.current;
+          const leftTab = getActiveTab(wsNow, 'left');
+          if (!wsNow.dualPane && leftTab.viewMode === 'columns') {
+            setMillerTrail((prev) => {
+              const oldKey = normalizeLocationKey(cur.path);
+              const nextCols = prev.columnPaths.map((cp) =>
+                rewriteRenamedPathPrefix(cp, oldKey, renamed.path),
+              );
+              const nextSel: Record<number, string> = {};
+              for (const [k, v] of Object.entries(prev.selectedByCol)) {
+                nextSel[Number(k)] = rewriteRenamedPathPrefix(v, oldKey, renamed.path);
+              }
+              return {
+                ...prev,
+                columnPaths: nextCols,
+                selectedByCol: nextSel,
+                focusedEntryPath: prev.focusedEntryPath
+                  ? rewriteRenamedPathPrefix(prev.focusedEntryPath, oldKey, renamed.path)
+                  : prev.focusedEntryPath,
+              };
+            });
+          }
+
+          await refreshDirectoriesAfterMutation(parentDir ? [parentDir] : [], {
+            selectPaths: [renamed.path],
+            targetDirForSelect: parentDir,
+          });
+        } catch (err) {
+          if (!mountedRef.current) return;
+          const msg = formatIpcError(err);
+          if (fromBlur) {
+            setRenameState(null);
+            showToast(msg);
+          } else {
+            setRenameState((prev) => (prev ? { ...prev, committing: false, error: msg } : null));
+          }
+        }
+      })();
+    },
+    [tauriEnv, refreshDirectoriesAfterMutation, showToast],
+  );
+
+  const handleCreateItem = useCallback(
+    (kind: 'folder' | 'txt' | 'md' | 'custom', explicitDir?: string) => {
+      setCreateMenuPos(null);
+      setCrumbDropdown(null);
+      setMoreMenuPos(null);
+      setFilterPopoverPos(null);
+
+      const targetDir = explicitDir ?? getEffectiveCurrentPath();
+      if (!targetDir || isVirtualLocation(targetDir)) {
+        showToast('Создание недоступно в виртуальном разделе');
+        return;
+      }
+
+      const isDir = kind === 'folder';
+      const baseName =
+        kind === 'folder'
+          ? 'Новая папка'
+          : kind === 'md'
+            ? 'Заметка.md'
+            : kind === 'custom'
+              ? 'Новый файл.txt'
+              : 'Новый документ.txt';
+
+      const existing = getExistingNamesInDir(targetDir);
+      let candidate = nextUniqueMockName(existing, baseName, isDir, 'create');
+
+      void (async () => {
+        try {
+          let created: FileEntry | null = null;
+          let lastErr: unknown = null;
+          for (let attempt = 0; attempt < 16; attempt += 1) {
+            try {
+              if (tauriEnv) {
+                created = isDir
+                  ? await fsCreateFolder(targetDir, candidate)
+                  : await fsCreateFile(targetDir, candidate, '');
+              } else {
+                created = isDir
+                  ? mockCreateFolder(targetDir, candidate)
+                  : mockCreateFile(targetDir, candidate, '');
+              }
+              break;
+            } catch (err) {
+              lastErr = err;
+              const msg = formatIpcError(err).toLowerCase();
+              if (msg.includes('уже существует') || msg.includes('already exists')) {
+                existing.push(candidate);
+                candidate = nextUniqueMockName(existing, baseName, isDir, 'create');
+                continue;
+              }
+              throw err;
+            }
+          }
+          if (!created) {
+            throw lastErr ?? new Error('Не удалось создать объект');
+          }
+          if (!mountedRef.current) return;
+
+          // Clear local search filter if it would hide the freshly created item
+          if (isSearchOrFilterActive(filterRef.current)) {
+            handleResetSearch();
+          }
+
+          await refreshDirectoriesAfterMutation([targetDir], {
+            selectPaths: [created.path],
+            targetDirForSelect: targetDir,
+          });
+          if (!mountedRef.current) return;
+
+          const wsNow = workspaceRef.current;
+          const leftTab = getActiveTab(wsNow, 'left');
+          if (!wsNow.dualPane && leftTab.viewMode === 'columns') {
+            const targetKey = normalizeLocationKey(targetDir);
+            const colIdx = millerTrailRef.current.columnPaths.findIndex(
+              (cp) => normalizeLocationKey(cp) === targetKey,
+            );
+            if (colIdx >= 0) {
+              setMillerTrail((prev) => ({
+                ...prev,
+                activeColIndex: colIdx,
+                selectedByCol: { ...prev.selectedByCol, [colIdx]: created!.path },
+                focusedEntryPath: created!.path,
+                focusedIsFile: !created!.isDir,
+              }));
+            }
+          }
+
+          startSingleRename(created, kind === 'custom');
+        } catch (err) {
+          showToast(formatIpcError(err));
+        }
+      })();
+    },
+    [
+      getEffectiveCurrentPath,
+      getExistingNamesInDir,
+      tauriEnv,
+      handleResetSearch,
+      refreshDirectoriesAfterMutation,
+      startSingleRename,
+      showToast,
+    ],
+  );
+
+  const handleTriggerRename = useCallback(() => {
+    const selected = inspectorSelectedEntriesRef.current.filter(
+      (e) => !isVirtualLocation(e.path),
+    );
+    if (selected.length === 0) return;
+    if (selected.length === 1) {
+      startSingleRename(selected[0], false);
+    } else {
+      setCreateMenuPos(null);
+      setMoreMenuPos(null);
+      setBatchRenameError(null);
+      setBatchRenameEntries(selected);
+    }
+  }, [startSingleRename]);
+
+  const handleSubmitBatchRename = useCallback(
+    (pairs: BatchRenamePair[]) => {
+      if (pairs.length === 0 || batchRenameSubmitting) return;
+      setBatchRenameSubmitting(true);
+      setBatchRenameError(null);
+      void (async () => {
+        try {
+          const result = tauriEnv ? await fsBatchRename(pairs) : mockBatchRename(pairs);
+          if (!mountedRef.current) return;
+          setBatchRenameSubmitting(false);
+          setBatchRenameEntries(null);
+          const parentDirs = new Set<string>();
+          for (const p of [...result.oldPaths, ...result.newPaths]) {
+            const par = extractParentPathLocal(p);
+            if (par) parentDirs.add(par);
+          }
+          const primaryParent = result.newPaths[0]
+            ? extractParentPathLocal(result.newPaths[0])
+            : null;
+          await refreshDirectoriesAfterMutation(Array.from(parentDirs), {
+            selectPaths: result.newPaths,
+            targetDirForSelect: primaryParent,
+          });
+          showToast(`Переименовано объектов: ${result.renamed.length} (Ctrl+Z — отменить)`);
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setBatchRenameSubmitting(false);
+          setBatchRenameError(formatIpcError(err));
+        }
+      })();
+    },
+    [batchRenameSubmitting, tauriEnv, refreshDirectoriesAfterMutation, showToast],
+  );
+
+  const clearTransferDismissTimer = useCallback((jobId: string) => {
+    const existing = transferDismissTimersRef.current.get(jobId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      transferDismissTimersRef.current.delete(jobId);
+    }
+  }, []);
+
+  const handleDismissTransfer = useCallback(
+    (jobId: string) => {
+      clearTransferDismissTimer(jobId);
+      setTransfersById((prev) => {
+        if (!(jobId in prev)) return prev;
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
+    },
+    [clearTransferDismissTimer],
+  );
+
+  const pruneCutPaths = useCallback((pathsToRemove: readonly string[]) => {
+    if (pathsToRemove.length === 0) return;
+    const removeKeys = new Set(pathsToRemove.map(normalizeLocationKey));
+    setCutPathSet((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (removeKeys.has(k)) changed = true;
+        else next.add(k);
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const clearCutClipboardAndState = useCallback(() => {
+    setCutPathSet(new Set());
+    if (tauriEnv) {
+      void fsClearClipboardIfCut().catch(() => {});
+    } else {
+      mockClearClipboardIfCut();
+    }
+  }, [tauriEnv]);
+
+  const handleTransferEvent = useCallback(
+    (ev: TransferProgressEvent) => {
+      if (!mountedRef.current) return;
+      clearTransferDismissTimer(ev.jobId);
+
+      const isTerminal =
+        ev.status === 'completed' || ev.status === 'canceled' || ev.status === 'error';
+
+      if (isTerminal) {
+        const wasCutJob = clearCutJobIdsRef.current.delete(ev.jobId);
+        const jobSources = transferSourcesByIdRef.current.get(ev.jobId);
+        transferSourcesByIdRef.current.delete(ev.jobId);
+
+        if (ev.status === 'completed') {
+          if (wasCutJob) {
+            clearCutClipboardAndState();
+          } else {
+            // Track early-completed job IDs in case startExplorerTransfer resolves after fast completion
+            if (earlyCompletedTransferIdsRef.current.size >= 64) {
+              const oldest = earlyCompletedTransferIdsRef.current.values().next().value;
+              if (oldest !== undefined) earlyCompletedTransferIdsRef.current.delete(oldest);
+            }
+            earlyCompletedTransferIdsRef.current.add(ev.jobId);
+            // For unrelated moves (e.g. drag-and-drop), preserve OS cut clipboard and only prune moved source items
+            if (ev.operation === 'move' && jobSources && jobSources.length > 0) {
+              pruneCutPaths(jobSources);
+            }
+          }
+        }
+
+        const dirs =
+          ev.affectedDirs.length > 0
+            ? ev.affectedDirs
+            : [ev.targetDir, ev.sourceDir].filter(Boolean);
+        void refreshDirectoriesAfterMutation(dirs, {
+          selectPaths: ev.status === 'completed' ? ev.completedPaths : null,
+          targetDirForSelect: ev.targetDir,
+        });
+
+        if (ev.visible || ev.status === 'error') {
+          setTransfersById((prev) => ({ ...prev, [ev.jobId]: ev }));
+          if (ev.status === 'completed' || ev.status === 'canceled') {
+            const timerId = window.setTimeout(() => {
+              transferDismissTimersRef.current.delete(ev.jobId);
+              setTransfersById((prev) => {
+                if (!(ev.jobId in prev)) return prev;
+                const next = { ...prev };
+                delete next[ev.jobId];
+                return next;
+              });
+            }, 1800);
+            transferDismissTimersRef.current.set(ev.jobId, timerId);
+          }
+        } else {
+          setTransfersById((prev) => {
+            if (!(ev.jobId in prev)) return prev;
+            const next = { ...prev };
+            delete next[ev.jobId];
+            return next;
+          });
+          if (ev.status === 'completed' && ev.completedPaths.length > 0) {
+            const verb = ev.operation === 'move' ? 'Перемещено' : 'Скопировано';
+            showToast(`${verb}: ${formatCountRu(ev.completedPaths.length)}`);
+          }
+        }
+        return;
+      }
+
+      if (ev.visible || ev.status === 'conflict' || ev.status === 'paused') {
+        setTransfersById((prev) => ({ ...prev, [ev.jobId]: ev }));
+      }
+    },
+    [
+      clearTransferDismissTimer,
+      clearCutClipboardAndState,
+      pruneCutPaths,
+      refreshDirectoriesAfterMutation,
+      showToast,
+    ],
+  );
+
+  handleTransferEventRef.current = handleTransferEvent;
+
+  const activeTransfer = useMemo(
+    () => selectTopVisibleTransfer(transfersById),
+    [transfersById],
+  );
+
+  const startExplorerTransfer = useCallback(
+    (req: TransferRequest, clearCutOnSuccess = false) => {
+      if (req.sources.length === 0) return;
+      if (isVirtualLocation(req.targetDir)) {
+        showToast('Перенос в виртуальный раздел недоступен');
+        return;
+      }
+      void (async () => {
+        try {
+          const jobId = tauriEnv
+            ? await fsStartTransfer(req)
+            : mockStartTransfer(req, (ev) => {
+                handleTransferEventRef.current(ev);
+              });
+          const alreadyCompleted = earlyCompletedTransferIdsRef.current.delete(jobId);
+          if (alreadyCompleted) {
+            if (clearCutOnSuccess) {
+              clearCutClipboardAndState();
+            } else if (req.mode === 'move') {
+              pruneCutPaths(req.sources);
+            }
+          } else {
+            transferSourcesByIdRef.current.set(jobId, req.sources);
+            if (clearCutOnSuccess) {
+              clearCutJobIdsRef.current.add(jobId);
+            }
+          }
+        } catch (err) {
+          showToast(formatIpcError(err));
+        }
+      })();
+    },
+    [tauriEnv, clearCutClipboardAndState, pruneCutPaths, showToast],
+  );
+
+  const handleTogglePauseTransfer = useCallback(
+    (jobId: string, paused: boolean) => {
+      if (tauriEnv) {
+        void fsPauseTransfer(jobId, paused).catch((err) => showToast(formatIpcError(err)));
+      } else {
+        mockPauseTransfer(jobId, paused);
+      }
+    },
+    [tauriEnv, showToast],
+  );
+
+  const handleCancelTransfer = useCallback(
+    (jobId: string) => {
+      if (tauriEnv) {
+        void fsCancelTransfer(jobId).catch((err) => showToast(formatIpcError(err)));
+      } else {
+        mockCancelTransfer(jobId);
+      }
+    },
+    [tauriEnv, showToast],
+  );
+
+  const handleResolveTransferConflict = useCallback(
+    (jobId: string, action: TransferConflictAction, applyToAll: boolean) => {
+      if (tauriEnv) {
+        void fsResolveTransferConflict(jobId, action, applyToAll).catch((err) =>
+          showToast(formatIpcError(err)),
+        );
+      } else {
+        mockResolveTransferConflict(jobId, action, applyToAll);
+      }
+    },
+    [tauriEnv, showToast],
+  );
+
+  const handleClipboardCopyOrCut = useCallback(
+    (operation: 'copy' | 'cut') => {
+      const selected = inspectorSelectedEntriesRef.current.filter(
+        (e) => !isVirtualLocation(e.path),
+      );
+      if (selected.length === 0) return;
+      const paths = selected.map((e) => e.path);
+      void (async () => {
+        try {
+          if (tauriEnv) {
+            await fsSetClipboardFiles(paths, operation);
+          } else {
+            mockSetClipboardFiles(paths, operation);
+          }
+          if (!mountedRef.current) return;
+          if (operation === 'cut') {
+            setCutPathSet(new Set(paths.map(normalizeLocationKey)));
+            showToast(`Вырезано: ${formatCountRu(paths.length)}`);
+          } else {
+            setCutPathSet(new Set());
+            showToast(`Скопировано в буфер: ${formatCountRu(paths.length)}`);
+          }
+        } catch (err) {
+          showToast(formatIpcError(err));
+        }
+      })();
+    },
+    [tauriEnv, showToast],
+  );
+
+  const handleClipboardPaste = useCallback(() => {
+    const targetDir = getEffectiveCurrentPath();
+    if (!targetDir || isVirtualLocation(targetDir)) {
+      showToast('Вставка недоступна в виртуальном разделе');
+      return;
+    }
+    void (async () => {
+      try {
+        const clip = tauriEnv ? await fsGetClipboardFiles() : mockGetClipboardFiles();
+        if (!mountedRef.current) return;
+        if (clip.paths.length === 0 || clip.operation === 'none') {
+          return;
+        }
+        startExplorerTransfer(
+          {
+            sources: clip.paths,
+            targetDir,
+            mode: clip.operation === 'cut' ? 'move' : 'copy',
+          },
+          clip.operation === 'cut',
+        );
+      } catch (err) {
+        showToast(formatIpcError(err));
+      }
+    })();
+  }, [getEffectiveCurrentPath, tauriEnv, startExplorerTransfer, showToast]);
+
+  const trashPaths = useCallback(
+    (paths: string[]) => {
+      const clean = paths.filter((p) => !isVirtualLocation(p));
+      if (clean.length === 0) return;
+      void (async () => {
+        try {
+          const count = tauriEnv ? await fsTrashItems(clean) : mockTrashItems(clean);
+          if (!mountedRef.current) return;
+          const parentDirs = new Set<string>([VIRTUAL_TRASH_URI]);
+          for (const p of clean) {
+            const par = extractParentPathLocal(p);
+            if (par) parentDirs.add(par);
+          }
+          // Remove deleted items from cut highlight set if any
+          const deletedKeys = new Set(clean.map(normalizeLocationKey));
+          setCutPathSet((prev) => {
+            if (prev.size === 0) return prev;
+            const next = new Set(prev);
+            for (const k of deletedKeys) next.delete(k);
+            return next.size === prev.size ? prev : next;
+          });
+          await refreshDirectoriesAfterMutation(Array.from(parentDirs));
+          showToast(`Перемещено в корзину: ${formatCountRu(count)} (Ctrl+Z — отменить)`);
+        } catch (err) {
+          showToast(formatIpcError(err));
+        }
+      })();
+    },
+    [tauriEnv, refreshDirectoriesAfterMutation, showToast],
+  );
+
+  const handleTrashSelected = useCallback(() => {
+    const selected = inspectorSelectedEntriesRef.current.filter(
+      (e) => !isVirtualLocation(e.path),
+    );
+    if (selected.length === 0) return;
+    trashPaths(selected.map((e) => e.path));
+  }, [trashPaths]);
+
+  const handleRequestPermanentDelete = useCallback(() => {
+    const selected = inspectorSelectedEntriesRef.current.filter(
+      (e) => !isVirtualLocation(e.path),
+    );
+    if (selected.length === 0) return;
+    setCreateMenuPos(null);
+    setMoreMenuPos(null);
+    setPermanentDeleteError(null);
+    setPermanentDeleteEntries(selected);
+  }, []);
+
+  const handleConfirmPermanentDelete = useCallback(() => {
+    if (!permanentDeleteEntries || permanentDeleteSubmitting) return;
+    const paths = permanentDeleteEntries.map((e) => e.path);
+    setPermanentDeleteSubmitting(true);
+    setPermanentDeleteError(null);
+    void (async () => {
+      try {
+        const count = tauriEnv
+          ? await fsDeletePermanent(paths, true)
+          : mockDeletePermanent(paths, true);
+        if (!mountedRef.current) return;
+        setPermanentDeleteSubmitting(false);
+        setPermanentDeleteEntries(null);
+        const parentDirs = new Set<string>([VIRTUAL_TRASH_URI, VIRTUAL_RECENT_URI]);
+        for (const p of paths) {
+          const par = extractParentPathLocal(p);
+          if (par) parentDirs.add(par);
+        }
+        await refreshDirectoriesAfterMutation(Array.from(parentDirs));
+        showToast(`Удалено безвозвратно: ${formatCountRu(count)}`);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setPermanentDeleteSubmitting(false);
+        setPermanentDeleteError(formatIpcError(err));
+      }
+    })();
+  }, [permanentDeleteEntries, permanentDeleteSubmitting, tauriEnv, refreshDirectoriesAfterMutation, showToast]);
+
+  const handleUndoLast = useCallback(() => {
+    setMoreMenuPos(null);
+    void (async () => {
+      try {
+        const res = tauriEnv ? await fsUndoLast() : mockUndoLast();
+        if (!mountedRef.current) return;
+        if (!res.undone) {
+          refreshUndoStatus();
+          showToast('Нечего отменять');
+          return;
+        }
+        const primaryParent = res.restoredPaths[0]
+          ? extractParentPathLocal(res.restoredPaths[0])
+          : null;
+        await refreshDirectoriesAfterMutation(res.affectedDirs, {
+          selectPaths: res.restoredPaths,
+          targetDirForSelect: primaryParent,
+        });
+        showToast(`Отменено: ${res.label ?? 'последнее действие'}`);
+      } catch (err) {
+        showToast(formatIpcError(err));
+        refreshUndoStatus();
+      }
+    })();
+  }, [tauriEnv, refreshDirectoriesAfterMutation, refreshUndoStatus, showToast]);
+
+  // Properties modal (Alt+Enter) sharing Rust/mock SHA-256 LRU cache & folder-size manager
+  const cancelPropertiesSha256 = useCallback(() => {
+    if (propsMockShaTimerRef.current !== null) {
+      window.clearTimeout(propsMockShaTimerRef.current);
+      propsMockShaTimerRef.current = null;
+    }
+    if (propsShaReqIdRef.current) {
+      const reqId = propsShaReqIdRef.current;
+      propsShaReqIdRef.current = null;
+      if (tauriEnv) {
+        void fsCancelSha256(reqId).catch(() => {});
+      }
+    }
+    setPropertiesShaComputing(false);
+  }, [tauriEnv]);
+
+  const cancelPropertiesFolderSize = useCallback(() => {
+    if (propsMockFolderTimerRef.current !== null) {
+      window.clearTimeout(propsMockFolderTimerRef.current);
+      propsMockFolderTimerRef.current = null;
+    }
+    if (propsFolderReqIdRef.current) {
+      const reqId = propsFolderReqIdRef.current;
+      propsFolderReqIdRef.current = null;
+      if (tauriEnv) {
+        void explorerCancelFolderSizes(reqId).catch(() => {});
+      }
+    }
+    setPropertiesFolderSizeComputing(false);
+  }, [tauriEnv]);
+
+  const closePropertiesModal = useCallback(() => {
+    propsSeqRef.current += 1;
+    cancelPropertiesSha256();
+    cancelPropertiesFolderSize();
+    propertiesTargetPathRef.current = null;
+    setPropertiesPaths(null);
+    setPropertiesDetails(null);
+    setPropertiesError(null);
+    setPropertiesSha256(null);
+    setPropertiesShaError(null);
+    setPropertiesAttrSaving(false);
+  }, [cancelPropertiesSha256, cancelPropertiesFolderSize]);
+
+  const loadPropertiesForPaths = useCallback(
+    (paths: string[]) => {
+      if (paths.length === 0) return;
+      cancelPropertiesSha256();
+      cancelPropertiesFolderSize();
+      propsSeqRef.current += 1;
+      const seq = propsSeqRef.current;
+      propertiesTargetPathRef.current = paths.length === 1 ? paths[0] : null;
+      setPropertiesPaths(paths);
+      setPropertiesLoading(true);
+      setPropertiesError(null);
+      setPropertiesShaError(null);
+
+      void (async () => {
+        try {
+          const details = tauriEnv ? await fsGetProperties(paths) : mockGetProperties(paths);
+          if (!mountedRef.current || propsSeqRef.current !== seq) return;
+          setPropertiesDetails(details);
+          setPropertiesLoading(false);
+          setPropertiesSha256(details.cachedSha256 ?? null);
+          if (!details.isMulti && details.isDir && details.cachedFolderSize && details.paths[0]) {
+            const k = normalizeLocationKey(details.paths[0]);
+            const cachedFs = details.cachedFolderSize;
+            setFolderSizeMap((prev) => ({ ...prev, [k]: cachedFs }));
+          }
+        } catch (err) {
+          if (!mountedRef.current || propsSeqRef.current !== seq) return;
+          setPropertiesLoading(false);
+          setPropertiesError(formatIpcError(err));
+        }
+      })();
+    },
+    [tauriEnv, cancelPropertiesSha256, cancelPropertiesFolderSize],
+  );
+
+  const openPropertiesForCurrent = useCallback(() => {
+    setCreateMenuPos(null);
+    setMoreMenuPos(null);
+    setCrumbDropdown(null);
+    setFilterPopoverPos(null);
+    const selected = inspectorSelectedEntriesRef.current;
+    const paths =
+      selected.length > 0
+        ? selected.map((e) => e.path)
+        : [getEffectiveCurrentPath()].filter(Boolean);
+    if (paths.length === 0) return;
+    loadPropertiesForPaths(paths);
+  }, [getEffectiveCurrentPath, loadPropertiesForPaths]);
+
+  const handleTogglePropertiesAttr = useCallback(
+    (attr: 'hidden' | 'readonly', nextVal: boolean) => {
+      if (!propertiesDetails || propertiesDetails.isVirtual || propertiesAttrSaving) return;
+      const targetPaths = propertiesDetails.paths;
+      const seq = propsSeqRef.current;
+      setPropertiesAttrSaving(true);
+      void (async () => {
+        try {
+          if (tauriEnv) {
+            await fsSetAttributes(
+              targetPaths,
+              attr === 'hidden' ? nextVal : null,
+              attr === 'readonly' ? nextVal : null,
+            );
+          } else {
+            mockSetAttributes(
+              targetPaths,
+              attr === 'hidden' ? nextVal : null,
+              attr === 'readonly' ? nextVal : null,
+            );
+          }
+          if (!mountedRef.current) return;
+          const parentDirs = new Set<string>();
+          for (const p of targetPaths) {
+            const par = extractParentPathLocal(p);
+            if (par) parentDirs.add(par);
+          }
+          if (propsSeqRef.current === seq) {
+            const refreshed = tauriEnv
+              ? await fsGetProperties(targetPaths)
+              : mockGetProperties(targetPaths);
+            if (mountedRef.current && propsSeqRef.current === seq) {
+              setPropertiesDetails(refreshed);
+              setPropertiesAttrSaving(false);
+            }
+          }
+          await refreshDirectoriesAfterMutation(Array.from(parentDirs));
+        } catch (err) {
+          if (!mountedRef.current) return;
+          if (propsSeqRef.current === seq) {
+            setPropertiesAttrSaving(false);
+          }
+          showToast(formatIpcError(err));
+        }
+      })();
+    },
+    [propertiesDetails, propertiesAttrSaving, tauriEnv, refreshDirectoriesAfterMutation, showToast],
+  );
+
+  const handleComputePropertiesSha256 = useCallback(
+    (path: string) => {
+      cancelPropertiesSha256();
+      shaSeqRef.current += 1;
+      const reqId = `props-sha-${shaSeqRef.current}`;
+      propsShaReqIdRef.current = reqId;
+      setPropertiesShaComputing(true);
+      setPropertiesShaError(null);
+
+      const applyResult = (res: Sha256Result) => {
+        setPropertiesSha256(res);
+        // Mirror into FileInspector if viewing the exact same file
+        if (
+          inspectorTargetPathRef.current &&
+          normalizeLocationKey(inspectorTargetPathRef.current) === normalizeLocationKey(path)
+        ) {
+          setSha256Result(res);
+        }
+      };
+
+      if (tauriEnv) {
+        void fsComputeSha256(path, reqId)
+          .then((res) => {
+            if (!mountedRef.current || propsShaReqIdRef.current !== reqId) return;
+            propsShaReqIdRef.current = null;
+            setPropertiesShaComputing(false);
+            if (
+              !propertiesTargetPathRef.current ||
+              normalizeLocationKey(propertiesTargetPathRef.current) !== normalizeLocationKey(path)
+            ) {
+              return;
+            }
+            applyResult(res);
+          })
+          .catch((err) => {
+            if (!mountedRef.current || propsShaReqIdRef.current !== reqId) return;
+            propsShaReqIdRef.current = null;
+            setPropertiesShaComputing(false);
+            const msg = formatIpcError(err);
+            if (!msg.toLowerCase().includes('отменено')) {
+              setPropertiesShaError(msg);
+            }
+          });
+      } else {
+        propsMockShaTimerRef.current = window.setTimeout(() => {
+          propsMockShaTimerRef.current = null;
+          if (!mountedRef.current || propsShaReqIdRef.current !== reqId) return;
+          propsShaReqIdRef.current = null;
+          setPropertiesShaComputing(false);
+          if (
+            !propertiesTargetPathRef.current ||
+            normalizeLocationKey(propertiesTargetPathRef.current) !== normalizeLocationKey(path)
+          ) {
+            return;
+          }
+          applyResult(computeMockSha256(path));
+        }, 120);
+      }
+    },
+    [tauriEnv, cancelPropertiesSha256],
+  );
+
+  const handleComputePropertiesFolderSize = useCallback(
+    (path: string) => {
+      cancelPropertiesFolderSize();
+      folderSizeSeqRef.current += 1;
+      const reqId = `props-dir:${folderSizeSeqRef.current}`;
+      propsFolderReqIdRef.current = reqId;
+      setPropertiesFolderSizeComputing(true);
+
+      if (tauriEnv) {
+        void explorerComputeFolderSizes([path], reqId).catch((err) => {
+          if (!mountedRef.current || propsFolderReqIdRef.current !== reqId) return;
+          propsFolderReqIdRef.current = null;
+          setPropertiesFolderSizeComputing(false);
+          showToast(formatIpcError(err));
+        });
+      } else {
+        propsMockFolderTimerRef.current = window.setTimeout(() => {
+          propsMockFolderTimerRef.current = null;
+          if (!mountedRef.current || propsFolderReqIdRef.current !== reqId) return;
+          propsFolderReqIdRef.current = null;
+          setPropertiesFolderSizeComputing(false);
+          const result = computeMockFolderSize(path);
+          setFolderSizeMap((prev) => ({
+            ...prev,
+            [normalizeLocationKey(path)]: result,
+          }));
+        }, 110);
+      }
+    },
+    [tauriEnv, cancelPropertiesFolderSize, showToast],
+  );
+
+  const handleOpenNativeProperties = useCallback(
+    (paths: string[]) => {
+      if (!tauriEnv) {
+        showToast('Системные свойства Windows доступны в настольном приложении PrismBar');
+        return;
+      }
+      void fsOpenNativeProperties(paths).catch((err) => showToast(formatIpcError(err)));
+    },
+    [tauriEnv, showToast],
+  );
+
+  // Three-Path Drag-and-Drop (AD-9 §4): shared DOM hit-tester for Pointer Events & OS Inbound Drops
+  const hitTestDropTargetAt = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      sourcePaths: readonly string[],
+      mods: { ctrlKey: boolean; shiftKey: boolean },
+    ): {
+      target: DragDropTargetResolution;
+      pane: ExplorerPaneId | null;
+      explicitContainer: {
+        kind: DragDropTargetKind;
+        targetPath: string | null;
+        isTrash: boolean;
+      } | null;
+    } => {
+      if (typeof document === 'undefined' || sourcePaths.length === 0) {
+        return { target: EMPTY_DROP_TARGET, pane: null, explicitContainer: null };
+      }
+      const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+      if (!el) return { target: EMPTY_DROP_TARGET, pane: null, explicitContainer: null };
+      const paneAttr = el.closest<HTMLElement>('[data-pane]')?.dataset.pane;
+      const pane: ExplorerPaneId | null =
+        paneAttr === 'left' || paneAttr === 'right' ? paneAttr : null;
+
+      const trashEl = el.closest<HTMLElement>('[data-drop-trash="true"]');
+      if (trashEl) {
+        return {
+          target: normalizeDragHitTarget({ isTrash: true }, sourcePaths, mods),
+          pane: null,
+          explicitContainer: { kind: 'trash', targetPath: VIRTUAL_TRASH_URI, isTrash: true },
+        };
+      }
+      const folderEl = el.closest<HTMLElement>('[data-drop-folder-path]');
+      if (folderEl?.dataset.dropFolderPath) {
+        const p = folderEl.dataset.dropFolderPath;
+        return {
+          target: normalizeDragHitTarget(
+            { folderPath: p, label: folderEl.getAttribute('title') ?? undefined },
+            sourcePaths,
+            mods,
+          ),
+          pane,
+          explicitContainer: { kind: 'folder', targetPath: p, isTrash: false },
+        };
+      }
+      const sidebarEl = el.closest<HTMLElement>('[data-drop-sidebar-path]');
+      if (sidebarEl?.dataset.dropSidebarPath) {
+        const p = sidebarEl.dataset.dropSidebarPath;
+        return {
+          target: normalizeDragHitTarget(
+            { sidebarPath: p, label: sidebarEl.dataset.dropLabel ?? undefined },
+            sourcePaths,
+            mods,
+          ),
+          pane: null,
+          explicitContainer: {
+            kind: 'sidebar',
+            targetPath: p,
+            isTrash: normalizeLocationKey(p) === VIRTUAL_TRASH_URI,
+          },
+        };
+      }
+      const tabEl = el.closest<HTMLElement>('[data-tab-drop-path]');
+      if (tabEl?.dataset.tabDropPath) {
+        const p = tabEl.dataset.tabDropPath;
+        return {
+          target: normalizeDragHitTarget({ tabPath: p }, sourcePaths, mods),
+          pane,
+          explicitContainer: {
+            kind: 'tab',
+            targetPath: p,
+            isTrash: normalizeLocationKey(p) === VIRTUAL_TRASH_URI,
+          },
+        };
+      }
+      const colEl = el.closest<HTMLElement>('[data-drop-col-path]');
+      if (colEl?.dataset.dropColPath) {
+        const p = colEl.dataset.dropColPath;
+        return {
+          target: normalizeDragHitTarget({ millerColPath: p }, sourcePaths, mods),
+          pane,
+          explicitContainer: {
+            kind: 'miller-col',
+            targetPath: p,
+            isTrash: normalizeLocationKey(p) === VIRTUAL_TRASH_URI,
+          },
+        };
+      }
+      const paneEl = el.closest<HTMLElement>('[data-drop-pane-path]');
+      if (paneEl?.dataset.dropPanePath) {
+        const p = paneEl.dataset.dropPanePath;
+        return {
+          target: normalizeDragHitTarget({ panePath: p }, sourcePaths, mods),
+          pane,
+          explicitContainer: {
+            kind: 'pane',
+            targetPath: p,
+            isTrash: normalizeLocationKey(p) === VIRTUAL_TRASH_URI,
+          },
+        };
+      }
+      return { target: EMPTY_DROP_TARGET, pane: null, explicitContainer: null };
+    },
+    [],
+  );
+
+  // Path 1: Inbound OS external drops (`onDragDropEvent` physical coords -> CSS coords via DPR)
+  handleOsDragDropRef.current = (ev) => {
+    if (ev.type === 'leave') {
+      lastOsDragPathsRef.current = [];
+      setOsDropTarget(null);
+      return;
+    }
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const cssX = (ev.position?.x ?? 0) / dpr;
+    const cssY = (ev.position?.y ?? 0) / dpr;
+
+    if (ev.type === 'enter') {
+      const incoming = ev.paths ?? [];
+      lastOsDragPathsRef.current = incoming;
+      const hitRes = hitTestDropTargetAt(
+        cssX,
+        cssY,
+        incoming.length > 0 ? incoming : ['C:\\__external__'],
+        { ctrlKey: true, shiftKey: false },
+      );
+      setOsDropTarget(hitRes.target.valid ? { target: hitRes.target, pane: hitRes.pane } : null);
+      return;
+    }
+    if (ev.type === 'over') {
+      const paths =
+        lastOsDragPathsRef.current.length > 0 ? lastOsDragPathsRef.current : ['C:\\__external__'];
+      const hitRes = hitTestDropTargetAt(cssX, cssY, paths, { ctrlKey: true, shiftKey: false });
+      setOsDropTarget(hitRes.target.valid ? { target: hitRes.target, pane: hitRes.pane } : null);
+      return;
+    }
+    if (ev.type === 'drop') {
+      const droppedPaths = ev.paths && ev.paths.length > 0 ? ev.paths : lastOsDragPathsRef.current;
+      lastOsDragPathsRef.current = [];
+      setOsDropTarget(null);
+      if (droppedPaths.length === 0) return;
+
+      const { explicitContainer } = hitTestDropTargetAt(cssX, cssY, droppedPaths, {
+        ctrlKey: true,
+        shiftKey: false,
+      });
+
+      if (explicitContainer) {
+        // Explicit drop container hit: never redirect silently to active tab
+        if (explicitContainer.isTrash) {
+          trashPaths(droppedPaths);
+          return;
+        }
+        const targetDir = explicitContainer.targetPath;
+        if (!targetDir || isVirtualLocation(targetDir)) {
+          showToast('Перенос в виртуальный раздел недоступен');
+          return;
+        }
+        for (const src of droppedPaths) {
+          if (isSameOrDescendantPath(src, targetDir)) {
+            showToast('Нельзя перенести папку саму в себя');
+            return;
+          }
+        }
+        // Forward same-parent & cross-dir real folders to Rust `mode: 'auto'` so live VK_CONTROL/VK_SHIFT decides Copy vs Move
+        startExplorerTransfer({
+          sources: droppedPaths,
+          targetDir,
+          mode: 'auto',
+        });
+        return;
+      }
+
+      // Neutral window chrome fallback: drop into active folder
+      const fallbackDir = getEffectiveCurrentPath();
+      if (!fallbackDir || isVirtualLocation(fallbackDir)) {
+        showToast('Перенос в виртуальный раздел недоступен');
+        return;
+      }
+      for (const src of droppedPaths) {
+        if (isSameOrDescendantPath(src, fallbackDir)) {
+          showToast('Нельзя перенести папку саму в себя');
+          return;
+        }
+      }
+      startExplorerTransfer({
+        sources: droppedPaths,
+        targetDir: fallbackDir,
+        mode: 'auto',
+      });
+    }
+  };
+
+  // Path 2 & 3: Intra-window Pointer Events + Outbound Win32 OLE DoDragDrop handoff
+  const beginFilePointerDrag = useCallback(
+    (sourcePaths: string[], primaryName: string, e: React.PointerEvent<HTMLElement>) => {
+      if (e.button !== 0 || renameStateRef.current) return;
+      const cleanPaths = sourcePaths.filter((p) => !isVirtualLocation(p));
+      if (cleanPaths.length === 0) return;
+      const initial: FilePointerDragState = {
+        sourcePaths: cleanPaths,
+        primaryName,
+        startX: e.clientX,
+        startY: e.clientY,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        active: false,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        target: EMPTY_DROP_TARGET,
+        targetPane: null,
+        outboundTriggered: false,
+      };
+      fileDragRef.current = initial;
+      setFileDrag(initial);
+    },
+    [],
+  );
+
+  const handlePaneItemPointerDown = useCallback(
+    (
+      pane: ExplorerPaneId,
+      tabId: string,
+      entry: FileEntry,
+      e: React.PointerEvent<HTMLElement>,
+    ) => {
+      if (e.button !== 0 || isVirtualLocation(entry.path)) return;
+      const tab = getPaneState(workspaceRef.current, pane).tabs.find((t) => t.id === tabId);
+      const isAlreadySelected =
+        tab?.selectedPaths.some(
+          (p) => normalizeLocationKey(p) === normalizeLocationKey(entry.path),
+        ) ?? false;
+      const paths =
+        isAlreadySelected && tab && tab.selectedPaths.length > 0
+          ? tab.selectedPaths
+          : [entry.path];
+      beginFilePointerDrag(paths, entry.name, e);
+    },
+    [beginFilePointerDrag],
+  );
+
+  const handleMillerItemPointerDown = useCallback(
+    (entry: FileEntry, e: React.PointerEvent<HTMLElement>) => {
+      if (e.button !== 0 || isVirtualLocation(entry.path)) return;
+      beginFilePointerDrag([entry.path], entry.name, e);
+    },
+    [beginFilePointerDrag],
+  );
+
+  const triggerOutboundOleDrag = useCallback(
+    (paths: string[]) => {
+      if (!tauriEnv || paths.length === 0) return;
+      void fsStartOutboundDrag(paths)
+        .then((effect) => {
+          if (!mountedRef.current) return;
+          if (effect === 'move') {
+            const parents = new Set<string>();
+            for (const p of paths) {
+              const par = extractParentPathLocal(p);
+              if (par) parents.add(par);
+            }
+            void refreshDirectoriesAfterMutation(Array.from(parents));
+          }
+        })
+        .catch(() => {});
+    },
+    [tauriEnv, refreshDirectoriesAfterMutation],
+  );
+
+  const isFileDragging = fileDrag !== null;
+  useEffect(() => {
+    if (!isFileDragging) return;
+
+    const handleOutboundHandoff = (cur: FilePointerDragState) => {
+      if (!tauriEnv || cur.outboundTriggered) return;
+      cur.outboundTriggered = true;
+      fileDragRef.current = null;
+      setFileDrag(null);
+      triggerOutboundOleDrag(cur.sourcePaths);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const prev = fileDragRef.current;
+      if (!prev) return;
+      const dist = Math.hypot(e.clientX - prev.startX, e.clientY - prev.startY);
+      const active = prev.active || dist >= 6;
+      if (!active) return;
+
+      // Path 3: Crossing outside Explorer window bounds while holding left mouse button hands off to STA OLE DoDragDrop
+      const nearEdge =
+        e.clientX <= 2 ||
+        e.clientY <= 2 ||
+        e.clientX >= window.innerWidth - 2 ||
+        e.clientY >= window.innerHeight - 2;
+      if (tauriEnv && nearEdge && (e.buttons & 1) === 1) {
+        handleOutboundHandoff(prev);
+        return;
+      }
+
+      const { target, pane: targetPane } = hitTestDropTargetAt(
+        e.clientX,
+        e.clientY,
+        prev.sourcePaths,
+        {
+          ctrlKey: e.ctrlKey,
+          shiftKey: e.shiftKey,
+        },
+      );
+      const next: FilePointerDragState = {
+        ...prev,
+        active: true,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        target,
+        targetPane,
+      };
+      fileDragRef.current = next;
+      setFileDrag(next);
+    };
+
+    const onDocPointerLeave = (e: PointerEvent) => {
+      const prev = fileDragRef.current;
+      if (!prev || !prev.active) return;
+      if (tauriEnv && (e.buttons & 1) === 1) {
+        handleOutboundHandoff(prev);
+      }
+    };
+
+    const onModKeyChange = (e: KeyboardEvent) => {
+      if (e.key !== 'Control' && e.key !== 'Shift') return;
+      const prev = fileDragRef.current;
+      if (!prev || !prev.active) return;
+      const { target, pane: targetPane } = hitTestDropTargetAt(
+        prev.clientX,
+        prev.clientY,
+        prev.sourcePaths,
+        {
+          ctrlKey: e.ctrlKey,
+          shiftKey: e.shiftKey,
+        },
+      );
+      const next: FilePointerDragState = {
+        ...prev,
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        target,
+        targetPane,
+      };
+      fileDragRef.current = next;
+      setFileDrag(next);
+    };
+
+    const onPointerUp = () => {
+      const cur = fileDragRef.current;
+      fileDragRef.current = null;
+      setFileDrag(null);
+      if (!cur || !cur.active || cur.outboundTriggered || !cur.target.valid) return;
+      if (cur.target.action === 'trash') {
+        trashPaths(cur.sourcePaths);
+      } else if (
+        cur.target.targetPath &&
+        (cur.target.action === 'copy' || cur.target.action === 'move')
+      ) {
+        startExplorerTransfer({
+          sources: cur.sourcePaths,
+          targetDir: cur.target.targetPath,
+          mode: cur.target.action,
+        });
+      }
+    };
+
+    const onPointerCancel = () => {
+      fileDragRef.current = null;
+      setFileDrag(null);
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('keydown', onModKeyChange);
+    window.addEventListener('keyup', onModKeyChange);
+    document.documentElement.addEventListener('pointerleave', onDocPointerLeave);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('keydown', onModKeyChange);
+      window.removeEventListener('keyup', onModKeyChange);
+      document.documentElement.removeEventListener('pointerleave', onDocPointerLeave);
+    };
+  }, [
+    isFileDragging,
+    tauriEnv,
+    hitTestDropTargetAt,
+    triggerOutboundOleDrag,
+    trashPaths,
+    startExplorerTransfer,
+  ]);
+
+  const activeDropTarget = fileDrag?.active ? fileDrag.target : (osDropTarget?.target ?? null);
+  const activeDropPane: ExplorerPaneId | null = fileDrag?.active
+    ? fileDrag.targetPane
+    : (osDropTarget?.pane ?? null);
+  const activeDropTargetPath = activeDropTarget?.valid ? activeDropTarget.targetPath : null;
+  const activeDropTargetKind: DragDropTargetKind = activeDropTarget?.valid
+    ? activeDropTarget.kind
+    : 'none';
+
+  const batchRenameExistingNames = useMemo(() => {
+    const byParent = new Map<string, Set<string>>();
+    if (!batchRenameEntries || batchRenameEntries.length === 0) {
+      return byParent;
+    }
+    const seenParents = new Set<string>();
+    for (const entry of batchRenameEntries) {
+      const par = extractParentPathLocal(entry.path);
+      if (!par) continue;
+      const normPar = normalizeLocationKey(par);
+      if (seenParents.has(normPar)) continue;
+      seenParents.add(normPar);
+      byParent.set(normPar, new Set(getExistingNamesInDir(par)));
+    }
+    return byParent;
+  }, [batchRenameEntries, getExistingNamesInDir]);
+
+  const propertiesModalFolderSize =
+    propertiesDetails && !propertiesDetails.isMulti && propertiesDetails.isDir && propertiesDetails.paths[0]
+      ? (folderSizeMap[normalizeLocationKey(propertiesDetails.paths[0])] ??
+          propertiesDetails.cachedFolderSize ??
+          null)
+      : null;
+
   // Global keyboard & mouse XButton1/2 navigation inside Explorer window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const editing = isEditableTarget(e.target);
+      const hasModalOpen = Boolean(
+        permanentDeleteEntries || batchRenameEntries || propertiesPaths,
+      );
 
-      // Ctrl+F -> focus inline search input
-      if (e.ctrlKey && !e.altKey && e.code === 'KeyF') {
+      // Ctrl+F -> focus inline search input (blocked while any Story 2.3 modal is open)
+      if (!hasModalOpen && e.ctrlKey && !e.altKey && e.code === 'KeyF') {
         e.preventDefault();
         setCrumbDropdown(null);
         setMoreMenuPos(null);
@@ -3673,16 +5632,46 @@ export const ExplorerView: React.FC = () => {
         return;
       }
 
-      // Ctrl+L / Alt+D -> focus path bar
-      if ((e.ctrlKey && e.code === 'KeyL') || (e.altKey && e.code === 'KeyD')) {
+      // Ctrl+L / Alt+D -> focus path bar (blocked while any Story 2.3 modal is open)
+      if (
+        !hasModalOpen &&
+        ((e.ctrlKey && e.code === 'KeyL') || (e.altKey && e.code === 'KeyD'))
+      ) {
         e.preventDefault();
         startPathEdit();
         return;
       }
 
       if (e.key === 'Escape') {
-        if (crumbDropdown || moreMenuPos || filterPopoverPos) {
+        if (permanentDeleteEntries) {
           e.preventDefault();
+          if (!permanentDeleteSubmitting) setPermanentDeleteEntries(null);
+          return;
+        }
+        if (batchRenameEntries) {
+          e.preventDefault();
+          if (!batchRenameSubmitting) setBatchRenameEntries(null);
+          return;
+        }
+        if (propertiesPaths) {
+          e.preventDefault();
+          closePropertiesModal();
+          return;
+        }
+        if (renameStateRef.current) {
+          e.preventDefault();
+          cancelInlineRename();
+          return;
+        }
+        if (fileDragRef.current?.active) {
+          e.preventDefault();
+          fileDragRef.current = null;
+          setFileDrag(null);
+          return;
+        }
+        if (createMenuPos || crumbDropdown || moreMenuPos || filterPopoverPos) {
+          e.preventDefault();
+          setCreateMenuPos(null);
           setCrumbDropdown(null);
           setMoreMenuPos(null);
           setFilterPopoverPos(null);
@@ -3751,6 +5740,60 @@ export const ExplorerView: React.FC = () => {
       }
 
       if (editing) return;
+      if (permanentDeleteEntries || batchRenameEntries || propertiesPaths) return;
+
+      // Story 2.3 keyboard shortcuts: Ctrl+Shift+N, F2, Ctrl+C/X/V, Ctrl+Z, Del/Shift+Del, Alt+Enter
+      if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyN') {
+        e.preventDefault();
+        handleCreateItem('folder');
+        return;
+      }
+
+      if (e.key === 'F2' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        handleTriggerRename();
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyC') {
+        e.preventDefault();
+        handleClipboardCopyOrCut('copy');
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyX') {
+        e.preventDefault();
+        handleClipboardCopyOrCut('cut');
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyV') {
+        e.preventDefault();
+        handleClipboardPaste();
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyZ') {
+        e.preventDefault();
+        handleUndoLast();
+        return;
+      }
+
+      if (e.key === 'Delete' && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRequestPermanentDelete();
+        } else {
+          handleTrashSelected();
+        }
+        return;
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && e.key === 'Enter') {
+        e.preventDefault();
+        openPropertiesForCurrent();
+        return;
+      }
 
       if (e.key === 'F3') {
         e.preventDefault();
@@ -4009,10 +6052,18 @@ export const ExplorerView: React.FC = () => {
       window.removeEventListener('mouseup', onMouseUp);
     };
   }, [
+    createMenuPos,
     crumbDropdown,
     moreMenuPos,
     filterPopoverPos,
     pathEditing,
+    permanentDeleteEntries,
+    permanentDeleteSubmitting,
+    batchRenameEntries,
+    batchRenameSubmitting,
+    propertiesPaths,
+    closePropertiesModal,
+    cancelInlineRename,
     startPathEdit,
     updateWorkspace,
     handleHideWindow,
@@ -4030,6 +6081,14 @@ export const ExplorerView: React.FC = () => {
     cancelSearchAndFolderWorkForNav,
     handleMillerFocusColumn,
     handleMillerSelectItem,
+    handleCreateItem,
+    handleTriggerRename,
+    handleClipboardCopyOrCut,
+    handleClipboardPaste,
+    handleUndoLast,
+    handleTrashSelected,
+    handleRequestPermanentDelete,
+    openPropertiesForCurrent,
   ]);
 
   // Status bar summary
@@ -4197,7 +6256,12 @@ export const ExplorerView: React.FC = () => {
 
               <div className="exp-nav-list">
                 {workspace.favorites.map((fav: ExplorerFavorite) => {
-                  const isActive = activePathKey === normalizeLocationKey(fav.path);
+                  const favKey = normalizeLocationKey(fav.path);
+                  const isActive = activePathKey === favKey;
+                  const isSidebarDropTarget =
+                    activeDropTargetKind === 'sidebar' &&
+                    Boolean(activeDropTargetPath) &&
+                    normalizeLocationKey(activeDropTargetPath) === favKey;
                   const isDraggingThis = favDrag?.active && favDrag.fromId === fav.id;
                   const dragCls =
                     favDrag?.active && favDrag.overId === fav.id && favDrag.fromId !== fav.id
@@ -4213,7 +6277,9 @@ export const ExplorerView: React.FC = () => {
                     >
                       <button
                         type="button"
-                        className={`exp-sidebar-btn${isActive ? ' is-active' : ''}`}
+                        data-drop-sidebar-path={fav.path}
+                        data-drop-label={fav.label}
+                        className={`exp-sidebar-btn${isActive ? ' is-active' : ''}${isSidebarDropTarget ? ' is-drop-target' : ''}`}
                         title={fav.path}
                         onClick={() => navigateActiveTo(fav.path)}
                         onPointerDown={(e) => handleFavPointerDown(fav.id, e)}
@@ -4266,12 +6332,19 @@ export const ExplorerView: React.FC = () => {
                 </button>
 
                 {sidebarMeta.quickRoots.map((root) => {
-                  const isActive = activePathKey === normalizeLocationKey(root.path);
+                  const rootKey = normalizeLocationKey(root.path);
+                  const isActive = activePathKey === rootKey;
+                  const isSidebarDropTarget =
+                    activeDropTargetKind === 'sidebar' &&
+                    Boolean(activeDropTargetPath) &&
+                    normalizeLocationKey(activeDropTargetPath) === rootKey;
                   return (
                     <button
                       key={root.id}
                       type="button"
-                      className={`exp-sidebar-btn${isActive ? ' is-active' : ''}`}
+                      data-drop-sidebar-path={root.path}
+                      data-drop-label={root.label}
+                      className={`exp-sidebar-btn${isActive ? ' is-active' : ''}${isSidebarDropTarget ? ' is-drop-target' : ''}`}
                       title={root.path}
                       onClick={() => navigateActiveTo(root.path)}
                       onMouseDown={(e) => {
@@ -4301,14 +6374,21 @@ export const ExplorerView: React.FC = () => {
               )}
               <div className="exp-nav-list">
                 {sidebarMeta.drives.map((drive) => {
-                  const isActive = activePathKey === normalizeLocationKey(drive.path);
+                  const driveKey = normalizeLocationKey(drive.path);
+                  const isActive = activePathKey === driveKey;
+                  const isDriveDropTarget =
+                    activeDropTargetKind === 'sidebar' &&
+                    Boolean(activeDropTargetPath) &&
+                    normalizeLocationKey(activeDropTargetPath) === driveKey;
                   const { ratio, usedBytes, levelClass } = driveUsageStats(drive);
                   const removable = Boolean(drive.isRemovable);
                   return (
                     <div key={drive.path} className="exp-drive-row">
                       <button
                         type="button"
-                        className={`exp-drive-btn${isActive ? ' is-active' : ''}${removable && !workspace.sidebarCollapsed ? ' has-eject' : ''}`}
+                        data-drop-sidebar-path={drive.path}
+                        data-drop-label={`${drive.letter} ${drive.label}`}
+                        className={`exp-drive-btn${isActive ? ' is-active' : ''}${removable && !workspace.sidebarCollapsed ? ' has-eject' : ''}${isDriveDropTarget ? ' is-drop-target' : ''}`}
                         title={`${drive.letter} ${drive.label} — свободно ${formatGigabytes(drive.freeBytes)} из ${formatGigabytes(drive.totalBytes)}`}
                         onClick={() => navigateActiveTo(drive.path)}
                       >
@@ -4360,7 +6440,8 @@ export const ExplorerView: React.FC = () => {
               <div className="exp-nav-list">
                 <button
                   type="button"
-                  className={`exp-sidebar-btn${activePathKey === VIRTUAL_TRASH_URI ? ' is-active' : ''}`}
+                  data-drop-trash="true"
+                  className={`exp-sidebar-btn${activePathKey === VIRTUAL_TRASH_URI ? ' is-active' : ''}${activeDropTargetKind === 'trash' ? ' is-drop-target' : ''}`}
                   title="Корзина"
                   onClick={() => navigateActiveTo(VIRTUAL_TRASH_URI)}
                 >
@@ -4399,6 +6480,10 @@ export const ExplorerView: React.FC = () => {
                   const isTabActive = tab.id === leftActiveTab.id;
                   const isDraggingThis =
                     tabDrag?.active && tabDrag.pane === 'left' && tabDrag.fromId === tab.id;
+                  const isTabDropTarget =
+                    activeDropTargetKind === 'tab' &&
+                    Boolean(activeDropTargetPath) &&
+                    normalizeLocationKey(activeDropTargetPath) === normalizeLocationKey(tab.path);
                   const dragCls =
                     tabDrag?.active &&
                     tabDrag.pane === 'left' &&
@@ -4411,9 +6496,10 @@ export const ExplorerView: React.FC = () => {
                   return (
                     <div
                       key={tab.id}
-                      className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}`}
+                      className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}${isTabDropTarget ? ' is-drop-target' : ''}`}
                       data-tab-drop-pane="left"
                       data-tab-drop-id={tab.id}
+                      data-tab-drop-path={tab.path}
                     >
                       <button
                         type="button"
@@ -4637,7 +6723,7 @@ export const ExplorerView: React.FC = () => {
                   className={`exp-search-box${searchOrFilterActive || filter.scope === 'subfolders' ? ' is-filtered' : ''}`}
                 >
                   <span className="exp-search-icon" aria-hidden="true">
-                    <SearchIcon className="ic13" />
+                    <SearchIcon className="ic14" />
                   </span>
                   <input
                     ref={searchInputRef}
@@ -4710,6 +6796,37 @@ export const ExplorerView: React.FC = () => {
               />
 
               <button
+                ref={createBtnRef}
+                type="button"
+                data-create-trigger="true"
+                className={`exp-btn-create${createMenuPos ? ' is-active' : ''}`}
+                title="Создать папку или файл (Ctrl+Shift+N)"
+                aria-label="Создать"
+                aria-expanded={Boolean(createMenuPos)}
+                disabled={isVirtualLocation(activeSubSearchRootPath)}
+                onClick={() => {
+                  setCrumbDropdown(null);
+                  setMoreMenuPos(null);
+                  setFilterPopoverPos(null);
+                  if (createMenuPos) {
+                    setCreateMenuPos(null);
+                    return;
+                  }
+                  const rect = createBtnRef.current?.getBoundingClientRect();
+                  setCreateMenuPos({
+                    left: Math.max(
+                      8,
+                      Math.min((rect?.left ?? window.innerWidth - 260), window.innerWidth - 252),
+                    ),
+                    top: (rect?.bottom ?? 86) + 6,
+                  });
+                }}
+              >
+                <PlusIcon className="ic14" />
+                <span className="exp-btn-label-collapsible">Создать</span>
+              </button>
+
+              <button
                 type="button"
                 className={`exp-btn-subtle${workspace.dualPane ? ' is-active' : ''}`}
                 aria-pressed={workspace.dualPane}
@@ -4767,6 +6884,17 @@ export const ExplorerView: React.FC = () => {
                 filteredColIndex={millerFilterColIndex}
                 onResetSearch={handleResetSearch}
                 onSearchSubfolders={handleSearchSubfolders}
+                cutPathSet={cutPathSet}
+                renamingPath={renameState?.path ?? null}
+                renameDraft={renameState?.draft ?? ''}
+                renameError={renameState?.error ?? null}
+                renameSelectFull={renameState?.selectFull ?? false}
+                onRenameDraftChange={handleRenameDraftChange}
+                onCommitRename={commitInlineRename}
+                onCancelRename={cancelInlineRename}
+                dropTargetPath={activeDropTargetPath}
+                dropTargetKind={activeDropTargetKind}
+                onItemPointerDown={handleMillerItemPointerDown}
               />
             ) : (
               <>
@@ -4813,6 +6941,26 @@ export const ExplorerView: React.FC = () => {
                     onCancelSubSearch={handleCancelSubSearch}
                     onVisibleEntriesChange={handleVisibleEntriesChange}
                     onConsumePendingScroll={handleConsumePendingScroll}
+                    cutPathSet={cutPathSet}
+                    renamingPath={renameState?.pane === 'left' ? renameState.path : null}
+                    renameDraft={renameState?.draft ?? ''}
+                    renameError={renameState?.error ?? null}
+                    renameSelectFull={renameState?.selectFull ?? false}
+                    onRenameDraftChange={handleRenameDraftChange}
+                    onCommitRename={commitInlineRename}
+                    onCancelRename={cancelInlineRename}
+                    dropTargetPath={
+                      activeDropPane === null || activeDropPane === 'left'
+                        ? activeDropTargetPath
+                        : null
+                    }
+                    dropTargetKind={
+                      activeDropPane === null || activeDropPane === 'left'
+                        ? activeDropTargetKind
+                        : 'none'
+                    }
+                    onItemPointerDown={handlePaneItemPointerDown}
+                    onCreateFolderInEmpty={(dir) => handleCreateItem('folder', dir)}
                   />
 
                   {workspace.dualPane && rightActiveTab && (
@@ -4858,6 +7006,26 @@ export const ExplorerView: React.FC = () => {
                       onCancelSubSearch={handleCancelSubSearch}
                       onVisibleEntriesChange={handleVisibleEntriesChange}
                       onConsumePendingScroll={handleConsumePendingScroll}
+                      cutPathSet={cutPathSet}
+                      renamingPath={renameState?.pane === 'right' ? renameState.path : null}
+                      renameDraft={renameState?.draft ?? ''}
+                      renameError={renameState?.error ?? null}
+                      renameSelectFull={renameState?.selectFull ?? false}
+                      onRenameDraftChange={handleRenameDraftChange}
+                      onCommitRename={commitInlineRename}
+                      onCancelRename={cancelInlineRename}
+                      dropTargetPath={
+                        activeDropPane === null || activeDropPane === 'right'
+                          ? activeDropTargetPath
+                          : null
+                      }
+                      dropTargetKind={
+                        activeDropPane === null || activeDropPane === 'right'
+                          ? activeDropTargetKind
+                          : 'none'
+                      }
+                      onItemPointerDown={handlePaneItemPointerDown}
+                      onCreateFolderInEmpty={(dir) => handleCreateItem('folder', dir)}
                     />
                   )}
                 </div>
@@ -4910,6 +7078,66 @@ export const ExplorerView: React.FC = () => {
           </footer>
         </div>
       </div>
+
+      {/* + Создать Popover Menu */}
+      {createMenuPos && (
+        <div
+          className="exp-popover"
+          role="menu"
+          data-create-menu="true"
+          aria-label="Создать объект"
+          style={{ left: `${createMenuPos.left}px`, top: `${createMenuPos.top}px`, width: '244px' }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="exp-popover-item"
+            onClick={() => handleCreateItem('folder')}
+          >
+            <span className="exp-popover-item-left">
+              <FolderPlusIcon className="ic14" />
+              <span className="exp-popover-item-label">Новая папка</span>
+            </span>
+            <span className="exp-kbd-chip">Ctrl+Shift+N</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="exp-popover-item"
+            onClick={() => handleCreateItem('txt')}
+          >
+            <span className="exp-popover-item-left">
+              <FileDocIcon className="ic14" />
+              <span className="exp-popover-item-label">Текстовый файл (.txt)</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="exp-popover-item"
+            onClick={() => handleCreateItem('md')}
+          >
+            <span className="exp-popover-item-left">
+              <FileCodeIcon className="ic14" />
+              <span className="exp-popover-item-label">Markdown-документ (.md)</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="exp-popover-item"
+            onClick={() => handleCreateItem('custom')}
+          >
+            <span className="exp-popover-item-left">
+              <FileSvg className="ic14" />
+              <span className="exp-popover-item-label">Новый файл…</span>
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* Search Filter Funnel Popover */}
       {filterPopoverPos && (
@@ -4965,6 +7193,52 @@ export const ExplorerView: React.FC = () => {
         >
           <button
             type="button"
+            role="menuitem"
+            className="exp-popover-item"
+            disabled={!undoStatus.canUndo}
+            onClick={handleUndoLast}
+          >
+            <span className="exp-popover-item-left">
+              <RestoreWindowsIcon className="ic14" />
+              <span className="exp-popover-item-label">
+                {undoStatus.label ? `Отменить: ${undoStatus.label}` : 'Отменить действие'}
+              </span>
+            </span>
+            <span className="exp-kbd-chip">Ctrl+Z</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="exp-popover-item"
+            onClick={openPropertiesForCurrent}
+          >
+            <span className="exp-popover-item-left">
+              <PropertiesInfoGlyph />
+              <span className="exp-popover-item-label">Свойства</span>
+            </span>
+            <span className="exp-kbd-chip">Alt+Enter</span>
+          </button>
+
+          {inspectorSelectedEntries.length >= 2 && (
+            <button
+              type="button"
+              role="menuitem"
+              className="exp-popover-item"
+              onClick={handleTriggerRename}
+            >
+              <span className="exp-popover-item-left">
+                <RenameIcon className="ic14" />
+                <span className="exp-popover-item-label">Пакетное переименование</span>
+              </span>
+              <span className="exp-kbd-chip">F2</span>
+            </button>
+          )}
+
+          <div className="exp-popover-sep" role="separator" />
+
+          <button
+            type="button"
             role="menuitemcheckbox"
             aria-checked={workspace.showHidden}
             className="exp-popover-item"
@@ -5017,6 +7291,95 @@ export const ExplorerView: React.FC = () => {
               </span>
             </span>
           </button>
+        </div>
+      )}
+
+      {/* Compact Bottom-Right Non-Blocking Transfer Progress & Conflict Card */}
+      {activeTransfer && (
+        <TransferProgressCard
+          transfer={activeTransfer}
+          onTogglePause={handleTogglePauseTransfer}
+          onCancel={handleCancelTransfer}
+          onResolveConflict={handleResolveTransferConflict}
+          onDismiss={() => handleDismissTransfer(activeTransfer.jobId)}
+        />
+      )}
+
+      {/* Multi-File Batch Rename Modal (F2 with 2+ selected) */}
+      {batchRenameEntries && (
+        <BatchRenameModal
+          entries={batchRenameEntries}
+          existingSiblingNames={batchRenameExistingNames}
+          submitting={batchRenameSubmitting}
+          submitError={batchRenameError}
+          onSubmit={handleSubmitBatchRename}
+          onClose={() => {
+            if (!batchRenameSubmitting) setBatchRenameEntries(null);
+          }}
+        />
+      )}
+
+      {/* Properties & Attributes Modal (Alt+Enter) */}
+      {propertiesPaths && (
+        <PropertiesModal
+          details={propertiesDetails}
+          loading={propertiesLoading}
+          error={propertiesError}
+          attrSaving={propertiesAttrSaving}
+          sha256={propertiesSha256}
+          sha256Computing={propertiesShaComputing}
+          sha256Error={propertiesShaError}
+          folderSize={propertiesModalFolderSize}
+          folderSizeComputing={propertiesFolderSizeComputing}
+          onToggleHidden={(next) => handleTogglePropertiesAttr('hidden', next)}
+          onToggleReadonly={(next) => handleTogglePropertiesAttr('readonly', next)}
+          onComputeSha256={handleComputePropertiesSha256}
+          onCancelSha256={cancelPropertiesSha256}
+          onComputeFolderSize={handleComputePropertiesFolderSize}
+          onCancelFolderSize={cancelPropertiesFolderSize}
+          onCopyText={handleCopyText}
+          onOpenNativeProperties={handleOpenNativeProperties}
+          onClose={closePropertiesModal}
+        />
+      )}
+
+      {/* Permanent Delete Confirmation Modal (Shift+Del, default focus on Отмена) */}
+      {permanentDeleteEntries && (
+        <PermanentDeleteModal
+          entries={permanentDeleteEntries}
+          submitting={permanentDeleteSubmitting}
+          error={permanentDeleteError}
+          onConfirm={handleConfirmPermanentDelete}
+          onCancel={() => {
+            if (!permanentDeleteSubmitting) setPermanentDeleteEntries(null);
+          }}
+        />
+      )}
+
+      {/* Intra-Window Pointer Drag Ghost (NEVER HTML5 draggable — AD-9 §4) */}
+      {fileDrag?.active && (
+        <div
+          className="exp-drag-ghost"
+          data-drag-ghost="true"
+          style={{
+            transform: `translate3d(${Math.round(fileDrag.clientX + 14)}px, ${Math.round(fileDrag.clientY + 14)}px, 0)`,
+          }}
+          aria-hidden="true"
+        >
+          <span className="exp-drag-ghost-name">
+            {fileDrag.sourcePaths.length > 1
+              ? formatCountRu(fileDrag.sourcePaths.length)
+              : fileDrag.primaryName}
+          </span>
+          {fileDrag.target.valid && (
+            <span className={`exp-drag-ghost-badge is-${fileDrag.target.action}`}>
+              {fileDrag.target.action === 'trash'
+                ? 'В корзину'
+                : fileDrag.target.action === 'copy'
+                  ? `Копировать в ${fileDrag.target.label}`
+                  : `Переместить в ${fileDrag.target.label}`}
+            </span>
+          )}
         </div>
       )}
 

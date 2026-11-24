@@ -630,6 +630,110 @@ export interface ExplorerSearchBatchEvent {
   error: string | null;
 }
 
+export interface FileClipboardState {
+  paths: string[];
+  operation: 'copy' | 'cut' | 'none';
+}
+
+export interface UndoStatus {
+  canUndo: boolean;
+  depth: number;
+  label: string | null;
+}
+
+export interface UndoResult {
+  undone: boolean;
+  label: string | null;
+  restoredPaths: string[];
+  affectedDirs: string[];
+  remaining: number;
+}
+
+export type TransferMode = 'copy' | 'move' | 'auto';
+export type TransferStatus =
+  | 'running'
+  | 'paused'
+  | 'conflict'
+  | 'completed'
+  | 'canceled'
+  | 'error';
+export type TransferConflictAction = 'replace' | 'skip' | 'keep_both' | 'cancel';
+
+export interface TransferRequest {
+  sources: string[];
+  targetDir: string;
+  mode: TransferMode;
+}
+
+export interface TransferConflictInfo {
+  sourcePath: string;
+  targetPath: string;
+  itemName: string;
+  isDir: boolean;
+  sourceSize: number;
+  targetSize: number;
+  sourceModifiedMs: number;
+  targetModifiedMs: number;
+  remainingItems: number;
+}
+
+export interface TransferProgressEvent {
+  jobId: string;
+  operation: 'copy' | 'move';
+  status: TransferStatus;
+  visible: boolean;
+  currentItem: string;
+  sourceDir: string;
+  targetDir: string;
+  totalItems: number;
+  completedItems: number;
+  totalBytes: number;
+  transferredBytes: number;
+  speedBytesPerSec: number;
+  etaSeconds: number | null;
+  conflict: TransferConflictInfo | null;
+  completedPaths: string[];
+  affectedDirs: string[];
+  error: string | null;
+}
+
+export interface BatchRenamePair {
+  oldPath: string;
+  newName: string;
+}
+
+export interface BatchRenameResult {
+  renamed: FileEntry[];
+  oldPaths: string[];
+  newPaths: string[];
+}
+
+export interface ItemPropertiesDetails {
+  paths: string[];
+  isMulti: boolean;
+  isVirtual: boolean;
+  name: string;
+  parentPath: string | null;
+  isDir: boolean;
+  itemCount: number;
+  fileCount: number;
+  folderCount: number;
+  totalSizeBytes: number;
+  createdMs: number;
+  modifiedMs: number;
+  accessedMs: number;
+  extension: string;
+  category: string;
+  isHidden: boolean;
+  isHiddenMixed: boolean;
+  isReadonly: boolean;
+  isReadonlyMixed: boolean;
+  isSystem: boolean;
+  isArchive: boolean;
+  cachedSha256: Sha256Result | null;
+  cachedFolderSize: FolderSizeUpdate | null;
+}
+
 export type WeatherConditionKey =
   | 'sun'
   | 'moon'
@@ -1727,6 +1831,18 @@ export function fsCreateFolder(parentPath: string, name: string): Promise<FileEn
   return ipc<FileEntry>('fs_create_folder', { parentPath, name });
 }
 
+export function fsCreateFile(
+  parentPath: string,
+  name: string,
+  content?: string | null,
+): Promise<FileEntry> {
+  return ipc<FileEntry>('fs_create_file', {
+    parentPath,
+    name,
+    content: content ?? null,
+  });
+}
+
 export function fsRenameItem(path: string, newName: string): Promise<FileEntry> {
   return ipc<FileEntry>('fs_rename_item', { path, newName });
 }
@@ -1735,8 +1851,87 @@ export function fsCopyFilesToClipboard(paths: string[]): Promise<void> {
   return ipc<void>('fs_copy_files_to_clipboard', { paths });
 }
 
+export function fsSetClipboardFiles(
+  paths: string[],
+  operation: 'copy' | 'cut',
+): Promise<FileClipboardState> {
+  return ipc<FileClipboardState>('fs_set_clipboard_files', { paths, operation });
+}
+
+export function fsGetClipboardFiles(): Promise<FileClipboardState> {
+  return ipc<FileClipboardState>('fs_get_clipboard_files');
+}
+
+export function fsClearClipboardIfCut(): Promise<boolean> {
+  return ipc<boolean>('fs_clear_clipboard_if_cut');
+}
+
 export function fsTrashItems(paths: string[]): Promise<number> {
   return ipc<number>('fs_trash_items', { paths });
+}
+
+export function fsDeletePermanent(paths: string[], confirmed: boolean): Promise<number> {
+  return ipc<number>('fs_delete_permanent', { paths, confirmed });
+}
+
+export function fsUndoLast(): Promise<UndoResult> {
+  return ipc<UndoResult>('fs_undo_last');
+}
+
+export function fsGetUndoStatus(): Promise<UndoStatus> {
+  return ipc<UndoStatus>('fs_get_undo_status');
+}
+
+export function fsStartTransfer(request: TransferRequest): Promise<string> {
+  return ipc<string>('fs_start_transfer', { request });
+}
+
+export function fsPauseTransfer(jobId: string, paused: boolean): Promise<void> {
+  return ipc<void>('fs_pause_transfer', { jobId, paused });
+}
+
+export function fsCancelTransfer(jobId: string): Promise<void> {
+  return ipc<void>('fs_cancel_transfer', { jobId });
+}
+
+export function fsResolveTransferConflict(
+  jobId: string,
+  action: TransferConflictAction,
+  applyToAll: boolean,
+): Promise<void> {
+  return ipc<void>('fs_resolve_transfer_conflict', {
+    jobId,
+    action,
+    applyToAll,
+  });
+}
+
+export function fsBatchRename(pairs: BatchRenamePair[]): Promise<BatchRenameResult> {
+  return ipc<BatchRenameResult>('fs_batch_rename', { pairs });
+}
+
+export function fsGetProperties(paths: string[]): Promise<ItemPropertiesDetails> {
+  return ipc<ItemPropertiesDetails>('fs_get_properties', { paths });
+}
+
+export function fsSetAttributes(
+  paths: string[],
+  hidden?: boolean | null,
+  readonly?: boolean | null,
+): Promise<number> {
+  return ipc<number>('fs_set_attributes', {
+    paths,
+    hidden: hidden ?? null,
+    readonly: readonly ?? null,
+  });
+}
+
+export function fsOpenNativeProperties(paths: string[]): Promise<void> {
+  return ipc<void>('fs_open_native_properties', { paths });
+}
+
+export function fsStartOutboundDrag(paths: string[]): Promise<string> {
+  return ipc<string>('fs_start_outbound_drag', { paths });
 }
 
 export function fsOpenInExplorer(path: string): Promise<void> {

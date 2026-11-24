@@ -14,6 +14,8 @@ import {
 } from './fileExplorerLogic';
 import { swapLayout } from './layoutMap';
 import type {
+  BatchRenamePair,
+  BatchRenameResult,
   ExplorerFavorite,
   ExplorerPaneSession,
   ExplorerSearchFilter,
@@ -21,10 +23,24 @@ import type {
   ExplorerSessionConfig,
   ExplorerSessionPatch,
   ExplorerTabSession,
+  FileClipboardState,
   FolderSizeUpdate,
   ItemInspectorDetails,
+  ItemPropertiesDetails,
   Sha256Result,
+  TransferConflictAction,
+  TransferConflictInfo,
+  TransferProgressEvent,
+  TransferRequest,
+  UndoResult,
+  UndoStatus,
 } from './ipc';
+import {
+  isSameOrDescendantPath,
+  nextUniqueMockName,
+  resolveDropMode,
+  validateWindowsFilenameClient,
+} from './explorerFileOpsLogic';
 
 export const VIRTUAL_RECENT_URI = 'explorer://recent';
 export const VIRTUAL_TRASH_URI = 'explorer://trash';
@@ -1090,6 +1106,183 @@ function sortMockEntries(
   return copy;
 }
 
+// Mutable in-memory mock FS overlay preserving immutable MOCK_FOLDERS seed fixtures
+let mockFolderOverlay: Map<string, FileEntry[]> | null = null;
+let mockTrashList: FileEntry[] | null = null;
+const mockReadonlySet = new Set<string>();
+let mockClipboard: FileClipboardState = { paths: [], operation: 'none' };
+
+type MockUndoRecord =
+  | { kind: 'rename'; label: string; pairs: Array<{ oldPath: string; newPath: string }> }
+  | { kind: 'move'; label: string; pairs: Array<{ fromPath: string; toPath: string; entry: FileEntry }> }
+  | { kind: 'trash'; label: string; items: Array<{ parentKey: string; entry: FileEntry; trashPath: string }> };
+
+let mockUndoStack: MockUndoRecord[] = [];
+let mockTransferSeq = 0;
+
+interface MockTransferHandle {
+  jobId: string;
+  paused: boolean;
+  canceled: boolean;
+  applyAll: TransferConflictAction | null;
+  pendingConflictResolve: ((decision: { action: TransferConflictAction; applyToAll: boolean }) => void) | null;
+  resumeWaiters: Array<() => void>;
+}
+
+const mockActiveTransfers = new Map<string, MockTransferHandle>();
+
+function ensureMockOverlay(): Map<string, FileEntry[]> {
+  if (!mockFolderOverlay) {
+    mockFolderOverlay = new Map();
+    for (const [k, list] of Object.entries(MOCK_FOLDERS)) {
+      mockFolderOverlay.set(
+        k,
+        list.map((e) => ({ ...e })),
+      );
+    }
+  }
+  return mockFolderOverlay;
+}
+
+function ensureMockTrash(): FileEntry[] {
+  if (!mockTrashList) {
+    mockTrashList = [
+      mkMockEntry('C:\\$Recycle.Bin', 'old-draft.md', {
+        category: 'document',
+        extension: 'md',
+        sizeBytes: 12_400,
+      }),
+      mkMockEntry('C:\\$Recycle.Bin', 'temp-capture.png', {
+        category: 'image',
+        extension: 'png',
+        sizeBytes: 840_200,
+        hasPreview: true,
+      }),
+    ];
+  }
+  return mockTrashList;
+}
+
+/** Resets the in-memory browser-preview mock filesystem, clipboard, attributes, and undo stack cleanly. */
+export function resetMockFileSystem(): void {
+  mockFolderOverlay = null;
+  mockTrashList = null;
+  mockReadonlySet.clear();
+  mockClipboard = { paths: [], operation: 'none' };
+  mockUndoStack = [];
+  mockShaCache.clear();
+  mockFolderSizeCache.clear();
+  for (const h of mockActiveTransfers.values()) {
+    h.canceled = true;
+    h.pendingConflictResolve?.({ action: 'cancel', applyToAll: false });
+    h.resumeWaiters.splice(0).forEach((fn) => fn());
+  }
+  mockActiveTransfers.clear();
+}
+
+function classifyMockExt(ext: string): { category: string; hasPreview: boolean } {
+  const e = ext.toLowerCase();
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico', 'avif'].includes(e)) {
+    return { category: 'image', hasPreview: true };
+  }
+  if (['mp4', 'mkv', 'webm', 'mov', 'avi'].includes(e)) {
+    return { category: 'video', hasPreview: true };
+  }
+  if (['mp3', 'wav', 'flac', 'ogg', 'm4a'].includes(e)) {
+    return { category: 'audio', hasPreview: false };
+  }
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(e)) {
+    return { category: 'archive', hasPreview: false };
+  }
+  if (e === 'pdf') return { category: 'document', hasPreview: true };
+  if (['txt', 'md', 'doc', 'docx', 'csv', 'rtf'].includes(e)) {
+    return { category: 'document', hasPreview: false };
+  }
+  if (['exe', 'msi', 'bat', 'cmd', 'lnk', 'ps1'].includes(e)) {
+    return { category: 'app', hasPreview: false };
+  }
+  if (['ts', 'tsx', 'js', 'jsx', 'rs', 'json', 'toml', 'css', 'html', 'py', 'yml', 'yaml'].includes(e)) {
+    return { category: 'code', hasPreview: false };
+  }
+  return { category: 'file', hasPreview: false };
+}
+
+function mockParentOf(path: string): string | null {
+  const crumbs = buildMockBreadcrumbs(path);
+  return crumbs.length > 1 ? crumbs[crumbs.length - 2].path : null;
+}
+
+function mockJoinPath(parent: string, name: string): string {
+  const clean = parent.replace(/\//g, '\\');
+  return clean.endsWith('\\') ? `${clean}${name}` : `${clean}\\${name}`;
+}
+
+function mockRewriteSubtreePaths(
+  overlay: Map<string, FileEntry[]>,
+  oldDirPath: string,
+  newDirPath: string,
+): void {
+  const oldKey = normalizeLocationKey(oldDirPath);
+  const oldPrefix = `${oldKey}\\`;
+  const entriesToMove: Array<[string, FileEntry[]]> = [];
+  for (const [k, list] of overlay.entries()) {
+    if (k === oldKey || k.startsWith(oldPrefix)) {
+      entriesToMove.push([k, list]);
+    }
+  }
+  for (const [k] of entriesToMove) {
+    overlay.delete(k);
+  }
+  for (const [k, list] of entriesToMove) {
+    const suffix = k === oldKey ? '' : k.slice(oldKey.length);
+    const nextDirRaw = `${newDirPath}${suffix}`;
+    const nextKey = normalizeLocationKey(nextDirRaw);
+    const updated = list.map((e) => ({
+      ...e,
+      path: mockJoinPath(nextDirRaw, e.name),
+    }));
+    overlay.set(nextKey, updated);
+  }
+}
+
+function mockCloneSubtree(
+  overlay: Map<string, FileEntry[]>,
+  oldDirPath: string,
+  newDirPath: string,
+): void {
+  const oldKey = normalizeLocationKey(oldDirPath);
+  const oldPrefix = `${oldKey}\\`;
+  const snapshot: Array<[string, FileEntry[]]> = [];
+  for (const [k, list] of overlay.entries()) {
+    if (k === oldKey || k.startsWith(oldPrefix)) {
+      snapshot.push([k, list]);
+    }
+  }
+  if (snapshot.length === 0) {
+    overlay.set(normalizeLocationKey(newDirPath), []);
+    return;
+  }
+  for (const [k, list] of snapshot) {
+    const suffix = k === oldKey ? '' : k.slice(oldKey.length);
+    const nextDirRaw = `${newDirPath}${suffix}`;
+    const nextKey = normalizeLocationKey(nextDirRaw);
+    overlay.set(
+      nextKey,
+      list.map((e) => ({ ...e, path: mockJoinPath(nextDirRaw, e.name) })),
+    );
+  }
+}
+
+function mockDeleteSubtree(overlay: Map<string, FileEntry[]>, dirPath: string): void {
+  const key = normalizeLocationKey(dirPath);
+  const prefix = `${key}\\`;
+  for (const k of Array.from(overlay.keys())) {
+    if (k === key || k.startsWith(prefix)) {
+      overlay.delete(k);
+    }
+  }
+}
+
 export function getMockDirectoryListing(
   path: string,
   opts?: { sortBy?: ExplorerSortBy; sortDir?: ExplorerSortDir; showHidden?: boolean },
@@ -1099,18 +1292,13 @@ export function getMockDirectoryListing(
   const sortBy = opts?.sortBy ?? 'name';
   const sortDir = opts?.sortDir ?? 'asc';
   const showHidden = opts?.showHidden ?? false;
+  const overlay = ensureMockOverlay();
 
   if (key === VIRTUAL_RECENT_URI) {
-    const entries = sortMockEntries(
-      [
-        MOCK_FOLDERS['d:\\projects\\prismbar'][4],
-        MOCK_FOLDERS['d:\\projects\\prismbar'][5],
-        MOCK_FOLDERS['c:\\users\\artyom\\downloads'][2],
-        MOCK_FOLDERS['d:\\projects\\prismbar'][9],
-      ],
-      sortBy,
-      sortDir,
-    );
+    const proj = overlay.get('d:\\projects\\prismbar') ?? [];
+    const dl = overlay.get('c:\\users\\artyom\\downloads') ?? [];
+    const picks = [proj[4], proj[5], dl[2], proj[9]].filter(Boolean);
+    const entries = sortMockEntries(picks, sortBy, sortDir);
     return {
       currentPath: VIRTUAL_RECENT_URI,
       parentPath: null,
@@ -1123,14 +1311,7 @@ export function getMockDirectoryListing(
   }
 
   if (key === VIRTUAL_TRASH_URI) {
-    const entries = sortMockEntries(
-      [
-        mkMockEntry('C:\\$Recycle.Bin', 'old-draft.md', { category: 'document', extension: 'md', sizeBytes: 12_400 }),
-        mkMockEntry('C:\\$Recycle.Bin', 'temp-capture.png', { category: 'image', extension: 'png', sizeBytes: 840_200, hasPreview: true }),
-      ],
-      sortBy,
-      sortDir,
-    );
+    const entries = sortMockEntries(ensureMockTrash(), sortBy, sortDir);
     return {
       currentPath: VIRTUAL_TRASH_URI,
       parentPath: null,
@@ -1174,7 +1355,7 @@ export function getMockDirectoryListing(
     };
   }
 
-  const found = MOCK_FOLDERS[key];
+  const found = overlay.get(key);
   if (!found) {
     throw new Error(`Папка не найдена: ${raw}`);
   }
@@ -1205,6 +1386,885 @@ export function getMockSubfolders(path: string, showHidden = false): BreadcrumbP
   return listing.entries
     .filter((e) => e.isDir)
     .map((e) => ({ name: e.name, path: e.path }));
+}
+
+export function mockCreateFolder(parentPath: string, name: string): FileEntry {
+  if (isVirtualLocation(parentPath)) {
+    throw new Error('Нельзя создавать папки в виртуальном разделе');
+  }
+  const check = validateWindowsFilenameClient(name);
+  if (!check.valid) throw new Error(check.error ?? 'Недопустимое имя');
+  const overlay = ensureMockOverlay();
+  const key = normalizeLocationKey(parentPath);
+  const list = overlay.get(key);
+  if (!list) throw new Error(`Родительская папка не найдена: ${parentPath}`);
+  if (list.some((e) => e.name.toLowerCase() === check.trimmed.toLowerCase())) {
+    throw new Error(`Элемент «${check.trimmed}» уже существует`);
+  }
+  const fullPath = mockJoinPath(parentPath, check.trimmed);
+  const entry = mkMockEntry(parentPath, check.trimmed, {
+    path: fullPath,
+    isDir: true,
+    modifiedMs: Date.now(),
+  });
+  list.push(entry);
+  overlay.set(normalizeLocationKey(fullPath), []);
+  mockFolderSizeCache.delete(key);
+  return { ...entry };
+}
+
+export function mockCreateFile(parentPath: string, name: string, content?: string | null): FileEntry {
+  if (isVirtualLocation(parentPath)) {
+    throw new Error('Нельзя создавать файлы в виртуальном разделе');
+  }
+  const check = validateWindowsFilenameClient(name);
+  if (!check.valid) throw new Error(check.error ?? 'Недопустимое имя');
+  const overlay = ensureMockOverlay();
+  const key = normalizeLocationKey(parentPath);
+  const list = overlay.get(key);
+  if (!list) throw new Error(`Родительская папка не найдена: ${parentPath}`);
+  if (list.some((e) => e.name.toLowerCase() === check.trimmed.toLowerCase())) {
+    throw new Error(`Элемент «${check.trimmed}» уже существует`);
+  }
+  const ext = check.trimmed.includes('.') ? check.trimmed.split('.').pop()?.toLowerCase() ?? '' : '';
+  const { category, hasPreview } = classifyMockExt(ext);
+  const fullPath = mockJoinPath(parentPath, check.trimmed);
+  const entry = mkMockEntry(parentPath, check.trimmed, {
+    path: fullPath,
+    isDir: false,
+    sizeBytes: content ? content.length : 0,
+    modifiedMs: Date.now(),
+    extension: ext,
+    category,
+    hasPreview,
+  });
+  list.push(entry);
+  mockFolderSizeCache.delete(key);
+  return { ...entry };
+}
+
+export function mockRenameItem(path: string, newName: string, recordUndo = true): FileEntry {
+  if (isVirtualLocation(path)) throw new Error('Нельзя переименовать виртуальный раздел');
+  const check = validateWindowsFilenameClient(newName);
+  if (!check.valid) throw new Error(check.error ?? 'Недопустимое имя');
+  const overlay = ensureMockOverlay();
+  const parent = mockParentOf(path);
+  if (!parent) throw new Error('Нельзя переименовать корневой диск');
+  const parentKey = normalizeLocationKey(parent);
+  const list = overlay.get(parentKey);
+  if (!list) throw new Error(`Элемент не найден: ${path}`);
+  const idx = list.findIndex((e) => normalizeLocationKey(e.path) === normalizeLocationKey(path));
+  if (idx < 0) throw new Error(`Элемент не найден: ${path}`);
+  const existing = list[idx];
+  if (existing.name === check.trimmed) return { ...existing };
+
+  const caseOnly = existing.name.toLowerCase() === check.trimmed.toLowerCase();
+  if (
+    !caseOnly &&
+    list.some((e, i) => i !== idx && e.name.toLowerCase() === check.trimmed.toLowerCase())
+  ) {
+    throw new Error(`Элемент «${check.trimmed}» уже существует`);
+  }
+
+  const nextPath = mockJoinPath(parent, check.trimmed);
+  const ext = existing.isDir
+    ? ''
+    : check.trimmed.includes('.')
+      ? check.trimmed.split('.').pop()?.toLowerCase() ?? ''
+      : '';
+  const { category, hasPreview } = existing.isDir
+    ? { category: 'folder', hasPreview: false }
+    : classifyMockExt(ext);
+
+  const updated: FileEntry = {
+    ...existing,
+    name: check.trimmed,
+    path: nextPath,
+    extension: ext,
+    category,
+    hasPreview,
+  };
+  list[idx] = updated;
+  if (existing.isDir) {
+    mockRewriteSubtreePaths(overlay, existing.path, nextPath);
+  }
+  const oldKey = normalizeLocationKey(existing.path);
+  if (mockReadonlySet.delete(oldKey)) {
+    mockReadonlySet.add(normalizeLocationKey(nextPath));
+  }
+  if (recordUndo) {
+    mockUndoStack.push({
+      kind: 'rename',
+      label: `Переименование «${check.trimmed}»`,
+      pairs: [{ oldPath: existing.path, newPath: nextPath }],
+    });
+  }
+  return { ...updated };
+}
+
+export function mockBatchRename(pairs: BatchRenamePair[]): BatchRenameResult {
+  if (pairs.length === 0) throw new Error('Список элементов для переименования пуст');
+  const overlay = ensureMockOverlay();
+
+  // Validate all pairs upfront
+  const planned: Array<{
+    parentKey: string;
+    parent: string;
+    oldPath: string;
+    newPath: string;
+    newName: string;
+    entry: FileEntry;
+  }> = [];
+  const seenOld = new Set<string>();
+  const seenNew = new Set<string>();
+  const participatingOld = new Set<string>();
+
+  for (const pair of pairs) {
+    const check = validateWindowsFilenameClient(pair.newName);
+    if (!check.valid) throw new Error(check.error ?? 'Недопустимое имя');
+    const parent = mockParentOf(pair.oldPath);
+    if (!parent) throw new Error('Нельзя переименовать корневой диск');
+    const parentKey = normalizeLocationKey(parent);
+    const list = overlay.get(parentKey);
+    const entry = list?.find(
+      (e) => normalizeLocationKey(e.path) === normalizeLocationKey(pair.oldPath),
+    );
+    if (!entry) throw new Error(`Элемент не найден: ${pair.oldPath}`);
+    const oldLow = normalizeLocationKey(entry.path);
+    const newPath = mockJoinPath(parent, check.trimmed);
+    const newLow = normalizeLocationKey(newPath);
+    if (seenOld.has(oldLow)) throw new Error(`Дублирующийся исходный путь: ${entry.path}`);
+    if (seenNew.has(newLow)) throw new Error(`Конфликт имён в пакете: «${check.trimmed}»`);
+    seenOld.add(oldLow);
+    seenNew.add(newLow);
+    participatingOld.add(oldLow);
+    planned.push({
+      parentKey,
+      parent,
+      oldPath: entry.path,
+      newPath,
+      newName: check.trimmed,
+      entry,
+    });
+  }
+
+  for (const item of planned) {
+    if (item.oldPath === item.newPath) continue;
+    const list = overlay.get(item.parentKey) ?? [];
+    const newLow = normalizeLocationKey(item.newPath);
+    if (
+      !participatingOld.has(newLow) &&
+      list.some((e) => normalizeLocationKey(e.path) === newLow)
+    ) {
+      throw new Error(`Элемент «${item.newName}» уже существует`);
+    }
+  }
+
+  const active = planned.filter((p) => p.oldPath !== p.newPath);
+  const renamed: FileEntry[] = [];
+  const oldPaths: string[] = [];
+  const newPaths: string[] = [];
+
+  for (const item of active) {
+    const ext = item.entry.isDir
+      ? ''
+      : item.newName.includes('.')
+        ? item.newName.split('.').pop()?.toLowerCase() ?? ''
+        : '';
+    const { category, hasPreview } = item.entry.isDir
+      ? { category: 'folder', hasPreview: false }
+      : classifyMockExt(ext);
+    const prevPath = item.entry.path;
+    item.entry.name = item.newName;
+    item.entry.path = item.newPath;
+    item.entry.extension = ext;
+    item.entry.category = category;
+    item.entry.hasPreview = hasPreview;
+    if (item.entry.isDir) {
+      mockRewriteSubtreePaths(overlay, prevPath, item.newPath);
+    }
+    renamed.push({ ...item.entry });
+    oldPaths.push(item.oldPath);
+    newPaths.push(item.newPath);
+  }
+
+  if (oldPaths.length > 0) {
+    mockUndoStack.push({
+      kind: 'rename',
+      label: `Пакетное переименование (${oldPaths.length})`,
+      pairs: oldPaths.map((oldPath, i) => ({ oldPath, newPath: newPaths[i] })),
+    });
+  }
+
+  return { renamed, oldPaths, newPaths };
+}
+
+export function mockSetClipboardFiles(
+  paths: string[],
+  operation: 'copy' | 'cut',
+): FileClipboardState {
+  if (paths.length === 0) throw new Error('Не выбраны файлы для буфера обмена');
+  mockClipboard = { paths: [...paths], operation };
+  return { paths: [...mockClipboard.paths], operation: mockClipboard.operation };
+}
+
+export function mockGetClipboardFiles(): FileClipboardState {
+  return { paths: [...mockClipboard.paths], operation: mockClipboard.operation };
+}
+
+export function mockClearClipboardIfCut(): boolean {
+  if (mockClipboard.operation === 'cut') {
+    mockClipboard = { paths: [], operation: 'none' };
+    return true;
+  }
+  return false;
+}
+
+export function mockTrashItems(paths: string[]): number {
+  if (paths.length === 0) throw new Error('Не выбраны элементы для удаления');
+  const overlay = ensureMockOverlay();
+  const trash = ensureMockTrash();
+  const undoItems: Array<{ parentKey: string; entry: FileEntry; trashPath: string }> = [];
+
+  for (const p of paths) {
+    if (isVirtualLocation(p)) throw new Error('Нельзя удалить виртуальный раздел');
+    const parent = mockParentOf(p);
+    if (!parent) throw new Error(`Нельзя удалить корневой диск: ${p}`);
+    const parentKey = normalizeLocationKey(parent);
+    const list = overlay.get(parentKey);
+    if (!list) throw new Error(`Элемент не найден: ${p}`);
+    const idx = list.findIndex((e) => normalizeLocationKey(e.path) === normalizeLocationKey(p));
+    if (idx < 0) throw new Error(`Элемент не найден: ${p}`);
+    const [removed] = list.splice(idx, 1);
+    const trashPath = `C:\\$Recycle.Bin\\${removed.name}`;
+    trash.unshift({ ...removed, path: trashPath });
+    undoItems.push({ parentKey, entry: removed, trashPath });
+    mockFolderSizeCache.delete(parentKey);
+  }
+
+  if (undoItems.length > 0) {
+    mockUndoStack.push({
+      kind: 'trash',
+      label:
+        undoItems.length === 1
+          ? `Удаление «${undoItems[0].entry.name}»`
+          : `Удаление (${undoItems.length})`,
+      items: undoItems,
+    });
+  }
+  return undoItems.length;
+}
+
+export function mockDeletePermanent(paths: string[], confirmed: boolean): number {
+  if (!confirmed) {
+    throw new Error('Необратимое удаление требует явного подтверждения пользователя');
+  }
+  if (paths.length === 0) throw new Error('Не выбраны элементы для удаления');
+  const overlay = ensureMockOverlay();
+  const trash = ensureMockTrash();
+  let deleted = 0;
+  for (const p of paths) {
+    if (isVirtualLocation(p)) throw new Error('Нельзя удалить виртуальный раздел');
+    const normP = normalizeLocationKey(p);
+    const parent = mockParentOf(p);
+    const parentKey = parent ? normalizeLocationKey(parent) : '';
+    const list = parentKey ? overlay.get(parentKey) : undefined;
+    const idx = list ? list.findIndex((e) => normalizeLocationKey(e.path) === normP) : -1;
+    if (list && idx >= 0) {
+      const [removed] = list.splice(idx, 1);
+      if (removed.isDir) {
+        mockDeleteSubtree(overlay, removed.path);
+      }
+      mockReadonlySet.delete(normalizeLocationKey(removed.path));
+      mockFolderSizeCache.delete(parentKey);
+      deleted += 1;
+      continue;
+    }
+    const trashIdx = trash.findIndex((e) => normalizeLocationKey(e.path) === normP);
+    if (trashIdx >= 0) {
+      trash.splice(trashIdx, 1);
+      deleted += 1;
+      continue;
+    }
+    if (!parent) throw new Error(`Нельзя удалить корневой диск: ${p}`);
+    throw new Error(`Элемент не найден: ${p}`);
+  }
+  return deleted;
+}
+
+export function mockGetUndoStatus(): UndoStatus {
+  const top = mockUndoStack[mockUndoStack.length - 1] ?? null;
+  return {
+    canUndo: mockUndoStack.length > 0,
+    depth: mockUndoStack.length,
+    label: top?.label ?? null,
+  };
+}
+
+export function mockUndoLast(): UndoResult {
+  const top = mockUndoStack.pop();
+  if (!top) {
+    return {
+      undone: false,
+      label: null,
+      restoredPaths: [],
+      affectedDirs: [],
+      remaining: 0,
+    };
+  }
+
+  const overlay = ensureMockOverlay();
+  const restoredPaths: string[] = [];
+  const affectedSet = new Set<string>();
+
+  if (top.kind === 'rename') {
+    const revPairs: BatchRenamePair[] = top.pairs.map((p) => ({
+      oldPath: p.newPath,
+      newName: p.oldPath.split('\\').pop() ?? p.oldPath,
+    }));
+    const prevLen = mockUndoStack.length;
+    const res = mockBatchRename(revPairs);
+    // Remove auto-pushed undo entry from mockBatchRename
+    if (mockUndoStack.length > prevLen) mockUndoStack.pop();
+    for (const np of res.newPaths) {
+      restoredPaths.push(np);
+      const par = mockParentOf(np);
+      if (par) affectedSet.add(par);
+    }
+  } else if (top.kind === 'move') {
+    for (const pair of top.pairs) {
+      const fromParent = mockParentOf(pair.fromPath);
+      const toParent = mockParentOf(pair.toPath);
+      if (!fromParent || !toParent) continue;
+      const fromList = overlay.get(normalizeLocationKey(fromParent));
+      const toList = overlay.get(normalizeLocationKey(toParent));
+      if (!fromList || !toList) throw new Error('Исходная папка недоступна');
+      if (fromList.some((e) => normalizeLocationKey(e.path) === normalizeLocationKey(pair.fromPath))) {
+        throw new Error(`Путь уже занят: ${pair.fromPath}`);
+      }
+      const idx = toList.findIndex(
+        (e) => normalizeLocationKey(e.path) === normalizeLocationKey(pair.toPath),
+      );
+      if (idx < 0) throw new Error(`Элемент не найден: ${pair.toPath}`);
+      const [movedBack] = toList.splice(idx, 1);
+      movedBack.path = pair.fromPath;
+      movedBack.name = pair.fromPath.split('\\').pop() ?? movedBack.name;
+      fromList.push(movedBack);
+      if (movedBack.isDir) {
+        mockRewriteSubtreePaths(overlay, pair.toPath, pair.fromPath);
+      }
+      restoredPaths.push(pair.fromPath);
+      affectedSet.add(fromParent);
+      affectedSet.add(toParent);
+    }
+  } else if (top.kind === 'trash') {
+    const trash = ensureMockTrash();
+    for (const item of top.items) {
+      const list = overlay.get(item.parentKey);
+      if (!list) throw new Error('Исходная папка больше не существует');
+      if (list.some((e) => normalizeLocationKey(e.path) === normalizeLocationKey(item.entry.path))) {
+        throw new Error(`Элемент уже существует: ${item.entry.path}`);
+      }
+      list.push({ ...item.entry });
+      const tIdx = trash.findIndex((t) => t.path === item.trashPath);
+      if (tIdx >= 0) trash.splice(tIdx, 1);
+      restoredPaths.push(item.entry.path);
+      const par = mockParentOf(item.entry.path);
+      if (par) affectedSet.add(par);
+    }
+    affectedSet.add(VIRTUAL_TRASH_URI);
+  }
+
+  return {
+    undone: true,
+    label: top.label,
+    restoredPaths,
+    affectedDirs: Array.from(affectedSet),
+    remaining: mockUndoStack.length,
+  };
+}
+
+export function mockGetProperties(paths: string[]): ItemPropertiesDetails {
+  if (paths.length === 0) throw new Error('Не выбраны элементы для просмотра свойств');
+  if (paths.length === 1 && isVirtualLocation(paths[0])) {
+    const key = normalizeLocationKey(paths[0]);
+    return {
+      paths: [key],
+      isMulti: false,
+      isVirtual: true,
+      name: deriveTabLabel(key),
+      parentPath: null,
+      isDir: true,
+      itemCount: 1,
+      fileCount: 0,
+      folderCount: 1,
+      totalSizeBytes: 0,
+      createdMs: 0,
+      modifiedMs: 0,
+      accessedMs: 0,
+      extension: '',
+      category: 'folder',
+      isHidden: false,
+      isHiddenMixed: false,
+      isReadonly: true,
+      isReadonlyMixed: false,
+      isSystem: false,
+      isArchive: false,
+      cachedSha256: null,
+      cachedFolderSize: null,
+    };
+  }
+  if (paths.length === 1) {
+    const details = getMockItemInspectorDetails(paths[0]);
+    const key = normalizeLocationKey(details.path);
+    return {
+      paths: [details.path],
+      isMulti: false,
+      isVirtual: false,
+      name: details.name,
+      parentPath: details.parentPath,
+      isDir: details.isDir,
+      itemCount: 1,
+      fileCount: details.isDir ? 0 : 1,
+      folderCount: details.isDir ? 1 : 0,
+      totalSizeBytes: details.sizeBytes,
+      createdMs: details.createdMs,
+      modifiedMs: details.modifiedMs,
+      accessedMs: details.modifiedMs,
+      extension: details.extension,
+      category: details.category,
+      isHidden: details.isHidden,
+      isHiddenMixed: false,
+      isReadonly: mockReadonlySet.has(key),
+      isReadonlyMixed: false,
+      isSystem: false,
+      isArchive: true,
+      cachedSha256: details.cachedSha256,
+      cachedFolderSize: details.cachedFolderSize,
+    };
+  }
+
+  let fileCount = 0;
+  let folderCount = 0;
+  let totalSizeBytes = 0;
+  let latestMod = 0;
+  let hiddenT = 0;
+  let hiddenF = 0;
+  let roT = 0;
+  let roF = 0;
+  let commonParent: string | null = null;
+  let parentOk = true;
+
+  for (const p of paths) {
+    const entry = findMockEntryByPath(p);
+    if (!entry) throw new Error(`Элемент не найден: ${p}`);
+    if (entry.isDir) folderCount += 1;
+    else {
+      fileCount += 1;
+      totalSizeBytes += entry.sizeBytes;
+    }
+    latestMod = Math.max(latestMod, entry.modifiedMs);
+    if (entry.isHidden) hiddenT += 1;
+    else hiddenF += 1;
+    if (mockReadonlySet.has(normalizeLocationKey(entry.path))) roT += 1;
+    else roF += 1;
+    const par = mockParentOf(entry.path);
+    if (parentOk) {
+      if (commonParent === null) commonParent = par;
+      else if (par && normalizeLocationKey(commonParent) !== normalizeLocationKey(par)) {
+        commonParent = null;
+        parentOk = false;
+      }
+    }
+  }
+
+  return {
+    paths: [...paths],
+    isMulti: true,
+    isVirtual: false,
+    name: `Выбрано объектов: ${paths.length}`,
+    parentPath: commonParent,
+    isDir: fileCount === 0 && folderCount > 0,
+    itemCount: paths.length,
+    fileCount,
+    folderCount,
+    totalSizeBytes,
+    createdMs: 0,
+    modifiedMs: latestMod,
+    accessedMs: latestMod,
+    extension: '',
+    category: 'multi',
+    isHidden: hiddenT > 0 && hiddenF === 0,
+    isHiddenMixed: hiddenT > 0 && hiddenF > 0,
+    isReadonly: roT > 0 && roF === 0,
+    isReadonlyMixed: roT > 0 && roF > 0,
+    isSystem: false,
+    isArchive: true,
+    cachedSha256: null,
+    cachedFolderSize: null,
+  };
+}
+
+export function mockSetAttributes(
+  paths: string[],
+  hidden?: boolean | null,
+  readonly?: boolean | null,
+): number {
+  let updated = 0;
+  for (const p of paths) {
+    if (isVirtualLocation(p)) throw new Error('Нельзя изменять атрибуты виртуального раздела');
+    const entry = findMockEntryByPath(p);
+    if (!entry) throw new Error(`Элемент не найден: ${p}`);
+    if (hidden !== undefined && hidden !== null) {
+      entry.isHidden = hidden;
+    }
+    if (readonly !== undefined && readonly !== null) {
+      const k = normalizeLocationKey(entry.path);
+      if (readonly) mockReadonlySet.add(k);
+      else mockReadonlySet.delete(k);
+    }
+    updated += 1;
+  }
+  return updated;
+}
+
+export function mockPauseTransfer(jobId: string, paused: boolean): void {
+  const h = mockActiveTransfers.get(jobId);
+  if (!h) return;
+  h.paused = paused;
+  if (!paused) {
+    h.resumeWaiters.splice(0).forEach((fn) => fn());
+  }
+}
+
+export function mockCancelTransfer(jobId: string): void {
+  const h = mockActiveTransfers.get(jobId);
+  if (!h) return;
+  h.canceled = true;
+  h.paused = false;
+  h.pendingConflictResolve?.({ action: 'cancel', applyToAll: false });
+  h.pendingConflictResolve = null;
+  h.resumeWaiters.splice(0).forEach((fn) => fn());
+}
+
+export function mockResolveTransferConflict(
+  jobId: string,
+  action: TransferConflictAction,
+  applyToAll: boolean,
+): void {
+  const h = mockActiveTransfers.get(jobId);
+  if (!h) return;
+  if (action === 'cancel') {
+    mockCancelTransfer(jobId);
+    return;
+  }
+  if (applyToAll) h.applyAll = action;
+  const resolve = h.pendingConflictResolve;
+  h.pendingConflictResolve = null;
+  resolve?.({ action, applyToAll });
+}
+
+/**
+ * Browser-preview transfer simulator supporting real mutable mock FS copy/move,
+ * same-directory copy deduplication (`— копия`), `> 400 ms` progress card for large files
+ * (`>= 10 MiB` or `forceSlowMs`), Pause/Resume, Cancel, and interactive Conflict resolution.
+ */
+export function mockStartTransfer(
+  req: TransferRequest,
+  onProgress: (ev: TransferProgressEvent) => void,
+  opts?: { stepDelayMs?: number },
+): string {
+  if (req.sources.length === 0) throw new Error('Не выбраны объекты для переноса');
+  if (isVirtualLocation(req.targetDir)) {
+    throw new Error('Нельзя вставлять или переносить файлы в виртуальный раздел');
+  }
+  const overlay = ensureMockOverlay();
+  const targetKey = normalizeLocationKey(req.targetDir);
+  if (!overlay.has(targetKey)) {
+    throw new Error(`Папка назначения не найдена: ${req.targetDir}`);
+  }
+  for (const s of req.sources) {
+    if (isSameOrDescendantPath(s, req.targetDir)) {
+      throw new Error('Нельзя скопировать или переместить папку саму в себя');
+    }
+  }
+  const operation: 'copy' | 'move' =
+    req.mode === 'auto'
+      ? resolveDropMode(req.sources, req.targetDir, false, false)
+      : req.mode;
+
+  if (operation === 'move') {
+    const allSame = req.sources.every((s) => {
+      const p = mockParentOf(s);
+      return p !== null && normalizeLocationKey(p) === targetKey;
+    });
+    if (allSame) throw new Error('Элементы уже находятся в этой папке');
+  }
+
+  mockTransferSeq += 1;
+  const jobId = `mock-xfer-${mockTransferSeq}`;
+  const handle: MockTransferHandle = {
+    jobId,
+    paused: false,
+    canceled: false,
+    applyAll: null,
+    pendingConflictResolve: null,
+    resumeWaiters: [],
+  };
+  mockActiveTransfers.set(jobId, handle);
+
+  const sourceEntries = req.sources
+    .map((s) => findMockEntryByPath(s))
+    .filter((e): e is FileEntry => e !== null);
+  const totalBytes = sourceEntries.reduce(
+    (acc, e) => acc + (e.isDir ? 4_096 : Math.max(1, e.sizeBytes)),
+    0,
+  );
+  const sourceDir = mockParentOf(req.sources[0]) ?? '';
+  const isSlowTransfer =
+    totalBytes >= 10 * 1024 * 1024 || (opts?.stepDelayMs !== undefined && opts.stepDelayMs > 0);
+  const stepDelay = opts?.stepDelayMs ?? (isSlowTransfer ? 220 : 0);
+
+  const waitDelay = (ms: number) =>
+    ms <= 0 ? Promise.resolve() : new Promise<void>((res) => setTimeout(res, ms));
+
+  const waitWhilePaused = async (emitPaused: () => void, emitResumed: () => void) => {
+    if (!handle.paused || handle.canceled) return;
+    emitPaused();
+    while (handle.paused && !handle.canceled) {
+      await new Promise<void>((res) => handle.resumeWaiters.push(res));
+    }
+    if (!handle.canceled) emitResumed();
+  };
+
+  void (async () => {
+    // Yield one microtask so `mockStartTransfer` always returns `jobId` before any `onProgress` event fires
+    await Promise.resolve();
+    const completedPaths: string[] = [];
+    const movedUndo: Array<{ fromPath: string; toPath: string; entry: FileEntry }> = [];
+    const affected = new Set<string>([req.targetDir]);
+    let transferredBytes = 0;
+    let completedItems = 0;
+    let visible = false;
+    const startMs = Date.now();
+
+    const makeEvent = (
+      status: TransferProgressEvent['status'],
+      currentItem: string,
+      conflict: TransferConflictInfo | null,
+      error: string | null = null,
+    ): TransferProgressEvent => {
+      if (Date.now() - startMs >= 400 || status === 'conflict' || status === 'paused') {
+        visible = true;
+      }
+      const elapsedSec = Math.max(0.15, (Date.now() - startMs) / 1000);
+      const speed = transferredBytes > 0 ? Math.round(transferredBytes / elapsedSec) : 0;
+      const remBytes = Math.max(0, totalBytes - transferredBytes);
+      const eta = speed > 0 ? Math.ceil(remBytes / speed) : null;
+      return {
+        jobId,
+        operation,
+        status,
+        visible,
+        currentItem,
+        sourceDir,
+        targetDir: req.targetDir,
+        totalItems: req.sources.length,
+        completedItems,
+        totalBytes,
+        transferredBytes,
+        speedBytesPerSec: speed,
+        etaSeconds: eta,
+        conflict,
+        completedPaths: [...completedPaths],
+        affectedDirs: Array.from(affected),
+        error,
+      };
+    };
+
+    try {
+      for (let i = 0; i < req.sources.length; i += 1) {
+        if (handle.canceled) break;
+        const srcPath = req.sources[i];
+        const srcParent = mockParentOf(srcPath);
+        if (!srcParent) continue;
+        const srcParentKey = normalizeLocationKey(srcParent);
+        const srcList = overlay.get(srcParentKey);
+        const dstList = overlay.get(targetKey);
+        if (!srcList || !dstList) continue;
+        const srcIdx = srcList.findIndex(
+          (e) => normalizeLocationKey(e.path) === normalizeLocationKey(srcPath),
+        );
+        if (srcIdx < 0) continue;
+        const srcEntry = srcList[srcIdx];
+        affected.add(srcParent);
+
+        const sameDir = srcParentKey === targetKey;
+        if (operation === 'move' && sameDir) {
+          completedItems += 1;
+          continue;
+        }
+
+        let targetName = sameDir
+          ? nextUniqueMockName(
+              dstList.map((e) => e.name),
+              srcEntry.name,
+              srcEntry.isDir,
+              'copy',
+            )
+          : srcEntry.name;
+
+        const existingIdx = dstList.findIndex(
+          (e) => e.name.toLowerCase() === targetName.toLowerCase(),
+        );
+        let replaceExisting = false;
+
+        if (existingIdx >= 0) {
+          const existing = dstList[existingIdx];
+          let decision = handle.applyAll;
+          if (!decision) {
+            visible = true;
+            const conflictInfo: TransferConflictInfo = {
+              sourcePath: srcEntry.path,
+              targetPath: existing.path,
+              itemName: srcEntry.name,
+              isDir: srcEntry.isDir,
+              sourceSize: srcEntry.sizeBytes,
+              targetSize: existing.sizeBytes,
+              sourceModifiedMs: srcEntry.modifiedMs,
+              targetModifiedMs: existing.modifiedMs,
+              remainingItems: req.sources.length - i,
+            };
+            const conflictPromise = new Promise<{
+              action: TransferConflictAction;
+              applyToAll: boolean;
+            }>((resolve) => {
+              handle.pendingConflictResolve = resolve;
+            });
+            onProgress(makeEvent('conflict', srcEntry.name, conflictInfo));
+            const res = await conflictPromise;
+            if (handle.canceled || res.action === 'cancel') {
+              handle.canceled = true;
+              break;
+            }
+            decision = res.action;
+          }
+
+          if (decision === 'skip') {
+            transferredBytes += srcEntry.isDir ? 4_096 : Math.max(1, srcEntry.sizeBytes);
+            completedItems += 1;
+            onProgress(makeEvent('running', srcEntry.name, null));
+            continue;
+          }
+          if (decision === 'keep_both') {
+            targetName = nextUniqueMockName(
+              dstList.map((e) => e.name),
+              srcEntry.name,
+              srcEntry.isDir,
+              'create',
+            );
+          } else if (decision === 'replace') {
+            replaceExisting = true;
+          }
+        }
+
+        const itemBytes = srcEntry.isDir ? 4_096 : Math.max(1, srcEntry.sizeBytes);
+        const steps = isSlowTransfer ? 4 : 1;
+        for (let s = 1; s <= steps; s += 1) {
+          await waitWhilePaused(
+            () => onProgress(makeEvent('paused', srcEntry.name, null)),
+            () => onProgress(makeEvent('running', srcEntry.name, null)),
+          );
+          if (handle.canceled) break;
+          if (stepDelay > 0) {
+            await waitDelay(stepDelay);
+          }
+          transferredBytes = Math.min(
+            totalBytes,
+            transferredBytes + Math.ceil(itemBytes / steps),
+          );
+          if (s < steps || Date.now() - startMs >= 400) {
+            onProgress(makeEvent('running', srcEntry.name, null));
+          }
+        }
+        if (handle.canceled) break;
+
+        const targetPath = mockJoinPath(req.targetDir, targetName);
+        if (replaceExisting) {
+          const rIdx = dstList.findIndex(
+            (e) => e.name.toLowerCase() === targetName.toLowerCase(),
+          );
+          if (rIdx >= 0) {
+            const [old] = dstList.splice(rIdx, 1);
+            if (old.isDir) mockDeleteSubtree(overlay, old.path);
+          }
+        }
+
+        if (operation === 'move') {
+          const freshIdx = srcList.findIndex(
+            (e) => normalizeLocationKey(e.path) === normalizeLocationKey(srcPath),
+          );
+          if (freshIdx >= 0) {
+            const [moved] = srcList.splice(freshIdx, 1);
+            const fromPath = moved.path;
+            moved.name = targetName;
+            moved.path = targetPath;
+            dstList.push(moved);
+            if (moved.isDir) {
+              mockRewriteSubtreePaths(overlay, fromPath, targetPath);
+            }
+            movedUndo.push({ fromPath, toPath: targetPath, entry: { ...moved } });
+          }
+        } else {
+          const cloned: FileEntry = {
+            ...srcEntry,
+            name: targetName,
+            path: targetPath,
+            modifiedMs: Date.now(),
+          };
+          dstList.push(cloned);
+          if (cloned.isDir) {
+            mockCloneSubtree(overlay, srcEntry.path, targetPath);
+          }
+        }
+
+        completedPaths.push(targetPath);
+        completedItems += 1;
+      }
+
+      if (movedUndo.length > 0) {
+        mockUndoStack.push({
+          kind: 'move',
+          label:
+            movedUndo.length === 1
+              ? `Перемещение «${movedUndo[0].entry.name}»`
+              : `Перемещение (${movedUndo.length})`,
+          pairs: movedUndo,
+        });
+      }
+
+      onProgress(
+        makeEvent(
+          handle.canceled ? 'canceled' : 'completed',
+          sourceEntries[sourceEntries.length - 1]?.name ?? '',
+          null,
+        ),
+      );
+    } catch (err) {
+      onProgress(
+        makeEvent(
+          'error',
+          '',
+          null,
+          err instanceof Error ? err.message : String(err),
+        ),
+      );
+    } finally {
+      mockActiveTransfers.delete(jobId);
+    }
+  })();
+
+  return jobId;
 }
 
 const MOCK_TEXT_SNIPPETS: Record<string, string> = {
@@ -1271,7 +2331,8 @@ const mockFolderSizeCache = new Map<string, FolderSizeUpdate>();
 
 function findMockEntryByPath(targetPath: string): FileEntry | null {
   const key = normalizeLocationKey(targetPath);
-  for (const list of Object.values(MOCK_FOLDERS)) {
+  const overlay = ensureMockOverlay();
+  for (const list of overlay.values()) {
     for (const entry of list) {
       if (normalizeLocationKey(entry.path) === key) {
         return entry;
@@ -1328,6 +2389,7 @@ export function computeMockFolderSize(path: string, requestId = 'mock'): FolderS
   }
   let sizeBytes = 0;
   let itemCount = 0;
+  const overlay = ensureMockOverlay();
   const stack = [key];
   const visited = new Set<string>();
   while (stack.length > 0) {
@@ -1337,7 +2399,7 @@ export function computeMockFolderSize(path: string, requestId = 'mock'): FolderS
     const entries =
       cur === normalizeLocationKey(MOCK_STRESS_10K_PATH)
         ? getMockStress10kEntries()
-        : (MOCK_FOLDERS[cur] ?? []);
+        : (overlay.get(cur) ?? []);
     for (const entry of entries) {
       itemCount += 1;
       if (entry.isDir) {
@@ -1367,8 +2429,9 @@ export function getMockItemInspectorDetails(path: string): ItemInspectorDetails 
   const crumbs = buildMockBreadcrumbs(path);
   const parentPath = crumbs.length > 1 ? crumbs[crumbs.length - 2].path : null;
 
+  const overlay = ensureMockOverlay();
   if (!entry) {
-    const children = MOCK_FOLDERS[key];
+    const children = overlay.get(key);
     if (children) {
       return {
         name: deriveTabLabel(path),
@@ -1376,7 +2439,7 @@ export function getMockItemInspectorDetails(path: string): ItemInspectorDetails 
         parentPath,
         isDir: true,
         isHidden: false,
-        isReadonly: false,
+        isReadonly: mockReadonlySet.has(key),
         sizeBytes: 0,
         createdMs: MOCK_NOW_MS - 86_400_000 * 14,
         modifiedMs: MOCK_NOW_MS - 120_000,
@@ -1398,14 +2461,14 @@ export function getMockItemInspectorDetails(path: string): ItemInspectorDetails 
     const childList =
       key === normalizeLocationKey(MOCK_STRESS_10K_PATH)
         ? getMockStress10kEntries()
-        : (MOCK_FOLDERS[key] ?? []);
+        : (overlay.get(key) ?? []);
     return {
       name: entry.name,
       path: entry.path,
       parentPath,
       isDir: true,
       isHidden: entry.isHidden,
-      isReadonly: false,
+      isReadonly: mockReadonlySet.has(key),
       sizeBytes: 0,
       createdMs: entry.modifiedMs - 86_400_000 * 7,
       modifiedMs: entry.modifiedMs,
@@ -1436,7 +2499,7 @@ export function getMockItemInspectorDetails(path: string): ItemInspectorDetails 
     parentPath,
     isDir: false,
     isHidden: entry.isHidden,
-    isReadonly: false,
+    isReadonly: mockReadonlySet.has(key),
     sizeBytes: entry.sizeBytes,
     createdMs: entry.modifiedMs - 86_400_000 * 3,
     modifiedMs: entry.modifiedMs,
@@ -1481,6 +2544,7 @@ export function searchMockSubfolders(
             ? nowMs - 365 * 86_400_000
             : 0;
 
+  const overlay = ensureMockOverlay();
   const out: ExplorerSearchMatch[] = [];
   const stack: Array<{ dirKey: string; relDir: string }> = [{ dirKey: rootKey, relDir: '' }];
   const visited = new Set<string>();
@@ -1492,7 +2556,7 @@ export function searchMockSubfolders(
     const list =
       dirKey === normalizeLocationKey(MOCK_STRESS_10K_PATH)
         ? getMockStress10kEntries()
-        : (MOCK_FOLDERS[dirKey] ?? []);
+        : (overlay.get(dirKey) ?? []);
 
     for (const entry of list) {
       if (!filter.showHidden && entry.isHidden) continue;

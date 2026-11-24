@@ -2441,10 +2441,35 @@ async fn fs_create_folder(parent_path: String, name: String) -> Result<FileEntry
 }
 
 #[tauri::command]
-async fn fs_rename_item(path: String, new_name: String) -> Result<FileEntry, String> {
-    tauri::async_runtime::spawn_blocking(move || file_explorer::fs_rename_item(&path, &new_name))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+async fn fs_create_file(
+    parent_path: String,
+    name: String,
+    content: Option<String>,
+) -> Result<FileEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::fs_create_file(&parent_path, &name, content.as_deref())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_rename_item(
+    state: State<'_, MacAppState>,
+    path: String,
+    new_name: String,
+) -> Result<FileEntry, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        let old_norm = file_explorer::normalize_posix_path(&path)?;
+        let entry = file_explorer::fs_rename_item(&old_norm, &new_name)?;
+        if entry.path != old_norm {
+            services.record_single_rename(old_norm, entry.path.clone(), &entry.name);
+        }
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -2455,10 +2480,146 @@ async fn fs_copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn fs_set_clipboard_files(
+    paths: Vec<String>,
+    operation: String,
+) -> Result<file_explorer::FileClipboardState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::fs_set_clipboard_files(paths, &operation)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_get_clipboard_files() -> Result<file_explorer::FileClipboardState, String> {
+    tauri::async_runtime::spawn_blocking(file_explorer::fs_get_clipboard_files)
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_clear_clipboard_if_cut() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(file_explorer::fs_clear_clipboard_if_cut)
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
 async fn fs_trash_items(paths: Vec<String>) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || file_explorer::fs_trash_items(paths))
         .await
         .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_delete_permanent(paths: Vec<String>, confirmed: bool) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || file_explorer::fs_delete_permanent(paths, confirmed))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_undo_last(state: State<'_, MacAppState>) -> Result<file_explorer::UndoResult, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.undo_last())
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn fs_get_undo_status(state: State<MacAppState>) -> file_explorer::UndoStatus {
+    state.explorer_services.undo_status()
+}
+
+#[tauri::command]
+fn fs_start_transfer(
+    app: AppHandle,
+    state: State<MacAppState>,
+    request: file_explorer::TransferRequest,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .transfers
+        .start_transfer(request, move |ev| {
+            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+        })
+}
+
+#[tauri::command]
+fn fs_pause_transfer(
+    state: State<MacAppState>,
+    job_id: String,
+    paused: bool,
+) -> Result<(), String> {
+    state
+        .explorer_services
+        .transfers
+        .pause_transfer(&job_id, paused)
+}
+
+#[tauri::command]
+fn fs_cancel_transfer(state: State<MacAppState>, job_id: String) -> Result<(), String> {
+    state.explorer_services.transfers.cancel_transfer(&job_id)
+}
+
+#[tauri::command]
+fn fs_resolve_transfer_conflict(
+    state: State<MacAppState>,
+    job_id: String,
+    action: String,
+    apply_to_all: bool,
+) -> Result<(), String> {
+    state
+        .explorer_services
+        .transfers
+        .resolve_conflict(&job_id, &action, apply_to_all)
+}
+
+#[tauri::command]
+async fn fs_batch_rename(
+    state: State<'_, MacAppState>,
+    pairs: Vec<file_explorer::BatchRenamePair>,
+) -> Result<file_explorer::BatchRenameResult, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.fs_batch_rename(pairs))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_get_properties(
+    state: State<'_, MacAppState>,
+    paths: Vec<String>,
+) -> Result<file_explorer::ItemPropertiesDetails, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.fs_get_properties(paths))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_set_attributes(
+    paths: Vec<String>,
+    hidden: Option<bool>,
+    readonly: Option<bool>,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::fs_set_attributes(paths, hidden, readonly)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_open_native_properties(paths: Vec<String>) -> Result<(), String> {
+    file_explorer::open_native_properties_macos(paths)
+}
+
+#[tauri::command]
+async fn fs_start_outbound_drag(paths: Vec<String>) -> Result<String, String> {
+    file_explorer::start_outbound_drag_macos(paths)
 }
 
 #[tauri::command]
@@ -2882,9 +3043,25 @@ pub fn run() {
             get_file_thumbnails,
             fs_open_item,
             fs_create_folder,
+            fs_create_file,
             fs_rename_item,
             fs_copy_files_to_clipboard,
+            fs_set_clipboard_files,
+            fs_get_clipboard_files,
+            fs_clear_clipboard_if_cut,
             fs_trash_items,
+            fs_delete_permanent,
+            fs_undo_last,
+            fs_get_undo_status,
+            fs_start_transfer,
+            fs_pause_transfer,
+            fs_cancel_transfer,
+            fs_resolve_transfer_conflict,
+            fs_batch_rename,
+            fs_get_properties,
+            fs_set_attributes,
+            fs_open_native_properties,
+            fs_start_outbound_drag,
             fs_open_in_explorer,
             list_subfolders,
             eject_drive,

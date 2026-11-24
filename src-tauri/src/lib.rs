@@ -6554,11 +6554,32 @@ async fn fs_open_item(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn fs_create_folder(
+    state: State<'_, AppState>,
     parent_path: String,
     name: String,
 ) -> Result<file_explorer::FileEntry, String> {
+    let services = Arc::clone(&state.explorer_services);
     tauri::async_runtime::spawn_blocking(move || {
-        file_explorer::fs_create_folder(&parent_path, &name)
+        let created = file_explorer::fs_create_folder(&parent_path, &name)?;
+        services.folder_sizes.invalidate_path_and_ancestors(&created.path);
+        Ok(created)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_create_file(
+    state: State<'_, AppState>,
+    parent_path: String,
+    name: String,
+    content: Option<String>,
+) -> Result<file_explorer::FileEntry, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        let created = file_explorer::fs_create_file(&parent_path, &name, content.as_deref())?;
+        services.folder_sizes.invalidate_path_and_ancestors(&created.path);
+        Ok(created)
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
@@ -6566,12 +6587,21 @@ async fn fs_create_folder(
 
 #[tauri::command]
 async fn fs_rename_item(
+    state: State<'_, AppState>,
     path: String,
     new_name: String,
 ) -> Result<file_explorer::FileEntry, String> {
-    tauri::async_runtime::spawn_blocking(move || file_explorer::fs_rename_item(&path, &new_name))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        let old_norm = file_explorer::normalize_windows_path(&path)?;
+        let entry = file_explorer::fs_rename_item(&old_norm, &new_name)?;
+        if entry.path != old_norm {
+            services.record_single_rename(old_norm, entry.path.clone(), &entry.name);
+        }
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -6584,10 +6614,182 @@ async fn fs_copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn fs_trash_items(paths: Vec<String>) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || file_explorer::fs_trash_items(paths))
+async fn fs_set_clipboard_files(
+    paths: Vec<String>,
+    operation: String,
+) -> Result<file_explorer::FileClipboardState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::fs_set_clipboard_files(paths, &operation)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_get_clipboard_files() -> Result<file_explorer::FileClipboardState, String> {
+    tauri::async_runtime::spawn_blocking(file_explorer::fs_get_clipboard_files)
         .await
         .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_clear_clipboard_if_cut() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(file_explorer::fs_clear_clipboard_if_cut)
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_trash_items(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        let records = file_explorer::fs_trash_items_with_records(paths)?;
+        let count = records.len();
+        services.record_trashed_records(&records);
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_delete_permanent(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    confirmed: bool,
+) -> Result<usize, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        let count = file_explorer::fs_delete_permanent(paths.clone(), confirmed)?;
+        for p in &paths {
+            if let Ok(norm) = file_explorer::normalize_windows_path(p) {
+                services.folder_sizes.invalidate_path_and_ancestors(&norm);
+            }
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_undo_last(state: State<'_, AppState>) -> Result<file_explorer::UndoResult, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.undo_last())
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn fs_get_undo_status(state: State<AppState>) -> file_explorer::UndoStatus {
+    state.explorer_services.undo_status()
+}
+
+#[tauri::command]
+fn fs_start_transfer(
+    app: AppHandle,
+    state: State<AppState>,
+    request: file_explorer::TransferRequest,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .transfers
+        .start_transfer(request, move |ev| {
+            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+        })
+}
+
+#[tauri::command]
+fn fs_pause_transfer(
+    state: State<AppState>,
+    job_id: String,
+    paused: bool,
+) -> Result<(), String> {
+    state
+        .explorer_services
+        .transfers
+        .pause_transfer(&job_id, paused)
+}
+
+#[tauri::command]
+fn fs_cancel_transfer(state: State<AppState>, job_id: String) -> Result<(), String> {
+    state.explorer_services.transfers.cancel_transfer(&job_id)
+}
+
+#[tauri::command]
+fn fs_resolve_transfer_conflict(
+    state: State<AppState>,
+    job_id: String,
+    action: String,
+    apply_to_all: bool,
+) -> Result<(), String> {
+    state
+        .explorer_services
+        .transfers
+        .resolve_conflict(&job_id, &action, apply_to_all)
+}
+
+#[tauri::command]
+async fn fs_batch_rename(
+    state: State<'_, AppState>,
+    pairs: Vec<file_explorer::BatchRenamePair>,
+) -> Result<file_explorer::BatchRenameResult, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.fs_batch_rename(pairs))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_get_properties(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<file_explorer::ItemPropertiesDetails, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.fs_get_properties(paths))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_set_attributes(
+    paths: Vec<String>,
+    hidden: Option<bool>,
+    readonly: Option<bool>,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::fs_set_attributes(paths, hidden, readonly)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn fs_open_native_properties(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let res = file_explorer::open_native_properties_on_sta(paths);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
+    rx.await
+        .map_err(|_| "Запрос системных свойств прерван".to_string())?
+}
+
+#[tauri::command]
+async fn fs_start_outbound_drag(app: AppHandle, paths: Vec<String>) -> Result<String, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let res = file_explorer::start_outbound_ole_drag_on_sta(paths);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
+    rx.await
+        .map_err(|_| "Системное перетаскивание прервано".to_string())?
 }
 
 #[tauri::command]
@@ -7262,9 +7464,25 @@ pub fn run(hide_native: bool) {
             get_file_thumbnails,
             fs_open_item,
             fs_create_folder,
+            fs_create_file,
             fs_rename_item,
             fs_copy_files_to_clipboard,
+            fs_set_clipboard_files,
+            fs_get_clipboard_files,
+            fs_clear_clipboard_if_cut,
             fs_trash_items,
+            fs_delete_permanent,
+            fs_undo_last,
+            fs_get_undo_status,
+            fs_start_transfer,
+            fs_pause_transfer,
+            fs_cancel_transfer,
+            fs_resolve_transfer_conflict,
+            fs_batch_rename,
+            fs_get_properties,
+            fs_set_attributes,
+            fs_open_native_properties,
+            fs_start_outbound_drag,
             fs_open_in_explorer,
             list_subfolders,
             eject_drive,
@@ -9829,6 +10047,37 @@ mod integration_tests {
         assert!(src.contains("explorer-fs-changed"));
         assert!(src.contains("explorer-search-batch"));
         assert!(src.contains("explorer-folder-size"));
+    }
+
+    #[test]
+    fn story23_explorer_file_ops_commands_and_safety_invariants() {
+        let src = include_str!("lib.rs");
+        for cmd in [
+            "fs_create_file",
+            "fs_set_clipboard_files",
+            "fs_get_clipboard_files",
+            "fs_clear_clipboard_if_cut",
+            "fs_delete_permanent",
+            "fs_undo_last",
+            "fs_get_undo_status",
+            "fs_start_transfer",
+            "fs_pause_transfer",
+            "fs_cancel_transfer",
+            "fs_resolve_transfer_conflict",
+            "fs_batch_rename",
+            "fs_get_properties",
+            "fs_set_attributes",
+            "fs_open_native_properties",
+            "fs_start_outbound_drag",
+        ] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 2.3 command `{cmd}`"
+            );
+        }
+        assert!(src.contains("explorer-transfer-progress"));
+        assert!(src.contains("open_native_properties_on_sta"));
+        assert!(src.contains("start_outbound_ole_drag_on_sta"));
     }
 }
 }

@@ -7,54 +7,71 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
+use windows::core::{implement, Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, BOOL, BOOLEAN, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, POINT, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK,
+    CloseHandle, GlobalFree, BOOL, BOOLEAN, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
+    DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE,
+    OLE_E_ADVISENOTSUPPORTED, POINT, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK,
 };
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    FILE_ATTRIBUTE_HIDDEN, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives,
+    GetVolumeInformationW, SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAdviseSink, IBindCtx,
+    IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
+    IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGM, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_STORAGE_EJECT_MEDIA,
     IOCTL_STORAGE_MEDIA_REMOVAL, PREVENT_MEDIA_REMOVAL,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GHND};
+use windows::Win32::System::Ole::{
+    DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE,
+    DROPEFFECT_NONE,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::SystemServices::SFGAO_FOLDER;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS, SFGAO_FOLDER};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem,
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHFileOperationW,
-    SHGetKnownFolderItem, ShellExecuteW, ShellLink, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    BHID_DataObject, BHID_EnumItems, FOLDERID_RecycleBinFolder, FileOperation, IEnumShellItems,
+    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+    IShellItemImageFactory, IShellLinkW, ILFree, SHCreateItemFromParsingName,
+    SHCreateShellItemArrayFromIDLists, SHFileOperationW, SHGetKnownFolderItem,
+    SHMultiFileProperties, SHObjectProperties, SHParseDisplayName, ShellExecuteW, ShellLink,
+    DROPFILES, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FO_DELETE, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHOP_FILEPATH, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
@@ -1784,8 +1801,65 @@ pub fn fs_open_item(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Splits a filename into `(stem, dot_ext)` preserving dotfiles like `.gitignore` as whole stem.
+pub fn split_stem_and_ext(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        return (name, "");
+    }
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 && dot + 1 < name.len() {
+            return (&name[..dot], &name[dot..]);
+        }
+    }
+    (name, "")
+}
+
+/// Generates a unique child name inside `parent_dir` (`"Name"`, `"Name (2)"`, `"Name (3)"`, ...).
+pub fn generate_unique_child_name(
+    parent_dir: &Path,
+    desired_name: &str,
+    is_dir: bool,
+) -> Result<String, String> {
+    let valid = validate_windows_filename(desired_name)?;
+    let first = parent_dir.join(&valid);
+    if !first.exists() && fs::symlink_metadata(&first).is_err() {
+        return Ok(valid);
+    }
+    let (stem, ext) = split_stem_and_ext(&valid, is_dir);
+    for idx in 2..=10_000 {
+        let candidate = format!("{stem} ({idx}){ext}");
+        let p = parent_dir.join(&candidate);
+        if !p.exists() && fs::symlink_metadata(&p).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err("Не удалось подобрать уникальное имя для объекта".to_string())
+}
+
+/// Generates a same-directory copy deduplicated name (`"Имя — копия.ext"`, `"Имя — копия (2).ext"`).
+pub fn generate_copy_dedup_name(parent_dir: &Path, original_name: &str, is_dir: bool) -> Result<String, String> {
+    let valid = validate_windows_filename(original_name)?;
+    let (stem, ext) = split_stem_and_ext(&valid, is_dir);
+    let first_name = format!("{stem} — копия{ext}");
+    let first_path = parent_dir.join(&first_name);
+    if !first_path.exists() && fs::symlink_metadata(&first_path).is_err() {
+        return Ok(first_name);
+    }
+    for idx in 2..=10_000 {
+        let candidate = format!("{stem} — копия ({idx}){ext}");
+        let p = parent_dir.join(&candidate);
+        if !p.exists() && fs::symlink_metadata(&p).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err("Не удалось подобрать уникальное имя для копии".to_string())
+}
+
 /// Creates a new folder under `parent_path` after Windows filename validation.
 pub fn fs_create_folder(parent_path: &str, name: &str) -> Result<FileEntry, String> {
+    if normalize_virtual_location(parent_path).is_some() {
+        return Err("Нельзя создавать объекты в виртуальном разделе".to_string());
+    }
     let parent_norm = normalize_windows_path(parent_path)?;
     let parent = Path::new(&parent_norm);
     if !parent.is_dir() {
@@ -1808,6 +1882,51 @@ pub fn fs_create_folder(parent_path: &str, name: &str) -> Result<FileEntry, Stri
     };
     let meta = fs::metadata(&target_path).ok();
     Ok(build_file_entry(valid_name, target_norm, meta.as_ref(), true))
+}
+
+/// Atomically creates a new file under `parent_path` using `create_new(true)` (never overwrites).
+pub fn fs_create_file(
+    parent_path: &str,
+    name: &str,
+    content: Option<&str>,
+) -> Result<FileEntry, String> {
+    if normalize_virtual_location(parent_path).is_some() {
+        return Err("Нельзя создавать файлы в виртуальном разделе".to_string());
+    }
+    let parent_norm = normalize_windows_path(parent_path)?;
+    let parent = Path::new(&parent_norm);
+    if !parent.is_dir() {
+        return Err(format!("Родительская папка не найдена: {parent_norm}"));
+    }
+
+    let valid_name = validate_windows_filename(name)?;
+    let target_path = parent.join(&valid_name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target_path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("Элемент «{valid_name}» уже существует")
+            } else {
+                format!("Не удалось создать файл «{valid_name}»: {e}")
+            }
+        })?;
+    if let Some(text) = content {
+        if !text.is_empty() {
+            file.write_all(text.as_bytes())
+                .map_err(|e| format!("Не удалось записать содержимое файла «{valid_name}»: {e}"))?;
+        }
+    }
+    drop(file);
+
+    let target_norm = if parent_norm.ends_with('\\') {
+        format!("{parent_norm}{valid_name}")
+    } else {
+        format!("{parent_norm}\\{valid_name}")
+    };
+    let meta = fs::metadata(&target_path).ok();
+    Ok(build_file_entry(valid_name, target_norm, meta.as_ref(), false))
 }
 
 /// Atomically renames a file or folder within the same parent directory and invalidates thumbnails.
@@ -1927,62 +2046,683 @@ unsafe fn open_clipboard_with_retry(attempts: usize, delay_ms: u64) -> bool {
     false
 }
 
-/// Copies one or more filesystem items into the Windows clipboard as `CF_HDROP`.
-pub fn fs_copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileClipboardState {
+    pub paths: Vec<String>,
+    /// `"copy"` | `"cut"` | `"none"`
+    pub operation: String,
+}
+
+/// Encodes `Preferred DropEffect` DWORD (`1` = `DROPEFFECT_COPY`, `2` = `DROPEFFECT_MOVE`).
+pub fn build_drop_effect_bytes(operation: &str) -> Result<[u8; 4], String> {
+    match operation.trim().to_ascii_lowercase().as_str() {
+        "copy" => Ok(DROPEFFECT_COPY.0.to_le_bytes()),
+        "cut" | "move" => Ok(DROPEFFECT_MOVE.0.to_le_bytes()),
+        other => Err(format!("Неизвестная операция буфера обмена: {other}")),
+    }
+}
+
+/// Parses a Windows `CF_HDROP` memory payload (`DROPFILES` + UTF-16LE/ANSI double-null list).
+pub fn parse_cf_hdrop_payload_bytes(bytes: &[u8]) -> Vec<String> {
+    let header_size = std::mem::size_of::<DROPFILES>();
+    if bytes.len() < header_size {
+        return Vec::new();
+    }
+    let p_files = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let f_wide = i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) != 0;
+    if p_files >= bytes.len() {
+        return Vec::new();
+    }
+    let tail = &bytes[p_files..];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if f_wide {
+        let mut units = Vec::with_capacity(tail.len() / 2);
+        for chunk in tail.chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        let mut start = 0usize;
+        while start < units.len() {
+            let mut end = start;
+            while end < units.len() && units[end] != 0 {
+                end += 1;
+            }
+            if end == start {
+                break;
+            }
+            let raw = String::from_utf16_lossy(&units[start..end]);
+            if let Ok(norm) = normalize_windows_path(&raw) {
+                if seen.insert(norm.to_lowercase()) {
+                    out.push(norm);
+                }
+            }
+            start = end + 1;
+        }
+    } else {
+        for slice in tail.split(|&b| b == 0) {
+            if slice.is_empty() {
+                break;
+            }
+            let raw = String::from_utf8_lossy(slice);
+            if let Ok(norm) = normalize_windows_path(&raw) {
+                if seen.insert(norm.to_lowercase()) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn preferred_drop_effect_format() -> u32 {
+    static FMT: OnceLock<u32> = OnceLock::new();
+    *FMT.get_or_init(|| {
+        let name = wide("Preferred DropEffect");
+        unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) }
+    })
+}
+
+unsafe fn alloc_hglobal_copy(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    let hmem = match GlobalAlloc(GHND, bytes.len()) {
+        Ok(h) if !h.0.is_null() => h,
+        Ok(_) => return Err("Не удалось выделить память для буфера обмена".to_string()),
+        Err(e) => return Err(format!("Ошибка GlobalAlloc: {e}")),
+    };
+    let ptr = GlobalLock(hmem) as *mut u8;
+    if ptr.is_null() {
+        let _ = GlobalFree(hmem);
+        return Err("Не удалось заблокировать память буфера обмена".to_string());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    let _ = GlobalUnlock(hmem);
+    Ok(hmem)
+}
+
+/// Writes `CF_HDROP` + `Preferred DropEffect` (`copy` or `cut`) into the Windows clipboard.
+pub fn fs_set_clipboard_files(
+    paths: Vec<String>,
+    operation: &str,
+) -> Result<FileClipboardState, String> {
+    let op_norm = match operation.trim().to_ascii_lowercase().as_str() {
+        "copy" => "copy",
+        "cut" | "move" => "cut",
+        other => return Err(format!("Неизвестный режим буфера обмена: {other}")),
+    };
     if paths.is_empty() {
-        return Err("Не выбраны файлы для копирования".to_string());
+        return Err("Не выбраны файлы для операции буфера обмена".to_string());
     }
     let mut verified = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::new();
     for raw in &paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Нельзя копировать или вырезать виртуальные разделы".to_string());
+        }
         let norm = normalize_windows_path(raw)?;
+        if is_root_path(&norm) {
+            return Err(format!("Нельзя выполнить операцию для корневого диска: {norm}"));
+        }
         if fs::symlink_metadata(&norm).is_err() {
             return Err(format!("Элемент не найден: {norm}"));
         }
-        verified.push(norm);
+        if seen.insert(norm.to_lowercase()) {
+            verified.push(norm);
+        }
     }
-    let payload = build_cf_hdrop_payload_bytes(&verified)?;
+    let hdrop_payload = build_cf_hdrop_payload_bytes(&verified)?;
+    let drop_effect_bytes = build_drop_effect_bytes(op_norm)?;
+    let drop_effect_fmt = preferred_drop_effect_format();
 
     unsafe {
-        let hmem = match GlobalAlloc(GHND, payload.len()) {
-            Ok(h) if !h.0.is_null() => h,
-            Ok(_) => return Err("Не удалось выделить память для буфера обмена".to_string()),
-            Err(e) => return Err(format!("Ошибка GlobalAlloc: {e}")),
+        let hmem_drop = alloc_hglobal_copy(&hdrop_payload)?;
+        let hmem_effect = if drop_effect_fmt != 0 {
+            match alloc_hglobal_copy(&drop_effect_bytes) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    let _ = GlobalFree(hmem_drop);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
         };
 
-        let ptr = GlobalLock(hmem) as *mut u8;
-        if ptr.is_null() {
-            let _ = GlobalFree(hmem);
-            return Err("Не удалось заблокировать память буфера обмена".to_string());
-        }
-        std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
-        let _ = GlobalUnlock(hmem);
-
         if !open_clipboard_with_retry(CLIPBOARD_OPEN_RETRIES, CLIPBOARD_RETRY_DELAY_MS) {
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(hmem_drop);
+            if let Some(h) = hmem_effect {
+                let _ = GlobalFree(h);
+            }
             return Err("Не удалось открыть буфер обмена".to_string());
         }
 
         if let Err(e) = EmptyClipboard() {
             let _ = CloseClipboard();
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(hmem_drop);
+            if let Some(h) = hmem_effect {
+                let _ = GlobalFree(h);
+            }
             return Err(format!("Не удалось очистить буфер обмена: {e}"));
         }
 
-        // Windows owns `hmem` only when `SetClipboardData` succeeds.
-        if let Err(e) = SetClipboardData(CF_HDROP, HANDLE(hmem.0)) {
+        // Windows owns each HGLOBAL only after `SetClipboardData` succeeds.
+        if let Err(e) = SetClipboardData(CF_HDROP, HANDLE(hmem_drop.0)) {
             let _ = CloseClipboard();
-            let _ = GlobalFree(hmem);
+            let _ = GlobalFree(hmem_drop);
+            if let Some(h) = hmem_effect {
+                let _ = GlobalFree(h);
+            }
             return Err(format!("Не удалось записать файлы в буфер обмена: {e}"));
         }
 
+        if let Some(h_eff) = hmem_effect {
+            if SetClipboardData(drop_effect_fmt, HANDLE(h_eff.0)).is_err() {
+                let _ = GlobalFree(h_eff);
+            }
+        }
+
         let _ = CloseClipboard();
+    }
+
+    Ok(FileClipboardState {
+        paths: verified,
+        operation: op_norm.to_string(),
+    })
+}
+
+/// Reads current Windows file clipboard (`CF_HDROP` + `Preferred DropEffect`).
+pub fn fs_get_clipboard_files() -> Result<FileClipboardState, String> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return Ok(FileClipboardState {
+                paths: Vec::new(),
+                operation: "none".to_string(),
+            });
+        }
+        if !open_clipboard_with_retry(CLIPBOARD_OPEN_RETRIES, CLIPBOARD_RETRY_DELAY_MS) {
+            return Err("Не удалось открыть буфер обмена".to_string());
+        }
+
+        let mut paths = Vec::new();
+        if let Ok(handle) = GetClipboardData(CF_HDROP) {
+            if !handle.0.is_null() {
+                let hmem = HGLOBAL(handle.0);
+                let size = GlobalSize(hmem);
+                let ptr = GlobalLock(hmem) as *const u8;
+                if !ptr.is_null() && size > 0 {
+                    let slice = std::slice::from_raw_parts(ptr, size);
+                    paths = parse_cf_hdrop_payload_bytes(slice);
+                }
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(hmem);
+                }
+            }
+        }
+
+        let mut operation = if paths.is_empty() {
+            "none".to_string()
+        } else {
+            "copy".to_string()
+        };
+
+        if !paths.is_empty() {
+            let drop_effect_fmt = preferred_drop_effect_format();
+            if drop_effect_fmt != 0 && IsClipboardFormatAvailable(drop_effect_fmt).is_ok() {
+                if let Ok(handle) = GetClipboardData(drop_effect_fmt) {
+                    if !handle.0.is_null() {
+                        let hmem = HGLOBAL(handle.0);
+                        let size = GlobalSize(hmem);
+                        let ptr = GlobalLock(hmem) as *const u8;
+                        if !ptr.is_null() && size >= 4 {
+                            let val = u32::from_le_bytes([
+                                *ptr,
+                                *ptr.add(1),
+                                *ptr.add(2),
+                                *ptr.add(3),
+                            ]);
+                            if (val & DROPEFFECT_MOVE.0) != 0 && (val & DROPEFFECT_COPY.0) == 0 {
+                                operation = "cut".to_string();
+                            }
+                        }
+                        if !ptr.is_null() {
+                            let _ = GlobalUnlock(hmem);
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+        Ok(FileClipboardState { paths, operation })
+    }
+}
+
+/// Clears the Windows clipboard ONLY if it currently holds a `"cut"` file list.
+pub fn fs_clear_clipboard_if_cut() -> Result<bool, String> {
+    let state = fs_get_clipboard_files()?;
+    if state.operation != "cut" {
+        return Ok(false);
+    }
+    unsafe {
+        if !open_clipboard_with_retry(CLIPBOARD_OPEN_RETRIES, CLIPBOARD_RETRY_DELAY_MS) {
+            return Ok(false);
+        }
+        let cleared = EmptyClipboard().is_ok();
+        let _ = CloseClipboard();
+        Ok(cleared)
+    }
+}
+
+/// Copies one or more filesystem items into the Windows clipboard as `CF_HDROP` + `DROPEFFECT_COPY`.
+pub fn fs_copy_files_to_clipboard(paths: Vec<String>) -> Result<(), String> {
+    fs_set_clipboard_files(paths, "copy").map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashedItemRecord {
+    pub original_path: String,
+    pub recycle_bin_path: Option<String>,
+    pub is_dir: bool,
+}
+
+#[implement(IFileOperationProgressSink)]
+struct TrashProgressSink {
+    records: Arc<Mutex<Vec<TrashedItemRecord>>>,
+}
+
+impl IFileOperationProgressSink_Impl for TrashProgressSink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn FinishOperations(&self, _hrresult: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrrename: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrmove: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrcopy: HRESULT,
+        _psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreDeleteItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostDeleteItem(
+        &self,
+        _dwflags: u32,
+        psiitem: Option<&IShellItem>,
+        hrdelete: HRESULT,
+        psinewlycreated: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        if hrdelete.is_ok() {
+            let orig_path = psiitem.and_then(|item| unsafe {
+                item.GetDisplayName(SIGDN_FILESYSPATH)
+                    .ok()
+                    .and_then(pwstr_to_string_and_free)
+                    .and_then(|s| normalize_windows_path(&s).ok())
+            });
+            let is_dir = psiitem
+                .map(|item| unsafe {
+                    item.GetAttributes(SFGAO_FOLDER)
+                        .map(|a| (a.0 & SFGAO_FOLDER.0) != 0)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            let recycle_path = psinewlycreated.and_then(|item| unsafe {
+                item.GetDisplayName(SIGDN_FILESYSPATH)
+                    .ok()
+                    .and_then(pwstr_to_string_and_free)
+                    .and_then(|s| normalize_windows_path(&s).ok())
+            });
+            if let Some(original_path) = orig_path {
+                lock_unpoisoned(&self.records).push(TrashedItemRecord {
+                    original_path,
+                    recycle_bin_path: recycle_path,
+                    is_dir,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn PreNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Option<&IShellItem>,
+        _psznewname: &PCWSTR,
+        _psztemplatename: &PCWSTR,
+        _dwfileattributes: u32,
+        _hrnew: HRESULT,
+        _psinewitem: Option<&IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
         Ok(())
     }
 }
 
-/// Safely moves files/folders to the Windows Recycle Bin (`SHFileOperationW` + `FOF_ALLOWUNDO`).
-/// Permanent deletion is strictly forbidden.
+/// Moves files/folders to the Windows Recycle Bin via `IFileOperation` + `FOFX_RECYCLEONDELETE`
+/// capturing each item's `$R...` restore path for `Ctrl+Z` undo, falling back to `SHFileOperationW`.
+pub fn fs_trash_items_with_records(paths: Vec<String>) -> Result<Vec<TrashedItemRecord>, String> {
+    if paths.is_empty() {
+        return Err("Не выбраны элементы для удаления".to_string());
+    }
+
+    let mut unique_paths: Vec<(String, bool)> = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::new();
+    for raw in &paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Нельзя удалить виртуальный раздел".to_string());
+        }
+        let norm = normalize_windows_path(raw)?;
+        if is_root_path(&norm) {
+            return Err(format!("Нельзя удалить корневой диск: {norm}"));
+        }
+        let meta = fs::symlink_metadata(&norm)
+            .map_err(|_| format!("Элемент не найден: {norm}"))?;
+        if seen.insert(norm.to_lowercase()) {
+            unique_paths.push((norm, meta.is_dir()));
+        }
+    }
+
+    let _com = ExplorerComGuard::init_sta();
+
+    let mut shell_records: Option<Vec<TrashedItemRecord>> = None;
+    let file_op_res: windows::core::Result<IFileOperation> =
+        unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) };
+
+    if let Ok(file_op) = file_op_res {
+        let records_arc = Arc::new(Mutex::new(Vec::<TrashedItemRecord>::new()));
+        let sink: IFileOperationProgressSink = TrashProgressSink {
+            records: Arc::clone(&records_arc),
+        }
+        .into();
+
+        let flags = FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_SILENT
+            | FOF_NOERRORUI
+            | FOFX_RECYCLEONDELETE;
+
+        let setup_ok = unsafe {
+            file_op.SetOperationFlags(flags).is_ok()
+                && unique_paths.iter().all(|(p, _)| {
+                    let wp = wide(p);
+                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wp.as_ptr()), None)
+                        .and_then(|item| file_op.DeleteItem(&item, None))
+                        .is_ok()
+                })
+        };
+
+        if setup_ok {
+            let cookie = unsafe { file_op.Advise(&sink).ok() };
+            let perf_res = unsafe { file_op.PerformOperations() };
+            if let Some(c) = cookie {
+                unsafe {
+                    let _ = file_op.Unadvise(c);
+                }
+            }
+            let aborted = unsafe {
+                file_op
+                    .GetAnyOperationsAborted()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+            };
+            if perf_res.is_ok() && !aborted {
+                let captured = lock_unpoisoned(&records_arc).clone();
+                let out = if captured.is_empty() {
+                    unique_paths
+                        .iter()
+                        .map(|(p, is_dir)| TrashedItemRecord {
+                            original_path: p.clone(),
+                            recycle_bin_path: None,
+                            is_dir: *is_dir,
+                        })
+                        .collect()
+                } else {
+                    captured
+                };
+                shell_records = Some(out);
+            } else if let Err(e) = perf_res {
+                return Err(format!("Не удалось переместить в корзину: {e}"));
+            } else {
+                return Err("Перемещение в корзину было отменено".to_string());
+            }
+        }
+    }
+
+    let records = match shell_records {
+        Some(recs) => recs,
+        None => {
+            // Fallback to SHFileOperationW + FOF_ALLOWUNDO if COM IFileOperation could not initialize
+            let plain_paths: Vec<String> = unique_paths.iter().map(|(p, _)| p.clone()).collect();
+            let wide_from = encode_double_null_utf16(&plain_paths);
+            let mut op = SHFILEOPSTRUCTW {
+                hwnd: HWND::default(),
+                wFunc: FO_DELETE,
+                pFrom: PCWSTR(wide_from.as_ptr()),
+                pTo: PCWSTR::null(),
+                fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+                fAnyOperationsAborted: BOOL(0),
+                hNameMappings: std::ptr::null_mut(),
+                lpszProgressTitle: PCWSTR::null(),
+            };
+            let code = unsafe { SHFileOperationW(&mut op) };
+            if code != 0 || op.fAnyOperationsAborted.as_bool() {
+                return Err(format!("Не удалось переместить в корзину (код {code})"));
+            }
+            unique_paths
+                .iter()
+                .map(|(p, is_dir)| TrashedItemRecord {
+                    original_path: p.clone(),
+                    recycle_bin_path: None,
+                    is_dir: *is_dir,
+                })
+                .collect()
+        }
+    };
+
+    {
+        let mut cache = lock_unpoisoned(thumbnail_cache());
+        for (p, _) in &unique_paths {
+            cache.invalidate_path(p);
+        }
+    }
+
+    Ok(records)
+}
+
+/// Safely moves files/folders to the Windows Recycle Bin (`IFileOperation` + `FOF_ALLOWUNDO`).
+/// Permanent deletion is strictly forbidden here — use confirmed `fs_delete_permanent` (`AD-14` §1).
 pub fn fs_trash_items(paths: Vec<String>) -> Result<usize, String> {
+    fs_trash_items_with_records(paths).map(|r| r.len())
+}
+
+fn clear_readonly_attribute(path: &Path) {
+    let w = wide(&path.to_string_lossy());
+    unsafe {
+        let attrs = GetFileAttributesW(PCWSTR(w.as_ptr()));
+        if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+            let _ = SetFileAttributesW(
+                PCWSTR(w.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0),
+            );
+        }
+    }
+}
+
+fn remove_path_permanently(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Элемент не найден ({}): {e}", path.display()))?;
+    let attrs = meta.file_attributes();
+    let is_reparse = (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+    if is_reparse {
+        // Never traverse into symlink/junction targets — unlink the reparse point itself.
+        clear_readonly_attribute(path);
+        if meta.is_dir() {
+            return fs::remove_dir(path)
+                .map_err(|e| format!("Не удалось удалить ссылку «{}»: {e}", path.display()));
+        }
+        return fs::remove_file(path)
+            .map_err(|e| format!("Не удалось удалить ссылку «{}»: {e}", path.display()));
+    }
+
+    if !meta.is_dir() {
+        if let Err(e) = fs::remove_file(path) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                clear_readonly_attribute(path);
+                fs::remove_file(path)
+                    .map_err(|e2| format!("Не удалось удалить файл «{}»: {e2}", path.display()))?;
+            } else {
+                return Err(format!("Не удалось удалить файл «{}»: {e}", path.display()));
+            }
+        }
+        return Ok(());
+    }
+
+    // Iterative post-order directory removal so read-only files & nested symlinks/junctions are handled safely
+    let mut stack: Vec<(PathBuf, bool)> = vec![(path.to_path_buf(), false)];
+    while let Some((cur, visited)) = stack.pop() {
+        if visited {
+            clear_readonly_attribute(&cur);
+            fs::remove_dir(&cur)
+                .map_err(|e| format!("Не удалось удалить папку «{}»: {e}", cur.display()))?;
+            continue;
+        }
+        stack.push((cur.clone(), true));
+        let iter = fs::read_dir(&cur)
+            .map_err(|e| format!("Нет доступа к папке «{}»: {e}", cur.display()))?;
+        for child_res in iter {
+            let child = child_res
+                .map_err(|e| format!("Ошибка чтения папки «{}»: {e}", cur.display()))?;
+            let child_path = child.path();
+            let cmeta = fs::symlink_metadata(&child_path)
+                .map_err(|e| format!("Нет доступа к «{}»: {e}", child_path.display()))?;
+            let c_reparse = (cmeta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if c_reparse {
+                clear_readonly_attribute(&child_path);
+                if cmeta.is_dir() {
+                    fs::remove_dir(&child_path)
+                        .map_err(|e| format!("Не удалось удалить ссылку «{}»: {e}", child_path.display()))?;
+                } else {
+                    fs::remove_file(&child_path)
+                        .map_err(|e| format!("Не удалось удалить ссылку «{}»: {e}", child_path.display()))?;
+                }
+            } else if cmeta.is_dir() {
+                stack.push((child_path, false));
+            } else {
+                if let Err(e) = fs::remove_file(&child_path) {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        clear_readonly_attribute(&child_path);
+                        fs::remove_file(&child_path).map_err(|e2| {
+                            format!("Не удалось удалить файл «{}»: {e2}", child_path.display())
+                        })?;
+                    } else {
+                        return Err(format!(
+                            "Не удалось удалить файл «{}»: {e}",
+                            child_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Permanently deletes files/folders bypassing the Recycle Bin (`AD-14` §1).
+/// Strictly rejects any invocation unless `confirmed == true` and rejects root drives/virtual URIs.
+pub fn fs_delete_permanent(paths: Vec<String>, confirmed: bool) -> Result<usize, String> {
+    if !confirmed {
+        return Err("Необратимое удаление требует явного подтверждения пользователя".to_string());
+    }
     if paths.is_empty() {
         return Err("Не выбраны элементы для удаления".to_string());
     }
@@ -1990,6 +2730,9 @@ pub fn fs_trash_items(paths: Vec<String>) -> Result<usize, String> {
     let mut unique_paths = Vec::with_capacity(paths.len());
     let mut seen = HashSet::new();
     for raw in &paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Нельзя удалить виртуальный раздел".to_string());
+        }
         let norm = normalize_windows_path(raw)?;
         if is_root_path(&norm) {
             return Err(format!("Нельзя удалить корневой диск: {norm}"));
@@ -2002,25 +2745,10 @@ pub fn fs_trash_items(paths: Vec<String>) -> Result<usize, String> {
         }
     }
 
-    let _com = ExplorerComGuard::init_sta();
-    let wide_from = encode_double_null_utf16(&unique_paths);
-
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: HWND::default(),
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(wide_from.as_ptr()),
-        pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
-        fAnyOperationsAborted: BOOL(0),
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: PCWSTR::null(),
-    };
-
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 || op.fAnyOperationsAborted.as_bool() {
-        return Err(format!(
-            "Не удалось переместить в корзину (код {code})"
-        ));
+    let mut deleted = 0usize;
+    for p in &unique_paths {
+        remove_path_permanently(Path::new(p))?;
+        deleted += 1;
     }
 
     {
@@ -2030,7 +2758,7 @@ pub fn fs_trash_items(paths: Vec<String>) -> Result<usize, String> {
         }
     }
 
-    Ok(unique_paths.len())
+    Ok(deleted)
 }
 
 /// Formats an unescaped raw argument for `explorer.exe` (`/select,"<path>"` for files,
@@ -3542,7 +4270,8 @@ impl ExplorerWatcherManager {
 
 /// Centralized runtime coordinator for Obsidian Explorer background services (`AD-9` §5, `AD-14` §1).
 /// `suspend_all()` deterministically tears down every directory watcher and cancels all in-flight
-/// SHA-256 streams, recursive searches, and folder-size jobs on `explorer` `SW_HIDE`.
+/// SHA-256 streams, recursive searches, and folder-size jobs on `explorer` `SW_HIDE`, while
+/// intentionally keeping `undo` history and active user `transfers` intact across window hides.
 pub struct ExplorerRuntimeServices {
     sha256_cache: Mutex<Sha256LruCache>,
     sha256_active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -3551,6 +4280,8 @@ pub struct ExplorerRuntimeServices {
     pub watcher: ExplorerWatcherManager,
     pub search: ExplorerSearchManager,
     pub folder_sizes: Arc<ExplorerFolderSizeManager>,
+    pub undo: Arc<ExplorerUndoStack>,
+    pub transfers: Arc<ExplorerTransferManager>,
 }
 
 impl Default for ExplorerRuntimeServices {
@@ -3568,15 +4299,23 @@ impl Drop for ExplorerRuntimeServices {
 impl ExplorerRuntimeServices {
     pub fn new() -> Self {
         let suspended = Arc::new(AtomicBool::new(false));
+        let folder_sizes = Arc::new(ExplorerFolderSizeManager::with_suspended(Arc::clone(
+            &suspended,
+        )));
+        let undo = Arc::new(ExplorerUndoStack::new(Arc::clone(&folder_sizes)));
+        let transfers = Arc::new(ExplorerTransferManager::new(
+            Arc::clone(&undo),
+            Arc::clone(&folder_sizes),
+        ));
         Self {
             sha256_cache: Mutex::new(Sha256LruCache::new(SHA256_CACHE_CAPACITY)),
             sha256_active: Arc::new(Mutex::new(HashMap::new())),
             sha256_seq: AtomicU64::new(0),
             watcher: ExplorerWatcherManager::with_suspended(Arc::clone(&suspended)),
             search: ExplorerSearchManager::with_suspended(Arc::clone(&suspended)),
-            folder_sizes: Arc::new(ExplorerFolderSizeManager::with_suspended(Arc::clone(
-                &suspended,
-            ))),
+            folder_sizes,
+            undo,
+            transfers,
             suspended,
         }
     }
@@ -3848,6 +4587,2331 @@ impl ExplorerRuntimeServices {
     {
         self.watcher
             .set_watched_paths(paths, Arc::clone(&self.folder_sizes), on_change)
+    }
+
+    pub fn undo_status(&self) -> UndoStatus {
+        self.undo.status()
+    }
+
+    pub fn undo_last(&self) -> Result<UndoResult, String> {
+        self.undo.undo_last()
+    }
+
+    pub fn record_single_rename(&self, old_path: String, new_path: String, new_name: &str) {
+        self.folder_sizes.invalidate_path_and_ancestors(&old_path);
+        self.folder_sizes.invalidate_path_and_ancestors(&new_path);
+        self.undo.push(UndoEntry::Rename {
+            label: format!("Переименование «{new_name}»"),
+            pairs: vec![UndoRenamePair { old_path, new_path }],
+        });
+    }
+
+    pub fn record_trashed_records(&self, records: &[TrashedItemRecord]) {
+        let mut undo_items = Vec::new();
+        for rec in records {
+            self.folder_sizes
+                .invalidate_path_and_ancestors(&rec.original_path);
+            if let Some(ref rb) = rec.recycle_bin_path {
+                undo_items.push(UndoTrashItem {
+                    original_path: rec.original_path.clone(),
+                    recycle_bin_path: rb.clone(),
+                });
+            }
+        }
+        if !undo_items.is_empty() {
+            let label = if undo_items.len() == 1 {
+                let name = Path::new(&undo_items[0].original_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("объект");
+                format!("Удаление «{name}»")
+            } else {
+                format!("Удаление ({})", undo_items.len())
+            };
+            self.undo.push(UndoEntry::Trash {
+                label,
+                items: undo_items,
+            });
+        }
+    }
+
+    pub fn fs_batch_rename(&self, pairs: Vec<BatchRenamePair>) -> Result<BatchRenameResult, String> {
+        let res = execute_two_phase_batch_rename(pairs)?;
+        let mut undo_pairs = Vec::with_capacity(res.old_paths.len());
+        for (old_p, new_p) in res.old_paths.iter().zip(res.new_paths.iter()) {
+            self.folder_sizes.invalidate_path_and_ancestors(old_p);
+            self.folder_sizes.invalidate_path_and_ancestors(new_p);
+            undo_pairs.push(UndoRenamePair {
+                old_path: old_p.clone(),
+                new_path: new_p.clone(),
+            });
+        }
+        if !undo_pairs.is_empty() {
+            let label = if undo_pairs.len() == 1 {
+                let name = Path::new(&undo_pairs[0].new_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("объект");
+                format!("Переименование «{name}»")
+            } else {
+                format!("Пакетное переименование ({})", undo_pairs.len())
+            };
+            self.undo.push(UndoEntry::Rename {
+                label,
+                pairs: undo_pairs,
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn fs_get_properties(&self, paths: Vec<String>) -> Result<ItemPropertiesDetails, String> {
+        if paths.is_empty() {
+            return Err("Не выбраны элементы для просмотра свойств".to_string());
+        }
+        if paths.len() == 1 {
+            if let Some(virtual_uri) = normalize_virtual_location(&paths[0]) {
+                let name = match virtual_uri {
+                    VIRTUAL_RECENT_URI => "Недавние",
+                    VIRTUAL_TRASH_URI => "Корзина",
+                    VIRTUAL_NETWORK_URI => "Сеть",
+                    _ => "Раздел",
+                };
+                return Ok(ItemPropertiesDetails {
+                    paths: vec![virtual_uri.to_string()],
+                    is_multi: false,
+                    is_virtual: true,
+                    name: name.to_string(),
+                    parent_path: None,
+                    is_dir: true,
+                    item_count: 1,
+                    file_count: 0,
+                    folder_count: 1,
+                    total_size_bytes: 0,
+                    created_ms: 0,
+                    modified_ms: 0,
+                    accessed_ms: 0,
+                    extension: String::new(),
+                    category: "folder".to_string(),
+                    is_hidden: false,
+                    is_hidden_mixed: false,
+                    is_readonly: true,
+                    is_readonly_mixed: false,
+                    is_system: false,
+                    is_archive: false,
+                    cached_sha256: None,
+                    cached_folder_size: None,
+                });
+            }
+        }
+
+        let mut normalized = Vec::with_capacity(paths.len());
+        let mut seen = HashSet::new();
+        for raw in &paths {
+            if normalize_virtual_location(raw).is_some() {
+                return Err("Свойства недоступны для виртуальных разделов в группе".to_string());
+            }
+            let norm = normalize_windows_path(raw)?;
+            if seen.insert(norm.to_lowercase()) {
+                normalized.push(norm);
+            }
+        }
+
+        if normalized.len() == 1 {
+            let norm = normalized[0].clone();
+            let p = Path::new(&norm);
+            let meta = fs::metadata(p)
+                .or_else(|_| fs::symlink_metadata(p))
+                .map_err(|e| format!("Элемент не найден ({norm}): {e}"))?;
+            let is_dir = meta.is_dir();
+            let attrs = meta.file_attributes();
+            let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+            let is_readonly = (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
+            let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0;
+            let is_archive = (attrs & FILE_ATTRIBUTE_ARCHIVE.0) != 0;
+            let size_bytes = if is_dir { 0 } else { meta.len() };
+            let created_ms = metadata_created_ms(&meta);
+            let modified_ms = metadata_modified_ms(&meta);
+            let accessed_ms = metadata_accessed_ms(&meta);
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| norm.clone());
+            let extension = if is_dir {
+                String::new()
+            } else {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            let (category, _) = classify_entry(is_dir, &extension);
+            let parent_path = compute_parent_path(&norm);
+            let cached_sha256 = if is_dir {
+                None
+            } else {
+                self.get_cached_sha256(&norm)
+            };
+            let cached_folder_size = if is_dir {
+                self.folder_sizes.get_cached(&norm, modified_ms)
+            } else {
+                None
+            };
+            return Ok(ItemPropertiesDetails {
+                paths: vec![norm],
+                is_multi: false,
+                is_virtual: false,
+                name,
+                parent_path,
+                is_dir,
+                item_count: 1,
+                file_count: usize::from(!is_dir),
+                folder_count: usize::from(is_dir),
+                total_size_bytes: size_bytes,
+                created_ms,
+                modified_ms,
+                accessed_ms,
+                extension,
+                category: category.to_string(),
+                is_hidden,
+                is_hidden_mixed: false,
+                is_readonly,
+                is_readonly_mixed: false,
+                is_system,
+                is_archive,
+                cached_sha256,
+                cached_folder_size,
+            });
+        }
+
+        let mut file_count = 0usize;
+        let mut folder_count = 0usize;
+        let mut total_size_bytes = 0u64;
+        let mut latest_modified_ms = 0u64;
+        let mut earliest_created_ms = u64::MAX;
+        let mut latest_accessed_ms = 0u64;
+        let mut hidden_true = 0usize;
+        let mut hidden_false = 0usize;
+        let mut ro_true = 0usize;
+        let mut ro_false = 0usize;
+        let mut any_system = false;
+        let mut any_archive = false;
+        let mut common_parent: Option<String> = None;
+        let mut parent_consistent = true;
+
+        for norm in &normalized {
+            let p = Path::new(norm);
+            let meta = fs::metadata(p)
+                .or_else(|_| fs::symlink_metadata(p))
+                .map_err(|e| format!("Элемент не найден ({norm}): {e}"))?;
+            if meta.is_dir() {
+                folder_count += 1;
+            } else {
+                file_count += 1;
+                total_size_bytes = total_size_bytes.saturating_add(meta.len());
+            }
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                hidden_true += 1;
+            } else {
+                hidden_false += 1;
+            }
+            if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                ro_true += 1;
+            } else {
+                ro_false += 1;
+            }
+            if (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+                any_system = true;
+            }
+            if (attrs & FILE_ATTRIBUTE_ARCHIVE.0) != 0 {
+                any_archive = true;
+            }
+            let m_ms = metadata_modified_ms(&meta);
+            let c_ms = metadata_created_ms(&meta);
+            let a_ms = metadata_accessed_ms(&meta);
+            if m_ms > latest_modified_ms {
+                latest_modified_ms = m_ms;
+            }
+            if c_ms > 0 && c_ms < earliest_created_ms {
+                earliest_created_ms = c_ms;
+            }
+            if a_ms > latest_accessed_ms {
+                latest_accessed_ms = a_ms;
+            }
+            let parent = compute_parent_path(norm);
+            if parent_consistent {
+                match (&common_parent, &parent) {
+                    (None, Some(par)) => common_parent = Some(par.clone()),
+                    (Some(cur), Some(par)) if cur.eq_ignore_ascii_case(par) => {}
+                    _ => {
+                        common_parent = None;
+                        parent_consistent = false;
+                    }
+                }
+            }
+        }
+
+        let count = normalized.len();
+        Ok(ItemPropertiesDetails {
+            paths: normalized,
+            is_multi: true,
+            is_virtual: false,
+            name: format!("Выбрано объектов: {count}"),
+            parent_path: common_parent,
+            is_dir: file_count == 0 && folder_count > 0,
+            item_count: count,
+            file_count,
+            folder_count,
+            total_size_bytes,
+            created_ms: if earliest_created_ms == u64::MAX {
+                0
+            } else {
+                earliest_created_ms
+            },
+            modified_ms: latest_modified_ms,
+            accessed_ms: latest_accessed_ms,
+            extension: String::new(),
+            category: "multi".to_string(),
+            is_hidden: hidden_true > 0 && hidden_false == 0,
+            is_hidden_mixed: hidden_true > 0 && hidden_false > 0,
+            is_readonly: ro_true > 0 && ro_false == 0,
+            is_readonly_mixed: ro_true > 0 && ro_false > 0,
+            is_system: any_system,
+            is_archive: any_archive,
+            cached_sha256: None,
+            cached_folder_size: None,
+        })
+    }
+}
+
+// ======================= STORY 2.3 FILE OPS, UNDO, TRANSFERS, BATCH RENAME, PROPERTIES, OLE DND =======================
+
+pub const MAX_UNDO_STACK_DEPTH: usize = 32;
+pub const TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
+pub const TRANSFER_VISIBLE_THRESHOLD_MS: u64 = 400;
+const TRANSFER_PROGRESS_EMIT_INTERVAL_MS: u64 = 60;
+
+static BATCH_RENAME_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static OUTBOUND_OLE_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn metadata_accessed_ms(meta: &fs::Metadata) -> u64 {
+    meta.accessed()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Checks if `target_dir` equals `source_path` or is a descendant directory of `source_path`.
+pub fn is_same_or_descendant_windows_path(source_path: &str, target_dir: &str) -> bool {
+    let src = source_path.trim_end_matches('\\').to_lowercase();
+    let dst = target_dir.trim_end_matches('\\').to_lowercase();
+    if src.is_empty() || dst.is_empty() {
+        return false;
+    }
+    if src == dst {
+        return true;
+    }
+    let prefix = if src.ends_with(':') {
+        format!("{src}\\")
+    } else {
+        format!("{src}\\")
+    };
+    dst.starts_with(&prefix)
+}
+
+fn windows_volume_prefix(norm: &str) -> String {
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+    }
+    if let Some(rest) = norm.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+        if let (Some(srv), Some(share)) = (parts.next(), parts.next()) {
+            return format!(r"\\{}\{}", srv.to_ascii_lowercase(), share.to_ascii_lowercase());
+        }
+    }
+    String::new()
+}
+
+pub fn same_windows_volume(a: &str, b: &str) -> bool {
+    let va = windows_volume_prefix(a);
+    let vb = windows_volume_prefix(b);
+    !va.is_empty() && va == vb
+}
+
+/// Resolves `"copy" | "move" | "auto"` transfer mode honoring Ctrl/Shift modifiers and volume parity.
+pub fn resolve_transfer_mode(
+    mode: &str,
+    ctrl_held: bool,
+    shift_held: bool,
+    same_volume: bool,
+) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "copy" => "copy",
+        "move" | "cut" => "move",
+        _ => {
+            if ctrl_held {
+                "copy"
+            } else if shift_held {
+                "move"
+            } else if same_volume {
+                "move"
+            } else {
+                "copy"
+            }
+        }
+    }
+}
+
+fn join_windows_child(parent_norm: &str, child_name: &str) -> String {
+    if parent_norm.ends_with('\\') {
+        format!("{parent_norm}{child_name}")
+    } else {
+        format!("{parent_norm}\\{child_name}")
+    }
+}
+
+/// Computes companion `$I...` Recycle Bin metadata file path for a `$R...` file path.
+pub fn derive_recycle_bin_metadata_path(recycle_r_path: &str) -> Option<PathBuf> {
+    let p = Path::new(recycle_r_path);
+    let file_name = p.file_name()?.to_str()?;
+    let rest = file_name
+        .strip_prefix("$R")
+        .or_else(|| file_name.strip_prefix("$r"))?;
+    let parent = p.parent()?;
+    Some(parent.join(format!("$I{rest}")))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoRenamePair {
+    pub old_path: String,
+    pub new_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoMovePair {
+    pub from_path: String,
+    pub to_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoTrashItem {
+    pub original_path: String,
+    pub recycle_bin_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoEntry {
+    Rename {
+        label: String,
+        pairs: Vec<UndoRenamePair>,
+    },
+    Move {
+        label: String,
+        pairs: Vec<UndoMovePair>,
+    },
+    Trash {
+        label: String,
+        items: Vec<UndoTrashItem>,
+    },
+}
+
+impl UndoEntry {
+    pub fn label(&self) -> &str {
+        match self {
+            UndoEntry::Rename { label, .. }
+            | UndoEntry::Move { label, .. }
+            | UndoEntry::Trash { label, .. } => label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoStatus {
+    pub can_undo: bool,
+    pub depth: usize,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoResult {
+    pub undone: bool,
+    pub label: Option<String>,
+    pub restored_paths: Vec<String>,
+    pub affected_dirs: Vec<String>,
+    pub remaining: usize,
+}
+
+pub struct ExplorerUndoStack {
+    entries: Mutex<Vec<UndoEntry>>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+}
+
+impl ExplorerUndoStack {
+    pub fn new(folder_sizes: Arc<ExplorerFolderSizeManager>) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            folder_sizes,
+        }
+    }
+
+    pub fn push(&self, entry: UndoEntry) {
+        let mut guard = lock_unpoisoned(&self.entries);
+        guard.push(entry);
+        if guard.len() > MAX_UNDO_STACK_DEPTH {
+            let overflow = guard.len() - MAX_UNDO_STACK_DEPTH;
+            guard.drain(0..overflow);
+        }
+    }
+
+    pub fn status(&self) -> UndoStatus {
+        let guard = lock_unpoisoned(&self.entries);
+        UndoStatus {
+            can_undo: !guard.is_empty(),
+            depth: guard.len(),
+            label: guard.last().map(|e| e.label().to_string()),
+        }
+    }
+
+    pub fn undo_last(&self) -> Result<UndoResult, String> {
+        let entry = {
+            let mut guard = lock_unpoisoned(&self.entries);
+            let Some(top) = guard.pop() else {
+                return Ok(UndoResult {
+                    undone: false,
+                    label: None,
+                    restored_paths: Vec::new(),
+                    affected_dirs: Vec::new(),
+                    remaining: 0,
+                });
+            };
+            top
+        };
+
+        let label = entry.label().to_string();
+        let exec_res = self.execute_undo(&entry);
+        match exec_res {
+            Ok((restored_paths, affected_dirs)) => {
+                let remaining = lock_unpoisoned(&self.entries).len();
+                Ok(UndoResult {
+                    undone: true,
+                    label: Some(label),
+                    restored_paths,
+                    affected_dirs,
+                    remaining,
+                })
+            }
+            Err(err) => {
+                // Safe abort: never overwrite newer files; restore entry? Keep popped only if non-recoverable or push back on collision?
+                // Do not re-push stale/occupied entries so user isn't stuck on an un-undoable top item.
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_undo(&self, entry: &UndoEntry) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut affected = HashSet::new();
+        let mut restored = Vec::new();
+
+        match entry {
+            UndoEntry::Rename { pairs, .. } => {
+                let reverse_pairs: Vec<BatchRenamePair> = pairs
+                    .iter()
+                    .filter_map(|p| {
+                        let old_name = Path::new(&p.old_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())?
+                            .to_string();
+                        Some(BatchRenamePair {
+                            old_path: p.new_path.clone(),
+                            new_name: old_name,
+                        })
+                    })
+                    .collect();
+                let res = execute_two_phase_batch_rename(reverse_pairs)?;
+                for (old_p, new_p) in res.old_paths.iter().zip(res.new_paths.iter()) {
+                    self.folder_sizes.invalidate_path_and_ancestors(old_p);
+                    self.folder_sizes.invalidate_path_and_ancestors(new_p);
+                    if let Some(par) = compute_parent_path(new_p) {
+                        affected.insert(par);
+                    }
+                    restored.push(new_p.clone());
+                }
+            }
+            UndoEntry::Move { pairs, .. } => {
+                // Pre-validate every reverse move cleanly before mutating disk
+                for pair in pairs {
+                    if fs::symlink_metadata(&pair.to_path).is_err() {
+                        return Err(format!(
+                            "Невозможно отменить перемещение: элемент не найден ({})",
+                            pair.to_path
+                        ));
+                    }
+                    let dst = Path::new(&pair.from_path);
+                    if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+                        return Err(format!(
+                            "Невозможно отменить перемещение: путь уже занят ({})",
+                            pair.from_path
+                        ));
+                    }
+                    let parent = dst.parent().ok_or_else(|| {
+                        format!("Не удалось определить папку назначения для {}", pair.from_path)
+                    })?;
+                    if !parent.is_dir() {
+                        return Err(format!(
+                            "Исходная папка больше не существует: {}",
+                            parent.display()
+                        ));
+                    }
+                }
+                for pair in pairs {
+                    move_path_safe(Path::new(&pair.to_path), Path::new(&pair.from_path))?;
+                    {
+                        let mut cache = lock_unpoisoned(thumbnail_cache());
+                        cache.invalidate_path(&pair.to_path);
+                        cache.invalidate_path(&pair.from_path);
+                    }
+                    self.folder_sizes.invalidate_path_and_ancestors(&pair.to_path);
+                    self.folder_sizes
+                        .invalidate_path_and_ancestors(&pair.from_path);
+                    if let Some(p1) = compute_parent_path(&pair.to_path) {
+                        affected.insert(p1);
+                    }
+                    if let Some(p2) = compute_parent_path(&pair.from_path) {
+                        affected.insert(p2);
+                    }
+                    restored.push(pair.from_path.clone());
+                }
+            }
+            UndoEntry::Trash { items, .. } => {
+                // Pre-validate all Recycle Bin `$R` entries & destination freedom before moving
+                for item in items {
+                    if fs::symlink_metadata(&item.recycle_bin_path).is_err() {
+                        return Err(format!(
+                            "Невозможно восстановить из корзины: объект уже удалён или перемещён ({})",
+                            item.original_path
+                        ));
+                    }
+                    let dst = Path::new(&item.original_path);
+                    if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+                        return Err(format!(
+                            "Невозможно восстановить: объект уже существует по пути {}",
+                            item.original_path
+                        ));
+                    }
+                    let parent = dst.parent().ok_or_else(|| {
+                        format!("Не удалось определить исходную папку для {}", item.original_path)
+                    })?;
+                    if !parent.is_dir() {
+                        return Err(format!(
+                            "Исходная папка больше не существует: {}",
+                            parent.display()
+                        ));
+                    }
+                }
+                for item in items {
+                    move_path_safe(
+                        Path::new(&item.recycle_bin_path),
+                        Path::new(&item.original_path),
+                    )?;
+                    // Remove companion `$I...` metadata file from `$Recycle.Bin\<SID>\` cleanly
+                    if let Some(meta_path) = derive_recycle_bin_metadata_path(&item.recycle_bin_path)
+                    {
+                        let _ = fs::remove_file(&meta_path);
+                    }
+                    {
+                        let mut cache = lock_unpoisoned(thumbnail_cache());
+                        cache.invalidate_path(&item.original_path);
+                    }
+                    self.folder_sizes
+                        .invalidate_path_and_ancestors(&item.original_path);
+                    if let Some(par) = compute_parent_path(&item.original_path) {
+                        affected.insert(par);
+                    }
+                    restored.push(item.original_path.clone());
+                }
+                affected.insert(VIRTUAL_TRASH_URI.to_string());
+            }
+        }
+
+        let mut dirs: Vec<String> = affected.into_iter().collect();
+        dirs.sort_by(|a, b| natural_cmp(a, b));
+        Ok((restored, dirs))
+    }
+}
+
+fn copy_dir_reparse_point(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Ok(link_target) = fs::read_link(src) {
+        if std::os::windows::fs::symlink_dir(&link_target, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Не удалось создать папку «{}»: {e}", dst.display()))
+}
+
+fn copy_tree_simple(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Не удалось прочитать «{}»: {e}", src.display()))?;
+    let is_reparse = (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if meta.is_dir() && is_reparse {
+        return copy_dir_reparse_point(src, dst);
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)
+            .map_err(|e| format!("Не удалось создать папку «{}»: {e}", dst.display()))?;
+        for entry in fs::read_dir(src)
+            .map_err(|e| format!("Не удалось прочитать папку «{}»: {e}", src.display()))?
+        {
+            let entry = entry.map_err(|e| format!("Ошибка чтения папки: {e}"))?;
+            copy_tree_simple(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dst)
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось скопировать «{}»: {e}", src.display()))
+    }
+}
+
+fn move_path_safe(src: &Path, dst: &Path) -> Result<(), String> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Cross-volume move fallback
+            copy_tree_simple(src, dst)?;
+            remove_path_permanently(src)?;
+            Ok(())
+        }
+    }
+}
+
+// ======================= ATOMIC TWO-PHASE BATCH RENAME =======================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenamePair {
+    pub old_path: String,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenameResult {
+    pub renamed: Vec<FileEntry>,
+    pub old_paths: Vec<String>,
+    pub new_paths: Vec<String>,
+}
+
+struct PlannedRename {
+    old_norm: String,
+    new_norm: String,
+    new_name: String,
+    parent_norm: String,
+}
+
+fn execute_two_phase_batch_rename(pairs: Vec<BatchRenamePair>) -> Result<BatchRenameResult, String> {
+    if pairs.is_empty() {
+        return Err("Список элементов для переименования пуст".to_string());
+    }
+
+    let mut planned: Vec<PlannedRename> = Vec::with_capacity(pairs.len());
+    let mut seen_old = HashSet::new();
+    let mut seen_new = HashSet::new();
+    let mut all_old_low = HashSet::new();
+
+    for pair in pairs {
+        if normalize_virtual_location(&pair.old_path).is_some() {
+            return Err("Нельзя переименовать виртуальный раздел".to_string());
+        }
+        let old_norm = normalize_windows_path(&pair.old_path)?;
+        if is_root_path(&old_norm) {
+            return Err(format!("Нельзя переименовать корневой диск: {old_norm}"));
+        }
+        let old_p = Path::new(&old_norm);
+        if fs::symlink_metadata(old_p).is_err() {
+            return Err(format!("Элемент не найден: {old_norm}"));
+        }
+        let valid_name = validate_windows_filename(&pair.new_name)?;
+        let parent_norm = compute_parent_path(&old_norm)
+            .ok_or_else(|| format!("Не удалось определить родительскую папку: {old_norm}"))?;
+        let new_norm = join_windows_child(&parent_norm, &valid_name);
+
+        let old_low = old_norm.to_lowercase();
+        let new_low = new_norm.to_lowercase();
+        if !seen_old.insert(old_low.clone()) {
+            return Err(format!("Дублирующийся исходный путь: {old_norm}"));
+        }
+        if !seen_new.insert(new_low) {
+            return Err(format!("Конфликт имён в пакете: «{valid_name}» повторяется"));
+        }
+        all_old_low.insert(old_low);
+        planned.push(PlannedRename {
+            old_norm,
+            new_norm,
+            new_name: valid_name,
+            parent_norm,
+        });
+    }
+
+    // Filter out exact no-ops while keeping case-only changes (e.g. `a.txt -> A.txt`)
+    let active: Vec<PlannedRename> = planned
+        .into_iter()
+        .filter(|p| p.old_norm != p.new_norm)
+        .collect();
+    if active.is_empty() {
+        return Ok(BatchRenameResult {
+            renamed: Vec::new(),
+            old_paths: Vec::new(),
+            new_paths: Vec::new(),
+        });
+    }
+
+    // Pre-validate that no target collides with an unrelated existing file on disk
+    for item in &active {
+        let new_low = item.new_norm.to_lowercase();
+        if !all_old_low.contains(&new_low) {
+            let dst = Path::new(&item.new_norm);
+            if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+                return Err(format!("Элемент «{}» уже существует", item.new_name));
+            }
+        }
+    }
+
+    // Phase 1: move every participating source to a unique sibling temporary name
+    let pid = std::process::id();
+    let seq = BATCH_RENAME_TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    let mut temp_paths: Vec<String> = Vec::with_capacity(active.len());
+    let mut phase1_done: Vec<(String, String)> = Vec::with_capacity(active.len());
+
+    for (idx, item) in active.iter().enumerate() {
+        let mut attempt = 0usize;
+        let tmp_norm = loop {
+            let tmp_name = if attempt == 0 {
+                format!(".__prismbar_ren_{pid}_{seq}_{idx}")
+            } else {
+                format!(".__prismbar_ren_{pid}_{seq}_{idx}_{attempt}")
+            };
+            let cand = join_windows_child(&item.parent_norm, &tmp_name);
+            let p = Path::new(&cand);
+            if !p.exists() && fs::symlink_metadata(p).is_err() {
+                break cand;
+            }
+            attempt += 1;
+        };
+        if let Err(e) = fs::rename(&item.old_norm, &tmp_norm) {
+            // Roll back completed Phase 1 renames
+            for (orig, tmp) in phase1_done.iter().rev() {
+                let _ = fs::rename(tmp, orig);
+            }
+            return Err(format!(
+                "Не удалось переименовать «{}»: {e}",
+                item.old_norm
+            ));
+        }
+        phase1_done.push((item.old_norm.clone(), tmp_norm.clone()));
+        temp_paths.push(tmp_norm);
+    }
+
+    // Phase 2: move every temp path to its final target name
+    let mut phase2_done: Vec<(String, String)> = Vec::with_capacity(active.len());
+    for (idx, item) in active.iter().enumerate() {
+        let tmp_norm = &temp_paths[idx];
+        if let Err(e) = fs::rename(tmp_norm, &item.new_norm) {
+            // Roll back Phase 2 back to temp names, then roll back Phase 1 back to original paths
+            for (tmp, final_p) in phase2_done.iter().rev() {
+                let _ = fs::rename(final_p, tmp);
+            }
+            for (orig, tmp) in phase1_done.iter().rev() {
+                let _ = fs::rename(tmp, orig);
+            }
+            return Err(format!(
+                "Не удалось завершить переименование в «{}»: {e}",
+                item.new_name
+            ));
+        }
+        phase2_done.push((tmp_norm.clone(), item.new_norm.clone()));
+    }
+
+    let mut renamed = Vec::with_capacity(active.len());
+    let mut old_paths = Vec::with_capacity(active.len());
+    let mut new_paths = Vec::with_capacity(active.len());
+
+    {
+        let mut cache = lock_unpoisoned(thumbnail_cache());
+        for item in &active {
+            cache.invalidate_path(&item.old_norm);
+            cache.invalidate_path(&item.new_norm);
+        }
+    }
+
+    for item in active {
+        let p = Path::new(&item.new_norm);
+        let meta = fs::metadata(p).ok().or_else(|| fs::symlink_metadata(p).ok());
+        let is_dir = p.is_dir();
+        renamed.push(build_file_entry(
+            item.new_name,
+            item.new_norm.clone(),
+            meta.as_ref(),
+            is_dir,
+        ));
+        old_paths.push(item.old_norm);
+        new_paths.push(item.new_norm);
+    }
+
+    Ok(BatchRenameResult {
+        renamed,
+        old_paths,
+        new_paths,
+    })
+}
+
+// ======================= CHUNKED PAUSEABLE / CANCELABLE TRANSFER MANAGER =======================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferRequest {
+    pub sources: Vec<String>,
+    pub target_dir: String,
+    /// `"copy"` | `"move"` | `"auto"`
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferConflictInfo {
+    pub source_path: String,
+    pub target_path: String,
+    pub item_name: String,
+    pub is_dir: bool,
+    pub source_size: u64,
+    pub target_size: u64,
+    pub source_modified_ms: u64,
+    pub target_modified_ms: u64,
+    pub remaining_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgressEvent {
+    pub job_id: String,
+    /// `"copy"` | `"move"`
+    pub operation: String,
+    /// `"running"` | `"paused"` | `"conflict"` | `"completed"` | `"canceled"` | `"error"`
+    pub status: String,
+    pub visible: bool,
+    pub current_item: String,
+    pub source_dir: String,
+    pub target_dir: String,
+    pub total_items: usize,
+    pub completed_items: usize,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub eta_seconds: Option<u64>,
+    pub conflict: Option<TransferConflictInfo>,
+    pub completed_paths: Vec<String>,
+    pub affected_dirs: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictDecision {
+    Replace,
+    Skip,
+    KeepBoth,
+    Cancel,
+}
+
+impl ConflictDecision {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "replace" | "overwrite" => Ok(Self::Replace),
+            "skip" => Ok(Self::Skip),
+            "keep_both" | "keepboth" | "rename" => Ok(Self::KeepBoth),
+            "cancel" => Ok(Self::Cancel),
+            other => Err(format!("Неизвестное решение конфликта: {other}")),
+        }
+    }
+}
+
+struct TransferJobControl {
+    state: Mutex<TransferControlState>,
+    cvar: Condvar,
+}
+
+struct TransferControlState {
+    paused: bool,
+    canceled: bool,
+    waiting_conflict: bool,
+    conflict_response: Option<(ConflictDecision, bool)>,
+}
+
+impl TransferJobControl {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(TransferControlState {
+                paused: false,
+                canceled: false,
+                waiting_conflict: false,
+                conflict_response: None,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn is_canceled(&self) -> bool {
+        lock_unpoisoned(&self.state).canceled
+    }
+
+    fn wait_if_paused(&self, on_pause_change: &mut dyn FnMut(bool)) -> bool {
+        let mut st = lock_unpoisoned(&self.state);
+        if st.canceled {
+            return true;
+        }
+        if !st.paused {
+            return false;
+        }
+        on_pause_change(true);
+        while st.paused && !st.canceled {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        let canceled = st.canceled;
+        drop(st);
+        if !canceled {
+            on_pause_change(false);
+        }
+        canceled
+    }
+
+    fn prepare_conflict(&self) {
+        let mut st = lock_unpoisoned(&self.state);
+        st.waiting_conflict = true;
+        st.conflict_response = None;
+    }
+
+    fn wait_for_conflict_decision(&self) -> (ConflictDecision, bool) {
+        let mut st = lock_unpoisoned(&self.state);
+        loop {
+            if st.canceled {
+                st.waiting_conflict = false;
+                return (ConflictDecision::Cancel, false);
+            }
+            if let Some(resp) = st.conflict_response.take() {
+                st.waiting_conflict = false;
+                return resp;
+            }
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub struct ExplorerTransferManager {
+    jobs: Arc<Mutex<HashMap<String, Arc<TransferJobControl>>>>,
+    seq: AtomicU64,
+    undo: Arc<ExplorerUndoStack>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+    visibility_threshold_ms: AtomicU64,
+}
+
+impl ExplorerTransferManager {
+    pub fn new(
+        undo: Arc<ExplorerUndoStack>,
+        folder_sizes: Arc<ExplorerFolderSizeManager>,
+    ) -> Self {
+        Self {
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            seq: AtomicU64::new(0),
+            undo,
+            folder_sizes,
+            visibility_threshold_ms: AtomicU64::new(TRANSFER_VISIBLE_THRESHOLD_MS),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_visibility_threshold_ms_for_test(&self, ms: u64) {
+        self.visibility_threshold_ms
+            .store(ms, AtomicOrdering::Release);
+    }
+
+    pub fn pause_transfer(&self, job_id: &str, paused: bool) -> Result<(), String> {
+        let ctrl = lock_unpoisoned(&self.jobs)
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| format!("Операция переноса не найдена: {job_id}"))?;
+        let mut st = lock_unpoisoned(&ctrl.state);
+        st.paused = paused;
+        ctrl.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn cancel_transfer(&self, job_id: &str) -> Result<(), String> {
+        let ctrl = lock_unpoisoned(&self.jobs)
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| format!("Операция переноса не найдена: {job_id}"))?;
+        let mut st = lock_unpoisoned(&ctrl.state);
+        st.canceled = true;
+        st.paused = false;
+        ctrl.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn resolve_conflict(
+        &self,
+        job_id: &str,
+        action: &str,
+        apply_to_all: bool,
+    ) -> Result<(), String> {
+        let decision = ConflictDecision::parse(action)?;
+        let ctrl = lock_unpoisoned(&self.jobs)
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| format!("Операция переноса не найдена: {job_id}"))?;
+        let mut st = lock_unpoisoned(&ctrl.state);
+        if decision == ConflictDecision::Cancel {
+            st.canceled = true;
+            st.paused = false;
+        } else {
+            st.conflict_response = Some((decision, apply_to_all));
+        }
+        ctrl.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn start_transfer<F>(
+        &self,
+        req: TransferRequest,
+        emit: F,
+    ) -> Result<String, String>
+    where
+        F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+    {
+        if req.sources.is_empty() {
+            return Err("Не выбраны объекты для переноса".to_string());
+        }
+        if normalize_virtual_location(&req.target_dir).is_some() {
+            return Err("Нельзя вставлять или переносить файлы в виртуальный раздел".to_string());
+        }
+        let target_dir = normalize_windows_path(&req.target_dir)?;
+        if !Path::new(&target_dir).is_dir() {
+            return Err(format!("Папка назначения не найдена: {target_dir}"));
+        }
+
+        let mut sources = Vec::with_capacity(req.sources.len());
+        let mut seen = HashSet::new();
+        for raw in &req.sources {
+            if normalize_virtual_location(raw).is_some() {
+                return Err("Нельзя копировать или перемещать виртуальные разделы".to_string());
+            }
+            let norm = normalize_windows_path(raw)?;
+            if is_root_path(&norm) {
+                return Err(format!("Нельзя перенести корневой диск: {norm}"));
+            }
+            if fs::symlink_metadata(&norm).is_err() {
+                return Err(format!("Исходный объект не найден: {norm}"));
+            }
+            if is_same_or_descendant_windows_path(&norm, &target_dir) {
+                return Err("Нельзя скопировать или переместить папку саму в себя".to_string());
+            }
+            if seen.insert(norm.to_lowercase()) {
+                sources.push(norm);
+            }
+        }
+
+        let ctrl_held =
+            unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let shift_held =
+            unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        let same_vol = same_windows_volume(&sources[0], &target_dir);
+        let operation = resolve_transfer_mode(&req.mode, ctrl_held, shift_held, same_vol).to_string();
+
+        // Moving every source into its own existing parent directory is a no-op; reject cleanly
+        if operation == "move" {
+            let all_same_parent = sources.iter().all(|s| {
+                compute_parent_path(s)
+                    .map(|p| p.eq_ignore_ascii_case(&target_dir))
+                    .unwrap_or(false)
+            });
+            if all_same_parent {
+                return Err("Элементы уже находятся в этой папке".to_string());
+            }
+        }
+
+        let source_dir = compute_parent_path(&sources[0]).unwrap_or_default();
+        let job_id = format!(
+            "xfer-{}",
+            self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1
+        );
+        let ctrl = Arc::new(TransferJobControl::new());
+        lock_unpoisoned(&self.jobs).insert(job_id.clone(), Arc::clone(&ctrl));
+
+        let jobs_arc = Arc::clone(&self.jobs);
+        let undo_arc = Arc::clone(&self.undo);
+        let folder_sizes_arc = Arc::clone(&self.folder_sizes);
+        let job_id_thread = job_id.clone();
+        let vis_threshold = Duration::from_millis(
+            self.visibility_threshold_ms.load(AtomicOrdering::Acquire),
+        );
+
+        thread::Builder::new()
+            .name(format!("explorer-{job_id_thread}"))
+            .spawn(move || {
+                struct JobCleanup {
+                    map: Arc<Mutex<HashMap<String, Arc<TransferJobControl>>>>,
+                    id: String,
+                }
+                impl Drop for JobCleanup {
+                    fn drop(&mut self) {
+                        lock_unpoisoned(&self.map).remove(&self.id);
+                    }
+                }
+                let _cleanup = JobCleanup {
+                    map: jobs_arc,
+                    id: job_id_thread.clone(),
+                };
+
+                run_transfer_job(
+                    job_id_thread,
+                    operation,
+                    sources,
+                    source_dir,
+                    target_dir,
+                    ctrl,
+                    undo_arc,
+                    folder_sizes_arc,
+                    vis_threshold,
+                    emit,
+                );
+            })
+            .map_err(|e| format!("Не удалось запустить фоновый перенос файлов: {e}"))?;
+
+        Ok(job_id)
+    }
+}
+
+fn measure_source_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let is_reparse = (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if !meta.is_dir() || is_reparse {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(iter) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in iter.flatten() {
+            visited += 1;
+            if visited > MAX_FOLDER_SIZE_ENTRIES {
+                return total;
+            }
+            let p = entry.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if (m.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(p);
+            } else {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_transfer_job<F>(
+    job_id: String,
+    operation: String,
+    sources: Vec<String>,
+    source_dir: String,
+    target_dir: String,
+    ctrl: Arc<TransferJobControl>,
+    undo: Arc<ExplorerUndoStack>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+    visibility_threshold: Duration,
+    emit: F,
+) where
+    F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+{
+    let total_items = sources.len();
+    let total_bytes: u64 = sources
+        .iter()
+        .map(|s| measure_source_bytes(Path::new(s)))
+        .fold(0u64, u64::saturating_add);
+
+    let started_at = Instant::now();
+    let mut active_duration = Duration::ZERO;
+    let mut last_tick = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut became_visible = false;
+    let mut transferred_bytes = 0u64;
+    let mut completed_items = 0usize;
+    let mut current_item = String::new();
+    let mut completed_paths: Vec<String> = Vec::new();
+    let mut moved_pairs: Vec<UndoMovePair> = Vec::new();
+    let mut affected_dirs: HashSet<String> = HashSet::new();
+    affected_dirs.insert(target_dir.clone());
+    let mut apply_all_decision: Option<ConflictDecision> = None;
+
+    let compute_speed_eta = |transferred: u64, active_dur: Duration| -> (u64, Option<u64>) {
+        let secs = active_dur.as_secs_f64();
+        if secs <= 0.005 || transferred == 0 {
+            return (0, None);
+        }
+        let speed = (transferred as f64 / secs) as u64;
+        if speed == 0 {
+            return (0, None);
+        }
+        let rem = total_bytes.saturating_sub(transferred);
+        let eta = Some(rem.saturating_add(speed - 1) / speed);
+        (speed, eta)
+    };
+
+    let mut emit_state = |status: &str,
+                          force: bool,
+                          cur_item: &str,
+                          comp_items: usize,
+                          xfer_bytes: u64,
+                          active_dur: Duration,
+                          conflict: Option<TransferConflictInfo>,
+                          comp_paths: &[String],
+                          aff_dirs: &HashSet<String>,
+                          err: Option<String>| {
+        if started_at.elapsed() >= visibility_threshold
+            || status == "conflict"
+            || status == "paused"
+        {
+            became_visible = true;
+        }
+        let is_terminal = matches!(status, "completed" | "canceled" | "error");
+        if !force
+            && !is_terminal
+            && (!became_visible
+                || last_emit.elapsed() < Duration::from_millis(TRANSFER_PROGRESS_EMIT_INTERVAL_MS))
+        {
+            return;
+        }
+        last_emit = Instant::now();
+        let (speed, eta) = compute_speed_eta(xfer_bytes, active_dur);
+        let mut dirs_vec: Vec<String> = aff_dirs.iter().cloned().collect();
+        dirs_vec.sort_by(|a, b| natural_cmp(a, b));
+        emit(TransferProgressEvent {
+            job_id: job_id.clone(),
+            operation: operation.clone(),
+            status: status.to_string(),
+            visible: became_visible,
+            current_item: cur_item.to_string(),
+            source_dir: source_dir.clone(),
+            target_dir: target_dir.clone(),
+            total_items,
+            completed_items: comp_items,
+            total_bytes,
+            transferred_bytes: xfer_bytes,
+            speed_bytes_per_sec: speed,
+            eta_seconds: eta,
+            conflict,
+            completed_paths: comp_paths.to_vec(),
+            affected_dirs: dirs_vec,
+            error: err,
+        });
+    };
+
+    let mut transfer_error: Option<String> = None;
+    let mut was_canceled = false;
+
+    for (idx, src_norm) in sources.iter().enumerate() {
+        let now = Instant::now();
+        active_duration += now.saturating_duration_since(last_tick);
+        last_tick = now;
+
+        // Check pause/cancel before item
+        let mut pause_hook = |paused_now: bool| {
+            let t = Instant::now();
+            if paused_now {
+                active_duration += t.saturating_duration_since(last_tick);
+                emit_state(
+                    "paused",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    None,
+                    &completed_paths,
+                    &affected_dirs,
+                    None,
+                );
+            } else {
+                last_tick = t;
+                emit_state(
+                    "running",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    None,
+                    &completed_paths,
+                    &affected_dirs,
+                    None,
+                );
+            }
+        };
+        if ctrl.wait_if_paused(&mut pause_hook) {
+            was_canceled = true;
+            break;
+        }
+
+        let src_path = Path::new(src_norm);
+        let src_meta = match fs::symlink_metadata(src_path) {
+            Ok(m) => m,
+            Err(e) => {
+                transfer_error = Some(format!("Исходный элемент не найден ({src_norm}): {e}"));
+                break;
+            }
+        };
+        let is_dir = src_meta.is_dir();
+        let item_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("item")
+            .to_string();
+        current_item = item_name.clone();
+        if let Some(sp) = compute_parent_path(src_norm) {
+            affected_dirs.insert(sp);
+        }
+
+        let src_in_target_dir = compute_parent_path(src_norm)
+            .map(|p| p.eq_ignore_ascii_case(&target_dir))
+            .unwrap_or(false);
+
+        if operation == "move" && src_in_target_dir {
+            completed_items += 1;
+            continue;
+        }
+
+        let mut dst_norm = if operation == "copy" && src_in_target_dir {
+            match generate_copy_dedup_name(Path::new(&target_dir), &item_name, is_dir) {
+                Ok(dedup) => join_windows_child(&target_dir, &dedup),
+                Err(e) => {
+                    transfer_error = Some(e);
+                    break;
+                }
+            }
+        } else {
+            join_windows_child(&target_dir, &item_name)
+        };
+
+        // Check destination collision
+        let mut replace_existing = false;
+        let dst_path_check = Path::new(&dst_norm);
+        if dst_path_check.exists() || fs::symlink_metadata(dst_path_check).is_ok() {
+            let decision = if let Some(d) = apply_all_decision {
+                d
+            } else {
+                let target_meta = fs::metadata(dst_path_check)
+                    .or_else(|_| fs::symlink_metadata(dst_path_check))
+                    .ok();
+                let conflict_info = TransferConflictInfo {
+                    source_path: src_norm.clone(),
+                    target_path: dst_norm.clone(),
+                    item_name: item_name.clone(),
+                    is_dir,
+                    source_size: if is_dir { 0 } else { src_meta.len() },
+                    target_size: target_meta
+                        .as_ref()
+                        .map(|m| if m.is_dir() { 0 } else { m.len() })
+                        .unwrap_or(0),
+                    source_modified_ms: metadata_modified_ms(&src_meta),
+                    target_modified_ms: target_meta
+                        .as_ref()
+                        .map(metadata_modified_ms)
+                        .unwrap_or(0),
+                    remaining_items: total_items.saturating_sub(idx),
+                };
+                let t = Instant::now();
+                active_duration += t.saturating_duration_since(last_tick);
+                ctrl.prepare_conflict();
+                emit_state(
+                    "conflict",
+                    true,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    Some(conflict_info),
+                    &completed_paths,
+                    &affected_dirs,
+                    None,
+                );
+                let (dec, all) = ctrl.wait_for_conflict_decision();
+                last_tick = Instant::now();
+                if all && dec != ConflictDecision::Cancel {
+                    apply_all_decision = Some(dec);
+                }
+                dec
+            };
+
+            match decision {
+                ConflictDecision::Cancel => {
+                    was_canceled = true;
+                    break;
+                }
+                ConflictDecision::Skip => {
+                    transferred_bytes = transferred_bytes
+                        .saturating_add(measure_source_bytes(src_path));
+                    completed_items += 1;
+                    emit_state(
+                        "running",
+                        false,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        None,
+                        &completed_paths,
+                        &affected_dirs,
+                        None,
+                    );
+                    continue;
+                }
+                ConflictDecision::KeepBoth => {
+                    match generate_unique_child_name(Path::new(&target_dir), &item_name, is_dir) {
+                        Ok(uniq) => dst_norm = join_windows_child(&target_dir, &uniq),
+                        Err(e) => {
+                            transfer_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+                ConflictDecision::Replace => {
+                    replace_existing = true;
+                }
+            }
+        }
+
+        // Fast-path Move on same volume (instant O(1) rename with reversible staging backup on Replace)
+        let mut fast_moved = false;
+        if operation == "move" && same_windows_volume(src_norm, &dst_norm) {
+            let mut staged_backup: Option<String> = None;
+            let mut ready_for_rename = true;
+            if replace_existing {
+                let pid = std::process::id();
+                let mut bak_candidate = String::new();
+                for attempt in 0u32..1000 {
+                    let name = format!(".__prismbar_bak_{pid}_{job_id}_{idx}_{attempt}");
+                    let full = join_windows_child(&target_dir, &name);
+                    if fs::symlink_metadata(&full).is_err() {
+                        bak_candidate = full;
+                        break;
+                    }
+                }
+                if !bak_candidate.is_empty() && fs::rename(&dst_norm, &bak_candidate).is_ok() {
+                    staged_backup = Some(bak_candidate);
+                } else {
+                    ready_for_rename = false;
+                }
+            }
+            if ready_for_rename && fs::rename(src_path, &dst_norm).is_ok() {
+                fast_moved = true;
+                if let Some(bak) = staged_backup.take() {
+                    let _ = remove_path_permanently(Path::new(&bak));
+                }
+                transferred_bytes =
+                    transferred_bytes.saturating_add(measure_source_bytes(Path::new(&dst_norm)));
+                moved_pairs.push(UndoMovePair {
+                    from_path: src_norm.clone(),
+                    to_path: dst_norm.clone(),
+                });
+                completed_paths.push(dst_norm.clone());
+                completed_items += 1;
+                {
+                    let mut cache = lock_unpoisoned(thumbnail_cache());
+                    cache.invalidate_path(src_norm);
+                    cache.invalidate_path(&dst_norm);
+                }
+                folder_sizes.invalidate_path_and_ancestors(src_norm);
+                folder_sizes.invalidate_path_and_ancestors(&dst_norm);
+                emit_state(
+                    "running",
+                    false,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    None,
+                    &completed_paths,
+                    &affected_dirs,
+                    None,
+                );
+            } else if let Some(bak) = staged_backup.take() {
+                // Restore original destination before falling through to chunked copy
+                let _ = fs::rename(&bak, &dst_norm);
+            }
+        }
+
+        if fast_moved {
+            continue;
+        }
+
+        // Chunked 256 KiB transfer (copy, or cross-volume move)
+        if replace_existing {
+            if let Err(e) = remove_path_permanently(Path::new(&dst_norm)) {
+                transfer_error = Some(e);
+                break;
+            }
+        }
+
+        let copy_res = copy_entry_chunked(
+            src_path,
+            Path::new(&dst_norm),
+            &ctrl,
+            &mut |ev| match ev {
+                TransferChunkEvent::Bytes(delta_bytes) => {
+                    transferred_bytes = transferred_bytes.saturating_add(delta_bytes);
+                    let now = Instant::now();
+                    active_duration += now.saturating_duration_since(last_tick);
+                    last_tick = now;
+                    emit_state(
+                        "running",
+                        false,
+                        &current_item,
+                        completed_items,
+                        transferred_bytes,
+                        active_duration,
+                        None,
+                        &completed_paths,
+                        &affected_dirs,
+                        None,
+                    );
+                }
+                TransferChunkEvent::Paused(paused_now) => {
+                    let t = Instant::now();
+                    if paused_now {
+                        active_duration += t.saturating_duration_since(last_tick);
+                        emit_state(
+                            "paused",
+                            true,
+                            &current_item,
+                            completed_items,
+                            transferred_bytes,
+                            active_duration,
+                            None,
+                            &completed_paths,
+                            &affected_dirs,
+                            None,
+                        );
+                    } else {
+                        last_tick = t;
+                        emit_state(
+                            "running",
+                            true,
+                            &current_item,
+                            completed_items,
+                            transferred_bytes,
+                            active_duration,
+                            None,
+                            &completed_paths,
+                            &affected_dirs,
+                            None,
+                        );
+                    }
+                }
+            },
+        );
+
+        match copy_res {
+            Ok(()) => {
+                if operation == "move" {
+                    if let Err(e) = remove_path_permanently(src_path) {
+                        transfer_error = Some(e);
+                        break;
+                    }
+                    moved_pairs.push(UndoMovePair {
+                        from_path: src_norm.clone(),
+                        to_path: dst_norm.clone(),
+                    });
+                }
+                completed_paths.push(dst_norm.clone());
+                completed_items += 1;
+                {
+                    let mut cache = lock_unpoisoned(thumbnail_cache());
+                    cache.invalidate_path(src_norm);
+                    cache.invalidate_path(&dst_norm);
+                }
+                folder_sizes.invalidate_path_and_ancestors(src_norm);
+                folder_sizes.invalidate_path_and_ancestors(&dst_norm);
+                emit_state(
+                    "running",
+                    false,
+                    &current_item,
+                    completed_items,
+                    transferred_bytes,
+                    active_duration,
+                    None,
+                    &completed_paths,
+                    &affected_dirs,
+                    None,
+                );
+            }
+            Err(CopyChunkError::Canceled) => {
+                was_canceled = true;
+                break;
+            }
+            Err(CopyChunkError::Io(msg)) => {
+                transfer_error = Some(msg);
+                break;
+            }
+        }
+    }
+
+    // Record successful moves into Ctrl+Z undo stack
+    if !moved_pairs.is_empty() {
+        let label = if moved_pairs.len() == 1 {
+            let name = Path::new(&moved_pairs[0].to_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("объект");
+            format!("Перемещение «{name}»")
+        } else {
+            format!("Перемещение ({})", moved_pairs.len())
+        };
+        undo.push(UndoEntry::Move {
+            label,
+            pairs: moved_pairs,
+        });
+    }
+
+    let final_now = Instant::now();
+    active_duration += final_now.saturating_duration_since(last_tick);
+
+    if was_canceled {
+        emit_state(
+            "canceled",
+            true,
+            &current_item,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            None,
+            &completed_paths,
+            &affected_dirs,
+            None,
+        );
+    } else if let Some(err) = transfer_error {
+        emit_state(
+            "error",
+            true,
+            &current_item,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            None,
+            &completed_paths,
+            &affected_dirs,
+            Some(err),
+        );
+    } else {
+        emit_state(
+            "completed",
+            true,
+            &current_item,
+            completed_items,
+            transferred_bytes,
+            active_duration,
+            None,
+            &completed_paths,
+            &affected_dirs,
+            None,
+        );
+    }
+}
+
+enum CopyChunkError {
+    Canceled,
+    Io(String),
+}
+
+enum TransferChunkEvent {
+    Bytes(u64),
+    Paused(bool),
+}
+
+fn copy_file_chunked(
+    src: &Path,
+    dst: &Path,
+    ctrl: &TransferJobControl,
+    on_event: &mut dyn FnMut(TransferChunkEvent),
+) -> Result<(), CopyChunkError> {
+    if ctrl.wait_if_paused(&mut |p| on_event(TransferChunkEvent::Paused(p))) {
+        return Err(CopyChunkError::Canceled);
+    }
+    let mut reader = open_file_non_locking(src)
+        .map_err(|e| CopyChunkError::Io(format!("Не удалось открыть «{}»: {e}", src.display())))?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)
+        .map_err(|e| CopyChunkError::Io(format!("Не удалось создать «{}»: {e}", dst.display())))?;
+
+    let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
+    loop {
+        if ctrl.wait_if_paused(&mut |p| on_event(TransferChunkEvent::Paused(p))) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(CopyChunkError::Canceled);
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = writer.write_all(&buf[..n]) {
+                    drop(writer);
+                    let _ = fs::remove_file(dst);
+                    return Err(CopyChunkError::Io(format!(
+                        "Ошибка записи «{}»: {e}",
+                        dst.display()
+                    )));
+                }
+                on_event(TransferChunkEvent::Bytes(n as u64));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(dst);
+                return Err(CopyChunkError::Io(format!(
+                    "Ошибка чтения «{}»: {e}",
+                    src.display()
+                )));
+            }
+        }
+    }
+    let _ = writer.flush();
+    Ok(())
+}
+
+fn copy_entry_chunked(
+    src: &Path,
+    dst: &Path,
+    ctrl: &TransferJobControl,
+    on_event: &mut dyn FnMut(TransferChunkEvent),
+) -> Result<(), CopyChunkError> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| CopyChunkError::Io(format!("Не удалось прочитать «{}»: {e}", src.display())))?;
+    let is_reparse = (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if meta.is_dir() && is_reparse {
+        return copy_dir_reparse_point(src, dst).map_err(CopyChunkError::Io);
+    }
+    if !meta.is_dir() {
+        return copy_file_chunked(src, dst, ctrl, on_event);
+    }
+
+    fs::create_dir_all(dst)
+        .map_err(|e| CopyChunkError::Io(format!("Не удалось создать папку «{}»: {e}", dst.display())))?;
+
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        if ctrl.wait_if_paused(&mut |p| on_event(TransferChunkEvent::Paused(p))) {
+            return Err(CopyChunkError::Canceled);
+        }
+        let iter = fs::read_dir(&cur_src).map_err(|e| {
+            CopyChunkError::Io(format!("Нет доступа к папке «{}»: {e}", cur_src.display()))
+        })?;
+        for entry_res in iter {
+            if ctrl.is_canceled() {
+                return Err(CopyChunkError::Canceled);
+            }
+            let entry = entry_res.map_err(|e| CopyChunkError::Io(format!("Ошибка чтения: {e}")))?;
+            let child_src = entry.path();
+            let child_dst = cur_dst.join(entry.file_name());
+            let cmeta = fs::symlink_metadata(&child_src).map_err(|e| {
+                CopyChunkError::Io(format!("Нет доступа к «{}»: {e}", child_src.display()))
+            })?;
+            let c_reparse = (cmeta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if cmeta.is_dir() && c_reparse {
+                copy_dir_reparse_point(&child_src, &child_dst).map_err(CopyChunkError::Io)?;
+            } else if cmeta.is_dir() {
+                fs::create_dir_all(&child_dst).map_err(|e| {
+                    CopyChunkError::Io(format!(
+                        "Не удалось создать папку «{}»: {e}",
+                        child_dst.display()
+                    ))
+                })?;
+                stack.push((child_src, child_dst));
+            } else {
+                copy_file_chunked(&child_src, &child_dst, ctrl, on_event)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ======================= PROPERTIES, ATTRIBUTES & NATIVE WINDOWS PROPERTIES =======================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemPropertiesDetails {
+    pub paths: Vec<String>,
+    pub is_multi: bool,
+    pub is_virtual: bool,
+    pub name: String,
+    pub parent_path: Option<String>,
+    pub is_dir: bool,
+    pub item_count: usize,
+    pub file_count: usize,
+    pub folder_count: usize,
+    pub total_size_bytes: u64,
+    pub created_ms: u64,
+    pub modified_ms: u64,
+    pub accessed_ms: u64,
+    pub extension: String,
+    pub category: String,
+    pub is_hidden: bool,
+    pub is_hidden_mixed: bool,
+    pub is_readonly: bool,
+    pub is_readonly_mixed: bool,
+    pub is_system: bool,
+    pub is_archive: bool,
+    pub cached_sha256: Option<Sha256Result>,
+    pub cached_folder_size: Option<FolderSizeUpdate>,
+}
+
+/// Updates Windows `FILE_ATTRIBUTE_HIDDEN` / `FILE_ATTRIBUTE_READONLY` on one or more items.
+pub fn fs_set_attributes(
+    paths: Vec<String>,
+    hidden: Option<bool>,
+    readonly: Option<bool>,
+) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Err("Не выбраны объекты для изменения атрибутов".to_string());
+    }
+    if hidden.is_none() && readonly.is_none() {
+        return Ok(0);
+    }
+
+    let mut normalized = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::new();
+    for raw in &paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Нельзя изменять атрибуты виртуальных разделов".to_string());
+        }
+        let norm = normalize_windows_path(raw)?;
+        if is_root_path(&norm) {
+            return Err(format!("Нельзя изменять атрибуты корневого диска: {norm}"));
+        }
+        if fs::symlink_metadata(&norm).is_err() {
+            return Err(format!("Элемент не найден: {norm}"));
+        }
+        if seen.insert(norm.to_lowercase()) {
+            normalized.push(norm);
+        }
+    }
+
+    let mut updated = 0usize;
+    for norm in &normalized {
+        let w = wide(norm);
+        let cur = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
+        if cur == INVALID_FILE_ATTRIBUTES {
+            return Err(format!("Не удалось прочитать атрибуты «{norm}»"));
+        }
+        let mut next = cur;
+        if let Some(h) = hidden {
+            if h {
+                next |= FILE_ATTRIBUTE_HIDDEN.0;
+            } else {
+                next &= !FILE_ATTRIBUTE_HIDDEN.0;
+            }
+        }
+        if let Some(ro) = readonly {
+            if ro {
+                next |= FILE_ATTRIBUTE_READONLY.0;
+            } else {
+                next &= !FILE_ATTRIBUTE_READONLY.0;
+            }
+        }
+        unsafe {
+            SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(next))
+                .map_err(|e| format!("Не удалось применить атрибуты для «{norm}»: {e}"))?;
+        }
+        updated += 1;
+    }
+
+    Ok(updated)
+}
+
+// ======================= SHELL IDataObject, NATIVE PROPERTIES & OUTBOUND OLE DRAG =======================
+
+struct PidlListGuard(Vec<*mut ITEMIDLIST>);
+
+impl Drop for PidlListGuard {
+    fn drop(&mut self) {
+        for pidl in self.0.drain(..) {
+            if !pidl.is_null() {
+                unsafe {
+                    ILFree(Some(pidl as *const ITEMIDLIST));
+                }
+            }
+        }
+    }
+}
+
+#[implement(IEnumFORMATETC)]
+struct CfHdropFormatEnum {
+    index: Mutex<usize>,
+}
+
+impl IEnumFORMATETC_Impl for CfHdropFormatEnum_Impl {
+    fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
+        if rgelt.is_null() {
+            return HRESULT(-2147024809i32); // E_INVALIDARG
+        }
+        let mut idx = lock_unpoisoned(&self.index);
+        if *idx == 0 && celt >= 1 {
+            unsafe {
+                *rgelt = FORMATETC {
+                    cfFormat: CF_HDROP as u16,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                };
+                if !pceltfetched.is_null() {
+                    *pceltfetched = 1;
+                }
+            }
+            *idx = 1;
+            if celt == 1 {
+                S_OK
+            } else {
+                S_FALSE
+            }
+        } else {
+            unsafe {
+                if !pceltfetched.is_null() {
+                    *pceltfetched = 0;
+                }
+            }
+            S_FALSE
+        }
+    }
+
+    fn Skip(&self, celt: u32) -> windows::core::Result<()> {
+        let mut idx = lock_unpoisoned(&self.index);
+        let next = idx.saturating_add(celt as usize);
+        if next <= 1 {
+            *idx = next;
+            Ok(())
+        } else {
+            *idx = 1;
+            Err(windows::core::Error::from(S_FALSE))
+        }
+    }
+
+    fn Reset(&self) -> windows::core::Result<()> {
+        *lock_unpoisoned(&self.index) = 0;
+        Ok(())
+    }
+
+    fn Clone(&self) -> windows::core::Result<IEnumFORMATETC> {
+        let cur = *lock_unpoisoned(&self.index);
+        Ok(CfHdropFormatEnum {
+            index: Mutex::new(cur),
+        }
+        .into())
+    }
+}
+
+#[implement(IDataObject)]
+struct CfHdropDataObject {
+    hdrop_bytes: Vec<u8>,
+}
+
+impl CfHdropDataObject {
+    fn matches_hdrop(fmt: *const FORMATETC) -> Result<(), HRESULT> {
+        if fmt.is_null() {
+            return Err(DV_E_FORMATETC);
+        }
+        let f = unsafe { &*fmt };
+        if f.cfFormat != CF_HDROP as u16 {
+            return Err(DV_E_FORMATETC);
+        }
+        if (f.dwAspect & DVASPECT_CONTENT.0) == 0 {
+            return Err(DV_E_FORMATETC);
+        }
+        if f.lindex != -1 {
+            return Err(DV_E_LINDEX);
+        }
+        if (f.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
+            return Err(DV_E_TYMED);
+        }
+        Ok(())
+    }
+}
+
+impl IDataObject_Impl for CfHdropDataObject_Impl {
+    fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        CfHdropDataObject::matches_hdrop(pformatetcin)
+            .map_err(windows::core::Error::from)?;
+        let hmem = unsafe {
+            alloc_hglobal_copy(&self.hdrop_bytes)
+                .map_err(|_| windows::core::Error::from(E_NOTIMPL))?
+        };
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: hmem },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        })
+    }
+
+    fn GetDataHere(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _pmedium: *mut STGMEDIUM,
+    ) -> windows::core::Result<()> {
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+        match CfHdropDataObject::matches_hdrop(pformatetc) {
+            Ok(()) => S_OK,
+            Err(hr) => hr,
+        }
+    }
+
+    fn GetCanonicalFormatEtc(
+        &self,
+        _pformatectin: *const FORMATETC,
+        pformatetcout: *mut FORMATETC,
+    ) -> HRESULT {
+        if !pformatetcout.is_null() {
+            unsafe {
+                (*pformatetcout).ptd = std::ptr::null_mut();
+            }
+        }
+        HRESULT(0x00040130u32 as i32) // DATA_S_SAMEFORMATETC
+    }
+
+    fn SetData(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _pmedium: *const STGMEDIUM,
+        _frelease: BOOL,
+    ) -> windows::core::Result<()> {
+        Err(windows::core::Error::from(E_NOTIMPL))
+    }
+
+    fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+        if dwdirection == DATADIR_GET.0 as u32 {
+            Ok(CfHdropFormatEnum {
+                index: Mutex::new(0),
+            }
+            .into())
+        } else {
+            Err(windows::core::Error::from(E_NOTIMPL))
+        }
+    }
+
+    fn DAdvise(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _advf: u32,
+        _padvsink: Option<&IAdviseSink>,
+    ) -> windows::core::Result<u32> {
+        Err(windows::core::Error::from(OLE_E_ADVISENOTSUPPORTED))
+    }
+
+    fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
+        Err(windows::core::Error::from(OLE_E_ADVISENOTSUPPORTED))
+    }
+
+    fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+        Err(windows::core::Error::from(OLE_E_ADVISENOTSUPPORTED))
+    }
+}
+
+/// Builds a native Shell `IDataObject` via `SHParseDisplayName` + `SHCreateShellItemArrayFromIDLists`
+/// + `BHID_DataObject`, with a pure-Rust `CF_HDROP` `IDataObject` fallback.
+fn create_shell_data_object(normalized_paths: &[String]) -> Result<IDataObject, String> {
+    let mut pidls = PidlListGuard(Vec::with_capacity(normalized_paths.len()));
+    let mut all_parsed = true;
+    for path in normalized_paths {
+        let w = wide(path);
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let res = unsafe {
+            SHParseDisplayName(PCWSTR(w.as_ptr()), None::<&IBindCtx>, &mut pidl, 0, None)
+        };
+        if res.is_ok() && !pidl.is_null() {
+            pidls.0.push(pidl);
+        } else {
+            all_parsed = false;
+            break;
+        }
+    }
+
+    if all_parsed && !pidls.0.is_empty() {
+        let const_ptrs: Vec<*const ITEMIDLIST> =
+            pidls.0.iter().map(|&p| p as *const ITEMIDLIST).collect();
+        if let Ok(array) = unsafe { SHCreateShellItemArrayFromIDLists(&const_ptrs) } {
+            if let Ok(data_obj) = unsafe { array.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) }
+            {
+                return Ok(data_obj);
+            }
+        }
+    }
+
+    // Fallback: custom `#[implement(IDataObject)]` serving `CF_HDROP`
+    let hdrop_bytes = build_cf_hdrop_payload_bytes(normalized_paths)?;
+    Ok(CfHdropDataObject { hdrop_bytes }.into())
+}
+
+/// Opens the native Windows Properties dialog (`SHObjectProperties` / `SHMultiFileProperties`).
+/// MUST be invoked on the live STA main thread (`app.run_on_main_thread`) so dialogs stay alive.
+pub fn open_native_properties_on_sta(paths: Vec<String>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("Не выбраны объекты для системных свойств".to_string());
+    }
+    let mut normalized = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::new();
+    for raw in &paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Системные свойства недоступны для виртуальных разделов".to_string());
+        }
+        let norm = normalize_windows_path(raw)?;
+        if fs::symlink_metadata(&norm).is_err() {
+            return Err(format!("Элемент не найден: {norm}"));
+        }
+        if seen.insert(norm.to_lowercase()) {
+            normalized.push(norm);
+        }
+    }
+
+    if normalized.len() == 1 {
+        let w = wide(&normalized[0]);
+        let ok = unsafe {
+            SHObjectProperties(HWND::default(), SHOP_FILEPATH, PCWSTR(w.as_ptr()), PCWSTR::null())
+        };
+        if ok.as_bool() {
+            Ok(())
+        } else {
+            Err("Не удалось открыть системное окно свойств Windows".to_string())
+        }
+    } else {
+        let data_obj = create_shell_data_object(&normalized)?;
+        unsafe { SHMultiFileProperties(&data_obj, 0) }
+            .map_err(|e| format!("Не удалось открыть системные свойства Windows: {e}"))
+    }
+}
+
+#[implement(IDropSource)]
+struct ExplorerDropSource;
+
+impl IDropSource_Impl for ExplorerDropSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: BOOL,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+    ) -> HRESULT {
+        if fescapepressed.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if (grfkeystate.0 & MK_LBUTTON.0) == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Starts a native Win32 OLE `DoDragDrop` session for dragging selected files out of Explorer
+/// into external Windows applications (Telegram, browsers, Desktop, native Explorer).
+/// MUST be invoked on the live STA main thread (`app.run_on_main_thread`).
+pub fn start_outbound_ole_drag_on_sta(paths: Vec<String>) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("Не выбраны файлы для перетаскивания".to_string());
+    }
+    // Guard against re-entrant OLE drag sessions
+    if OUTBOUND_OLE_DRAG_ACTIVE
+        .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        .is_err()
+    {
+        return Ok("busy".to_string());
+    }
+    struct DragActiveGuard;
+    impl Drop for DragActiveGuard {
+        fn drop(&mut self) {
+            OUTBOUND_OLE_DRAG_ACTIVE.store(false, AtomicOrdering::Release);
+        }
+    }
+    let _drag_guard = DragActiveGuard;
+
+    // Only initiate modal OLE DoDragDrop while physical left mouse button is still held
+    let lbutton_held =
+        unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+    if !lbutton_held {
+        return Ok("canceled".to_string());
+    }
+
+    let mut normalized = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::new();
+    for raw in &paths {
+        if normalize_virtual_location(raw).is_some() {
+            return Err("Нельзя перетаскивать виртуальные разделы во внешние приложения".to_string());
+        }
+        let norm = normalize_windows_path(raw)?;
+        if is_root_path(&norm) {
+            return Err("Нельзя перетаскивать корневой диск".to_string());
+        }
+        if fs::symlink_metadata(&norm).is_err() {
+            return Err(format!("Элемент не найден: {norm}"));
+        }
+        if seen.insert(norm.to_lowercase()) {
+            normalized.push(norm);
+        }
+    }
+
+    let data_obj = create_shell_data_object(&normalized)?;
+    let drop_source: IDropSource = ExplorerDropSource.into();
+    let mut effect = DROPEFFECT_NONE;
+    let hr = unsafe {
+        DoDragDrop(
+            &data_obj,
+            &drop_source,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE,
+            &mut effect,
+        )
+    };
+
+    if hr == DRAGDROP_S_DROP {
+        if (effect & DROPEFFECT_MOVE) != DROPEFFECT_NONE {
+            Ok("move".to_string())
+        } else if (effect & DROPEFFECT_COPY) != DROPEFFECT_NONE {
+            Ok("copy".to_string())
+        } else {
+            Ok("none".to_string())
+        }
+    } else if hr == DRAGDROP_S_CANCEL {
+        Ok("canceled".to_string())
+    } else if hr.is_ok() {
+        Ok("none".to_string())
+    } else {
+        Err(format!("Не удалось запустить системное перетаскивание (0x{:08X})", hr.0 as u32))
     }
 }
 
@@ -4782,6 +7846,436 @@ mod tests {
             .compute_file_sha256(&root.join("a.bin").to_string_lossy(), None)
             .is_ok());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story23_delete_permanent_safety_and_create_file_and_unique_names() {
+        let root = unique_test_dir("story23_create_del");
+        let root_str = root.to_string_lossy().to_string();
+
+        // Atomic file creation + duplicate rejection
+        let f1 = fs_create_file(&root_str, "note.txt", Some("hello")).unwrap();
+        assert!(!f1.is_dir);
+        assert_eq!(f1.name, "note.txt");
+        assert_eq!(fs::read_to_string(&f1.path).unwrap(), "hello");
+        assert!(fs_create_file(&root_str, "note.txt", None).is_err());
+        assert!(fs_create_file(VIRTUAL_RECENT_URI, "x.txt", None).is_err());
+
+        // Unique sibling name & same-dir copy dedup name helpers
+        assert_eq!(
+            generate_unique_child_name(&root, "note.txt", false).unwrap(),
+            "note (2).txt"
+        );
+        assert_eq!(
+            generate_copy_dedup_name(&root, "note.txt", false).unwrap(),
+            "note — копия.txt"
+        );
+        fs_create_file(&root_str, "note — копия.txt", None).unwrap();
+        assert_eq!(
+            generate_copy_dedup_name(&root, "note.txt", false).unwrap(),
+            "note — копия (2).txt"
+        );
+
+        // AD-14 §1: fs_delete_permanent MUST reject confirmed=false without touching disk
+        assert!(fs_delete_permanent(vec![f1.path.clone()], false).is_err());
+        assert!(Path::new(&f1.path).exists());
+        // Root drive & virtual URI permanently blocked even with confirmed=true
+        assert!(fs_delete_permanent(vec![r"C:\".to_string()], true).is_err());
+        assert!(fs_delete_permanent(vec![VIRTUAL_TRASH_URI.to_string()], true).is_err());
+
+        // Readonly file + nested folder deleted cleanly ONLY when confirmed=true
+        fs_set_attributes(vec![f1.path.clone()], None, Some(true)).unwrap();
+        let nested = fs_create_folder(&root_str, "sub").unwrap();
+        fs_create_file(&nested.path, "inner.md", Some("# hi")).unwrap();
+        let removed = fs_delete_permanent(vec![f1.path.clone(), nested.path.clone()], true).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!Path::new(&f1.path).exists());
+        assert!(!Path::new(&nested.path).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story23_clipboard_hdrop_roundtrip_and_drop_effect_bytes() {
+        let paths = vec![
+            r"C:\Temp\alpha.txt".to_string(),
+            r"D:\Projects\Документ 1.md".to_string(),
+        ];
+        let payload = build_cf_hdrop_payload_bytes(&paths).unwrap();
+        let parsed = parse_cf_hdrop_payload_bytes(&payload);
+        assert_eq!(parsed, paths);
+
+        assert_eq!(build_drop_effect_bytes("copy").unwrap(), 1u32.to_le_bytes());
+        assert_eq!(build_drop_effect_bytes("cut").unwrap(), 2u32.to_le_bytes());
+        assert!(build_drop_effect_bytes("invalid").is_err());
+
+        assert_eq!(resolve_transfer_mode("auto", true, false, true), "copy");
+        assert_eq!(resolve_transfer_mode("auto", false, true, false), "move");
+        assert_eq!(resolve_transfer_mode("auto", false, false, true), "move");
+        assert_eq!(resolve_transfer_mode("auto", false, false, false), "copy");
+        assert_eq!(resolve_transfer_mode("copy", false, true, true), "copy");
+        assert_eq!(resolve_transfer_mode("cut", true, false, false), "move");
+
+        assert!(is_same_or_descendant_windows_path(r"D:\Work\A", r"D:\Work\A"));
+        assert!(is_same_or_descendant_windows_path(r"D:\Work\A", r"D:\Work\A\B\C"));
+        assert!(!is_same_or_descendant_windows_path(r"D:\Work\A", r"D:\Work\AB"));
+        assert_eq!(
+            derive_recycle_bin_metadata_path(r"C:\$Recycle.Bin\S-1-5-21\$RABC123.txt"),
+            Some(PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21\$IABC123.txt"))
+        );
+    }
+
+    #[test]
+    fn story23_two_phase_batch_rename_swap_rollback_and_undo() {
+        let root = unique_test_dir("story23_batch_ren");
+        let root_str = root.to_string_lossy().to_string();
+        let a = fs_create_file(&root_str, "a.txt", Some("AAA")).unwrap();
+        let b = fs_create_file(&root_str, "b.txt", Some("BBB")).unwrap();
+        let c = fs_create_file(&root_str, "c.txt", Some("CCC")).unwrap();
+
+        let services = ExplorerRuntimeServices::new();
+
+        // Duplicate target in batch must fail cleanly before touching disk
+        assert!(services
+            .fs_batch_rename(vec![
+                BatchRenamePair {
+                    old_path: a.path.clone(),
+                    new_name: "dup.txt".into(),
+                },
+                BatchRenamePair {
+                    old_path: b.path.clone(),
+                    new_name: "DUP.txt".into(),
+                },
+            ])
+            .is_err());
+        // Collision with existing non-participating sibling must fail cleanly
+        assert!(services
+            .fs_batch_rename(vec![BatchRenamePair {
+                old_path: a.path.clone(),
+                new_name: "c.txt".into(),
+            }])
+            .is_err());
+
+        // Cyclic swap a.txt <-> b.txt succeeds atomically via two-phase temp rename
+        let res = services
+            .fs_batch_rename(vec![
+                BatchRenamePair {
+                    old_path: a.path.clone(),
+                    new_name: "b.txt".into(),
+                },
+                BatchRenamePair {
+                    old_path: b.path.clone(),
+                    new_name: "a.txt".into(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(res.renamed.len(), 2);
+        assert_eq!(fs::read_to_string(&a.path).unwrap(), "BBB");
+        assert_eq!(fs::read_to_string(&b.path).unwrap(), "AAA");
+
+        // Undo survives SW_HIDE suspend_all() (plan invariant)
+        services.suspend_all();
+        let status = services.undo_status();
+        assert!(status.can_undo);
+        assert_eq!(status.depth, 1);
+
+        // Single Ctrl+Z restores exact pre-swap contents!
+        let undone = services.undo_last().unwrap();
+        assert!(undone.undone);
+        assert_eq!(fs::read_to_string(&a.path).unwrap(), "AAA");
+        assert_eq!(fs::read_to_string(&b.path).unwrap(), "BBB");
+        assert_eq!(fs::read_to_string(&c.path).unwrap(), "CCC");
+        assert!(!services.undo_status().can_undo);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story23_transfer_copy_dedup_move_undo_conflicts_and_pause_cancel() {
+        let root = unique_test_dir("story23_xfer");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        let src_str = src_dir.to_string_lossy().to_string();
+        let dst_str = dst_dir.to_string_lossy().to_string();
+
+        let f1 = fs_create_file(&src_str, "doc.txt", Some("source-v2")).unwrap();
+        let f2 = fs_create_file(&src_str, "two.txt", Some("two-v2")).unwrap();
+        let existing_dst = fs_create_file(&dst_str, "doc.txt", Some("old-v1")).unwrap();
+        let existing_dst2 = fs_create_file(&dst_str, "two.txt", Some("old-two")).unwrap();
+
+        let services = ExplorerRuntimeServices::new();
+
+        // 1) Same-folder copy auto-deduplicates cleanly without conflict prompt
+        let (tx_dedup, rx_dedup) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_transfer(
+                TransferRequest {
+                    sources: vec![f1.path.clone()],
+                    target_dir: src_str.clone(),
+                    mode: "copy".into(),
+                },
+                move |ev| {
+                    let _ = tx_dedup.send(ev);
+                },
+            )
+            .unwrap();
+        let mut dedup_done = None;
+        while let Ok(ev) = rx_dedup.recv_timeout(Duration::from_secs(3)) {
+            if ev.status == "completed" {
+                dedup_done = Some(ev);
+                break;
+            }
+        }
+        let dedup_ev = dedup_done.expect("same-dir copy completes");
+        assert!(!dedup_ev.visible, "fast <=400ms transfer completes silently");
+        assert_eq!(dedup_ev.completed_paths.len(), 1);
+        assert!(dedup_ev.completed_paths[0].ends_with("doc — копия.txt"));
+
+        // 2) Conflict resolution with Replace + ApplyToAll overwrites both colliding files
+        let (tx_conf, rx_conf) = mpsc::channel::<TransferProgressEvent>();
+        let job_id = services
+            .transfers
+            .start_transfer(
+                TransferRequest {
+                    sources: vec![f1.path.clone(), f2.path.clone()],
+                    target_dir: dst_str.clone(),
+                    mode: "copy".into(),
+                },
+                move |ev| {
+                    let _ = tx_conf.send(ev);
+                },
+            )
+            .unwrap();
+
+        let mut saw_conflict = false;
+        let mut completed_ev = None;
+        while let Ok(ev) = rx_conf.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "conflict" && !saw_conflict {
+                saw_conflict = true;
+                assert!(ev.visible);
+                assert_eq!(ev.conflict.as_ref().unwrap().item_name, "doc.txt");
+                services
+                    .transfers
+                    .resolve_conflict(&job_id, "replace", true)
+                    .unwrap();
+            } else if ev.status == "completed" {
+                completed_ev = Some(ev);
+                break;
+            }
+        }
+        assert!(saw_conflict);
+        assert!(completed_ev.is_some());
+        assert_eq!(fs::read_to_string(&existing_dst.path).unwrap(), "source-v2");
+        assert_eq!(fs::read_to_string(&existing_dst2.path).unwrap(), "two-v2");
+
+        // 3) Conflict Skip & KeepBoth
+        fs::write(&f1.path, "v3-keep").unwrap();
+        let (tx_kb, rx_kb) = mpsc::channel::<TransferProgressEvent>();
+        let job_kb = services
+            .transfers
+            .start_transfer(
+                TransferRequest {
+                    sources: vec![f1.path.clone()],
+                    target_dir: dst_str.clone(),
+                    mode: "copy".into(),
+                },
+                move |ev| {
+                    let _ = tx_kb.send(ev);
+                },
+            )
+            .unwrap();
+        while let Ok(ev) = rx_kb.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "conflict" {
+                services
+                    .transfers
+                    .resolve_conflict(&job_kb, "keep_both", false)
+                    .unwrap();
+            } else if ev.status == "completed" {
+                assert!(ev.completed_paths[0].ends_with("doc (2).txt"));
+                break;
+            }
+        }
+
+        // 4) Move records UndoEntry::Move and Ctrl+Z restores cleanly (and aborts safely if occupied!)
+        let movable = fs_create_file(&src_str, "move_me.txt", Some("move-payload")).unwrap();
+        let (tx_mv, rx_mv) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_transfer(
+                TransferRequest {
+                    sources: vec![movable.path.clone()],
+                    target_dir: dst_str.clone(),
+                    mode: "move".into(),
+                },
+                move |ev| {
+                    let _ = tx_mv.send(ev);
+                },
+            )
+            .unwrap();
+        let mut moved_to = String::new();
+        while let Ok(ev) = rx_mv.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                moved_to = ev.completed_paths[0].clone();
+                break;
+            }
+        }
+        assert!(!Path::new(&movable.path).exists());
+        assert!(Path::new(&moved_to).exists());
+
+        let undo_res = services.undo_last().unwrap();
+        assert!(undo_res.undone);
+        assert!(Path::new(&movable.path).exists());
+        assert!(!Path::new(&moved_to).exists());
+
+        // 5) Simulated Recycle Bin $R/$I undo restores file & deletes sibling $I metadata without overwriting
+        let fake_rb = root.join("fake_rb");
+        fs::create_dir(&fake_rb).unwrap();
+        let r_file = fake_rb.join("$R123456.txt");
+        let i_file = fake_rb.join("$I123456.txt");
+        fs::write(&r_file, "restored-from-bin").unwrap();
+        fs::write(&i_file, "meta").unwrap();
+        let restore_target = src_dir.join("trashed_back.txt");
+        let restore_target_norm = normalize_windows_path(&restore_target.to_string_lossy()).unwrap();
+        services.record_trashed_records(&[TrashedItemRecord {
+            original_path: restore_target_norm.clone(),
+            recycle_bin_path: Some(normalize_windows_path(&r_file.to_string_lossy()).unwrap()),
+            is_dir: false,
+        }]);
+        let rb_undo = services.undo_last().unwrap();
+        assert!(rb_undo.undone);
+        assert_eq!(fs::read_to_string(&restore_target).unwrap(), "restored-from-bin");
+        assert!(!i_file.exists(), "companion $I metadata must be cleaned up on trash undo");
+
+        // 6) Cancel during conflict stops cleanly
+        let (tx_can, rx_can) = mpsc::channel::<TransferProgressEvent>();
+        let job_can = services
+            .transfers
+            .start_transfer(
+                TransferRequest {
+                    sources: vec![f1.path.clone()],
+                    target_dir: dst_str.clone(),
+                    mode: "copy".into(),
+                },
+                move |ev| {
+                    let _ = tx_can.send(ev);
+                },
+            )
+            .unwrap();
+        let mut saw_canceled = false;
+        while let Ok(ev) = rx_can.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "conflict" {
+                services.transfers.cancel_transfer(&job_can).unwrap();
+            } else if ev.status == "canceled" {
+                saw_canceled = true;
+                break;
+            }
+        }
+        assert!(saw_canceled);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story23_properties_attributes_and_shared_sha256_cache() {
+        let root = unique_test_dir("story23_props");
+        let root_str = root.to_string_lossy().to_string();
+        let f1 = fs_create_file(&root_str, "sample.txt", Some("abc")).unwrap();
+        let f2 = fs_create_file(&root_str, "second.txt", Some("12345")).unwrap();
+
+        let services = ExplorerRuntimeServices::new();
+        // Hash via shared SHA-256 service first (as Inspector does)
+        let sha = services.compute_file_sha256(&f1.path, None).unwrap();
+        assert!(!sha.cached);
+
+        // Properties MUST reuse the cached SHA-256 instantly
+        let props = services.fs_get_properties(vec![f1.path.clone()]).unwrap();
+        assert!(!props.is_multi);
+        assert_eq!(props.total_size_bytes, 3);
+        assert_eq!(
+            props.cached_sha256.as_ref().map(|s| s.hash.as_str()),
+            Some(sha.hash.as_str())
+        );
+        assert_eq!(props.cached_sha256.as_ref().map(|s| s.cached), Some(true));
+
+        // Toggle Hidden & ReadOnly via Win32 SetFileAttributesW
+        assert_eq!(
+            fs_set_attributes(vec![f1.path.clone()], Some(true), Some(true)).unwrap(),
+            1
+        );
+        let props_after = services.fs_get_properties(vec![f1.path.clone()]).unwrap();
+        assert!(props_after.is_hidden);
+        assert!(props_after.is_readonly);
+
+        // Multi-selection reports mixed attributes cleanly
+        let multi = services
+            .fs_get_properties(vec![f1.path.clone(), f2.path.clone()])
+            .unwrap();
+        assert!(multi.is_multi);
+        assert_eq!(multi.file_count, 2);
+        assert_eq!(multi.total_size_bytes, 8);
+        assert!(multi.is_hidden_mixed);
+        assert!(multi.is_readonly_mixed);
+
+        // Clear attributes before cleanup
+        fs_set_attributes(vec![f1.path.clone()], Some(false), Some(false)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story23_sync_conflict_resolution_in_emit_never_deadlocks() {
+        let root = unique_test_dir("story23_sync_conflict");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src_str = src_dir.to_string_lossy().to_string();
+        let dst_str = dst_dir.to_string_lossy().to_string();
+
+        let src_file = fs_create_file(&src_str, "clash.txt", Some("new-content")).unwrap();
+        let _existing = fs_create_file(&dst_str, "clash.txt", Some("old-content")).unwrap();
+
+        let services = Arc::new(ExplorerRuntimeServices::new());
+        let svc_cb = Arc::clone(&services);
+        let (tx, rx) = mpsc::channel::<TransferProgressEvent>();
+
+        services
+            .transfers
+            .start_transfer(
+                TransferRequest {
+                    sources: vec![src_file.path.clone()],
+                    target_dir: dst_str.clone(),
+                    mode: "copy".into(),
+                },
+                move |ev| {
+                    // Synchronously resolve conflict INSIDE emit before wait_for_conflict_decision() acquires mutex
+                    if ev.status == "conflict" {
+                        svc_cb
+                            .transfers
+                            .resolve_conflict(&ev.job_id, "keep_both", false)
+                            .unwrap();
+                    }
+                    let _ = tx.send(ev);
+                },
+            )
+            .unwrap();
+
+        let mut completed = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                completed = true;
+                break;
+            }
+        }
+        assert!(
+            completed,
+            "synchronous resolve_conflict inside emit must never deadlock wait_for_conflict_decision"
+        );
+        assert!(dst_dir.join("clash.txt").exists());
+        assert!(dst_dir.join("clash (2).txt").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

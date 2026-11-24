@@ -7,6 +7,10 @@ import {
   type FileEntry,
 } from '../../lib/fileExplorerLogic';
 import { deriveTabLabel, isVirtualLocation, normalizeLocationKey } from '../../lib/explorerSessionLogic';
+import {
+  computeRenameSelectionRange,
+  type DragDropTargetKind,
+} from '../../lib/explorerFileOpsLogic';
 import type { MillerTrailState } from '../../lib/explorerSearchLogic';
 import type { FolderSizeUpdate, ItemInspectorDetails, Sha256Result } from '../../lib/ipc';
 import {
@@ -62,6 +66,17 @@ export interface MillerColumnsViewProps {
   onSearchSubfolders?: () => void;
   onOpenQuickLook?: (entry: FileEntry) => void;
   onInspectLock?: (path: string) => void;
+  cutPathSet?: ReadonlySet<string>;
+  renamingPath?: string | null;
+  renameDraft?: string;
+  renameError?: string | null;
+  renameSelectFull?: boolean;
+  onRenameDraftChange?: (value: string) => void;
+  onCommitRename?: (fromBlur?: boolean) => void;
+  onCancelRename?: () => void;
+  dropTargetPath?: string | null;
+  dropTargetKind?: DragDropTargetKind;
+  onItemPointerDown?: (entry: FileEntry, e: React.PointerEvent<HTMLElement>) => void;
 }
 
 const MILLER_OVERSCAN = 6;
@@ -109,7 +124,77 @@ interface MillerColumnPaneProps {
   isFilteredCol?: boolean;
   onResetSearch?: () => void;
   onSearchSubfolders?: () => void;
+  cutPathSet?: ReadonlySet<string>;
+  renamingPath?: string | null;
+  renameDraft?: string;
+  renameError?: string | null;
+  renameSelectFull?: boolean;
+  onRenameDraftChange?: (value: string) => void;
+  onCommitRename?: (fromBlur?: boolean) => void;
+  onCancelRename?: () => void;
+  dropTargetPath?: string | null;
+  dropTargetKind?: DragDropTargetKind;
+  onItemPointerDown?: (entry: FileEntry, e: React.PointerEvent<HTMLElement>) => void;
 }
+
+const MillerInlineRenameInput: React.FC<{
+  entry: FileEntry;
+  draft: string;
+  error: string | null;
+  selectFull: boolean;
+  onChange: (value: string) => void;
+  onCommit: (fromBlur?: boolean) => void;
+  onCancel: () => void;
+}> = ({ entry, draft, error, selectFull, onChange, onCommit, onCancel }) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const inp = inputRef.current;
+    if (!inp) return;
+    inp.focus();
+    if (selectFull) {
+      inp.setSelectionRange(0, inp.value.length);
+    } else {
+      const range = computeRenameSelectionRange(entry.name, entry.isDir);
+      inp.setSelectionRange(range.start, range.end);
+    }
+  }, [entry.path, entry.name, entry.isDir, selectFull]);
+
+  return (
+    <div
+      className="exp-rename-wrap"
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
+      <input
+        ref={inputRef}
+        type="text"
+        className={`exp-rename-input${error ? ' is-invalid' : ''}`}
+        aria-label={`Переименовать ${entry.name}`}
+        aria-invalid={Boolean(error)}
+        value={draft}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            onCommit(false);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            onCancel();
+          }
+        }}
+        onBlur={() => onCommit(true)}
+      />
+      {error && (
+        <div className="exp-rename-err" role="alert">
+          {error}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   colIndex,
@@ -129,6 +214,17 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   isFilteredCol = false,
   onResetSearch,
   onSearchSubfolders,
+  cutPathSet,
+  renamingPath,
+  renameDraft = '',
+  renameError = null,
+  renameSelectFull = false,
+  onRenameDraftChange,
+  onCommitRename,
+  onCancelRename,
+  dropTargetPath,
+  dropTargetKind = 'none',
+  onItemPointerDown,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [viewportHeight, setViewportHeight] = useState(460);
@@ -196,11 +292,18 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
     }
   }, [record.listing?.currentPath, visibleEntries, onVisibleEntriesChange]);
 
+  const isColDropTarget =
+    dropTargetKind === 'miller-col' &&
+    Boolean(dropTargetPath) &&
+    normalizeLocationKey(dropTargetPath) === normalizeLocationKey(dirPath);
+  const renamingKey = renamingPath ? normalizeLocationKey(renamingPath) : '';
+
   return (
     <div
-      className={`exp-miller-col${isActiveCol ? ' is-active-col' : ''}`}
+      className={`exp-miller-col${isActiveCol ? ' is-active-col' : ''}${isColDropTarget ? ' is-drop-target' : ''}`}
       data-miller-col={colIndex}
       data-miller-path={dirPath}
+      data-drop-col-path={dirPath}
       onMouseDown={() => onFocusColumn(colIndex)}
     >
       <div className="exp-miller-col-head" title={dirPath}>
@@ -262,10 +365,48 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
             )}
 
             {visibleEntries.map((entry) => {
-              const isSelected = Boolean(selectedKey) && normalizeLocationKey(entry.path) === selectedKey;
+              const entryKey = normalizeLocationKey(entry.path);
+              const isSelected = Boolean(selectedKey) && entryKey === selectedKey;
+              const isCut = Boolean(cutPathSet?.has(entryKey));
+              const isRenaming = Boolean(renamingKey) && entryKey === renamingKey;
+              const isFolderDropTarget =
+                entry.isDir &&
+                dropTargetKind === 'folder' &&
+                Boolean(dropTargetPath) &&
+                normalizeLocationKey(dropTargetPath) === entryKey;
               const thumbKey = `${entry.path}|${entry.modifiedMs}|32`;
               const thumbUri = thumbMap[thumbKey];
-              const fSize = entry.isDir && showFolderSizes ? folderSizeMap[normalizeLocationKey(entry.path)] : null;
+              const fSize = entry.isDir && showFolderSizes ? folderSizeMap[entryKey] : null;
+              if (isRenaming && onRenameDraftChange && onCommitRename && onCancelRename) {
+                return (
+                  <div
+                    key={entry.path}
+                    role="option"
+                    aria-selected={isSelected}
+                    data-entry-path={entry.path}
+                    className={`exp-miller-item is-active is-renaming${entry.isHidden ? ' is-hidden-entry' : ''}`}
+                  >
+                    <span className="exp-miller-item-left">
+                      {thumbUri ? (
+                        <img src={thumbUri} alt="" className="exp-row-thumb" draggable={false} />
+                      ) : (
+                        <span className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}`} aria-hidden="true">
+                          {renderSmallEntryIcon(entry)}
+                        </span>
+                      )}
+                      <MillerInlineRenameInput
+                        entry={entry}
+                        draft={renameDraft}
+                        error={renameError}
+                        selectFull={renameSelectFull}
+                        onChange={onRenameDraftChange}
+                        onCommit={onCommitRename}
+                        onCancel={onCancelRename}
+                      />
+                    </span>
+                  </div>
+                );
+              }
               return (
                 <button
                   key={entry.path}
@@ -273,10 +414,12 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                   role="option"
                   aria-selected={isSelected}
                   data-entry-path={entry.path}
-                  className={`exp-miller-item${isSelected ? ' is-active' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}`}
+                  data-drop-folder-path={entry.isDir ? entry.path : undefined}
+                  className={`exp-miller-item${isSelected ? ' is-active' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}${isCut ? ' is-cut' : ''}${isFolderDropTarget ? ' is-drop-target' : ''}`}
                   title={entry.name}
                   onClick={() => onSelectItem(colIndex, entry)}
                   onDoubleClick={() => onOpenEntry(entry)}
+                  onPointerDown={(e) => onItemPointerDown?.(entry, e)}
                 >
                   <span className="exp-miller-item-left">
                     {thumbUri ? (
@@ -342,6 +485,17 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   onSearchSubfolders,
   onOpenQuickLook,
   onInspectLock,
+  cutPathSet,
+  renamingPath,
+  renameDraft,
+  renameError,
+  renameSelectFull,
+  onRenameDraftChange,
+  onCommitRename,
+  onCancelRename,
+  dropTargetPath,
+  dropTargetKind,
+  onItemPointerDown,
 }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -388,6 +542,17 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
             isFilteredCol={searchActive && idx === effectiveFilteredColIndex}
             onResetSearch={onResetSearch}
             onSearchSubfolders={onSearchSubfolders}
+            cutPathSet={cutPathSet}
+            renamingPath={renamingPath}
+            renameDraft={renameDraft}
+            renameError={renameError}
+            renameSelectFull={renameSelectFull}
+            onRenameDraftChange={onRenameDraftChange}
+            onCommitRename={onCommitRename}
+            onCancelRename={onCancelRename}
+            dropTargetPath={dropTargetPath}
+            dropTargetKind={dropTargetKind}
+            onItemPointerDown={onItemPointerDown}
           />
         );
       })}
