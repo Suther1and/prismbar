@@ -159,8 +159,20 @@
   --theme-dock-rgb-lo: 19, 16, 26;
 }
 
-/* --- Opt-In Glass Depth Presets (Matte opaque 100% default) --- */
-:root[data-glass="matte"],
+/* --- Opt-In Glass Depth Presets (Matte opaque 100% default; continuous opacity respected when native backdrop active) --- */
+:root[data-glass="matte"] {
+  --glass-alpha-hi: var(--glass-opacity, 1);
+  --glass-alpha-lo: var(--glass-opacity, 1);
+  --glass-fly-hi: var(--glass-opacity, 1);
+  --glass-fly-lo: var(--glass-opacity, 1);
+  --glass-pop-hi: 0.97;
+  --glass-pop-lo: 0.98;
+  --glass-preview-hi: 0.92;
+  --glass-preview-lo: 0.90;
+  --glass-ctx-hi: 0.97;
+  --glass-ctx-lo: 0.97;
+}
+
 :root[data-glass="solid"] {
   --glass-alpha-hi: 1;
   --glass-alpha-lo: 1;
@@ -248,7 +260,8 @@
   );
 }
 
-:root[data-glass="matte"],
+:root[data-backdrop="none"],
+:root[data-backdrop-mode="none"],
 :root[data-glass="solid"],
 :root[data-glass-opaque="true"] {
   --surface-shell: var(--bg-canvas, #0e0e11);
@@ -257,7 +270,8 @@
   --surface-pop: var(--bg-elevated, rgba(24, 24, 30, 0.97));
 }
 
-:root[data-gradients="on"][data-glass="matte"],
+:root[data-gradients="on"][data-backdrop="none"],
+:root[data-gradients="on"][data-backdrop-mode="none"],
 :root[data-gradients="on"][data-glass="solid"],
 :root[data-gradients="on"][data-glass-opaque="true"] {
   --surface-shell: linear-gradient(
@@ -301,7 +315,14 @@
 
 .flyout-card.preview-card,
 :root[data-glass] .flyout-card.preview-card {
-  background: rgba(var(--theme-rgb-hi), var(--glass-preview-hi));
+  background: rgba(var(--theme-rgb-lo), var(--glass-preview-hi));
+}
+
+:root[data-backdrop="none"] .flyout-card.preview-card,
+:root[data-backdrop-mode="none"] .flyout-card.preview-card,
+:root[data-glass="solid"] .flyout-card.preview-card,
+:root[data-glass-opaque="true"] .flyout-card.preview-card {
+  background: var(--bg-canvas, #0e0e11);
 }
 
 .ctx-card,
@@ -314,16 +335,31 @@
 
 /* --- Automatic <70% WCAG AA Contrast Scrim Guard (AD-8 §2, DESIGN.md) --- */
 :root[data-scrim-active="true"] .obs-scrim-surface,
+:root[data-scrim-active="true"] .fx-viewport,
 :root[data-scrim-active="true"] .fx-list,
 :root[data-scrim-active="true"] .fx-grid,
 :root[data-scrim-active="true"] .all-apps-list,
+:root[data-scrim-active="true"] .drawer-grid,
 :root[data-scrim-active="true"] .cmd-list,
-:root[data-scrim-active="true"] .clip-list {
+:root[data-scrim-active="true"] .cmd-list-wrap,
+:root[data-scrim-active="true"] .clip-list,
+:root[data-scrim-active="true"] .consumer-list,
+:root[data-scrim-active="true"] .combos-list,
+:root[data-scrim-active="true"] .mixer-scroll,
+:root[data-scrim-active="true"] .qs-mixer-scroll,
+:root[data-scrim-active="true"] .tray-grid,
+:root[data-scrim-active="true"] .bat-list,
+:root[data-scrim-active="true"] .telem-disks,
+:root[data-scrim-active="true"] .cal-alerts-list,
+:root[data-scrim-active="true"] .weather-daily-list,
+:root[data-scrim-active="true"] .ctx-scroll,
+:root[data-scrim-active="true"] .space-scroll-main {
   background-color: color-mix(
     in srgb,
     var(--surface-scrim, #09090c) calc(var(--scrim-alpha, 0.76) * 100%),
     transparent
   );
+  border-radius: var(--radius-sm, 8px);
 }
 
 /* --- Custom Global Accent Mode Override --- */
@@ -371,13 +407,69 @@
   background: var(--accent);
 }
 
-/* --- Motion Profiles & Reduced Motion Discipline (EXPERIENCE.md) --- */
+/* --- Tactile Press Toggle & Motion Profiles / Reduced Motion Discipline (EXPERIENCE.md) --- */
+:root[data-tactile-press="off"] .tb-btn:active .tb-ic,
+:root[data-tactile-press="off"] .tb-tray-btn:active,
+:root[data-tactile-press="off"] .app-tile:active,
+:root[data-tactile-press="off"] .folder-card:active,
+:root[data-tactile-press="off"] .qlink:active,
+:root[data-tactile-press="off"] .hdr-btn:active,
+:root[data-tactile-press="off"] .periph-pill:active,
+:root[data-tactile-press="off"] .tray-cell:active,
+:root[data-tactile-press="off"] .cal-day:active,
+:root[data-tactile-press="off"] .ctx-item:active {
+  transform: none !important;
+}
+
 :root[data-motion="none"] *,
 :root[data-motion="none"] *::before,
 :root[data-motion="none"] *::after {
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
+}
+
+:root[data-motion="none"] .start-chassis[data-phase="hidden"],
+:root[data-motion="none"] .start-chassis[data-phase="arming"],
+:root[data-motion="none"] .start-chassis[data-phase="entering"],
+:root[data-motion="none"] .flyout-card[data-phase="hidden"],
+:root[data-motion="none"] .flyout-card[data-phase="entering"],
+:root[data-motion="none"] .flyout-card[data-enter-ready="false"],
+:root[data-motion="none"] .taskbar[data-tb-hidden="true"],
+:root[data-motion="none"] .all-apps-drawer[data-phase],
+:root[data-motion="none"] .cmd-palette[data-phase],
+:root[data-motion="none"] .settings-modal[data-phase],
+:root[data-motion="none"] .tile-edit-modal[data-phase],
+:root[data-motion="none"] .tile-edit-pop[data-phase],
+:root[data-motion="none"] .periph-pop[data-phase],
+:root[data-motion="none"] .space-pop-anchor .space-create-pop[data-phase],
+:root[data-motion="none"] .space-pop-anchor .space-manage-pop[data-phase],
+:root[data-motion="none"] .flyout-card.ctx-card.tile-ctx-menu[data-phase],
+:root[data-motion="none"] .tray-ctx-overlay[data-phase],
+:root[data-motion="none"] .combo-builder-sheet[data-phase],
+:root[data-motion="none"] .qs-dev-dropdown[data-phase],
+:root[data-motion="none"] .qs-dev-list-inflow[data-phase],
+:root[data-motion="none"] .hdr-overflow-pop[data-phase],
+:root[data-motion="none"] .hdr-widget-pop[data-phase],
+:root[data-motion="none"] .widget-config-pop[data-phase],
+:root[data-motion="none"] .weather-hdr-pop[data-phase] {
+  transform: none !important;
+}
+
+:root[data-motion="none"] .start-toast[data-phase] {
+  transform: translate3d(-50%, 0, 0) !important;
+}
+
+:root[data-motion="none"] .space-panel,
+:root[data-motion="none"] .start-chassis > .fx-root,
+:root[data-motion="none"] .space-stage > .fx-root,
+:root[data-motion="none"] .v3-explorer-slot > .fx-root,
+:root[data-motion="none"] .fx-ctx-menu,
+:root[data-motion="none"] .cal-days-grid,
+:root[data-motion="none"] .preview-track,
+:root[data-motion="none"] .ctx-power-bar,
+:root[data-motion="none"] .start-toast:not([data-phase]) {
+  animation-name: spaceFadeIn !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -387,5 +479,48 @@
     animation-duration: 80ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 80ms !important;
+  }
+
+  .start-chassis[data-phase="hidden"],
+  .start-chassis[data-phase="arming"],
+  .start-chassis[data-phase="entering"],
+  .flyout-card[data-phase="hidden"],
+  .flyout-card[data-phase="entering"],
+  .flyout-card[data-enter-ready="false"],
+  .taskbar[data-tb-hidden="true"],
+  .all-apps-drawer[data-phase],
+  .cmd-palette[data-phase],
+  .settings-modal[data-phase],
+  .tile-edit-modal[data-phase],
+  .tile-edit-pop[data-phase],
+  .periph-pop[data-phase],
+  .space-pop-anchor .space-create-pop[data-phase],
+  .space-pop-anchor .space-manage-pop[data-phase],
+  .flyout-card.ctx-card.tile-ctx-menu[data-phase],
+  .tray-ctx-overlay[data-phase],
+  .combo-builder-sheet[data-phase],
+  .qs-dev-dropdown[data-phase],
+  .qs-dev-list-inflow[data-phase],
+  .hdr-overflow-pop[data-phase],
+  .hdr-widget-pop[data-phase],
+  .widget-config-pop[data-phase],
+  .weather-hdr-pop[data-phase] {
+    transform: none !important;
+  }
+
+  .start-toast[data-phase] {
+    transform: translate3d(-50%, 0, 0) !important;
+  }
+
+  .space-panel,
+  .start-chassis > .fx-root,
+  .space-stage > .fx-root,
+  .v3-explorer-slot > .fx-root,
+  .fx-ctx-menu,
+  .cal-days-grid,
+  .preview-track,
+  .ctx-power-bar,
+  .start-toast:not([data-phase]) {
+    animation-name: spaceFadeIn !important;
   }
 }

@@ -1534,7 +1534,6 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
   return (
     <div
       className={getTaskbarRootClassName(config?.barMode)}
-      data-space="personal"
       data-monitor={monitor}
       onContextMenu={handleRootContextMenu}
     >
@@ -1626,7 +1625,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
                     {item.iconData ? (
                       <img src={item.iconData} alt="" className="native-ic" draggable={false} />
                     ) : (
-                      <FallbackAppIcon iconKey={item.iconKey} target={item.target} size={32} />
+                      <FallbackAppIcon iconKey={item.iconKey} target={item.target} size={26} />
                     )}
                   </span>
                   <span

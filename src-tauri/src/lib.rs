@@ -58,7 +58,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use apps_indexer::{IndexedApp, IndexedFile, SteamGame};
 use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
-use backdrop::BackdropInsets;
+use backdrop::{BackdropInsets, BackdropStyle};
 use config::{CustomSpace, PinItem, SpaceHeaderWidget, TestBarConfig};
 use coordinator::{
     BarMode, CoordinatorActions, FlyoutKind, ModalPickerGuard, PixelRect, WindowCoordinator,
@@ -72,18 +72,18 @@ use quick_toggles::QuickTogglesState;
 use system_widgets::{ClipboardEntry, NetworkInfo, PeripheralBattery, SessionAlert, TrayAppItem};
 use telemetry::TelemetryState;
 use theme_profile::{
-    ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
+    ResolvedTokens, ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
     ThemeWatcherHandle,
 };
 use win_shell::{ShellAppBarEvent, ShellHookEvent, WatchdogArgs};
 use windows_tracker::{AppWindowGroup, JumpListItem};
 
-const DOCK_BAR_LOGICAL_HEIGHT: f64 = 58.0;
+const DOCK_BAR_LOGICAL_HEIGHT: f64 = 52.0;
 const DOCK_TOP_PAD_LOGICAL: f64 = 16.0;
 const DOCK_SIDE_PAD_LOGICAL: f64 = 16.0;
-const DOCK_BOTTOM_PAD_LOGICAL: f64 = 9.0;
+const DOCK_BOTTOM_PAD_LOGICAL: f64 = 12.0;
 const DOCK_WINDOW_LOGICAL_HEIGHT: f64 =
-    DOCK_TOP_PAD_LOGICAL + DOCK_BAR_LOGICAL_HEIGHT + DOCK_BOTTOM_PAD_LOGICAL; // 83px
+    DOCK_TOP_PAD_LOGICAL + DOCK_BAR_LOGICAL_HEIGHT + DOCK_BOTTOM_PAD_LOGICAL; // 80px
 const DOCK_HORIZONTAL_PADDING_LOGICAL: i32 = (2.0 * DOCK_SIDE_PAD_LOGICAL) as i32; // 32px (16px L + 16px R)
 const DOCK_MIN_CONTENT_WIDTH_LOGICAL: i32 = 110;
 const SECONDARY_DOCK_DEFAULT_CONTENT_WIDTH_LOGICAL: i32 = 160;
@@ -96,6 +96,60 @@ const TASKBAR_HIDE_ANIM_MS: u64 = 120;
 const TASKBAR_SHOW_ANIM_MS: u32 = 160;
 const TASKBAR_GLIDE_OFFSET_PX: f32 = 14.0;
 const TASKBAR_GLIDE_SCALE: f32 = 0.97;
+const REDUCED_MOTION_CROSSFADE_MS: u64 = 80;
+const EXIT_FALLBACK_HEADROOM_MS: u64 = 45;
+const MOTION_NONE_EXIT_FALLBACK_MS: u64 = 35;
+
+/// Computes taskbar DComp `(show_ms, hide_ms, glide_offset_px, glide_scale)` honoring
+/// `theme.json` `motion.preset`, `motionDurationScale`, and OS `SPI_GETCLIENTAREAANIMATION`.
+fn resolve_taskbar_motion_params(
+    motion_preset: &str,
+    motion_duration_scale: f64,
+    os_animations_enabled: bool,
+) -> (u32, u64, f32, f32) {
+    if motion_preset.eq_ignore_ascii_case("none") {
+        return (0, 0, 0.0, 1.0);
+    }
+    if !os_animations_enabled {
+        return (
+            REDUCED_MOTION_CROSSFADE_MS as u32,
+            REDUCED_MOTION_CROSSFADE_MS,
+            0.0,
+            1.0,
+        );
+    }
+    let scale = if motion_duration_scale.is_finite() {
+        motion_duration_scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let show_ms = ((TASKBAR_SHOW_ANIM_MS as f64) * scale).round().max(40.0) as u32;
+    let hide_ms = ((TASKBAR_HIDE_ANIM_MS as f64) * scale).round().max(40.0) as u64;
+    (show_ms, hide_ms, TASKBAR_GLIDE_OFFSET_PX, TASKBAR_GLIDE_SCALE)
+}
+
+/// Computes the Rust safety-net timeout before forcing `commit_pending_surface_exit` when
+/// waiting for frontend `surfaceExitAck`, ensuring slower `motion.speedScale` animations
+/// (e.g. `0.5x` -> `2.0x` duration) are never cut off mid-flight.
+fn compute_exit_fallback_ms(
+    base_ms: u64,
+    motion_preset: &str,
+    motion_duration_scale: f64,
+    os_animations_enabled: bool,
+) -> u64 {
+    if motion_preset.eq_ignore_ascii_case("none") {
+        return MOTION_NONE_EXIT_FALLBACK_MS;
+    }
+    if !os_animations_enabled {
+        return REDUCED_MOTION_CROSSFADE_MS + EXIT_FALLBACK_HEADROOM_MS;
+    }
+    let scale = if motion_duration_scale.is_finite() {
+        motion_duration_scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    ((base_ms as f64) * scale).round().max(40.0) as u64 + EXIT_FALLBACK_HEADROOM_MS
+}
 const PREVIEW_GLIDE_DURATION_MS: u64 = 115;
 const PERIODIC_REINDEX_INTERVAL_SECS: u64 = 15 * 60;
 const MAX_ICON_SOURCES_ENTRIES: usize = 2048;
@@ -213,8 +267,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn current_backdrop_depth(&self) -> String {
-        lock_unpoisoned(&self.theme).backdrop_depth_key().to_string()
+    fn current_theme_snapshot(&self) -> ThemeProfile {
+        lock_unpoisoned(&self.theme).snapshot()
+    }
+
+    fn current_backdrop_style_and_tokens(&self) -> (BackdropStyle, ResolvedTokens) {
+        let profile = self.current_theme_snapshot();
+        let style = BackdropStyle::from_theme(&profile);
+        (style, profile.resolved_tokens)
     }
 
     fn sync_overlay_flag(&self, coord: &WindowCoordinator) {
@@ -361,8 +421,12 @@ fn jump_list_cache_key(exe_path: &str, aumid: Option<&str>) -> String {
     format!("{exe_norm}\0{aumid_norm}")
 }
 
-/// Exact Path 1 DComp backdrop insets and corner radius for `taskbar` / `taskbar-secondary`.
-fn taskbar_backdrop_insets_and_radius(bar_mode: &str, sf: f64) -> (BackdropInsets, f32) {
+/// Exact Path 1 DComp backdrop insets and dynamic `radiusProfile` corner radius for `taskbar` / `taskbar-secondary`.
+fn taskbar_backdrop_insets_and_radius(
+    bar_mode: &str,
+    sf: f64,
+    tokens: &ResolvedTokens,
+) -> (BackdropInsets, f32) {
     let sf = if sf.is_finite() && sf > 0.0 { sf } else { 1.0 };
     if BarMode::from_config_str(bar_mode) == BarMode::Edge {
         (BackdropInsets::ZERO, 0.0)
@@ -370,35 +434,72 @@ fn taskbar_backdrop_insets_and_radius(bar_mode: &str, sf: f64) -> (BackdropInset
         let side = (DOCK_SIDE_PAD_LOGICAL * sf).round() as i32;
         let top = (DOCK_TOP_PAD_LOGICAL * sf).round() as i32;
         let bottom = (DOCK_BOTTOM_PAD_LOGICAL * sf).round() as i32;
-        (BackdropInsets::new(side, top, side, bottom), (18.0 * sf) as f32)
+        (
+            BackdropInsets::new(side, top, side, bottom),
+            (tokens.radius_xl_px as f64 * sf) as f32,
+        )
     }
 }
 
-/// Exact Path 1 DComp backdrop insets and corner radius for `start`.
-fn start_backdrop_insets_and_radius(sf: f64) -> (BackdropInsets, f32) {
+/// Exact Path 1 DComp backdrop insets and dynamic `radiusProfile` corner radius for `start`.
+fn start_backdrop_insets_and_radius(sf: f64, tokens: &ResolvedTokens) -> (BackdropInsets, f32) {
     let sf = if sf.is_finite() && sf > 0.0 { sf } else { 1.0 };
     let pad = (START_ROOT_PAD_LOGICAL * sf).round() as i32;
-    (BackdropInsets::uniform(pad), (26.0 * sf) as f32)
+    (
+        BackdropInsets::uniform(pad),
+        (tokens.radius_chassis_px as f64 * sf) as f32,
+    )
 }
 
-/// Exact Path 1 DComp backdrop insets and corner radius for `flyout` by `FlyoutKind`.
-fn flyout_backdrop_insets_and_radius(kind: FlyoutKind, sf: f64) -> (BackdropInsets, f32) {
+/// Exact Path 1 DComp backdrop insets and dynamic `radiusProfile` corner radius for `flyout` (`--radius-lg`).
+fn flyout_backdrop_insets_and_radius(
+    _kind: FlyoutKind,
+    sf: f64,
+    tokens: &ResolvedTokens,
+) -> (BackdropInsets, f32) {
     let sf = if sf.is_finite() && sf > 0.0 { sf } else { 1.0 };
     let pad = (FLYOUT_ROOT_PAD_LOGICAL * sf).round() as i32;
-    let radius_logical = match kind {
-        FlyoutKind::Calendar | FlyoutKind::Weather => 18.0,
-        FlyoutKind::Preview => 15.0,
-        FlyoutKind::Osd => 21.0,
-        FlyoutKind::Tray
-        | FlyoutKind::Sound
-        | FlyoutKind::Battery
-        | FlyoutKind::Network
-        | FlyoutKind::Telemetry
-        | FlyoutKind::ContextApp
-        | FlyoutKind::ContextBar
-        | FlyoutKind::ContextStart => 16.0,
-    };
-    (BackdropInsets::uniform(pad), (radius_logical * sf) as f32)
+    (
+        BackdropInsets::uniform(pad),
+        (tokens.radius_lg_px as f64 * sf) as f32,
+    )
+}
+
+/// Synchronizes native DComp backdrop material (Matte/Blur/Mica/Acrylic, continuous opacity,
+/// theme-matched `bgCanvas` fallback) AND dynamic `radiusProfile` corner radii across all 4
+/// PrismBar shell windows synchronously (`<= 150 ms`).
+fn sync_backdrop_for_theme(app: &AppHandle, profile: &ThemeProfile) {
+    let style = BackdropStyle::from_theme(profile);
+    let tokens = &profile.resolved_tokens;
+    let st = app.state::<AppState>();
+    let bar_mode = lock_unpoisoned(&st.config).bar_mode.clone();
+
+    backdrop::set_backdrop_style(style);
+
+    let tb_sf = primary_taskbar_scale_factor(app);
+    let (_, tb_radius) = taskbar_backdrop_insets_and_radius(&bar_mode, tb_sf, tokens);
+    backdrop::update_surface_radius("taskbar", tb_radius);
+
+    if let Some(sec_mon) = win_shell::secondary_monitor_rects().into_iter().next() {
+        let sec_sf = (sec_mon.dpi.max(96) as f64) / 96.0;
+        let (_, sec_radius) = taskbar_backdrop_insets_and_radius(&bar_mode, sec_sf, tokens);
+        backdrop::update_surface_radius("taskbar-secondary", sec_radius);
+    }
+
+    let start_sf = lock_unpoisoned(&st.active_start_metrics)
+        .map(|m| m.scale_factor)
+        .unwrap_or_else(|| scale_factor(app));
+    let (_, start_radius) = start_backdrop_insets_and_radius(start_sf, tokens);
+    backdrop::update_surface_radius("start", start_radius);
+
+    let fly_sf = lock_unpoisoned(&st.active_flyout_metrics)
+        .map(|m| m.scale_factor)
+        .unwrap_or_else(|| scale_factor(app));
+    let fly_kind = lock_unpoisoned(&st.coordinator)
+        .active_flyout()
+        .unwrap_or(FlyoutKind::Tray);
+    let (_, fly_radius) = flyout_backdrop_insets_and_radius(fly_kind, fly_sf, tokens);
+    backdrop::update_surface_radius("flyout", fly_radius);
 }
 
 /// Neutralizes Windows Accessibility `TextScaleFactor` on a WebView2 window by disabling
@@ -1114,7 +1215,7 @@ fn compute_taskbar_bounds(
         PixelRect::new(mon.left, mon.bottom - h, mon.left + mon_w, mon.bottom)
     } else {
         // Dock mode: unconstrained capsule width + 32px (16px left + 16px right) transparent shadow padding;
-        // 83px logical height = 16px top + 58px bar + 9px bottom float.
+        // 80px logical height = 16px top + 52px locked bar + 12px bottom float (AD-8 §4).
         let desired_w = ((logical_content_w.clamp(DOCK_MIN_CONTENT_WIDTH_LOGICAL, 2400)
             + DOCK_HORIZONTAL_PADDING_LOGICAL) as f64
             * sf)
@@ -1154,9 +1255,9 @@ fn compute_start_bounds(mon: win_shell::MonitorRect, sf: f64) -> PixelRect {
     let max_h_px = (mon_h - 16).max(0);
     let w_px = ((logical_w * sf).round() as i32).clamp(0, max_w_px);
     let h_px = ((logical_h * sf).round() as i32).clamp(0, max_h_px);
-    // Keep outer HWND bottom right above the 46px taskbar button band (0px click overlap)
-    // while floating cleanly above the balanced 58px + 9px Dock.
-    let bar_gap = (61.0 * tb_sf).round() as i32;
+    // Keep outer HWND bottom strictly above the 40px taskbar button band (0px click overlap)
+    // while floating cleanly above the locked 52px + 12px Dock (64px).
+    let bar_gap = (58.0 * tb_sf).round() as i32;
     let x_px = mon.left + (mon_w - w_px) / 2;
     let y_px = (mon.bottom - bar_gap - h_px).max(mon.top + 8);
     PixelRect::new(x_px, y_px, x_px + w_px, y_px + h_px)
@@ -1170,10 +1271,11 @@ fn apply_webview_bounds(_win: &WebviewWindow, hwnd: isize, x: i32, y: i32, w: i3
     win_shell::set_window_bounds_atomic(hwnd, x, y, w_clamped, h_clamped, true);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct TaskbarLayoutInput {
     bar_mode: String,
-    glass_depth: String,
+    backdrop_style: BackdropStyle,
+    resolved_tokens: ResolvedTokens,
     logical_content_w: i32,
     dpi_override: Option<u32>,
 }
@@ -1183,11 +1285,12 @@ fn read_taskbar_layout_if_allowed(state: &AppState) -> Option<TaskbarLayoutInput
         return None;
     }
     let bar_mode = lock_unpoisoned(&state.config).bar_mode.clone();
-    let glass_depth = state.current_backdrop_depth();
+    let (backdrop_style, resolved_tokens) = state.current_backdrop_style_and_tokens();
     let logical_content_w = *lock_unpoisoned(&state.taskbar_content_width);
     Some(TaskbarLayoutInput {
         bar_mode,
-        glass_depth,
+        backdrop_style,
+        resolved_tokens,
         logical_content_w,
         dpi_override: state.current_dpi_override(),
     })
@@ -1226,7 +1329,8 @@ fn position_taskbar_window(app: &AppHandle) {
 
     // Never force visibility here so fullscreen suppression cannot leak on bounds updates.
     apply_webview_bounds(&tb, hwnd, rect.left, rect.top, rect.width(), rect.height());
-    let (insets, radius) = taskbar_backdrop_insets_and_radius(&input.bar_mode, sf);
+    let (insets, radius) =
+        taskbar_backdrop_insets_and_radius(&input.bar_mode, sf, &input.resolved_tokens);
     let visible_now = win_shell::get_window_pixel_rect(hwnd).is_some();
     backdrop::attach_or_sync(
         "taskbar",
@@ -1234,7 +1338,7 @@ fn position_taskbar_window(app: &AppHandle) {
         rect,
         insets,
         radius,
-        &input.glass_depth,
+        input.backdrop_style,
         visible_now,
     );
 }
@@ -1253,7 +1357,7 @@ fn position_secondary_taskbar_window(app: &AppHandle) {
         let cfg = lock_unpoisoned(&st.config);
         (cfg.bar_mode.clone(), cfg.secondary_taskbar_mode.clone())
     };
-    let glass_depth = st.current_backdrop_depth();
+    let (backdrop_style, resolved_tokens) = st.current_backdrop_style_and_tokens();
     if sec_mode != config::SECONDARY_TASKBAR_MODE_TESTBAR {
         return;
     }
@@ -1269,7 +1373,7 @@ fn position_secondary_taskbar_window(app: &AppHandle) {
     let sf = (sec_mon.dpi.max(96) as f64) / 96.0;
     let rect = compute_secondary_taskbar_bounds(sec_mon, 1.0, &bar_mode, logical_w);
     apply_webview_bounds(&tb2, hwnd, rect.left, rect.top, rect.width(), rect.height());
-    let (insets, radius) = taskbar_backdrop_insets_and_radius(&bar_mode, sf);
+    let (insets, radius) = taskbar_backdrop_insets_and_radius(&bar_mode, sf, &resolved_tokens);
     let visible_now = win_shell::get_window_pixel_rect(hwnd).is_some();
     backdrop::attach_or_sync(
         "taskbar-secondary",
@@ -1277,7 +1381,7 @@ fn position_secondary_taskbar_window(app: &AppHandle) {
         rect,
         insets,
         radius,
-        &glass_depth,
+        backdrop_style,
         visible_now,
     );
 }
@@ -1292,7 +1396,8 @@ fn sync_secondary_taskbar(app: &AppHandle) {
             cfg.secondary_taskbar_mode.clone(),
         )
     };
-    let glass_depth = st.current_backdrop_depth();
+    let theme_snapshot = st.current_theme_snapshot();
+    let backdrop_style = BackdropStyle::from_theme(&theme_snapshot);
     win_shell::apply_secondary_taskbar_mode_to_native(&sec_mode, st.hide_native);
 
     let Some(tb2) = app.get_webview_window("taskbar-secondary") else {
@@ -1320,14 +1425,15 @@ fn sync_secondary_taskbar(app: &AppHandle) {
                 set_webview_memory_low(&tb2, false);
             }
             win_shell::set_window_visible(hwnd, true, true);
-            let (insets, radius) = taskbar_backdrop_insets_and_radius(&bar_mode, sf);
+            let (insets, radius) =
+                taskbar_backdrop_insets_and_radius(&bar_mode, sf, &theme_snapshot.resolved_tokens);
             backdrop::attach_or_sync(
                 "taskbar-secondary",
                 hwnd,
                 rect,
                 insets,
                 radius,
-                &glass_depth,
+                backdrop_style,
                 true,
             );
             backdrop::sync_z_order("taskbar-secondary", hwnd);
@@ -1342,6 +1448,7 @@ fn sync_secondary_taskbar(app: &AppHandle) {
                         c.is_any_fullscreen_overlay_active(),
                     )
                 };
+                let _ = app.emit_to("taskbar-secondary", "theme-updated", &theme_snapshot);
                 let _ = app.emit_to("taskbar-secondary", "config-updated", &cfg_snapshot);
                 let _ = app.emit_to("taskbar-secondary", "windows-updated", &win_snap);
                 let _ = app.emit_to(
@@ -1542,7 +1649,7 @@ fn apply_surface_measured_height(
     let Some(mh) = measured_height.filter(|h| h.is_finite()) else {
         return;
     };
-    let glass_depth = st.current_backdrop_depth();
+    let (backdrop_style, resolved_tokens) = st.current_backdrop_style_and_tokens();
     match surface {
         "start" => {
             if mh < 240.0 || st.start_anim_gen.load(Ordering::SeqCst) != gen {
@@ -1577,7 +1684,8 @@ fn apply_surface_measured_height(
                         new_rect.width(),
                         new_rect.height(),
                     );
-                    let (insets, radius) = start_backdrop_insets_and_radius(m.scale_factor);
+                    let (insets, radius) =
+                        start_backdrop_insets_and_radius(m.scale_factor, &resolved_tokens);
                     let shown = st.start_backdrop_shown_gen.load(Ordering::SeqCst) == gen;
                     backdrop::attach_or_sync(
                         "start",
@@ -1585,7 +1693,7 @@ fn apply_surface_measured_height(
                         new_rect,
                         insets,
                         radius,
-                        &glass_depth,
+                        backdrop_style,
                         shown,
                     );
                 }
@@ -1627,7 +1735,8 @@ fn apply_surface_measured_height(
                         new_rect.width(),
                         new_rect.height(),
                     );
-                    let (insets, radius) = flyout_backdrop_insets_and_radius(kind, m.scale_factor);
+                    let (insets, radius) =
+                        flyout_backdrop_insets_and_radius(kind, m.scale_factor, &resolved_tokens);
                     let shown = st.flyout_backdrop_shown_gen.load(Ordering::SeqCst) == gen;
                     backdrop::attach_or_sync(
                         "flyout",
@@ -1635,7 +1744,7 @@ fn apply_surface_measured_height(
                         new_rect,
                         insets,
                         radius,
-                        &glass_depth,
+                        backdrop_style,
                         shown,
                     );
                 }
@@ -1765,6 +1874,32 @@ fn apply_coordinator_actions(
     flyout_req: Option<&FlyoutRequest>,
 ) {
     let st = app.state::<AppState>();
+    let (motion_preset, motion_duration_scale) = {
+        let profile = lock_unpoisoned(&st.theme).snapshot();
+        (
+            profile.motion.preset,
+            profile.resolved_tokens.motion_duration_scale,
+        )
+    };
+    let os_animations_enabled = win_shell::client_area_animations_enabled();
+    let flyout_exit_fallback_ms = compute_exit_fallback_ms(
+        FLYOUT_EXIT_ANIM_MS,
+        &motion_preset,
+        motion_duration_scale,
+        os_animations_enabled,
+    );
+    let start_exit_fallback_ms = compute_exit_fallback_ms(
+        START_EXIT_ANIM_MS,
+        &motion_preset,
+        motion_duration_scale,
+        os_animations_enabled,
+    );
+    let (tb_show_ms, tb_hide_ms, tb_glide_offset_px, tb_glide_scale) =
+        resolve_taskbar_motion_params(
+            &motion_preset,
+            motion_duration_scale,
+            os_animations_enabled,
+        );
 
     // 1. Hide / preempt outgoing surfaces first (with click-through exit or immediate atomic preemption)
     let hide_flyout_now = actions.hide_flyout_immediate
@@ -1817,7 +1952,7 @@ fn apply_coordinator_actions(
         let h_hide = app.clone();
         let anim_gen = Arc::clone(&st.flyout_anim_gen);
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(FLYOUT_EXIT_ANIM_MS)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(flyout_exit_fallback_ms)).await;
             if anim_gen.load(Ordering::SeqCst) != hide_gen {
                 return;
             }
@@ -1892,7 +2027,7 @@ fn apply_coordinator_actions(
         let h_hide = app.clone();
         let anim_gen = Arc::clone(&st.start_anim_gen);
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(START_EXIT_ANIM_MS)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(start_exit_fallback_ms)).await;
             if anim_gen.load(Ordering::SeqCst) != hide_gen {
                 return;
             }
@@ -1917,9 +2052,9 @@ fn apply_coordinator_actions(
                         backdrop::sync_z_order("taskbar", hwnd);
                         backdrop::animate_in(
                             "taskbar",
-                            TASKBAR_SHOW_ANIM_MS,
-                            TASKBAR_GLIDE_OFFSET_PX,
-                            TASKBAR_GLIDE_SCALE,
+                            tb_show_ms,
+                            tb_glide_offset_px,
+                            tb_glide_scale,
                         );
                     }
                 }
@@ -1939,35 +2074,44 @@ fn apply_coordinator_actions(
                     "taskbar-visibility",
                     TaskbarVisibilityEvent { visible: false, gen },
                 );
-                backdrop::animate_out(
-                    "taskbar",
-                    TASKBAR_HIDE_ANIM_MS as u32,
-                    TASKBAR_GLIDE_OFFSET_PX,
-                    TASKBAR_GLIDE_SCALE,
-                );
-                let h_hide = app.clone();
-                let anim_gen = Arc::clone(&st.taskbar_anim_gen);
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(TASKBAR_HIDE_ANIM_MS + 10))
-                        .await;
-                    if anim_gen.load(Ordering::SeqCst) != gen {
-                        return;
+                if tb_hide_ms == 0 {
+                    backdrop::set_visible("taskbar", false);
+                    if let Some(tb) = app.get_webview_window("taskbar") {
+                        if let Some(hwnd) = win_hwnd(&tb) {
+                            win_shell::set_window_visible(hwnd, false, true);
+                            win_shell::set_window_hit_transparent(hwnd, false);
+                        }
                     }
-                    let h = h_hide.clone();
-                    let _ = h_hide.run_on_main_thread(move || {
-                        let st_inner = h.state::<AppState>();
-                        if st_inner.taskbar_anim_gen.load(Ordering::SeqCst) != gen {
+                } else {
+                    backdrop::animate_out(
+                        "taskbar",
+                        tb_hide_ms as u32,
+                        tb_glide_offset_px,
+                        tb_glide_scale,
+                    );
+                    let h_hide = app.clone();
+                    let anim_gen = Arc::clone(&st.taskbar_anim_gen);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(tb_hide_ms + 10)).await;
+                        if anim_gen.load(Ordering::SeqCst) != gen {
                             return;
                         }
-                        backdrop::set_visible("taskbar", false);
-                        if let Some(tb) = h.get_webview_window("taskbar") {
-                            if let Some(hwnd) = win_hwnd(&tb) {
-                                win_shell::set_window_visible(hwnd, false, true);
-                                win_shell::set_window_hit_transparent(hwnd, false);
+                        let h = h_hide.clone();
+                        let _ = h_hide.run_on_main_thread(move || {
+                            let st_inner = h.state::<AppState>();
+                            if st_inner.taskbar_anim_gen.load(Ordering::SeqCst) != gen {
+                                return;
                             }
-                        }
+                            backdrop::set_visible("taskbar", false);
+                            if let Some(tb) = h.get_webview_window("taskbar") {
+                                if let Some(hwnd) = win_hwnd(&tb) {
+                                    win_shell::set_window_visible(hwnd, false, true);
+                                    win_shell::set_window_hit_transparent(hwnd, false);
+                                }
+                            }
+                        });
                     });
-                });
+                }
             }
         },
     );
@@ -1987,9 +2131,9 @@ fn apply_coordinator_actions(
             if st.secondary_taskbar_visible.load(Ordering::Acquire) {
                 backdrop::animate_in(
                     "taskbar-secondary",
-                    TASKBAR_SHOW_ANIM_MS,
-                    TASKBAR_GLIDE_OFFSET_PX,
-                    TASKBAR_GLIDE_SCALE,
+                    tb_show_ms,
+                    tb_glide_offset_px,
+                    tb_glide_scale,
                 );
                 let _ = app.emit_to(
                     "taskbar-secondary",
@@ -2009,38 +2153,50 @@ fn apply_coordinator_actions(
                 "taskbar-visibility",
                 TaskbarVisibilityEvent { visible: false, gen },
             );
-            backdrop::animate_out(
-                "taskbar-secondary",
-                TASKBAR_HIDE_ANIM_MS as u32,
-                TASKBAR_GLIDE_OFFSET_PX,
-                TASKBAR_GLIDE_SCALE,
-            );
-            let h_hide = app.clone();
-            let anim_gen = Arc::clone(&st.secondary_taskbar_anim_gen);
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(TASKBAR_HIDE_ANIM_MS + 10))
-                    .await;
-                if anim_gen.load(Ordering::SeqCst) != gen {
-                    return;
+            if tb_hide_ms == 0 {
+                backdrop::set_visible("taskbar-secondary", false);
+                if let Some(tb2) = app.get_webview_window("taskbar-secondary") {
+                    if let Some(hwnd) = win_hwnd(&tb2) {
+                        win_shell::set_window_visible(hwnd, false, true);
+                        win_shell::set_window_hit_transparent(hwnd, false);
+                    }
+                    if was_vis {
+                        set_webview_memory_low(&tb2, true);
+                    }
                 }
-                let h = h_hide.clone();
-                let _ = h_hide.run_on_main_thread(move || {
-                    let st_inner = h.state::<AppState>();
-                    if st_inner.secondary_taskbar_anim_gen.load(Ordering::SeqCst) != gen {
+            } else {
+                backdrop::animate_out(
+                    "taskbar-secondary",
+                    tb_hide_ms as u32,
+                    tb_glide_offset_px,
+                    tb_glide_scale,
+                );
+                let h_hide = app.clone();
+                let anim_gen = Arc::clone(&st.secondary_taskbar_anim_gen);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(tb_hide_ms + 10)).await;
+                    if anim_gen.load(Ordering::SeqCst) != gen {
                         return;
                     }
-                    backdrop::set_visible("taskbar-secondary", false);
-                    if let Some(tb2) = h.get_webview_window("taskbar-secondary") {
-                        if let Some(hwnd) = win_hwnd(&tb2) {
-                            win_shell::set_window_visible(hwnd, false, true);
-                            win_shell::set_window_hit_transparent(hwnd, false);
+                    let h = h_hide.clone();
+                    let _ = h_hide.run_on_main_thread(move || {
+                        let st_inner = h.state::<AppState>();
+                        if st_inner.secondary_taskbar_anim_gen.load(Ordering::SeqCst) != gen {
+                            return;
                         }
-                        if was_vis {
-                            set_webview_memory_low(&tb2, true);
+                        backdrop::set_visible("taskbar-secondary", false);
+                        if let Some(tb2) = h.get_webview_window("taskbar-secondary") {
+                            if let Some(hwnd) = win_hwnd(&tb2) {
+                                win_shell::set_window_visible(hwnd, false, true);
+                                win_shell::set_window_hit_transparent(hwnd, false);
+                            }
+                            if was_vis {
+                                set_webview_memory_low(&tb2, true);
+                            }
                         }
-                    }
+                    });
                 });
-            });
+            }
         }
     }
 
@@ -2057,8 +2213,8 @@ fn apply_coordinator_actions(
         let target_mon_req = actions.start_target_monitor.as_deref();
         let (mon, sf, resolved_monitor) = resolve_start_monitor_and_scale(app, target_mon_req);
         let rect = compute_start_bounds(mon, sf);
-        let glass_depth = st.current_backdrop_depth();
-        let (start_insets, start_radius) = start_backdrop_insets_and_radius(sf);
+        let (backdrop_style, resolved_tokens) = st.current_backdrop_style_and_tokens();
+        let (start_insets, start_radius) = start_backdrop_insets_and_radius(sf, &resolved_tokens);
 
         *lock_unpoisoned(&st.active_start_metrics) = Some(ActiveSurfaceMetrics {
             gen: show_gen,
@@ -2092,7 +2248,7 @@ fn apply_coordinator_actions(
                 rect,
                 start_insets,
                 start_radius,
-                &glass_depth,
+                backdrop_style,
                 false,
             );
         }
@@ -2287,9 +2443,9 @@ fn apply_coordinator_actions(
             enriched.anchor_origin_x = Some(layout.anchor_origin_x);
             *lock_unpoisoned(&st.last_flyout_req) = Some(enriched.clone());
 
-            let glass_depth = st.current_backdrop_depth();
+            let (backdrop_style, resolved_tokens) = st.current_backdrop_style_and_tokens();
             let (fly_insets, fly_radius) =
-                flyout_backdrop_insets_and_radius(req.kind, layout.scale_factor);
+                flyout_backdrop_insets_and_radius(req.kind, layout.scale_factor, &resolved_tokens);
 
             let fly_win = app.get_webview_window("flyout");
             let fly_hwnd = fly_win.as_ref().and_then(win_hwnd);
@@ -2358,7 +2514,7 @@ fn apply_coordinator_actions(
                         layout.rect,
                         fly_insets,
                         fly_radius,
-                        &glass_depth,
+                        backdrop_style,
                         was_visible,
                     );
                     if was_visible {
@@ -2978,7 +3134,7 @@ fn resize_flyout(app: AppHandle, state: State<AppState>, width: Option<i32>, hei
         req.height = height.clamp(48, 620);
         req.clone()
     };
-    let glass_depth = state.current_backdrop_depth();
+    let (backdrop_style, resolved_tokens) = state.current_backdrop_style_and_tokens();
     if let Some(fly) = app.get_webview_window("flyout") {
         if let Some(hwnd) = win_hwnd(&fly) {
             let layout = position_flyout_window(&app, &fly, hwnd, &updated_req);
@@ -2989,7 +3145,8 @@ fn resize_flyout(app: AppHandle, state: State<AppState>, width: Option<i32>, hei
                 metrics.monitor_top = layout.monitor_top;
                 metrics.max_h_logical = layout.max_h_logical;
             }
-            let (insets, radius) = flyout_backdrop_insets_and_radius(kind, layout.scale_factor);
+            let (insets, radius) =
+                flyout_backdrop_insets_and_radius(kind, layout.scale_factor, &resolved_tokens);
             let shown = state.flyout_backdrop_shown_gen.load(Ordering::SeqCst)
                 == state.flyout_anim_gen.load(Ordering::SeqCst);
             backdrop::attach_or_sync(
@@ -2998,7 +3155,7 @@ fn resize_flyout(app: AppHandle, state: State<AppState>, width: Option<i32>, hei
                 layout.rect,
                 insets,
                 radius,
-                &glass_depth,
+                backdrop_style,
                 shown,
             );
         }
@@ -4409,7 +4566,7 @@ fn update_theme_profile(
     patch: ThemePatch,
 ) -> Result<ThemeProfile, String> {
     let updated = lock_unpoisoned(&state.theme).apply_patch(patch)?;
-    backdrop::set_glass_depth(updated.backdrop_depth_key());
+    sync_backdrop_for_theme(&app, &updated);
     let _ = app.emit("theme-updated", &updated);
     Ok(updated)
 }
@@ -4420,7 +4577,7 @@ fn reset_theme_profile(
     state: State<AppState>,
 ) -> Result<ThemeProfile, String> {
     let updated = lock_unpoisoned(&state.theme).reset_to_defaults()?;
-    backdrop::set_glass_depth(updated.backdrop_depth_key());
+    sync_backdrop_for_theme(&app, &updated);
     let _ = app.emit("theme-updated", &updated);
     Ok(updated)
 }
@@ -4469,7 +4626,7 @@ fn set_appearance_settings(
             surface_gradients,
             reset_vis,
         )?;
-        backdrop::set_glass_depth(updated_theme.backdrop_depth_key());
+        sync_backdrop_for_theme(&app, &updated_theme);
         let _ = app.emit("theme-updated", &updated_theme);
     }
 
@@ -4813,10 +4970,10 @@ async fn import_config_dialog(app: AppHandle) -> Result<Option<TestBarConfig>, S
         }
         let h_sync = app.clone();
         let bar_mode = updated.bar_mode.clone();
-        let glass_depth = state.current_backdrop_depth();
+        let theme_snapshot = state.current_theme_snapshot();
         let hide_native = state.hide_native;
         let _ = app.run_on_main_thread(move || {
-            backdrop::set_glass_depth(&glass_depth);
+            sync_backdrop_for_theme(&h_sync, &theme_snapshot);
             if hide_native {
                 win_shell::update_appbar_mode(BarMode::from_config_str(&bar_mode));
             }
@@ -5538,7 +5695,7 @@ pub fn run(hide_native: bool) {
             Some(notice.message.clone()),
         );
     }
-    let initial_glass_depth = initial_theme_service.backdrop_depth_key().to_string();
+    let initial_backdrop_style = BackdropStyle::from_theme(&initial_theme_service.snapshot());
     let theme_service = Arc::new(Mutex::new(initial_theme_service));
 
     let initial_cfg = config::load_config();
@@ -5770,7 +5927,7 @@ pub fn run(hide_native: bool) {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            backdrop::set_glass_depth(&initial_glass_depth);
+            backdrop::set_backdrop_style(initial_backdrop_style);
 
             // Live 40ms-debounced watcher on %APPDATA%\ObsidianShell\theme.json (AD-8)
             let h_theme = handle.clone();
@@ -5778,11 +5935,11 @@ pub fn run(hide_native: bool) {
                 Arc::clone(&theme_for_watcher),
                 move |ev| match ev {
                     ThemeWatchEvent::Updated(profile) => {
-                        backdrop::set_glass_depth(profile.backdrop_depth_key());
+                        sync_backdrop_for_theme(&h_theme, &profile);
                         let _ = h_theme.emit("theme-updated", &profile);
                     }
                     ThemeWatchEvent::Recovered { profile, notice } => {
-                        backdrop::set_glass_depth(profile.backdrop_depth_key());
+                        sync_backdrop_for_theme(&h_theme, &profile);
                         let _ = h_theme.emit("theme-updated", &profile);
                         let _ = system_widgets::push_session_alert(
                             "warn",
@@ -6474,11 +6631,11 @@ mod integration_tests {
         };
         let state = make_test_app_state("dock", 620);
 
-        // Normal desktop: bounds update allowed with initial Dock width 620 (+ 32px transparent margin = 652, 83px height)
+        // Normal desktop: bounds update allowed with initial Dock width 620 (+ 32px transparent margin = 652, 80px height = 16 + 52 + 12)
         let initial_bounds = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
             .expect("bounds should be allowed on normal desktop");
         assert_eq!(initial_bounds.width(), 652);
-        assert_eq!(initial_bounds.height(), 83);
+        assert_eq!(initial_bounds.height(), 80);
         assert_eq!(initial_bounds.bottom, 1080);
 
         // Enter fullscreen -> bounds updates must be suppressed (None)
@@ -6498,7 +6655,7 @@ mod integration_tests {
         state.config.lock().unwrap().bar_mode = "edge".to_string();
         assert_eq!(plan_taskbar_bounds_update(&state, mon, 1.0, 1.0), None);
 
-        // Exit fullscreen -> taskbar_visible == Some(true) and bounds reflect latest Edge mode (58px height)
+        // Exit fullscreen -> taskbar_visible == Some(true) and bounds reflect latest Edge mode (52px locked height)
         let desktop_snap = win_shell::FullscreenSnapshot {
             notification_state: coordinator::NotificationState::AcceptsNotifications,
             foreground: None,
@@ -6510,14 +6667,14 @@ mod integration_tests {
 
         let restored_edge = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
             .expect("bounds should apply on fullscreen exit");
-        assert_eq!(restored_edge, PixelRect::new(0, 1080 - 58, 1920, 1080));
+        assert_eq!(restored_edge, PixelRect::new(0, 1080 - 52, 1920, 1080));
 
-        // Switch back to dock -> reflects recorded logical width 840 (+ 32 shadow margin = 872, 83px height)
+        // Switch back to dock -> reflects recorded logical width 840 (+ 32 shadow margin = 872, 80px height)
         state.config.lock().unwrap().bar_mode = "dock".to_string();
         let restored_dock = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
             .expect("bounds should apply in dock mode");
         assert_eq!(restored_dock.width(), 872);
-        assert_eq!(restored_dock.height(), 83);
+        assert_eq!(restored_dock.height(), 80);
     }
 
     #[test]
@@ -6638,17 +6795,17 @@ mod integration_tests {
         );
         let restored = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
             .expect("bounds should apply on fullscreen exit");
-        // (620 + 32) * 1.5 = 978, height = 83 * 1.5 = 124.5 -> 125
+        // (620 + 32) * 1.5 = 978, height = 80 * 1.5 = 120
         assert_eq!(restored.width(), 978);
-        assert_eq!(restored.height(), 125);
+        assert_eq!(restored.height(), 120);
 
         // DisplayChanged clears dpi_override so fallback scale_factor applies again
         state.clear_dpi_override();
         assert_eq!(state.current_dpi_override(), None);
         let after_display_change = plan_taskbar_bounds_update(&state, mon, 1.25, 1.0).unwrap();
-        // (620 + 32) * 1.25 = 815, height = 83 * 1.25 = 103.75 -> 104
+        // (620 + 32) * 1.25 = 815, height = 80 * 1.25 = 100
         assert_eq!(after_display_change.width(), 815);
-        assert_eq!(after_display_change.height(), 104);
+        assert_eq!(after_display_change.height(), 100);
 
         // Narrow monitors (< 16px) and non-finite/non-positive scale factors never invert bounds
         let narrow = win_shell::MonitorRect {
@@ -6672,9 +6829,13 @@ mod integration_tests {
             assert_eq!(edge.height(), 40);
         }
 
-        // Valid HiDPI 200% (sf = 2.0) on normal monitor -> 58 * 2.0 = 116px Edge height
+        // Valid HiDPI 200% (sf = 2.0) and 225% (sf = 2.25) on normal monitor -> 52*2=104px, 52*2.25=117px Edge
         let hidpi_edge = compute_taskbar_bounds(mon, 2.0, "edge", 620);
-        assert_eq!(hidpi_edge, PixelRect::new(0, 1440 - 116, 2560, 1440));
+        assert_eq!(hidpi_edge, PixelRect::new(0, 1440 - 104, 2560, 1440));
+        let hidpi_225_edge = compute_taskbar_bounds(mon, 2.25, "edge", 620);
+        assert_eq!(hidpi_225_edge, PixelRect::new(0, 1440 - 117, 2560, 1440));
+        let hidpi_225_dock = compute_taskbar_bounds(mon, 2.25, "dock", 620);
+        assert_eq!(hidpi_225_dock.height(), 180);
     }
 
     #[test]
@@ -6699,10 +6860,10 @@ mod integration_tests {
             dpi: 96,
         };
         let state = make_test_app_state("dock", 620);
-        // Taskbar neutralizes TextScaleFactor=1.4 -> stays pure DPI 1.0x: (620 + 32) = 652, height = 83
+        // Taskbar neutralizes TextScaleFactor=1.4 -> stays pure DPI 1.0x: (620 + 32) = 652, height = 80
         let dock_140 = plan_taskbar_bounds_update(&state, mon_1440, 1.0, 1.4).unwrap();
         assert_eq!(dock_140.width(), 652);
-        assert_eq!(dock_140.height(), 83);
+        assert_eq!(dock_140.height(), 80);
 
         // Start bounds at 1.0x on 1920x1080 -> full 1188x728 logical (1140x680 + 24px shadow pad on all 4 sides)
         let mon_1080 = win_shell::MonitorRect {
@@ -6831,14 +6992,14 @@ mod integration_tests {
             dpi: 96,
         };
 
-        // 1. Compact Option A secondary dock width 160 (+ 32 padding = 192px at 1.0x DPI-only, 83px height)
+        // 1. Compact Option A secondary dock width 160 (+ 32 padding = 192px at 1.0x DPI-only, 80px height)
         let dock_compact = compute_secondary_taskbar_bounds(display2, 1.4, "dock", 160);
         assert_eq!(dock_compact.width(), 192);
-        assert_eq!(dock_compact.height(), 83);
+        assert_eq!(dock_compact.height(), 80);
         assert_eq!(dock_compact.left, 3840 + (1440 - 192) / 2);
         assert_eq!(dock_compact.right, dock_compact.left + 192);
         assert_eq!(dock_compact.bottom, 2560);
-        assert_eq!(dock_compact.top, 2560 - 83);
+        assert_eq!(dock_compact.top, 2560 - 80);
 
         // 2. Wide Dock (1600 logical -> 1632px) clamps cleanly to mon.width - 16 = 1424px
         let dock_clamped = compute_secondary_taskbar_bounds(display2, 1.4, "dock", 1600);
@@ -6847,9 +7008,9 @@ mod integration_tests {
         assert_eq!(dock_clamped.right, 5280 - 8);
         assert_eq!(dock_clamped.bottom, 2560);
 
-        // 3. Edge mode fills exact DISPLAY2 width and uses pure DPI 58px bar height (NOT 1.4x!)
+        // 3. Edge mode fills exact DISPLAY2 width and uses pure DPI 52px locked bar height (NOT 1.4x!)
         let edge_sec = compute_secondary_taskbar_bounds(display2, 1.4, "edge", 700);
-        assert_eq!(edge_sec, PixelRect::new(3840, 2560 - 58, 5280, 2560));
+        assert_eq!(edge_sec, PixelRect::new(3840, 2560 - 52, 5280, 2560));
 
         // 4. Secondary HiDPI monitor (144 DPI = 1.5x, TextScaleFactor=1.2 ignored!), left-of-primary negative coordinates
         let left_hidpi = win_shell::MonitorRect {
@@ -6862,9 +7023,9 @@ mod integration_tests {
             dpi: 144,
         };
         let left_dock = compute_secondary_taskbar_bounds(left_hidpi, 1.2, "dock", 620);
-        // (620 + 32) * 1.5 = 978; 83 * 1.5 = 124.5 -> 125
+        // (620 + 32) * 1.5 = 978; 80 * 1.5 = 120
         assert_eq!(left_dock.width(), 978);
-        assert_eq!(left_dock.height(), 125);
+        assert_eq!(left_dock.height(), 120);
         assert!(left_dock.left >= -2560 + 8 && left_dock.right <= -8);
         assert_eq!(left_dock.bottom, 1440);
     }
@@ -7746,42 +7907,54 @@ mod integration_tests {
 
     #[test]
     fn wave2b_backdrop_insets_tray_height_payload_and_structural_audio_diff() {
-        // 1. Path 1 DComp backdrop insets & radii match CSS contract
+        // 1. Path 1 DComp backdrop insets & dynamic `radiusProfile` radii match CSS contract
+        let standard = ThemeProfile::default().resolved_tokens;
+        let mut sharp_profile = ThemeProfile::default();
+        sharp_profile.geometry.radius_profile = "sharp".into();
+        sharp_profile.recompute_resolved_tokens_with_os_accent(None);
+        let sharp = sharp_profile.resolved_tokens;
+        let mut soft_profile = ThemeProfile::default();
+        soft_profile.geometry.radius_profile = "soft".into();
+        soft_profile.recompute_resolved_tokens_with_os_accent(None);
+        let soft = soft_profile.resolved_tokens;
+
         assert_eq!(
-            taskbar_backdrop_insets_and_radius("dock", 1.0),
-            (BackdropInsets::new(16, 16, 16, 9), 18.0)
+            taskbar_backdrop_insets_and_radius("dock", 1.0, &standard),
+            (BackdropInsets::new(16, 16, 16, 12), 14.0)
         );
         assert_eq!(
-            taskbar_backdrop_insets_and_radius("edge", 1.5),
+            taskbar_backdrop_insets_and_radius("dock", 1.0, &sharp),
+            (BackdropInsets::new(16, 16, 16, 12), 10.0)
+        );
+        assert_eq!(
+            taskbar_backdrop_insets_and_radius("dock", 1.0, &soft),
+            (BackdropInsets::new(16, 16, 16, 12), 18.0)
+        );
+        assert_eq!(
+            taskbar_backdrop_insets_and_radius("edge", 1.5, &soft),
             (BackdropInsets::ZERO, 0.0)
         );
-        let (start_insets, start_radius) = start_backdrop_insets_and_radius(1.4);
+        let (start_insets, start_radius) = start_backdrop_insets_and_radius(1.4, &standard);
         assert_eq!(start_insets, BackdropInsets::uniform(34));
-        assert!((start_radius - (26.0 * 1.4_f64) as f32).abs() < 1e-4);
-        assert_eq!(
-            flyout_backdrop_insets_and_radius(FlyoutKind::Tray, 1.0),
-            (BackdropInsets::uniform(16), 16.0)
-        );
-        assert_eq!(
-            flyout_backdrop_insets_and_radius(FlyoutKind::Calendar, 1.0),
-            (BackdropInsets::uniform(16), 18.0)
-        );
-        assert_eq!(
-            flyout_backdrop_insets_and_radius(FlyoutKind::Weather, 1.0),
-            (BackdropInsets::uniform(16), 18.0)
-        );
-        assert_eq!(
-            flyout_backdrop_insets_and_radius(FlyoutKind::Battery, 1.0),
-            (BackdropInsets::uniform(16), 16.0)
-        );
-        assert_eq!(
-            flyout_backdrop_insets_and_radius(FlyoutKind::Preview, 1.0),
-            (BackdropInsets::uniform(16), 15.0)
-        );
-        assert_eq!(
-            flyout_backdrop_insets_and_radius(FlyoutKind::Osd, 1.0),
-            (BackdropInsets::uniform(16), 21.0)
-        );
+        assert!((start_radius - (20.0 * 1.4_f64) as f32).abs() < 1e-4);
+        assert_eq!(start_backdrop_insets_and_radius(1.0, &sharp).1, 14.0);
+        assert_eq!(start_backdrop_insets_and_radius(1.0, &soft).1, 24.0);
+
+        for kind in [
+            FlyoutKind::Tray,
+            FlyoutKind::Calendar,
+            FlyoutKind::Weather,
+            FlyoutKind::Battery,
+            FlyoutKind::Preview,
+            FlyoutKind::Osd,
+        ] {
+            assert_eq!(
+                flyout_backdrop_insets_and_radius(kind, 1.0, &standard),
+                (BackdropInsets::uniform(16), 12.0)
+            );
+            assert_eq!(flyout_backdrop_insets_and_radius(kind, 1.0, &sharp).1, 8.0);
+            assert_eq!(flyout_backdrop_insets_and_radius(kind, 1.0, &soft).1, 16.0);
+        }
 
         // 2. Tray flyout initial height matches flyoutLogic.ts computeTrayFlyoutHeight
         assert_eq!(compute_tray_flyout_height_logical(0), 128);
@@ -7965,6 +8138,45 @@ mod integration_tests {
             src.contains(".device_event_filter(tauri::DeviceEventFilter::Always)"),
             "tauri::Builder MUST set DeviceEventFilter::Always so tao's RegisterRawInputDevices does not suppress WH_KEYBOARD_LL when start/flyout is focused on Windows 11"
         );
+    }
+
+    #[test]
+    fn motion_preset_speed_scale_and_reduced_motion_govern_taskbar_and_exit_fallbacks() {
+        // 1. Default fluid_spring at 1.0x speed
+        assert_eq!(
+            resolve_taskbar_motion_params("fluid_spring", 1.0, true),
+            (160, 120, 14.0, 0.97)
+        );
+        assert_eq!(compute_exit_fallback_ms(135, "fluid_spring", 1.0, true), 180);
+        assert_eq!(compute_exit_fallback_ms(130, "fluid_spring", 1.0, true), 175);
+
+        // 2. Slow speedScale (0.5x => motionDurationScale 2.0): fallback never truncates live exit
+        assert_eq!(
+            resolve_taskbar_motion_params("fluid_spring", 2.0, true),
+            (320, 240, 14.0, 0.97)
+        );
+        assert_eq!(compute_exit_fallback_ms(135, "fluid_spring", 2.0, true), 315);
+        assert_eq!(compute_exit_fallback_ms(130, "fluid_spring", 2.0, true), 305);
+
+        // 3. Snappy preset (duration scale 0.65)
+        assert_eq!(
+            resolve_taskbar_motion_params("snappy", 0.65, true),
+            (104, 78, 14.0, 0.97)
+        );
+
+        // 4. OS prefers-reduced-motion (SPI_GETCLIENTAREAANIMATION == 0): 80ms opacity-only, zero offset/scale
+        assert_eq!(
+            resolve_taskbar_motion_params("fluid_spring", 1.0, false),
+            (80, 80, 0.0, 1.0)
+        );
+        assert_eq!(compute_exit_fallback_ms(135, "fluid_spring", 1.0, false), 125);
+
+        // 5. motion.preset == "none": instant 0ms hide/show, zero offset/scale, tight 35ms safety net
+        assert_eq!(
+            resolve_taskbar_motion_params("none", 1.0, true),
+            (0, 0, 0.0, 1.0)
+        );
+        assert_eq!(compute_exit_fallback_ms(135, "none", 2.0, true), 35);
     }
 }
 }

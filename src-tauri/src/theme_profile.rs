@@ -557,19 +557,28 @@ impl ThemeProfile {
         );
     }
 
+    /// Parses the active theme's `resolvedTokens.bgCanvas` hex color into an `(R, G, B)` tuple
+    /// for native backdrop solid fallback when OS transparency is disabled (`#0e0e11` fallback).
+    pub fn canvas_rgb(&self) -> (u8, u8, u8) {
+        parse_hex_rgb(&self.resolved_tokens.bg_canvas).unwrap_or((14, 14, 17))
+    }
+
+    /// Returns `true` when the active theme is opaque matte (`backdropMode == "none"` or
+    /// `opacity >= 0.999`) requiring `0` DWM blur work.
+    pub fn is_opaque_matte(&self) -> bool {
+        self.glass.backdrop_mode == "none" || self.glass.opacity >= 0.999
+    }
+
     /// Maps the current Architectural Obsidian glass state onto legacy `backdrop::set_glass_depth`
-    /// strings until Story 1.2 upgrades `backdrop.rs` to full Mica/Acrylic/continuous opacity.
+    /// strings for macOS / backward-compatible bridges.
     pub fn backdrop_depth_key(&self) -> &'static str {
-        if self.glass.backdrop_mode == "none"
-            || self.glass.depth_preset == "matte"
-            || self.glass.opacity >= 0.999
-        {
+        if self.is_opaque_matte() {
             "solid"
         } else {
             match self.glass.depth_preset.as_str() {
-                "light" | "liquid" => "crystal",
                 "frosted" => "obsidian",
-                _ => "solid",
+                "light" | "liquid" | "matte" => "crystal",
+                _ => "crystal",
             }
         }
     }
@@ -2236,6 +2245,22 @@ mod tests {
         p.normalize_and_resolve_with_os_accent(None);
         assert_eq!(p.resolved_tokens.row_height_px, 42);
         assert_eq!(p.resolved_tokens.taskbar_height_px, 52);
+
+        // Backdrop opacity/mode gating: Mica/Acrylic/Blur with opacity < 1.0 activates even when depthPreset == "matte"
+        p.glass.depth_preset = "matte".into();
+        p.glass.backdrop_mode = "mica".into();
+        p.glass.opacity = 0.78;
+        p.normalize_and_resolve_with_os_accent(None);
+        assert!(!p.is_opaque_matte());
+        assert_eq!(p.backdrop_depth_key(), "crystal");
+
+        // backdropMode == "none" stays opaque even when depthPreset != "matte" and opacity < 1.0
+        p.glass.depth_preset = "frosted".into();
+        p.glass.backdrop_mode = "none".into();
+        p.glass.opacity = 0.72;
+        p.normalize_and_resolve_with_os_accent(None);
+        assert!(p.is_opaque_matte());
+        assert_eq!(p.backdrop_depth_key(), "solid");
 
         // Windows ABGR accent conversion helper
         assert_eq!(parse_windows_accent_abgr(0xFF26_58D9), "#d95826");

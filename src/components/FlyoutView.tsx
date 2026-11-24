@@ -117,7 +117,7 @@ import {
   type VolumeOsdPayload,
 } from '../lib/taskbarLogic';
 import { useAnimatedPresence } from '../lib/useAnimatedPresence';
-import { useReducedMotion } from '../lib/useReducedMotion';
+import { resolveSurfaceMotion, useReducedMotion } from '../lib/useReducedMotion';
 import {
   AppsGridIcon,
   ArrowDownIcon,
@@ -773,24 +773,37 @@ export const FlyoutView: React.FC = () => {
         setPreviewGroupKey('');
         setAnim((prev) => reduceFlyoutHideStart(prev));
 
+        const exitMotion = resolveSurfaceMotion(exitMs);
         animateSurfaceOut('flyout', hideGen, {
-          durationMs: reducedMotionRef.current ? 0 : exitMs,
-          offsetY: 6,
-          toScale: 0.975,
+          durationMs: exitMotion.durationMs,
+          offsetY: exitMotion.opacityOnly ? 0 : 6,
+          toScale: exitMotion.opacityOnly ? 1 : 0.975,
         }).catch(() => {});
 
-        if (!reducedMotionRef.current && el && typeof el.animate === 'function') {
-          const exitAnim = el.animate(
-            [
-              { opacity: liveOpacity, transform: liveTransform },
-              { opacity: 0, transform: 'translate3d(0, 6px, 0) scale(0.975)' },
-            ],
-            {
-              duration: exitMs,
-              easing: 'cubic-bezier(0.4, 0, 1, 1)',
-              fill: 'forwards',
-            },
-          );
+        if (exitMotion.durationMs > 0 && el && typeof el.animate === 'function') {
+          const exitAnim = exitMotion.opacityOnly
+            ? el.animate(
+                [
+                  { opacity: liveOpacity, transform: 'none' },
+                  { opacity: 0, transform: 'none' },
+                ],
+                {
+                  duration: exitMotion.durationMs,
+                  easing: 'ease-out',
+                  fill: 'forwards',
+                },
+              )
+            : el.animate(
+                [
+                  { opacity: liveOpacity, transform: liveTransform },
+                  { opacity: 0, transform: 'translate3d(0, 6px, 0) scale(0.975)' },
+                ],
+                {
+                  duration: exitMotion.durationMs,
+                  easing: 'cubic-bezier(0.4, 0, 1, 1)',
+                  fill: 'forwards',
+                },
+              );
           activeFlyoutAnimsRef.current = [exitAnim];
         }
 
@@ -807,7 +820,7 @@ export const FlyoutView: React.FC = () => {
           setClosingHwnds({});
           setCtxFocusIdx(-1);
           surfaceExitAck('flyout', hideGen).catch(() => {});
-        }, exitMs);
+        }, exitMotion.durationMs);
       }),
       onEvent<FlyoutHideEvent | void>('flyout-hide-immediate', () => {
         clearOsdTimer();
@@ -988,8 +1001,7 @@ export const FlyoutView: React.FC = () => {
       }
     }
 
-    const shouldAnimateIn =
-      !reducedMotionRef.current && animatedRenderSeqRef.current !== anim.renderSeq;
+    const shouldAnimateIn = animatedRenderSeqRef.current !== anim.renderSeq;
     if (shouldAnimateIn) {
       animatedRenderSeqRef.current = anim.renderSeq;
     }
@@ -1009,14 +1021,16 @@ export const FlyoutView: React.FC = () => {
           enterRafRef.current = null;
           if (currentGenRef.current !== gen || phaseRef.current !== 'open') return;
           const el = cardRef.current;
+          const enterMotion = resolveSurfaceMotion(185);
+          const opacityMotion = resolveSurfaceMotion(140);
 
           animateSurfaceIn('flyout', gen, {
-            durationMs: 185,
-            offsetY: 10,
-            fromScale: 0.97,
+            durationMs: enterMotion.durationMs,
+            offsetY: enterMotion.opacityOnly ? 0 : 10,
+            fromScale: enterMotion.opacityOnly ? 1 : 0.97,
           }).catch(() => {});
 
-          if (!el || typeof el.animate !== 'function') {
+          if (enterMotion.durationMs === 0 || !el || typeof el.animate !== 'function') {
             setEnterReady(true);
             return;
           }
@@ -1024,28 +1038,47 @@ export const FlyoutView: React.FC = () => {
           cancelFlyoutAnims();
           el.style.pointerEvents = 'auto';
 
-          const transformAnim = el.animate(
-            [
-              { transform: 'translate3d(0, 10px, 0) scale(0.97)' },
-              { transform: 'translate3d(0, 0, 0) scale(1)' },
-            ],
-            {
-              duration: 185,
-              easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
-              fill: 'forwards',
-            },
-          );
-          const opacityAnim = el.animate(
-            [{ opacity: 0 }, { opacity: 1 }],
-            {
-              duration: 140,
-              easing: 'ease-out',
-              fill: 'forwards',
-            },
-          );
-          activeFlyoutAnimsRef.current = [transformAnim, opacityAnim];
+          const activeAnims: Animation[] = [];
+          let primaryAnim: Animation;
+          if (enterMotion.opacityOnly) {
+            primaryAnim = el.animate(
+              [
+                { opacity: 0, transform: 'none' },
+                { opacity: 1, transform: 'none' },
+              ],
+              {
+                duration: enterMotion.durationMs,
+                easing: 'ease-out',
+                fill: 'forwards',
+              },
+            );
+            activeAnims.push(primaryAnim);
+          } else {
+            const transformAnim = el.animate(
+              [
+                { transform: 'translate3d(0, 10px, 0) scale(0.97)' },
+                { transform: 'translate3d(0, 0, 0) scale(1)' },
+              ],
+              {
+                duration: enterMotion.durationMs,
+                easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                fill: 'forwards',
+              },
+            );
+            const opacityAnim = el.animate(
+              [{ opacity: 0 }, { opacity: 1 }],
+              {
+                duration: Math.max(1, opacityMotion.durationMs),
+                easing: 'ease-out',
+                fill: 'forwards',
+              },
+            );
+            primaryAnim = transformAnim;
+            activeAnims.push(transformAnim, opacityAnim);
+          }
+          activeFlyoutAnimsRef.current = activeAnims;
 
-          transformAnim.finished
+          primaryAnim.finished
             .then(() => {
               if (currentGenRef.current === gen && phaseRef.current === 'open') {
                 setEnterReady(true);
@@ -1423,7 +1456,7 @@ export const FlyoutView: React.FC = () => {
       : cardOriginStyle;
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -1610,7 +1643,7 @@ export const FlyoutView: React.FC = () => {
   if (req.kind === 'osd') {
     const pct = osdState.muted ? 0 : osdState.volume;
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -1796,7 +1829,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -2163,7 +2196,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -2361,7 +2394,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -2579,7 +2612,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -2747,7 +2780,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -2898,7 +2931,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -3107,7 +3140,6 @@ export const FlyoutView: React.FC = () => {
     return (
       <div
         className="flyout-root"
-        data-space="personal"
         data-visible="true"
         onContextMenu={handleRootContextMenu}
         onMouseLeave={() => {
@@ -3453,7 +3485,7 @@ export const FlyoutView: React.FC = () => {
     ctxActionsRef.current = actions;
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -3554,7 +3586,7 @@ export const FlyoutView: React.FC = () => {
     ctxActionsRef.current = barActions;
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}
@@ -3752,7 +3784,7 @@ export const FlyoutView: React.FC = () => {
     const powerRowOffset = desktopIdx + 1;
 
     return (
-      <div className="flyout-root" data-space="personal" data-visible="true" onContextMenu={handleRootContextMenu}>
+      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
         <div
           key={anim.renderSeq}
           ref={cardRef}

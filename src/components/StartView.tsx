@@ -131,7 +131,7 @@ import {
   type StartAnimState,
 } from '../lib/startLogic';
 import { useAnimatedPresence } from '../lib/useAnimatedPresence';
-import { useReducedMotion } from '../lib/useReducedMotion';
+import { resolveSurfaceMotion, useReducedMotion } from '../lib/useReducedMotion';
 import {
   AppsGridIcon,
   ArrowDownIcon,
@@ -978,14 +978,17 @@ export const StartView: React.FC = () => {
               openArmCleanupRef.current = null;
               if (!mountedRef.current || latestGenRef.current !== openGen) return;
 
+              const enterMotion = resolveSurfaceMotion(START_ENTER_ANIM_MS);
+              const opacityMotion = resolveSurfaceMotion(START_OPACITY_ANIM_MS);
+
               animateSurfaceIn('start', openGen, {
-                durationMs: START_ENTER_ANIM_MS,
-                offsetY: 20,
-                fromScale: 0.96,
+                durationMs: enterMotion.durationMs,
+                offsetY: enterMotion.opacityOnly ? 0 : 20,
+                fromScale: enterMotion.opacityOnly ? 1 : 0.96,
               }).catch(() => {});
 
               const el = chassisRef.current;
-              if (reducedMotionRef.current || !el || typeof el.animate !== 'function') {
+              if (enterMotion.durationMs === 0 || !el || typeof el.animate !== 'function') {
                 setAnim((prev) => settleStartOpen(prev, openGen));
                 hydrateSecondaryData();
                 return;
@@ -995,28 +998,47 @@ export const StartView: React.FC = () => {
               // Allow clicks mid-flight while WAAPI drives transform & opacity
               el.style.pointerEvents = 'auto';
 
-              const transformAnim = el.animate(
-                [
-                  { transform: 'translate3d(0, 20px, 0) scale(0.96)' },
-                  { transform: 'translate3d(0, 0, 0) scale(1)' },
-                ],
-                {
-                  duration: START_ENTER_ANIM_MS,
-                  easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
-                  fill: 'forwards',
-                },
-              );
-              const opacityAnim = el.animate(
-                [{ opacity: 0 }, { opacity: 1 }],
-                {
-                  duration: START_OPACITY_ANIM_MS,
-                  easing: 'ease-out',
-                  fill: 'forwards',
-                },
-              );
-              activeAnimsRef.current = [transformAnim, opacityAnim];
+              const activeAnims: Animation[] = [];
+              let primaryAnim: Animation;
+              if (enterMotion.opacityOnly) {
+                primaryAnim = el.animate(
+                  [
+                    { opacity: 0, transform: 'none' },
+                    { opacity: 1, transform: 'none' },
+                  ],
+                  {
+                    duration: enterMotion.durationMs,
+                    easing: 'ease-out',
+                    fill: 'forwards',
+                  },
+                );
+                activeAnims.push(primaryAnim);
+              } else {
+                const transformAnim = el.animate(
+                  [
+                    { transform: 'translate3d(0, 20px, 0) scale(0.96)' },
+                    { transform: 'translate3d(0, 0, 0) scale(1)' },
+                  ],
+                  {
+                    duration: enterMotion.durationMs,
+                    easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+                    fill: 'forwards',
+                  },
+                );
+                const opacityAnim = el.animate(
+                  [{ opacity: 0 }, { opacity: 1 }],
+                  {
+                    duration: Math.max(1, opacityMotion.durationMs),
+                    easing: 'ease-out',
+                    fill: 'forwards',
+                  },
+                );
+                primaryAnim = transformAnim;
+                activeAnims.push(transformAnim, opacityAnim);
+              }
+              activeAnimsRef.current = activeAnims;
 
-              transformAnim.finished
+              primaryAnim.finished
                 .then(() => {
                   if (!mountedRef.current || latestGenRef.current !== openGen) return;
                   setAnim((prev) => settleStartOpen(prev, openGen));
@@ -1029,7 +1051,7 @@ export const StartView: React.FC = () => {
                 deferredHydrateTimerRef.current = window.setTimeout(() => {
                   deferredHydrateTimerRef.current = null;
                   hydrateSecondaryData();
-                }, START_ENTER_ANIM_MS + 20);
+                }, enterMotion.durationMs + 20);
               }
             });
           };
@@ -1073,25 +1095,38 @@ export const StartView: React.FC = () => {
             cancelChassisAnims();
             setAnim((prev) => reduceStartState(prev, ev));
 
+            const exitMotion = resolveSurfaceMotion(START_EXIT_ANIM_MS);
             animateSurfaceOut('start', exitGen, {
-              durationMs: START_EXIT_ANIM_MS,
-              offsetY: 12,
-              toScale: 0.975,
+              durationMs: exitMotion.durationMs,
+              offsetY: exitMotion.opacityOnly ? 0 : 12,
+              toScale: exitMotion.opacityOnly ? 1 : 0.975,
             }).catch(() => {});
 
-            const exitDuration = reducedMotionRef.current ? 0 : START_EXIT_ANIM_MS;
+            const exitDuration = exitMotion.durationMs;
             if (exitDuration > 0 && el && typeof el.animate === 'function') {
-              const exitAnim = el.animate(
-                [
-                  { opacity: Number(liveOpacity), transform: liveTransform },
-                  { opacity: 0, transform: 'translate3d(0, 12px, 0) scale(0.975)' },
-                ],
-                {
-                  duration: exitDuration,
-                  easing: 'cubic-bezier(0.4, 0, 1, 1)',
-                  fill: 'forwards',
-                },
-              );
+              const exitAnim = exitMotion.opacityOnly
+                ? el.animate(
+                    [
+                      { opacity: Number(liveOpacity), transform: 'none' },
+                      { opacity: 0, transform: 'none' },
+                    ],
+                    {
+                      duration: exitDuration,
+                      easing: 'ease-out',
+                      fill: 'forwards',
+                    },
+                  )
+                : el.animate(
+                    [
+                      { opacity: Number(liveOpacity), transform: liveTransform },
+                      { opacity: 0, transform: 'translate3d(0, 12px, 0) scale(0.975)' },
+                    ],
+                    {
+                      duration: exitDuration,
+                      easing: 'cubic-bezier(0.4, 0, 1, 1)',
+                      fill: 'forwards',
+                    },
+                  );
               activeAnimsRef.current = [exitAnim];
             }
 

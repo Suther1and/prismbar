@@ -32,11 +32,6 @@
   color-scheme: dark;
 }
 
-.studio-modal .set-sidebar::-webkit-scrollbar {
-  width: 4px;
-  height: 0;
-}
-
 .studio-search-wrap {
   height: 32px;
   padding: 0 8px 0 10px;
@@ -151,18 +146,21 @@
   color-scheme: dark;
 }
 
+.studio-modal .set-sidebar::-webkit-scrollbar,
 .studio-modal .set-pane-body::-webkit-scrollbar {
-  width: 5px;
-  height: 0;
+  width: 6px;
+  height: 6px;
 }
 
+.studio-modal .set-sidebar::-webkit-scrollbar-thumb,
 .studio-modal .set-pane-body::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 99px;
+  background: rgba(244, 244, 246, 0.14);
+  border-radius: 9999px;
 }
 
+.studio-modal .set-sidebar::-webkit-scrollbar-thumb:hover,
 .studio-modal .set-pane-body::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(244, 244, 246, 0.24);
 }
 
 .studio-head-actions {

@@ -64,7 +64,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, GWLP_WNDPROC,
     GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, MA_NOACTIVATE,
     MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN,
-    SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
@@ -437,6 +438,26 @@ pub fn is_clean_exit_signaled(pid: u32) -> bool {
         }
     }
     false
+}
+
+/// Queries Windows `SPI_GETCLIENTAREAANIMATION` (`false` when OS "Animation effects" /
+/// `prefers-reduced-motion` is disabled). Defaults to `true` if the OS call fails.
+pub fn client_area_animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if ok {
+        enabled.as_bool()
+    } else {
+        true
+    }
 }
 
 pub fn is_valid_rect(rect: PixelRect) -> bool {
@@ -4968,17 +4989,17 @@ mod tests {
     fn appbar_rect_anchors_to_primary_monitor_bottom_without_stacking() {
         let mon = PixelRect::new(0, 0, 3840, 1600);
         let dock_96 = compute_appbar_rect(mon, 96, BarMode::Dock);
-        assert_eq!(dock_96, PixelRect::new(0, 1600 - 67, 3840, 1600));
+        assert_eq!(dock_96, PixelRect::new(0, 1600 - 64, 3840, 1600));
         assert_eq!(
             resolve_bottom_appbar_rect(mon, dock_96.height()),
-            PixelRect::new(0, 1533, 3840, 1600)
+            PixelRect::new(0, 1536, 3840, 1600)
         );
 
         let edge_144 = compute_appbar_rect(mon, 144, BarMode::Edge);
-        assert_eq!(edge_144, PixelRect::new(0, 1600 - 87, 3840, 1600));
+        assert_eq!(edge_144, PixelRect::new(0, 1600 - 78, 3840, 1600));
         assert_eq!(
             resolve_bottom_appbar_rect(mon, edge_144.height()),
-            PixelRect::new(0, 1513, 3840, 1600)
+            PixelRect::new(0, 1522, 3840, 1600)
         );
 
         // Negative or oversized height clamps cleanly inside monitor bounds
@@ -4992,7 +5013,7 @@ mod tests {
         let mon = PixelRect::new(0, 0, 2560, 1440);
         let fake_state = Arc::new(Mutex::new(FakeShellState {
             monitor: mon,
-            dpi: 144, // 150% DPI -> Dock 67*1.5=100.5->101px, Edge 58*1.5=87px
+            dpi: 144, // 150% DPI -> Dock 64*1.5=96px, Edge 52*1.5=78px
             text_scale: 1.0,
             abm_new_results: VecDeque::from([false, true, true]), // 1st ABM_NEW fails -> must retry!
             querypos_bottom_offset: 0,
@@ -5036,7 +5057,7 @@ mod tests {
             assert_eq!(fake_state.lock().unwrap().ops, vec![FakeOp::AbmNew(false)]);
             fake_state.lock().unwrap().ops.clear();
 
-            // Next reconciliation retries ABM_NEW (which now succeeds) and reserves Dock 101px at 144 DPI
+            // Next reconciliation retries ABM_NEW (which now succeeds) and reserves Dock 96px at 144 DPI
             PostMessageW(
                 hwnd,
                 WM_APPBAR_CALLBACK,
@@ -5048,7 +5069,7 @@ mod tests {
                 ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 ShellAppBarEvent::PositionChanged
             );
-            let dock_144 = PixelRect::new(0, 1440 - 101, 2560, 1440);
+            let dock_144 = PixelRect::new(0, 1440 - 96, 2560, 1440);
             assert_eq!(
                 fake_state.lock().unwrap().ops,
                 vec![
@@ -5093,25 +5114,25 @@ mod tests {
             );
             assert_eq!(
                 fake_state.lock().unwrap().ops,
-                vec![FakeOp::AbmQueryPos(PixelRect::new(0, 1440 - 101, 2560, 1400))]
+                vec![FakeOp::AbmQueryPos(PixelRect::new(0, 1440 - 96, 2560, 1400))]
             );
             fake_state.lock().unwrap().querypos_bottom_offset = 0;
             fake_state.lock().unwrap().ops.clear();
 
-            // Live mode update to Edge switches height to 58 * 1.5 = 87px
+            // Live mode update to Edge switches height to 52 * 1.5 = 78px
             wnd.update_mode(BarMode::Edge);
             assert_eq!(
                 ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 ShellAppBarEvent::PositionChanged
             );
-            let edge_144 = PixelRect::new(0, 1440 - 87, 2560, 1440);
+            let edge_144 = PixelRect::new(0, 1440 - 78, 2560, 1440);
             assert_eq!(
                 fake_state.lock().unwrap().ops,
                 vec![FakeOp::AbmQueryPos(edge_144), FakeOp::AbmSetPos(edge_144)]
             );
             fake_state.lock().unwrap().ops.clear();
 
-            // WM_DPICHANGED propagates wparam DPI (192 = 200%) -> Edge 58 * 2 = 116px even while fake DPI is 144
+            // WM_DPICHANGED propagates wparam DPI (192 = 200%) -> Edge 52 * 2 = 104px even while fake DPI is 144
             let suggested = RECT::default();
             let _ = SendMessageW(
                 hwnd,
@@ -5123,7 +5144,7 @@ mod tests {
                 ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 ShellAppBarEvent::DpiChanged(192)
             );
-            let edge_192 = PixelRect::new(0, 1440 - 116, 2560, 1440);
+            let edge_192 = PixelRect::new(0, 1440 - 104, 2560, 1440);
             assert_eq!(
                 fake_state.lock().unwrap().ops,
                 vec![FakeOp::AbmQueryPos(edge_192), FakeOp::AbmSetPos(edge_192)]
@@ -5999,7 +6020,7 @@ mod tests {
         let mon = PixelRect::new(0, 0, 2560, 1440);
         let fake_state = Arc::new(Mutex::new(FakeShellState {
             monitor: mon,
-            dpi: 96,         // 100% DPI -> AppBar stays crisp 67px Dock / 58px Edge despite 140% TextScaleFactor!
+            dpi: 96,         // 100% DPI -> AppBar stays crisp 64px Dock / 52px Edge despite 140% TextScaleFactor!
             text_scale: 1.4,
             abm_new_results: VecDeque::from([true]),
             querypos_bottom_offset: 0,
@@ -6014,8 +6035,8 @@ mod tests {
         })
         .expect("spawn_with_ops failed");
 
-        // Dock 67px at 96 DPI (TextScaleFactor neutralized on taskbar)
-        let expected_dock = PixelRect::new(0, 1440 - 67, 2560, 1440);
+        // Dock 64px at 96 DPI (TextScaleFactor neutralized on taskbar)
+        let expected_dock = PixelRect::new(0, 1440 - 64, 2560, 1440);
         assert_eq!(
             fake_state.lock().unwrap().ops,
             vec![
@@ -6026,13 +6047,13 @@ mod tests {
         );
         fake_state.lock().unwrap().ops.clear();
 
-        // Edge 58px at 96 DPI
+        // Edge 52px at 96 DPI
         wnd.update_mode(BarMode::Edge);
         assert_eq!(
             ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             ShellAppBarEvent::PositionChanged
         );
-        let expected_edge = PixelRect::new(0, 1440 - 58, 2560, 1440);
+        let expected_edge = PixelRect::new(0, 1440 - 52, 2560, 1440);
         assert_eq!(
             fake_state.lock().unwrap().ops,
             vec![FakeOp::AbmQueryPos(expected_edge), FakeOp::AbmSetPos(expected_edge)]

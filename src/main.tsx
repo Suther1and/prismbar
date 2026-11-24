@@ -23,7 +23,7 @@ import {
 const view = new URLSearchParams(window.location.search).get('view') || 'taskbar';
 
 function applyBackdropMode(mode: unknown) {
-  if (mode === 'dcomp' || mode === 'swca' || mode === 'none') {
+  if (mode === 'dcomp' || mode === 'none') {
     document.documentElement.dataset.backdrop = mode;
   }
 }

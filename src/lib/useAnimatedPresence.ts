@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useReducedMotion } from './useReducedMotion';
+import { useMotionMode } from './useReducedMotion';
 
 export type PresencePhase = 'hidden' | 'entering' | 'open' | 'closing';
 
@@ -18,7 +18,7 @@ export interface AnimatedPresenceState {
  *   from the live interpolated CSS frame with zero blink or jump.
  */
 export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresenceState {
-  const reducedMotion = useReducedMotion();
+  const motionMode = useMotionMode();
   const [mounted, setMounted] = useState<boolean>(open);
   const [phase, setPhase] = useState<PresencePhase>(open ? 'entering' : 'hidden');
 
@@ -58,12 +58,14 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
 
       if (!mountedRef.current) {
         setMounted(true);
-        setPhase('entering');
+        setPhase(motionMode === 'none' ? 'open' : 'entering');
       } else if (phaseRef.current === 'hidden') {
-        setPhase('entering');
+        setPhase(motionMode === 'none' ? 'open' : 'entering');
       }
 
-      if (typeof requestAnimationFrame === 'function') {
+      if (motionMode === 'none') {
+        setPhase('open');
+      } else if (typeof requestAnimationFrame === 'function') {
         raf1Ref.current = requestAnimationFrame(() => {
           raf1Ref.current = null;
           raf2Ref.current = requestAnimationFrame(() => {
@@ -75,8 +77,14 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
         setPhase('open');
       }
     } else if (mountedRef.current) {
+      if (motionMode === 'none') {
+        setMounted(false);
+        setPhase('hidden');
+        return cancelPending;
+      }
       setPhase('closing');
-      const effectiveExitMs = reducedMotion ? Math.min(exitMs, 110) : Math.max(0, exitMs);
+      const effectiveExitMs =
+        motionMode === 'reduced' ? Math.min(exitMs, 80) : Math.max(0, exitMs);
       exitTimerRef.current = window.setTimeout(() => {
         exitTimerRef.current = null;
         setMounted(false);
@@ -87,7 +95,7 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
     }
 
     return cancelPending;
-  }, [open, exitMs, reducedMotion]);
+  }, [open, exitMs, motionMode]);
 
   return { mounted, phase };
 }

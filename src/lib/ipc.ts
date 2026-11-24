@@ -142,7 +142,7 @@ export interface CustomSpace {
 
 export type SecondaryTaskbarMode = 'testbar' | 'native' | 'hidden';
 export type GlassDepth = 'crystal' | 'obsidian' | 'matte' | 'solid';
-export type BackdropMode = 'dcomp' | 'swca' | 'none';
+export type BackdropMode = 'dcomp' | 'none';
 export type SnapZone = 'left' | 'right' | 'maximize' | 'restore' | 'center';
 export type MacCommandKeyMode = 'any' | 'left' | 'right' | 'disabled';
 export type MacWindowPosition = 'center' | 'bottom';

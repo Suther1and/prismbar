@@ -23,9 +23,9 @@ pub const WS_CAPTION_FLAG: u32 = 0x00C0_0000;
 /// Win32 `WS_THICKFRAME` bitmask.
 pub const WS_THICKFRAME_FLAG: u32 = 0x0004_0000;
 
-/// Logical reserved AppBar heights (AD-2): 58px taskbar + 9px bottom gap in Dock mode, 58px in Edge mode.
-pub const DOCK_APPBAR_LOGICAL_HEIGHT: i32 = 67;
-pub const EDGE_APPBAR_LOGICAL_HEIGHT: i32 = 58;
+/// Logical reserved AppBar heights (AD-2 & AD-8 §4): locked 52px taskbar + 12px bottom gap in Dock mode (64px), 52px in Edge mode.
+pub const DOCK_APPBAR_LOGICAL_HEIGHT: i32 = 64;
+pub const EDGE_APPBAR_LOGICAL_HEIGHT: i32 = 52;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1580,17 +1580,22 @@ mod tests {
     fn compute_appbar_rect_scales_across_dpis_and_modes() {
         let mon = mon_1080p();
 
+        // Locked 52px taskbar (64px Dock = 52 + 12 float, 52px Edge) across 100%..=225% DPI
         let cases = [
-            (96, BarMode::Dock, 67),
-            (120, BarMode::Dock, 84),
-            (144, BarMode::Dock, 101),
-            (192, BarMode::Dock, 134),
-            (0, BarMode::Dock, 67),
-            (96, BarMode::Edge, 58),
-            (120, BarMode::Edge, 73),
-            (144, BarMode::Edge, 87),
-            (192, BarMode::Edge, 116),
-            (0, BarMode::Edge, 58),
+            (96, BarMode::Dock, 64),
+            (120, BarMode::Dock, 80),
+            (144, BarMode::Dock, 96),
+            (168, BarMode::Dock, 112),
+            (192, BarMode::Dock, 128),
+            (216, BarMode::Dock, 144),
+            (0, BarMode::Dock, 64),
+            (96, BarMode::Edge, 52),
+            (120, BarMode::Edge, 65),
+            (144, BarMode::Edge, 78),
+            (168, BarMode::Edge, 91),
+            (192, BarMode::Edge, 104),
+            (216, BarMode::Edge, 117),
+            (0, BarMode::Edge, 52),
         ];
 
         for (dpi, mode, expected_h) in cases {
@@ -1624,6 +1629,13 @@ mod tests {
             assert_eq!(win["transparent"].as_bool(), Some(true), "{expected_label} must have transparent: true");
             assert_eq!(win["shadow"].as_bool(), Some(false), "{expected_label} must have shadow: false");
             assert_eq!(win["skipTaskbar"].as_bool(), Some(true), "{expected_label} must have skipTaskbar: true");
+            if expected_label == "taskbar" || expected_label == "taskbar-secondary" {
+                assert_eq!(
+                    win["height"].as_i64(),
+                    Some(80),
+                    "{expected_label} must reserve 80px logical height (16 top + 52 locked bar + 12 bottom)"
+                );
+            }
             if expected_label == "taskbar-secondary" {
                 assert_eq!(
                     win["url"].as_str(),
@@ -2005,20 +2017,24 @@ mod tests {
         assert!((compute_effective_scale(96, 3.0) - 2.25).abs() < 1e-9);
         assert!((compute_effective_scale(96, f64::NAN) - 1.0).abs() < 1e-9);
 
-        // 96 DPI + 140% TextScaleFactor -> Dock 67 * 1.4 = 93.8 -> 94px, Edge 58 * 1.4 = 81.2 -> 81px
+        // 96 DPI + 140% TextScaleFactor -> Dock 64 * 1.4 = 89.6 -> 90px, Edge 52 * 1.4 = 72.8 -> 73px
         let dock_140 = compute_appbar_rect_scaled(mon, compute_effective_scale(96, 1.4), BarMode::Dock);
-        assert_eq!(dock_140.height(), 94);
-        assert_eq!(dock_140.top, 1080 - 94);
+        assert_eq!(dock_140.height(), 90);
+        assert_eq!(dock_140.top, 1080 - 90);
         assert_eq!(dock_140.bottom, 1080);
 
         let edge_140 = compute_appbar_rect_scaled(mon, compute_effective_scale(96, 1.4), BarMode::Edge);
-        assert_eq!(edge_140.height(), 81);
-        assert_eq!(edge_140.top, 1080 - 81);
+        assert_eq!(edge_140.height(), 73);
+        assert_eq!(edge_140.top, 1080 - 73);
         assert_eq!(edge_140.bottom, 1080);
 
+        // 225% scaling -> Dock 64 * 2.25 = 144px, Edge 52 * 2.25 = 117px
+        assert_eq!(compute_appbar_rect_scaled(mon, 2.25, BarMode::Dock).height(), 144);
+        assert_eq!(compute_appbar_rect_scaled(mon, 2.25, BarMode::Edge).height(), 117);
+
         // Invalid effective scale falls back safely to 1.0x
-        assert_eq!(compute_appbar_rect_scaled(mon, f64::NAN, BarMode::Dock).height(), 67);
-        assert_eq!(compute_appbar_rect_scaled(mon, -1.0, BarMode::Edge).height(), 58);
+        assert_eq!(compute_appbar_rect_scaled(mon, f64::NAN, BarMode::Dock).height(), 64);
+        assert_eq!(compute_appbar_rect_scaled(mon, -1.0, BarMode::Edge).height(), 52);
     }
 
     #[test]

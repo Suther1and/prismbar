@@ -471,7 +471,7 @@ export function applyThemeProfileToDocument(
   const rt = profile.resolvedTokens;
   const opacity = profile.glass.opacity;
   const opacityLo = Math.max(0.5, Number((opacity - (opacity < 1 ? 0.04 : 0)).toFixed(3)));
-  const isOpaque = opacity >= 0.999 || profile.glass.depthPreset === 'matte';
+  const isOpaque = opacity >= 0.999 || profile.glass.backdropMode === 'none';
 
   // Dataset hooks for CSS selectors
   target.dataset.theme = profile.palette.basePreset;

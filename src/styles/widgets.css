@@ -1,6 +1,6 @@
 /* ==========================================================================
-   TestBar V3 — Taskbar Widget Pills, Weather & Battery Flyouts, Settings Controls
-   Strictly Dark Obsidian Layered Glass, zero emoji, 58px bounded taskbar capsule.
+   PrismBar — Taskbar Widget Pills, Weather & Battery Flyouts, Settings Controls
+   Architectural Obsidian, zero emoji, locked 52px bounded taskbar capsule.
    ========================================================================== */
 
 .ic34 { width: 34px; height: 34px; display: block; flex-shrink: 0; }
@@ -31,9 +31,9 @@
 }
 
 .tb-widget-pill {
-  height: 46px;
-  padding: 0 9px;
-  border-radius: 12px;
+  height: 40px;
+  padding: 0 8px;
+  border-radius: var(--radius-md, 10px);
   gap: 6px;
 }
 
@@ -97,17 +97,14 @@
   height: 5.5px;
   border-radius: 99px;
   background: var(--ok);
-  box-shadow: 0 0 7px rgba(var(--ok-rgb), 0.55);
   flex-shrink: 0;
-  transition: background-color 150ms ease, box-shadow 150ms ease;
+  transition: background-color 150ms ease;
 }
 .tb-telem-pill.warm .tb-telem-dot {
   background: var(--warn);
-  box-shadow: 0 0 7px rgba(var(--warn-rgb), 0.55);
 }
 .tb-telem-pill.hot .tb-telem-dot {
   background: var(--danger);
-  box-shadow: 0 0 7px rgba(var(--danger-rgb), 0.65);
 }
 .tb-telem-text {
   font-family: var(--font-mono);
@@ -141,10 +138,10 @@
 }
 
 .tb-widget-pill.tb-media-pill {
-  height: 46px;
-  max-width: 224px;
+  height: 40px;
+  max-width: 220px;
   padding: 0 4px 0 3px;
-  border-radius: 12px;
+  border-radius: var(--radius-md, 10px);
   border: 1px solid transparent;
   background: transparent;
   color: var(--t1);
@@ -156,19 +153,19 @@
   transition: background-color 130ms ease, border-color 130ms ease;
 }
 .tb-widget-pill.tb-media-pill:hover {
-  background: rgba(255, 255, 255, 0.075);
-  border-color: rgba(255, 255, 255, 0.08);
+  background: var(--bg-surface-2);
+  border-color: var(--border-hairline);
 }
 .tb-widget-pill.tb-media-pill.open {
-  background: rgba(255, 255, 255, 0.11);
-  border-color: rgba(255, 255, 255, 0.11);
+  background: var(--bg-surface-3);
+  border-color: var(--border-strong);
 }
 .tb-media-open-btn {
-  height: 40px;
+  height: 34px;
   min-width: 0;
   padding: 0 6px;
   border: none;
-  border-radius: 9px;
+  border-radius: var(--radius-sm, 8px);
   background: transparent;
   color: var(--t1);
   display: inline-flex;
@@ -355,10 +352,10 @@
   color: var(--t2);
 }
 
-/* ===================== WEATHER FLYOUT (340px, 18px radius) ===================== */
+/* ===================== WEATHER FLYOUT (340px, dynamic --radius-lg) ===================== */
 .weather-card {
   width: 340px;
-  border-radius: 18px;
+  border-radius: var(--radius-lg, 12px);
   padding: 12px 14px;
   gap: 9px;
 }
@@ -435,10 +432,6 @@
   flex-direction: column;
   gap: 2px;
 }
-.weather-city-results::-webkit-scrollbar {
-  width: 4px;
-  height: 0;
-}
 .weather-city-opt {
   width: 100%;
   padding: 5.5px 8px;
@@ -489,11 +482,9 @@
   justify-content: space-between;
   gap: 12px;
   padding: 11px 12px;
-  border-radius: 13px;
-  background:
-    radial-gradient(220px 100px at 14% 18%, rgba(56, 189, 248, 0.14), transparent 72%),
-    var(--surface-well);
-  border: 1px solid var(--stroke-subtle);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-well);
+  border: 1px solid var(--border-hairline);
   flex-shrink: 0;
 }
 .weather-hero-left {
@@ -579,10 +570,6 @@
   overflow-y: hidden;
   padding-bottom: 4px;
   flex-shrink: 0;
-}
-.weather-hourly-strip::-webkit-scrollbar {
-  width: 0;
-  height: 4px;
 }
 .weather-hour-cell {
   min-width: 50px;
@@ -705,10 +692,10 @@
   word-break: break-word;
 }
 
-/* ===================== BATTERY FLYOUT (304px, 16px radius) ===================== */
+/* ===================== BATTERY FLYOUT (304px, dynamic --radius-lg) ===================== */
 .battery-card {
   width: 304px;
-  border-radius: 16px;
+  border-radius: var(--radius-lg, 12px);
   padding: 13px;
   gap: 10px;
 }
@@ -721,10 +708,6 @@
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 1px;
-}
-.bat-list::-webkit-scrollbar {
-  width: 4px;
-  height: 0;
 }
 
 .bat-item {
@@ -1005,15 +988,11 @@
   gap: 3px;
   padding-top: 2px;
 }
-.set-city-results::-webkit-scrollbar {
-  width: 4px;
-  height: 0;
-}
 
-/* ===================== NETWORK MONITOR FLYOUT (316px, 16px radius) ===================== */
+/* ===================== NETWORK MONITOR FLYOUT (316px, dynamic --radius-lg) ===================== */
 .net-card {
   width: 316px;
-  border-radius: 16px;
+  border-radius: var(--radius-lg, 12px);
   padding: 13px;
   gap: 9px;
 }
@@ -1225,10 +1204,10 @@
   animation: wfSpin360 720ms linear infinite;
 }
 
-/* ===================== PC TELEMETRY FLYOUT (324px, 16px radius) ===================== */
+/* ===================== PC TELEMETRY FLYOUT (324px, dynamic --radius-lg) ===================== */
 .telem-card {
   width: 324px;
-  border-radius: 16px;
+  border-radius: var(--radius-lg, 12px);
   padding: 13px;
   gap: 9px;
 }
@@ -1333,10 +1312,6 @@
   overflow-x: hidden;
   color-scheme: dark;
   padding-top: 2px;
-}
-.telem-disks::-webkit-scrollbar {
-  width: 4px;
-  height: 0;
 }
 .telem-disk-row {
   padding: 6.5px 9px;

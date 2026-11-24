@@ -35,8 +35,8 @@
   z-index: 62;
   height: auto;
   padding: 12px 20px 14px 20px;
-  background: rgba(12, 15, 23, 0.985);
-  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  background: var(--bg-canvas, #0e0e11);
+  border-top: 1px solid var(--border-hairline);
   animation: fxPanelIn 170ms var(--spring) both;
 }
 
@@ -568,33 +568,11 @@
   flex-direction: column;
   gap: 12px;
   padding: 9px 7px;
-  border-radius: 13px;
-  background: rgba(0, 0, 0, 0.24);
-  border: 1px solid var(--stroke-subtle);
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-rail, #121216);
+  border: 1px solid var(--border-hairline);
   overflow-y: auto;
   overflow-x: hidden;
-}
-
-.fx-sidebar::-webkit-scrollbar,
-.fx-viewport::-webkit-scrollbar {
-  width: 5px;
-  height: 0;
-}
-
-.fx-sidebar::-webkit-scrollbar-track,
-.fx-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.fx-sidebar::-webkit-scrollbar-thumb,
-.fx-viewport::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 99px;
-}
-
-.fx-sidebar::-webkit-scrollbar-thumb:hover,
-.fx-viewport::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
 }
 
 .fx-side-sec {
@@ -875,7 +853,7 @@
 .fx-row-name {
   flex: 1;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--font-scale, 1));
   font-weight: 500;
   color: var(--t1);
   white-space: nowrap;
@@ -1149,13 +1127,10 @@
   z-index: 95;
   width: 248px;
   padding: 6px;
-  border-radius: 14px;
-  background:
-    radial-gradient(240px 120px at 50% 0%, rgba(var(--accent-rgb), 0.11), transparent 72%),
-    linear-gradient(180deg, rgba(24, 29, 44, 0.96) 0%, rgba(15, 18, 28, 0.98) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.56), 0 18px 46px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(20px) saturate(160%);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
   transform-origin: top left;

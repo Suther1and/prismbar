@@ -8,43 +8,24 @@ export interface IconProps {
 }
 
 /**
- * Iconic 4-pane luminous gradient Start emblem matching complete-ux.html:
- * 8.2×8.2 panes (rx="2.6") with vibrant indigo/sky/violet gradients and soft hover bloom.
+ * Architectural Obsidian PrismBar Start emblem:
+ * 4 crisp 8.2×8.2 panes (`rx="2.2"`) in neutral Obsidian ink (`--ink-primary`) that illuminate
+ * with the active theme accent (`--accent`, default Terracotta `#d95826`) on hover / open.
  */
 export const StartLogoIcon: React.FC<{ className?: string }> = ({ className = 'ic24' }) => (
   <svg className={`${className} start-logo-svg`} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <defs>
-      <linearGradient id="tb_start_g1" x1="3" y1="3" x2="11.2" y2="11.2" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#A5B4FC" />
-        <stop offset="100%" stopColor="#6366F1" />
-      </linearGradient>
-      <linearGradient id="tb_start_g2" x1="12.8" y1="3" x2="21" y2="11.2" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#7DD3FC" />
-        <stop offset="100%" stopColor="#38BDF8" />
-      </linearGradient>
-      <linearGradient id="tb_start_g3" x1="3" y1="12.8" x2="11.2" y2="21" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#818CF8" />
-        <stop offset="100%" stopColor="#A855F7" />
-      </linearGradient>
-      <linearGradient id="tb_start_g4" x1="12.8" y1="12.8" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#38BDF8" />
-        <stop offset="100%" stopColor="#6366F1" />
-      </linearGradient>
-    </defs>
-
     <g className="start-logo-base">
-      <rect x="3" y="3" width="8.2" height="8.2" rx="2.6" fill="url(#tb_start_g1)" />
-      <rect x="12.8" y="3" width="8.2" height="8.2" rx="2.6" fill="url(#tb_start_g2)" opacity="0.92" />
-      <rect x="3" y="12.8" width="8.2" height="8.2" rx="2.6" fill="url(#tb_start_g3)" opacity="0.9" />
-      <rect x="12.8" y="12.8" width="8.2" height="8.2" rx="2.6" fill="url(#tb_start_g4)" />
+      <rect x="3" y="3" width="8.2" height="8.2" rx="2.2" fill="var(--ink-primary, #f4f4f6)" fillOpacity="0.92" />
+      <rect x="12.8" y="3" width="8.2" height="8.2" rx="2.2" fill="var(--ink-primary, #f4f4f6)" fillOpacity="0.72" />
+      <rect x="3" y="12.8" width="8.2" height="8.2" rx="2.2" fill="var(--ink-primary, #f4f4f6)" fillOpacity="0.72" />
+      <rect x="12.8" y="12.8" width="8.2" height="8.2" rx="2.2" fill="var(--ink-primary, #f4f4f6)" fillOpacity="0.92" />
     </g>
 
-    {/* Subtle luminous highlight layer intensified on hover / start-on via GPU opacity */}
     <g className="start-logo-accent">
-      <rect x="3" y="3" width="8.2" height="8.2" rx="2.6" fill="#FFFFFF" fillOpacity="0.18" />
-      <rect x="12.8" y="3" width="8.2" height="8.2" rx="2.6" fill="#FFFFFF" fillOpacity="0.14" />
-      <rect x="3" y="12.8" width="8.2" height="8.2" rx="2.6" fill="#FFFFFF" fillOpacity="0.14" />
-      <rect x="12.8" y="12.8" width="8.2" height="8.2" rx="2.6" fill="#FFFFFF" fillOpacity="0.18" />
+      <rect x="3" y="3" width="8.2" height="8.2" rx="2.2" fill="var(--accent, #d95826)" fillOpacity="0.96" />
+      <rect x="12.8" y="3" width="8.2" height="8.2" rx="2.2" fill="var(--accent, #d95826)" fillOpacity="0.76" />
+      <rect x="3" y="12.8" width="8.2" height="8.2" rx="2.2" fill="var(--accent, #d95826)" fillOpacity="0.76" />
+      <rect x="12.8" y="12.8" width="8.2" height="8.2" rx="2.2" fill="var(--accent, #d95826)" fillOpacity="0.96" />
     </g>
   </svg>
 );

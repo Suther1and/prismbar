@@ -1,22 +1,23 @@
-//! Native Windows 11 DirectComposition (`Windows.UI.Composition`) acrylic backdrop underlay.
+//! Native Windows 11 DirectComposition (`Windows.UI.Composition`) backdrop underlay engine.
 //!
-//! Each translucent TestBar WebView2 surface (`taskbar`, `taskbar-secondary`, `start`, `flyout`)
-//! gets a dedicated click-through `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`
+//! Defaults to opaque Matte Architectural Obsidian (`0%` DWM blur GPU cost — underlay hidden and
+//! brush detached). When opt-in translucency is enabled (`backdropMode` = `blur` | `mica` | `acrylic`
+//! with `opacity < 1.0`), each PrismBar WebView2 surface (`taskbar`, `taskbar-secondary`, `start`,
+//! `flyout`) reveals a click-through `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`
 //! underlay HWND anchored immediately behind its WebView2 owner in topmost Z-order.
 //!
-//! Inside the underlay HWND, a `CompositionSpriteVisual` composites:
-//!   `HostBackdropBrush -> CLSID_D2D1GaussianBlur (Hard border) -> CLSID_D2D1Saturation`
-//! clipped strictly to the inner card bounds with `CompositionRoundedRectangleGeometry`.
+//! Supported backdrop materials:
+//! - `none` / `matte` / `opacity >= 0.999`: underlay detached & hidden (`0` GPU blur).
+//! - `blur` (`light` | `frosted` | `liquid`): `HostBackdropBrush -> GaussianBlur (Hard) -> Saturation`
+//!   modulated smoothly by continuous `55%–100%` opacity.
+//! - `mica`: native Windows 11 `Compositor::TryCreateBlurredWallpaperBackdropBrush()` with wide-blur
+//!   `HostBackdropBrush` fallback on unsupported builds.
+//! - `acrylic`: `HostBackdropBrush -> GaussianBlur (Hard) -> Saturation (1.42)` Win11 Acrylic depth.
+//! - Windows `EnableTransparency == 0` fallback: theme-matched opaque `bgCanvas` RGB color brush.
 //!
-//! Because blur is clipped to the inner card rect rather than the outer HWND:
-//! - Outer transparent padding around the WebView2 card stays 100% unblurred for smooth CSS shadows
-//!   with zero rectangular frame borders (BUG #2).
-//! - Arbitrary rounded corner radii (`16px` dock, `26px` start, `15–21px` flyouts) render with
-//!   hardware anti-aliasing instead of Win11's fixed `8px` `DWMWCP_ROUND` (BUG #1).
-//! - Unfocused `WS_EX_NOACTIVATE` surfaces (`taskbar`, `taskbar-secondary`, `preview`, `osd`) stay
-//!   continuously blurred behind live desktop windows instead of degrading to opaque gray (BUG #1).
-//! - Open/close spring transitions (`Offset`, `Scale`, `Opacity`) animate natively at compositor
-//!   refresh rate in sync with the WebView2 CSS motion.
+//! All translucent modes clip strictly to the inner card bounds with `CompositionRoundedRectangleGeometry`
+//! synchronized dynamically with `theme.json`'s `radiusProfile` (`sharp` | `standard` | `soft`),
+//! keeping transparent shadow gutters 100% unblurred and animating natively at compositor refresh rate.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -94,14 +95,12 @@ const TIMER_HIDE_AFTER_EXIT: usize = 0xB4C0;
 /// underneath the WebView2 `1px` glass rim border with zero bright corner fringe.
 const ROUNDED_BLEED_GUARD_PX: f32 = 0.5;
 
-/// Solid obsidian fallback color used when Windows "Transparency effects" (`EnableTransparency`)
-/// is disabled by the user (`#0B0D15`).
-const SOLID_FALLBACK_COLOR: Color = Color {
-    A: 255,
-    R: 11,
-    G: 13,
-    B: 21,
-};
+/// Default Architectural Obsidian canvas RGB (`#0e0e11`) used when Windows "Transparency effects"
+/// (`EnableTransparency`) is disabled and no theme override has been provided yet.
+const DEFAULT_SOLID_FALLBACK_RGB: (u8, u8, u8) = (14, 14, 17);
+
+/// Upper bound on cached D2D1 effect brush entries so live opacity slider drags never leak COM factories.
+const MAX_EFFECT_BRUSH_CACHE: usize = 16;
 
 /// Pixel insets from a surface's outer WebView2 HWND to its visible rounded glass card.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -139,52 +138,216 @@ impl BackdropInsets {
     }
 }
 
-/// Supported TestBar obsidian glass presets.
+/// Supported PrismBar 2.0 glass depth presets (`matte` opaque default + opt-in glass tiers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GlassDepth {
-    Crystal,
-    Obsidian,
     Matte,
-    Solid,
+    Light,
+    Frosted,
+    Liquid,
 }
 
 impl GlassDepth {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "crystal" => Self::Crystal,
-            "matte" => Self::Matte,
-            "solid" => Self::Solid,
-            _ => Self::Obsidian,
+            "light" | "crystal" => Self::Light,
+            "frosted" | "obsidian" => Self::Frosted,
+            "liquid" => Self::Liquid,
+            "matte" | "solid" | _ => Self::Matte,
         }
     }
 
-    pub const fn effect_params(self) -> GlassEffectParams {
+    pub const fn base_effect_params(self) -> GlassEffectParams {
         match self {
-            Self::Crystal => GlassEffectParams {
-                blur_amount: 22.0,
-                saturation: 1.65,
-            },
-            Self::Obsidian => GlassEffectParams {
-                blur_amount: 32.0,
-                saturation: 1.55,
-            },
             Self::Matte => GlassEffectParams {
-                blur_amount: 42.0,
-                saturation: 1.25,
-            },
-            Self::Solid => GlassEffectParams {
                 blur_amount: 0.0,
                 saturation: 1.0,
+            },
+            Self::Light => GlassEffectParams {
+                blur_amount: 16.0,
+                saturation: 1.12,
+            },
+            Self::Frosted => GlassEffectParams {
+                blur_amount: 28.0,
+                saturation: 1.24,
+            },
+            Self::Liquid => GlassEffectParams {
+                blur_amount: 40.0,
+                saturation: 1.36,
             },
         }
     }
 }
 
-/// Pure Direct2D Gaussian blur + saturation parameters for a `GlassDepth` preset.
+/// Native Windows 11 backdrop material mode (`AD-8` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeBackdropMode {
+    None,
+    Blur,
+    Mica,
+    Acrylic,
+}
+
+impl NativeBackdropMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "blur" => Self::Blur,
+            "mica" => Self::Mica,
+            "acrylic" => Self::Acrylic,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Full native backdrop configuration synchronized from `theme.json` (`AD-8` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BackdropStyle {
+    pub depth: GlassDepth,
+    pub mode: NativeBackdropMode,
+    /// Continuous opacity quantized to milli-units (`550..=1000` => `0.55..=1.0`).
+    pub opacity_milli: u16,
+    /// Active theme `bgCanvas` RGB used when OS `EnableTransparency == 0`.
+    pub solid_rgb: (u8, u8, u8),
+}
+
+impl BackdropStyle {
+    pub const fn matte_default() -> Self {
+        Self {
+            depth: GlassDepth::Matte,
+            mode: NativeBackdropMode::None,
+            opacity_milli: 1000,
+            solid_rgb: DEFAULT_SOLID_FALLBACK_RGB,
+        }
+    }
+
+    pub fn new(
+        depth: GlassDepth,
+        mode: NativeBackdropMode,
+        opacity: f64,
+        solid_rgb: (u8, u8, u8),
+    ) -> Self {
+        let op = if opacity.is_finite() {
+            opacity.clamp(0.55, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            depth,
+            mode,
+            opacity_milli: (op * 1000.0).round() as u16,
+            solid_rgb,
+        }
+    }
+
+    pub fn from_theme(profile: &crate::theme_profile::ThemeProfile) -> Self {
+        Self::new(
+            GlassDepth::parse(&profile.glass.depth_preset),
+            NativeBackdropMode::parse(&profile.glass.backdrop_mode),
+            profile.glass.opacity,
+            profile.canvas_rgb(),
+        )
+    }
+
+    pub fn from_legacy_depth(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "crystal" | "light" => {
+                Self::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.88, DEFAULT_SOLID_FALLBACK_RGB)
+            }
+            "obsidian" | "frosted" => {
+                Self::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 0.74, DEFAULT_SOLID_FALLBACK_RGB)
+            }
+            "liquid" => {
+                Self::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.62, DEFAULT_SOLID_FALLBACK_RGB)
+            }
+            _ => Self::matte_default(),
+        }
+    }
+
+    /// Returns `true` only when a translucent native DComp underlay is needed.
+    /// Opaque Matte (`mode == None` or `opacity >= 0.999`) returns `false`
+    /// so DWM incurs `0%` blur GPU cost and zero corner bleed.
+    pub const fn requires_underlay(self) -> bool {
+        !matches!(self.mode, NativeBackdropMode::None) && self.opacity_milli < 999
+    }
+
+    /// Computes quantized D2D1 blur/saturation parameters for `Blur` and `Acrylic` modes
+    /// (and Mica's wide-blur fallback). Returns `None` for opaque Matte.
+    pub fn effect_params(self) -> Option<GlassEffectParams> {
+        if !self.requires_underlay() {
+            return None;
+        }
+        // Translucency in [0.0, 1.0]: 0.0 at 100% opaque, 1.0 at 55% most translucent.
+        let clamped_milli = self.opacity_milli.clamp(550, 1000);
+        let translucency = (1000 - clamped_milli) as f32 / 450.0;
+        let quantize_blur = |v: f32| -> f32 { ((v / 2.0).round() * 2.0).clamp(4.0, 64.0) };
+
+        match self.mode {
+            NativeBackdropMode::None => None,
+            NativeBackdropMode::Blur => {
+                // If user opted into `backdropMode: "blur"` with `opacity < 1.0` while leaving
+                // `depthPreset: "matte"`, default to the `Light` blur tier rather than stalling opaque.
+                let effective_depth = match self.depth {
+                    GlassDepth::Matte => GlassDepth::Light,
+                    other => other,
+                };
+                let base = effective_depth.base_effect_params();
+                let spread = match effective_depth {
+                    GlassDepth::Light | GlassDepth::Matte => 8.0,
+                    GlassDepth::Frosted => 12.0,
+                    GlassDepth::Liquid => 16.0,
+                };
+                Some(GlassEffectParams {
+                    blur_amount: quantize_blur(base.blur_amount + translucency * spread),
+                    saturation: base.saturation,
+                })
+            }
+            NativeBackdropMode::Acrylic => Some(GlassEffectParams {
+                blur_amount: quantize_blur(24.0 + translucency * 16.0),
+                saturation: 1.42,
+            }),
+            NativeBackdropMode::Mica => Some(GlassEffectParams {
+                blur_amount: 56.0,
+                saturation: 1.08,
+            }),
+        }
+    }
+
+    pub const fn solid_color(self) -> Color {
+        Color {
+            A: 255,
+            R: self.solid_rgb.0,
+            G: self.solid_rgb.1,
+            B: self.solid_rgb.2,
+        }
+    }
+}
+
+impl Default for BackdropStyle {
+    fn default() -> Self {
+        Self::matte_default()
+    }
+}
+
+/// Pure Direct2D Gaussian blur + saturation parameters for a translucent backdrop configuration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassEffectParams {
     pub blur_amount: f32,
     pub saturation: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EffectCacheKey {
+    blur_tenths: u16,
+    sat_hundredths: u16,
+}
+
+impl EffectCacheKey {
+    fn from_params(params: GlassEffectParams) -> Self {
+        Self {
+            blur_tenths: (params.blur_amount.clamp(0.0, 100.0) * 10.0).round() as u16,
+            sat_hundredths: (params.saturation.clamp(0.0, 4.0) * 100.0).round() as u16,
+        }
+    }
 }
 
 /// Computed inner card geometry inside an underlay HWND (physical pixels).
@@ -510,6 +673,17 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
 // Dedicated STA Thread State & Commands
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DetailedSurfaceState {
+    hwnd: isize,
+    logical_visible: bool,
+    underlay_shown: bool,
+    corner_radius_px: f32,
+    applied_style: Option<BackdropStyle>,
+    solid_rgb: (u8, u8, u8),
+}
+
 enum BackdropCmd {
     AttachOrSync {
         label: String,
@@ -517,7 +691,7 @@ enum BackdropCmd {
         outer_rect_px: PixelRect,
         card_inset_px: BackdropInsets,
         corner_radius_px: f32,
-        glass_depth: GlassDepth,
+        style: BackdropStyle,
         visible: bool,
     },
     SyncPosition {
@@ -546,8 +720,12 @@ enum BackdropCmd {
         offset_y_px: f32,
         to_scale: f32,
     },
-    SetGlassDepth {
-        depth: GlassDepth,
+    SetBackdropStyle {
+        style: BackdropStyle,
+    },
+    UpdateSurfaceRadius {
+        label: String,
+        corner_radius_px: f32,
     },
     Detach {
         label: String,
@@ -556,6 +734,11 @@ enum BackdropCmd {
     QueryState {
         label: String,
         reply: mpsc::SyncSender<Option<(isize, bool)>>,
+    },
+    #[cfg(test)]
+    QueryDetailedState {
+        label: String,
+        reply: mpsc::SyncSender<Option<DetailedSurfaceState>>,
     },
     Shutdown,
 }
@@ -602,9 +785,12 @@ struct SurfaceState {
     insets: BackdropInsets,
     corner_radius_px: f32,
     card: CardGeometry,
-    visible: bool,
+    /// Whether the owner WebView2 surface is logically visible (independent of Matte hiding).
+    logical_visible: bool,
+    /// Whether this DComp underlay HWND + brush are currently shown behind the owner.
+    underlay_shown: bool,
     brush_attached: bool,
-    applied_depth: Option<GlassDepth>,
+    applied_style: Option<BackdropStyle>,
     applied_transparency: bool,
     anim_gen: u64,
     pending_hide_gen: Option<u64>,
@@ -620,11 +806,14 @@ struct StaEngine {
     compositor: Compositor,
     interop: ICompositorDesktopInterop,
     class_name_wide: Vec<u16>,
-    glass_depth: GlassDepth,
+    style: BackdropStyle,
     transparency_enabled: bool,
     last_transparency_check: Instant,
     solid_brush: CompositionColorBrush,
-    effect_brushes: HashMap<GlassDepth, CachedEffectBrush>,
+    solid_brush_rgb: (u8, u8, u8),
+    mica_brush: Option<CompositionBrush>,
+    mica_attempted: bool,
+    effect_brushes: HashMap<EffectCacheKey, CachedEffectBrush>,
     anim_res: AnimResources,
     surfaces: HashMap<String, SurfaceState>,
 }
@@ -652,7 +841,8 @@ impl StaEngine {
         // Probe HostBackdropBrush availability early so unsupported environments cleanly degrade.
         let _probe = compositor.CreateHostBackdropBrush()?;
 
-        let solid_brush = compositor.CreateColorBrushWithColor(SOLID_FALLBACK_COLOR)?;
+        let default_style = BackdropStyle::matte_default();
+        let solid_brush = compositor.CreateColorBrushWithColor(default_style.solid_color())?;
 
         let class_name_wide = wide_null(class_name);
         let hinst = unsafe { GetModuleHandleW(None)? };
@@ -676,18 +866,33 @@ impl StaEngine {
             compositor,
             interop,
             class_name_wide,
-            glass_depth: GlassDepth::Obsidian,
+            style: default_style,
             transparency_enabled,
             last_transparency_check: Instant::now(),
             solid_brush,
+            solid_brush_rgb: default_style.solid_rgb,
+            mica_brush: None,
+            mica_attempted: false,
             effect_brushes: HashMap::new(),
             anim_res,
             surfaces: HashMap::new(),
         })
     }
 
-    fn build_effect_brush(&self, depth: GlassDepth) -> windows::core::Result<CachedEffectBrush> {
-        let params = depth.effect_params();
+    fn sync_solid_brush_color(&mut self, rgb: (u8, u8, u8)) {
+        if self.solid_brush_rgb != rgb {
+            let color = Color {
+                A: 255,
+                R: rgb.0,
+                G: rgb.1,
+                B: rgb.2,
+            };
+            let _ = self.solid_brush.SetColor(color);
+            self.solid_brush_rgb = rgb;
+        }
+    }
+
+    fn build_effect_brush(&self, params: GlassEffectParams) -> windows::core::Result<CachedEffectBrush> {
         let host_brush = self.compositor.CreateHostBackdropBrush()?;
         let source_name = HSTRING::from("backdrop");
         let src_param = CompositionEffectSourceParameter::Create(&source_name)?;
@@ -720,22 +925,51 @@ impl StaEngine {
         })
     }
 
-    fn active_brush(&mut self, depth: GlassDepth) -> CompositionBrush {
-        if !self.transparency_enabled || depth == GlassDepth::Solid {
+    fn get_or_build_effect_brush(&mut self, params: GlassEffectParams) -> Option<CompositionBrush> {
+        let key = EffectCacheKey::from_params(params);
+        if !self.effect_brushes.contains_key(&key) {
+            if self.effect_brushes.len() >= MAX_EFFECT_BRUSH_CACHE {
+                self.effect_brushes.clear();
+            }
+            if let Ok(built) = self.build_effect_brush(params) {
+                self.effect_brushes.insert(key, built);
+            }
+        }
+        self.effect_brushes
+            .get(&key)
+            .and_then(|cached| cached.brush.cast::<CompositionBrush>().ok())
+    }
+
+    fn get_or_build_mica_brush(&mut self) -> Option<CompositionBrush> {
+        if !self.mica_attempted {
+            self.mica_attempted = true;
+            if let Ok(wallpaper_brush) = self.compositor.TryCreateBlurredWallpaperBackdropBrush() {
+                if let Ok(casted) = wallpaper_brush.cast::<CompositionBrush>() {
+                    self.mica_brush = Some(casted);
+                }
+            }
+        }
+        self.mica_brush.clone()
+    }
+
+    fn active_brush(&mut self, style: BackdropStyle) -> CompositionBrush {
+        self.sync_solid_brush_color(style.solid_rgb);
+
+        if !self.transparency_enabled || !style.requires_underlay() {
             if let Ok(b) = self.solid_brush.cast::<CompositionBrush>() {
                 return b;
             }
         }
 
-        if !self.effect_brushes.contains_key(&depth) {
-            if let Ok(built) = self.build_effect_brush(depth) {
-                self.effect_brushes.insert(depth, built);
+        if style.mode == NativeBackdropMode::Mica {
+            if let Some(mica) = self.get_or_build_mica_brush() {
+                return mica;
             }
         }
 
-        if let Some(cached) = self.effect_brushes.get(&depth) {
-            if let Ok(b) = cached.brush.cast::<CompositionBrush>() {
-                return b;
+        if let Some(params) = style.effect_params() {
+            if let Some(effect) = self.get_or_build_effect_brush(params) {
+                return effect;
             }
         }
 
@@ -752,30 +986,62 @@ impl StaEngine {
         let now = read_windows_transparency_enabled();
         if now != self.transparency_enabled {
             self.transparency_enabled = now;
-            self.reapply_brush_to_visible_surfaces();
+            self.reapply_style_to_surfaces();
         }
     }
 
-    fn reapply_brush_to_visible_surfaces(&mut self) {
-        let depth = self.glass_depth;
+    fn reapply_style_to_surfaces(&mut self) {
+        let style = self.style;
         let transparency = self.transparency_enabled;
-        let brush = self.active_brush(depth);
+
+        if !style.requires_underlay() {
+            self.sync_solid_brush_color(style.solid_rgb);
+            let anim_res = &self.anim_res;
+            for surface in self.surfaces.values_mut() {
+                cancel_pending_hide(surface);
+                if surface.underlay_shown || surface.brush_attached {
+                    hide_underlay_only(surface, anim_res);
+                }
+                surface.applied_style = Some(style);
+                surface.applied_transparency = transparency;
+            }
+            return;
+        }
+
+        let brush = self.active_brush(style);
+        let anim_res = &self.anim_res;
         for surface in self.surfaces.values_mut() {
-            if surface.visible {
+            if surface.logical_visible && surface_can_show(surface) {
+                cancel_pending_hide(surface);
                 let _ = surface.sprite.SetBrush(&brush);
                 surface.brush_attached = true;
-                surface.applied_depth = Some(depth);
+                surface.applied_style = Some(style);
                 surface.applied_transparency = transparency;
+                if !surface.underlay_shown {
+                    stop_surface_animations(&surface.sprite, anim_res);
+                    apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
+                    let _ = surface.sprite.SetIsVisible(true);
+                    position_underlay_behind_owner(
+                        surface.hwnd,
+                        surface.owner_hwnd,
+                        surface.outer_rect,
+                        true,
+                    );
+                    surface.underlay_shown = true;
+                }
+            } else if surface.underlay_shown || surface.brush_attached {
+                cancel_pending_hide(surface);
+                hide_underlay_only(surface, anim_res);
             }
         }
     }
 
-    fn ensure_surface_brush(&mut self, label: &str, depth: GlassDepth) {
+    fn ensure_surface_brush(&mut self, label: &str, style: BackdropStyle) {
         let transparency = self.transparency_enabled;
         let needs_update = match self.surfaces.get(label) {
             Some(s) => {
                 !s.brush_attached
-                    || s.applied_depth != Some(depth)
+                    || s.applied_style != Some(style)
                     || s.applied_transparency != transparency
             }
             None => false,
@@ -783,11 +1049,11 @@ impl StaEngine {
         if !needs_update {
             return;
         }
-        let brush = self.active_brush(depth);
+        let brush = self.active_brush(style);
         if let Some(surface) = self.surfaces.get_mut(label) {
             let _ = surface.sprite.SetBrush(&brush);
             surface.brush_attached = true;
-            surface.applied_depth = Some(depth);
+            surface.applied_style = Some(style);
             surface.applied_transparency = transparency;
         }
     }
@@ -798,7 +1064,6 @@ impl StaEngine {
         outer_rect: PixelRect,
         insets: BackdropInsets,
         corner_radius_px: f32,
-        _depth: GlassDepth,
     ) -> windows::core::Result<SurfaceState> {
         let hinst = unsafe { GetModuleHandleW(None)? };
         let hwnd = unsafe {
@@ -866,9 +1131,10 @@ impl StaEngine {
 
         let root = self.compositor.CreateContainerVisual()?;
         let sprite = self.compositor.CreateSpriteVisual()?;
-        // Start detached & hidden so pre-warmed hidden surfaces consume 0 DWM GPU blur work.
+        // Start detached & hidden so pre-warmed/Matte surfaces consume 0 DWM GPU blur work.
         let _ = sprite.SetIsVisible(false);
 
+        let corner_radius_px = sanitize_corner_radius(corner_radius_px);
         let card = compute_card_geometry(outer_rect, insets, corner_radius_px);
         let rrect = self.compositor.CreateRoundedRectangleGeometry()?;
         let clip = self.compositor.CreateGeometricClipWithGeometry(&rrect)?;
@@ -885,9 +1151,10 @@ impl StaEngine {
             insets,
             corner_radius_px,
             card,
-            visible: false,
+            logical_visible: false,
+            underlay_shown: false,
             brush_attached: false,
-            applied_depth: None,
+            applied_style: None,
             applied_transparency: self.transparency_enabled,
             anim_gen: 0,
             pending_hide_gen: None,
@@ -907,11 +1174,16 @@ impl StaEngine {
                 outer_rect_px,
                 card_inset_px,
                 corner_radius_px,
-                glass_depth,
+                style,
                 visible,
             } => {
-                self.glass_depth = glass_depth;
+                let corner_radius_px = sanitize_corner_radius(corner_radius_px);
+                let style_changed = self.style != style;
+                self.style = style;
                 self.refresh_transparency_setting(false);
+                if style_changed {
+                    self.reapply_style_to_surfaces();
+                }
 
                 let mut just_created = false;
                 if !self.surfaces.contains_key(&label) {
@@ -920,7 +1192,6 @@ impl StaEngine {
                         outer_rect_px,
                         card_inset_px,
                         corner_radius_px,
-                        glass_depth,
                     ) {
                         self.surfaces.insert(label.clone(), surface);
                         just_created = true;
@@ -929,8 +1200,12 @@ impl StaEngine {
                     }
                 }
 
-                if visible {
-                    self.ensure_surface_brush(&label, glass_depth);
+                let next_card =
+                    compute_card_geometry(outer_rect_px, card_inset_px, corner_radius_px);
+                let can_show = !next_card.is_empty() && is_valid_owner(owner_hwnd);
+                let want_underlay = visible && style.requires_underlay() && can_show;
+                if want_underlay {
+                    self.ensure_surface_brush(&label, style);
                 }
 
                 let anim_res = &self.anim_res;
@@ -940,10 +1215,17 @@ impl StaEngine {
                         || surface.insets != card_inset_px
                         || (surface.corner_radius_px - corner_radius_px).abs() > 0.01;
                     let owner_changed = surface.owner_hwnd != owner_hwnd;
-                    let vis_changed = surface.visible != visible;
+                    let logical_vis_changed = surface.logical_visible != visible;
+                    let underlay_vis_changed = surface.underlay_shown != want_underlay;
+
+                    surface.logical_visible = visible;
 
                     // Short-circuit pure no-op sync calls (zero Win32 / DComp traffic).
-                    if !geom_changed && !owner_changed && !vis_changed {
+                    if !geom_changed
+                        && !owner_changed
+                        && !logical_vis_changed
+                        && !underlay_vis_changed
+                    {
                         return true;
                     }
 
@@ -953,40 +1235,34 @@ impl StaEngine {
                     surface.corner_radius_px = corner_radius_px;
 
                     if geom_changed {
-                        surface.card =
-                            compute_card_geometry(outer_rect_px, card_inset_px, corner_radius_px);
+                        surface.card = next_card;
                         stop_surface_animations(&surface.sprite, anim_res);
                         apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
                     }
 
-                    if visible {
+                    if want_underlay {
                         cancel_pending_hide(surface);
-                        let should_show = !surface.card.is_empty();
-                        if !surface.visible {
+                        if !surface.underlay_shown {
                             stop_surface_animations(&surface.sprite, anim_res);
                             apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
                         }
-                        if should_show {
-                            let _ = surface.sprite.SetIsVisible(true);
-                        } else {
-                            let _ = surface.sprite.SetIsVisible(false);
-                            let _ = surface.sprite.SetBrush(None);
-                            surface.brush_attached = false;
-                        }
-                        if geom_changed || owner_changed || vis_changed {
+                        let _ = surface.sprite.SetIsVisible(true);
+                        if geom_changed || owner_changed || underlay_vis_changed {
                             position_underlay_behind_owner(
                                 surface.hwnd,
                                 owner_hwnd,
                                 outer_rect_px,
-                                should_show,
+                                true,
                             );
                         }
-                        surface.visible = should_show;
+                        surface.underlay_shown = true;
                     } else {
                         cancel_pending_hide(surface);
-                        if surface.visible || vis_changed || surface.brush_attached {
-                            hide_surface_immediately(surface, anim_res);
-                        } else if geom_changed {
+                        if surface.underlay_shown || underlay_vis_changed || surface.brush_attached
+                        {
+                            hide_underlay_only(surface, anim_res);
+                        }
+                        if geom_changed {
                             position_underlay_hidden(surface.hwnd, outer_rect_px);
                         }
                     }
@@ -1012,7 +1288,7 @@ impl StaEngine {
                     if owner_hwnd != 0 {
                         surface.owner_hwnd = owner_hwnd;
                     }
-                    if surface.visible {
+                    if surface.underlay_shown {
                         move_underlay_behind_owner(surface.hwnd, surface.owner_hwnd, x, y);
                     } else {
                         position_underlay_hidden(surface.hwnd, surface.outer_rect);
@@ -1025,22 +1301,25 @@ impl StaEngine {
                     if owner_hwnd != 0 {
                         surface.owner_hwnd = owner_hwnd;
                     }
-                    if surface.visible {
+                    if surface.underlay_shown {
                         anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
                     }
                 }
                 true
             }
             BackdropCmd::SetVisible { label, visible } => {
-                if visible {
+                let can_show = self.surfaces.get(&label).is_some_and(surface_can_show);
+                let want_underlay = visible && self.style.requires_underlay() && can_show;
+                if want_underlay {
                     self.refresh_transparency_setting(false);
-                    let depth = self.glass_depth;
-                    self.ensure_surface_brush(&label, depth);
+                    let style = self.style;
+                    self.ensure_surface_brush(&label, style);
                 }
                 let anim_res = &self.anim_res;
                 if let Some(surface) = self.surfaces.get_mut(&label) {
+                    surface.logical_visible = visible;
                     cancel_pending_hide(surface);
-                    if visible && !surface.card.is_empty() {
+                    if want_underlay {
                         stop_surface_animations(&surface.sprite, anim_res);
                         apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
                         let _ = surface.sprite.SetIsVisible(true);
@@ -1050,9 +1329,9 @@ impl StaEngine {
                             surface.outer_rect,
                             true,
                         );
-                        surface.visible = true;
+                        surface.underlay_shown = true;
                     } else {
-                        hide_surface_immediately(surface, anim_res);
+                        hide_underlay_only(surface, anim_res);
                     }
                 }
                 true
@@ -1063,15 +1342,31 @@ impl StaEngine {
                 offset_y_px,
                 from_scale,
             } => {
-                self.refresh_transparency_setting(false);
-                let depth = self.glass_depth;
-                self.ensure_surface_brush(&label, depth);
+                if !self.style.requires_underlay() {
+                    let anim_res = &self.anim_res;
+                    if let Some(surface) = self.surfaces.get_mut(&label) {
+                        surface.logical_visible = true;
+                        cancel_pending_hide(surface);
+                        if surface.underlay_shown || surface.brush_attached {
+                            hide_underlay_only(surface, anim_res);
+                        }
+                    }
+                    return true;
+                }
+
+                let can_show = self.surfaces.get(&label).is_some_and(surface_can_show);
+                if can_show {
+                    self.refresh_transparency_setting(false);
+                    let style = self.style;
+                    self.ensure_surface_brush(&label, style);
+                }
                 let anim_res = &self.anim_res;
                 let compositor = &self.compositor;
                 if let Some(surface) = self.surfaces.get_mut(&label) {
+                    surface.logical_visible = true;
                     cancel_pending_hide(surface);
-                    if surface.card.is_empty() || !is_valid_owner(surface.owner_hwnd) {
-                        hide_surface_immediately(surface, anim_res);
+                    if !can_show {
+                        hide_underlay_only(surface, anim_res);
                         return true;
                     }
 
@@ -1099,7 +1394,7 @@ impl StaEngine {
                         surface.outer_rect,
                         true,
                     );
-                    surface.visible = true;
+                    surface.underlay_shown = true;
                 }
                 true
             }
@@ -1112,12 +1407,14 @@ impl StaEngine {
                 let anim_res = &self.anim_res;
                 let compositor = &self.compositor;
                 if let Some(surface) = self.surfaces.get_mut(&label) {
-                    if !surface.visible {
+                    surface.logical_visible = false;
+                    if !surface.underlay_shown {
+                        cancel_pending_hide(surface);
                         return true;
                     }
                     if duration_ms == 0 {
                         cancel_pending_hide(surface);
-                        hide_surface_immediately(surface, anim_res);
+                        hide_underlay_only(surface, anim_res);
                         return true;
                     }
 
@@ -1146,11 +1443,56 @@ impl StaEngine {
                 }
                 true
             }
-            BackdropCmd::SetGlassDepth { depth } => {
-                self.glass_depth = depth;
+            BackdropCmd::SetBackdropStyle { style } => {
+                self.style = style;
                 self.last_transparency_check = Instant::now();
                 self.transparency_enabled = read_windows_transparency_enabled();
-                self.reapply_brush_to_visible_surfaces();
+                self.reapply_style_to_surfaces();
+                true
+            }
+            BackdropCmd::UpdateSurfaceRadius {
+                label,
+                corner_radius_px,
+            } => {
+                let clean_r = sanitize_corner_radius(corner_radius_px);
+                let style = self.style;
+                let radius_update = match self.surfaces.get(&label) {
+                    Some(s) if (s.corner_radius_px - clean_r).abs() > 0.01 => {
+                        let next_card = compute_card_geometry(s.outer_rect, s.insets, clean_r);
+                        let can_show = !next_card.is_empty() && is_valid_owner(s.owner_hwnd);
+                        let needs_reveal = can_show
+                            && s.logical_visible
+                            && style.requires_underlay()
+                            && !s.underlay_shown;
+                        Some((next_card, can_show, needs_reveal))
+                    }
+                    _ => None,
+                };
+                let Some((next_card, can_show, needs_reveal)) = radius_update else {
+                    return true;
+                };
+                if needs_reveal {
+                    self.refresh_transparency_setting(false);
+                    self.ensure_surface_brush(&label, style);
+                }
+                let anim_res = &self.anim_res;
+                if let Some(surface) = self.surfaces.get_mut(&label) {
+                    surface.corner_radius_px = clean_r;
+                    surface.card = next_card;
+                    update_card_clip_geometry(&surface.sprite, &surface.rrect, surface.card);
+                    if !can_show && (surface.underlay_shown || surface.brush_attached) {
+                        hide_underlay_only(surface, anim_res);
+                    } else if needs_reveal {
+                        let _ = surface.sprite.SetIsVisible(true);
+                        position_underlay_behind_owner(
+                            surface.hwnd,
+                            surface.owner_hwnd,
+                            surface.outer_rect,
+                            true,
+                        );
+                        surface.underlay_shown = true;
+                    }
+                }
                 true
             }
             BackdropCmd::Detach { label } => {
@@ -1164,7 +1506,21 @@ impl StaEngine {
                 let info = self
                     .surfaces
                     .get(&label)
-                    .map(|s| (s.hwnd.0 as isize, s.visible));
+                    .map(|s| (s.hwnd.0 as isize, s.underlay_shown));
+                let _ = reply.send(info);
+                true
+            }
+            #[cfg(test)]
+            BackdropCmd::QueryDetailedState { label, reply } => {
+                let solid_rgb = self.solid_brush_rgb;
+                let info = self.surfaces.get(&label).map(|s| DetailedSurfaceState {
+                    hwnd: s.hwnd.0 as isize,
+                    logical_visible: s.logical_visible,
+                    underlay_shown: s.underlay_shown,
+                    corner_radius_px: s.corner_radius_px,
+                    applied_style: s.applied_style,
+                    solid_rgb,
+                });
                 let _ = reply.send(info);
                 true
             }
@@ -1181,7 +1537,7 @@ impl StaEngine {
                 }
                 if surface.pending_hide_gen == Some(surface.anim_gen) {
                     surface.pending_hide_gen = None;
-                    hide_surface_immediately(surface, anim_res);
+                    hide_underlay_only(surface, anim_res);
                 }
                 break;
             }
@@ -1193,6 +1549,7 @@ impl StaEngine {
             destroy_surface(surface);
         }
         self.effect_brushes.clear();
+        self.mica_brush = None;
         unsafe {
             if let Ok(hinst) = GetModuleHandleW(None) {
                 let _ = UnregisterClassW(PCWSTR(self.class_name_wide.as_ptr()), hinst);
@@ -1201,7 +1558,7 @@ impl StaEngine {
     }
 }
 
-fn apply_card_geometry(
+fn update_card_clip_geometry(
     sprite: &SpriteVisual,
     rrect: &CompositionRoundedRectangleGeometry,
     card: CardGeometry,
@@ -1209,10 +1566,18 @@ fn apply_card_geometry(
     let _ = sprite.SetOffset(Vector3::new(card.offset_x, card.offset_y, 0.0));
     let _ = sprite.SetSize(Vector2::new(card.width, card.height));
     let _ = sprite.SetCenterPoint(Vector3::new(card.center_x, card.center_y, 0.0));
-    let _ = sprite.SetScale(Vector3::new(1.0, 1.0, 1.0));
-    let _ = sprite.SetOpacity(1.0);
     let _ = rrect.SetSize(Vector2::new(card.width, card.height));
     let _ = rrect.SetCornerRadius(Vector2::new(card.corner_radius, card.corner_radius));
+}
+
+fn apply_card_geometry(
+    sprite: &SpriteVisual,
+    rrect: &CompositionRoundedRectangleGeometry,
+    card: CardGeometry,
+) {
+    update_card_clip_geometry(sprite, rrect, card);
+    let _ = sprite.SetScale(Vector3::new(1.0, 1.0, 1.0));
+    let _ = sprite.SetOpacity(1.0);
 }
 
 fn stop_surface_animations(sprite: &SpriteVisual, res: &AnimResources) {
@@ -1248,32 +1613,44 @@ fn start_entrance_animations(
     };
 
     let dur = duration_to_timespan(duration_ms);
-    if let Ok(offset_anim) = compositor.CreateVector3KeyFrameAnimation() {
-        let _ = offset_anim.SetDuration(dur);
-        let _ = offset_anim.InsertKeyFrame(
-            0.0,
-            Vector3::new(card.offset_x, card.offset_y + offset_y_px, 0.0),
-        );
-        let _ = offset_anim.InsertKeyFrameWithEasingFunction(
-            1.0,
-            Vector3::new(card.offset_x, card.offset_y, 0.0),
-            spring,
-        );
-        let _ = sprite.StartAnimation(&res.prop_offset, &offset_anim);
+    let opacity_only = offset_y_px.abs() < 0.01 && (from_scale - 1.0).abs() < 0.001;
+    if opacity_only {
+        let _ = sprite.StopAnimation(&res.prop_offset);
+        let _ = sprite.StopAnimation(&res.prop_scale);
+        let _ = sprite.SetOffset(Vector3::new(card.offset_x, card.offset_y, 0.0));
+        let _ = sprite.SetScale(Vector3::new(1.0, 1.0, 1.0));
+    } else {
+        if let Ok(offset_anim) = compositor.CreateVector3KeyFrameAnimation() {
+            let _ = offset_anim.SetDuration(dur);
+            let _ = offset_anim.InsertKeyFrame(
+                0.0,
+                Vector3::new(card.offset_x, card.offset_y + offset_y_px, 0.0),
+            );
+            let _ = offset_anim.InsertKeyFrameWithEasingFunction(
+                1.0,
+                Vector3::new(card.offset_x, card.offset_y, 0.0),
+                spring,
+            );
+            let _ = sprite.StartAnimation(&res.prop_offset, &offset_anim);
+        }
+
+        if let Ok(scale_anim) = compositor.CreateVector3KeyFrameAnimation() {
+            let _ = scale_anim.SetDuration(dur);
+            let _ = scale_anim.InsertKeyFrame(0.0, Vector3::new(from_scale, from_scale, 1.0));
+            let _ = scale_anim.InsertKeyFrameWithEasingFunction(
+                1.0,
+                Vector3::new(1.0, 1.0, 1.0),
+                spring,
+            );
+            let _ = sprite.StartAnimation(&res.prop_scale, &scale_anim);
+        }
     }
 
-    if let Ok(scale_anim) = compositor.CreateVector3KeyFrameAnimation() {
-        let _ = scale_anim.SetDuration(dur);
-        let _ = scale_anim.InsertKeyFrame(0.0, Vector3::new(from_scale, from_scale, 1.0));
-        let _ = scale_anim.InsertKeyFrameWithEasingFunction(
-            1.0,
-            Vector3::new(1.0, 1.0, 1.0),
-            spring,
-        );
-        let _ = sprite.StartAnimation(&res.prop_scale, &scale_anim);
-    }
-
-    let op_ms = entrance_opacity_duration_ms(duration_ms);
+    let op_ms = if opacity_only {
+        duration_ms
+    } else {
+        entrance_opacity_duration_ms(duration_ms)
+    };
     if let (Ok(op_anim), Some(ease_out)) = (
         compositor.CreateScalarKeyFrameAnimation(),
         res.opacity_ease.as_ref(),
@@ -1310,26 +1687,35 @@ fn start_exit_animations(
     };
 
     let dur = duration_to_timespan(duration_ms);
-    if let Ok(offset_anim) = compositor.CreateVector3KeyFrameAnimation() {
-        let _ = offset_anim.SetDuration(dur);
-        let _ = offset_anim.InsertKeyFrame(0.0, Vector3::new(card.offset_x, card.offset_y, 0.0));
-        let _ = offset_anim.InsertKeyFrameWithEasingFunction(
-            1.0,
-            Vector3::new(card.offset_x, card.offset_y + offset_y_px, 0.0),
-            exit_ease,
-        );
-        let _ = sprite.StartAnimation(&res.prop_offset, &offset_anim);
-    }
+    let opacity_only = offset_y_px.abs() < 0.01 && (to_scale - 1.0).abs() < 0.001;
+    if opacity_only {
+        let _ = sprite.StopAnimation(&res.prop_offset);
+        let _ = sprite.StopAnimation(&res.prop_scale);
+        let _ = sprite.SetOffset(Vector3::new(card.offset_x, card.offset_y, 0.0));
+        let _ = sprite.SetScale(Vector3::new(1.0, 1.0, 1.0));
+    } else {
+        if let Ok(offset_anim) = compositor.CreateVector3KeyFrameAnimation() {
+            let _ = offset_anim.SetDuration(dur);
+            let _ =
+                offset_anim.InsertKeyFrame(0.0, Vector3::new(card.offset_x, card.offset_y, 0.0));
+            let _ = offset_anim.InsertKeyFrameWithEasingFunction(
+                1.0,
+                Vector3::new(card.offset_x, card.offset_y + offset_y_px, 0.0),
+                exit_ease,
+            );
+            let _ = sprite.StartAnimation(&res.prop_offset, &offset_anim);
+        }
 
-    if let Ok(scale_anim) = compositor.CreateVector3KeyFrameAnimation() {
-        let _ = scale_anim.SetDuration(dur);
-        let _ = scale_anim.InsertKeyFrame(0.0, Vector3::new(1.0, 1.0, 1.0));
-        let _ = scale_anim.InsertKeyFrameWithEasingFunction(
-            1.0,
-            Vector3::new(to_scale, to_scale, 1.0),
-            exit_ease,
-        );
-        let _ = sprite.StartAnimation(&res.prop_scale, &scale_anim);
+        if let Ok(scale_anim) = compositor.CreateVector3KeyFrameAnimation() {
+            let _ = scale_anim.SetDuration(dur);
+            let _ = scale_anim.InsertKeyFrame(0.0, Vector3::new(1.0, 1.0, 1.0));
+            let _ = scale_anim.InsertKeyFrameWithEasingFunction(
+                1.0,
+                Vector3::new(to_scale, to_scale, 1.0),
+                exit_ease,
+            );
+            let _ = sprite.StartAnimation(&res.prop_scale, &scale_anim);
+        }
     }
 
     if let Ok(op_anim) = compositor.CreateScalarKeyFrameAnimation() {
@@ -1349,9 +1735,9 @@ fn cancel_pending_hide(surface: &mut SurfaceState) {
     }
 }
 
-fn hide_surface_immediately(surface: &mut SurfaceState, res: &AnimResources) {
+fn hide_underlay_only(surface: &mut SurfaceState, res: &AnimResources) {
     stop_surface_animations(&surface.sprite, res);
-    // Detach HostBackdropBrush and mark visual invisible so DWM performs 0 GPU blur work while hidden.
+    // Detach backdrop brush and mark visual invisible so DWM performs 0 GPU blur work while hidden or Matte.
     let _ = surface.sprite.SetIsVisible(false);
     let _ = surface.sprite.SetBrush(None);
     surface.brush_attached = false;
@@ -1359,7 +1745,7 @@ fn hide_surface_immediately(surface: &mut SurfaceState, res: &AnimResources) {
     unsafe {
         let _ = ShowWindow(surface.hwnd, SW_HIDE);
     }
-    surface.visible = false;
+    surface.underlay_shown = false;
 }
 
 fn destroy_surface(mut surface: SurfaceState) {
@@ -1369,6 +1755,18 @@ fn destroy_surface(mut surface: SurfaceState) {
         let _ = ShowWindow(surface.hwnd, SW_HIDE);
         let _ = DestroyWindow(surface.hwnd);
     }
+}
+
+fn sanitize_corner_radius(corner_radius_px: f32) -> f32 {
+    if corner_radius_px.is_finite() && corner_radius_px >= 0.0 {
+        corner_radius_px
+    } else {
+        0.0
+    }
+}
+
+fn surface_can_show(surface: &SurfaceState) -> bool {
+    !surface.card.is_empty() && is_valid_owner(surface.owner_hwnd)
 }
 
 fn is_valid_owner(owner_hwnd: isize) -> bool {
@@ -1471,22 +1869,45 @@ fn cmd_label(cmd: &BackdropCmd) -> Option<&str> {
         | BackdropCmd::SetVisible { label, .. }
         | BackdropCmd::AnimateIn { label, .. }
         | BackdropCmd::AnimateOut { label, .. }
+        | BackdropCmd::UpdateSurfaceRadius { label, .. }
         | BackdropCmd::Detach { label } => Some(label.as_str()),
         #[cfg(test)]
-        BackdropCmd::QueryState { label, .. } => Some(label.as_str()),
-        BackdropCmd::SetGlassDepth { .. } | BackdropCmd::Shutdown => None,
+        BackdropCmd::QueryState { label, .. }
+        | BackdropCmd::QueryDetailedState { label, .. } => Some(label.as_str()),
+        BackdropCmd::SetBackdropStyle { .. } | BackdropCmd::Shutdown => None,
     }
 }
 
 /// Drops superseded queued commands (e.g., redundant `SyncPosition` / `SyncZOrder` during hover
-/// glides or stale `AnimateIn`/`AnimateOut` pairs during rapid `Win` key spam) while preserving
-/// exact execution order for geometry/visibility transitions and barrier commands.
+/// glides, stale `AnimateIn`/`AnimateOut` pairs during rapid `Win` key spam, or repeated
+/// `SetBackdropStyle`/`UpdateSurfaceRadius` during slider drags) while preserving exact execution
+/// order for geometry/visibility transitions and barrier commands.
 fn coalesce_backdrop_cmds(raw: Vec<BackdropCmd>) -> Vec<BackdropCmd> {
     if raw.len() <= 1 {
         return raw;
     }
     let mut keep = vec![true; raw.len()];
     for i in 0..raw.len() {
+        if matches!(&raw[i], BackdropCmd::SetBackdropStyle { .. }) {
+            for later in &raw[(i + 1)..] {
+                if matches!(later, BackdropCmd::Shutdown | BackdropCmd::AttachOrSync { .. }) {
+                    break;
+                }
+                #[cfg(test)]
+                if matches!(
+                    later,
+                    BackdropCmd::QueryState { .. } | BackdropCmd::QueryDetailedState { .. }
+                ) {
+                    break;
+                }
+                if matches!(later, BackdropCmd::SetBackdropStyle { .. }) {
+                    keep[i] = false;
+                    break;
+                }
+            }
+            continue;
+        }
+
         let Some(lbl) = cmd_label(&raw[i]) else {
             continue;
         };
@@ -1495,14 +1916,19 @@ fn coalesce_backdrop_cmds(raw: Vec<BackdropCmd>) -> Vec<BackdropCmd> {
                 break;
             }
             #[cfg(test)]
-            if matches!(later, BackdropCmd::QueryState { label, .. } if label == lbl) {
+            if matches!(
+                later,
+                BackdropCmd::QueryState { label, .. }
+                | BackdropCmd::QueryDetailedState { label, .. }
+                if label == lbl
+            ) {
                 break;
             }
             if cmd_label(later) != Some(lbl) {
                 continue;
             }
             match (&raw[i], later) {
-                // Consecutive move/z-order updates for the same surface: only the latest matters.
+                // Consecutive move/z-order/radius updates for the same surface: only the latest matters.
                 (
                     BackdropCmd::SyncPosition { .. },
                     BackdropCmd::SyncPosition { .. }
@@ -1515,6 +1941,12 @@ fn coalesce_backdrop_cmds(raw: Vec<BackdropCmd>) -> Vec<BackdropCmd> {
                     | BackdropCmd::AttachOrSync { .. }
                     | BackdropCmd::SetVisible { .. }
                     | BackdropCmd::AnimateIn { .. }
+                    | BackdropCmd::Detach { .. },
+                )
+                | (
+                    BackdropCmd::UpdateSurfaceRadius { .. },
+                    BackdropCmd::UpdateSurfaceRadius { .. }
+                    | BackdropCmd::AttachOrSync { .. }
                     | BackdropCmd::Detach { .. },
                 )
                 // Stale animations superseded by a newer transition or hide/detach for the same surface.
@@ -1704,7 +2136,7 @@ impl BackdropManager {
         outer_rect_px: PixelRect,
         card_inset_px: BackdropInsets,
         corner_radius_px: f32,
-        glass_depth: &str,
+        style: BackdropStyle,
         visible: bool,
     ) {
         self.post(BackdropCmd::AttachOrSync {
@@ -1713,7 +2145,7 @@ impl BackdropManager {
             outer_rect_px,
             card_inset_px,
             corner_radius_px,
-            glass_depth: GlassDepth::parse(glass_depth),
+            style,
             visible,
         });
     }
@@ -1767,12 +2199,25 @@ impl BackdropManager {
         });
     }
 
-    /// Updates the blur/saturation preset (`"crystal"` | `"obsidian"` | `"matte"`) across all
+    /// Synchronizes the full native backdrop material (`Matte` / `Blur` / `Mica` / `Acrylic`,
+    /// continuous `55%–100%` opacity, and active theme `bgCanvas` solid fallback RGB) across all
     /// surfaces and refreshes the Windows `EnableTransparency` registry setting.
-    pub fn set_glass_depth(&self, depth: &str) {
-        self.post(BackdropCmd::SetGlassDepth {
-            depth: GlassDepth::parse(depth),
+    pub fn set_backdrop_style(&self, style: BackdropStyle) {
+        self.post(BackdropCmd::SetBackdropStyle { style });
+    }
+
+    /// Live-updates the rounded-rectangle DComp clip corner radius on an attached surface
+    /// without flickering or tearing down its visual tree (`radiusProfile`: `sharp`/`standard`/`soft`).
+    pub fn update_surface_radius(&self, label: &str, corner_radius_px: f32) {
+        self.post(BackdropCmd::UpdateSurfaceRadius {
+            label: label.to_string(),
+            corner_radius_px,
         });
+    }
+
+    /// Backward-compatible preset helper (`"matte"` | `"light"` | `"frosted"` | `"liquid"` + legacy aliases).
+    pub fn set_glass_depth(&self, depth: &str) {
+        self.set_backdrop_style(BackdropStyle::from_legacy_depth(depth));
     }
 
     /// Destroys a single surface's underlay HWND and releases its visual tree.
@@ -1831,7 +2276,7 @@ pub fn attach_or_sync(
     outer_rect_px: PixelRect,
     card_inset_px: BackdropInsets,
     corner_radius_px: f32,
-    glass_depth: &str,
+    style: BackdropStyle,
     visible: bool,
 ) {
     global().attach_or_sync(
@@ -1840,7 +2285,7 @@ pub fn attach_or_sync(
         outer_rect_px,
         card_inset_px,
         corner_radius_px,
-        glass_depth,
+        style,
         visible,
     );
 }
@@ -1865,6 +2310,14 @@ pub fn animate_out(label: &str, duration_ms: u32, offset_y_px: f32, to_scale: f3
     global().animate_out(label, duration_ms, offset_y_px, to_scale);
 }
 
+pub fn set_backdrop_style(style: BackdropStyle) {
+    global().set_backdrop_style(style);
+}
+
+pub fn update_surface_radius(label: &str, corner_radius_px: f32) {
+    global().update_surface_radius(label, corner_radius_px);
+}
+
 pub fn set_glass_depth(depth: &str) {
     global().set_glass_depth(depth);
 }
@@ -1886,22 +2339,77 @@ mod tests {
 
     #[test]
     fn glass_depth_parsing_and_effect_presets() {
-        assert_eq!(GlassDepth::parse("crystal"), GlassDepth::Crystal);
-        assert_eq!(GlassDepth::parse(" CRYSTAL "), GlassDepth::Crystal);
-        assert_eq!(GlassDepth::parse("obsidian"), GlassDepth::Obsidian);
         assert_eq!(GlassDepth::parse("matte"), GlassDepth::Matte);
-        assert_eq!(GlassDepth::parse("solid"), GlassDepth::Solid);
-        assert_eq!(GlassDepth::parse(" SOLID "), GlassDepth::Solid);
-        assert_eq!(GlassDepth::parse("unknown"), GlassDepth::Obsidian);
-        assert_eq!(GlassDepth::parse(""), GlassDepth::Obsidian);
+        assert_eq!(GlassDepth::parse("solid"), GlassDepth::Matte);
+        assert_eq!(GlassDepth::parse("unknown"), GlassDepth::Matte);
+        assert_eq!(GlassDepth::parse(""), GlassDepth::Matte);
+        assert_eq!(GlassDepth::parse("light"), GlassDepth::Light);
+        assert_eq!(GlassDepth::parse(" CRYSTAL "), GlassDepth::Light);
+        assert_eq!(GlassDepth::parse("frosted"), GlassDepth::Frosted);
+        assert_eq!(GlassDepth::parse("obsidian"), GlassDepth::Frosted);
+        assert_eq!(GlassDepth::parse("liquid"), GlassDepth::Liquid);
 
-        let c = GlassDepth::Crystal.effect_params();
-        let o = GlassDepth::Obsidian.effect_params();
-        let m = GlassDepth::Matte.effect_params();
-        let s = GlassDepth::Solid.effect_params();
-        assert!(c.blur_amount < o.blur_amount && o.blur_amount < m.blur_amount);
-        assert!(c.saturation >= o.saturation && o.saturation >= m.saturation);
-        assert_eq!(s.blur_amount, 0.0);
+        assert_eq!(NativeBackdropMode::parse("none"), NativeBackdropMode::None);
+        assert_eq!(NativeBackdropMode::parse("blur"), NativeBackdropMode::Blur);
+        assert_eq!(NativeBackdropMode::parse("mica"), NativeBackdropMode::Mica);
+        assert_eq!(
+            NativeBackdropMode::parse("acrylic"),
+            NativeBackdropMode::Acrylic
+        );
+        assert_eq!(NativeBackdropMode::parse("bogus"), NativeBackdropMode::None);
+
+        // Matte default requires zero DWM blur underlay and defaults to Architectural Obsidian #0e0e11
+        let matte = BackdropStyle::matte_default();
+        assert!(!matte.requires_underlay());
+        assert_eq!(matte.effect_params(), None);
+        assert_eq!(matte.solid_rgb, (14, 14, 17));
+        assert_eq!(matte.solid_color(), Color { A: 255, R: 14, G: 14, B: 17 });
+
+        // Opacity >= 0.999 or backdropMode == none also disables underlay
+        assert!(
+            !BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 1.0, (14, 14, 17))
+                .requires_underlay()
+        );
+        assert!(
+            !BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::None, 0.70, (14, 14, 17))
+                .requires_underlay()
+        );
+
+        // Opt-in Glass presets increase blur smoothly from Light -> Frosted -> Liquid and modulate with opacity
+        let light_hi = BackdropStyle::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.92, (14, 14, 17));
+        let light_lo = BackdropStyle::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.58, (14, 14, 17));
+        let frosted = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 0.74, (14, 14, 17));
+        let liquid = BackdropStyle::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.62, (14, 14, 17));
+        let acrylic = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Acrylic, 0.68, (11, 19, 16));
+        let mica = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Mica, 0.80, (5, 5, 7));
+
+        let p_light_hi = light_hi.effect_params().unwrap();
+        let p_light_lo = light_lo.effect_params().unwrap();
+        let p_frosted = frosted.effect_params().unwrap();
+        let p_liquid = liquid.effect_params().unwrap();
+        let p_acrylic = acrylic.effect_params().unwrap();
+        let p_mica = mica.effect_params().unwrap();
+
+        assert!(p_light_hi.blur_amount < p_light_lo.blur_amount);
+        assert!(p_light_hi.blur_amount < p_frosted.blur_amount && p_frosted.blur_amount < p_liquid.blur_amount);
+        assert!(p_acrylic.saturation > p_frosted.saturation);
+        assert!(p_mica.blur_amount >= 50.0);
+        assert_eq!(acrylic.solid_rgb, (11, 19, 16));
+        assert_eq!(mica.solid_rgb, (5, 5, 7));
+
+        // ThemeProfile bridge respects default matte and custom theme canvas RGB
+        let default_profile = crate::theme_profile::ThemeProfile::default();
+        let from_default = BackdropStyle::from_theme(&default_profile);
+        assert!(!from_default.requires_underlay());
+        assert_eq!(from_default.solid_rgb, (14, 14, 17));
+
+        // Explicit Mica / Acrylic / Blur with opacity < 1.0 must activate even when depthPreset == "matte"
+        let matte_mica = BackdropStyle::new(GlassDepth::Matte, NativeBackdropMode::Mica, 0.78, (14, 14, 17));
+        let matte_acrylic = BackdropStyle::new(GlassDepth::Matte, NativeBackdropMode::Acrylic, 0.72, (14, 14, 17));
+        let matte_blur = BackdropStyle::new(GlassDepth::Matte, NativeBackdropMode::Blur, 0.80, (14, 14, 17));
+        assert!(matte_mica.requires_underlay() && matte_mica.effect_params().is_some());
+        assert!(matte_acrylic.requires_underlay() && matte_acrylic.effect_params().is_some());
+        assert!(matte_blur.requires_underlay() && matte_blur.effect_params().is_some());
     }
 
     #[test]
@@ -1978,7 +2486,16 @@ mod tests {
 
     #[test]
     fn coalesce_cmds_drops_superseded_moves_and_animations() {
+        let style_blur = BackdropStyle::from_legacy_depth("obsidian");
+        let style_mica = BackdropStyle::new(
+            GlassDepth::Frosted,
+            NativeBackdropMode::Mica,
+            0.78,
+            (14, 14, 17),
+        );
         let cmds = vec![
+            BackdropCmd::SetBackdropStyle { style: style_blur },
+            BackdropCmd::SetBackdropStyle { style: style_mica },
             BackdropCmd::SyncPosition {
                 label: "flyout".into(),
                 owner_hwnd: 1,
@@ -1990,6 +2507,14 @@ mod tests {
                 owner_hwnd: 1,
                 x: 140,
                 y: 200,
+            },
+            BackdropCmd::UpdateSurfaceRadius {
+                label: "start".into(),
+                corner_radius_px: 14.0,
+            },
+            BackdropCmd::UpdateSurfaceRadius {
+                label: "start".into(),
+                corner_radius_px: 24.0,
             },
             BackdropCmd::AnimateIn {
                 label: "start".into(),
@@ -2019,17 +2544,26 @@ mod tests {
             },
         ];
         let coalesced = coalesce_backdrop_cmds(cmds);
-        assert_eq!(coalesced.len(), 3);
+        assert_eq!(coalesced.len(), 5);
         assert!(matches!(
             &coalesced[0],
-            BackdropCmd::SyncPosition { label, x: 140, .. } if label == "flyout"
+            BackdropCmd::SetBackdropStyle { style } if *style == style_mica
         ));
         assert!(matches!(
             &coalesced[1],
-            BackdropCmd::AnimateIn { label, duration_ms: 240, .. } if label == "start"
+            BackdropCmd::SyncPosition { label, x: 140, .. } if label == "flyout"
         ));
         assert!(matches!(
             &coalesced[2],
+            BackdropCmd::UpdateSurfaceRadius { label, corner_radius_px }
+                if label == "start" && (*corner_radius_px - 24.0).abs() < 1e-4
+        ));
+        assert!(matches!(
+            &coalesced[3],
+            BackdropCmd::AnimateIn { label, duration_ms: 240, .. } if label == "start"
+        ));
+        assert!(matches!(
+            &coalesced[4],
             BackdropCmd::SyncZOrder { label, owner_hwnd: 2 } if label == "taskbar"
         ));
     }
@@ -2044,16 +2578,17 @@ mod tests {
         mgr.attach_or_sync(
             "taskbar",
             0,
-            PixelRect::new(0, 1526, 1200, 1600),
-            BackdropInsets::new(16, 16, 16, 8),
-            16.0,
-            "obsidian",
+            PixelRect::new(0, 1520, 1200, 1600),
+            BackdropInsets::new(16, 16, 16, 12),
+            14.0,
+            BackdropStyle::matte_default(),
             false,
         );
         mgr.set_glass_depth("crystal");
+        mgr.update_surface_radius("taskbar", 18.0);
         mgr.animate_in("taskbar", 240, 20.0, 0.96);
         mgr.animate_out("taskbar", 120, 12.0, 0.96);
-        mgr.sync_position("taskbar", 0, 10, 1526);
+        mgr.sync_position("taskbar", 0, 10, 1520);
         mgr.sync_z_order("taskbar", 0);
         mgr.set_visible("taskbar", false);
         mgr.detach("taskbar");
@@ -2108,14 +2643,14 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
         };
 
-        // Attach hidden -> animate_in -> verify visible and strictly behind owner in Z-order
+        // Attach hidden in translucent Frosted Blur -> animate_in -> verify visible & strictly behind owner
         mgr.attach_or_sync(
             "start",
             owner.0 as isize,
             PixelRect::new(40, 40, 360, 160),
             BackdropInsets::uniform(24),
-            26.0,
-            "obsidian",
+            20.0,
+            BackdropStyle::from_legacy_depth("obsidian"),
             false,
         );
         mgr.animate_in("start", 80, 20.0, 0.96);
@@ -2150,6 +2685,142 @@ mod tests {
         let (_, vis_after) = query(&mgr, "start").expect("surface still exists after animate_out");
         assert!(!vis_after, "surface must auto-hide after animate_out timer");
         assert!(!unsafe { IsWindowVisible(underlay).as_bool() });
+
+        mgr.shutdown();
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn matte_default_hides_underlay_and_live_toggles_blur_mica_acrylic_and_dynamic_radius() {
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOWNOACTIVATE};
+        let _z_lock = crate::WIN32_TOPMOST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let mgr = BackdropManager::with_class_name("TestBarDCompBackdropModesTest");
+        assert!(mgr.is_active());
+
+        let cls = wide_null("STATIC");
+        let owner = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                60,
+                60,
+                340,
+                140,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .expect("create dummy topmost owner window")
+        };
+        unsafe {
+            let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
+        }
+
+        let query = |m: &BackdropManager, label: &str| -> Option<DetailedSurfaceState> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            m.post(BackdropCmd::QueryDetailedState {
+                label: label.to_string(),
+                reply: tx,
+            });
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+
+        // 1. Default Matte: logically visible surface keeps underlay hidden (0% DWM GPU blur cost)
+        mgr.attach_or_sync(
+            "taskbar",
+            owner.0 as isize,
+            PixelRect::new(60, 60, 400, 140),
+            BackdropInsets::new(16, 16, 16, 12),
+            14.0,
+            BackdropStyle::matte_default(),
+            true,
+        );
+        let s_matte = query(&mgr, "taskbar").expect("surface must exist");
+        let underlay = HWND(s_matte.hwnd as *mut c_void);
+        assert!(s_matte.logical_visible);
+        assert!(!s_matte.underlay_shown, "Matte default must keep underlay hidden");
+        assert!(!unsafe { IsWindowVisible(underlay).as_bool() });
+        assert_eq!(s_matte.solid_rgb, (14, 14, 17));
+
+        // 2. Live toggle to Frosted Blur (0.72) reveals underlay automatically for logically visible surface
+        let blur_style = BackdropStyle::new(
+            GlassDepth::Frosted,
+            NativeBackdropMode::Blur,
+            0.72,
+            (11, 19, 16), // pine canvas RGB
+        );
+        mgr.set_backdrop_style(blur_style);
+        let s_blur = query(&mgr, "taskbar").expect("surface exists");
+        assert!(s_blur.logical_visible);
+        assert!(s_blur.underlay_shown, "Blur toggle must reveal underlay");
+        assert!(unsafe { IsWindowVisible(underlay).as_bool() });
+        assert_eq!(s_blur.applied_style, Some(blur_style));
+        assert_eq!(s_blur.solid_rgb, (11, 19, 16));
+
+        // 3. Live toggle to Native Mica & Acrylic + dynamic radiusProfile updates (sharp 10px -> soft 18px)
+        let mica_style = BackdropStyle::new(
+            GlassDepth::Frosted,
+            NativeBackdropMode::Mica,
+            0.80,
+            (5, 5, 7),
+        );
+        mgr.set_backdrop_style(mica_style);
+        mgr.update_surface_radius("taskbar", 10.0);
+        let s_mica = query(&mgr, "taskbar").expect("surface exists");
+        assert!(s_mica.underlay_shown);
+        assert_eq!(s_mica.applied_style, Some(mica_style));
+        assert!((s_mica.corner_radius_px - 10.0).abs() < 1e-4);
+        assert_eq!(s_mica.solid_rgb, (5, 5, 7));
+
+        let acrylic_style = BackdropStyle::new(
+            GlassDepth::Liquid,
+            NativeBackdropMode::Acrylic,
+            0.64,
+            (19, 15, 13),
+        );
+        mgr.set_backdrop_style(acrylic_style);
+        mgr.update_surface_radius("taskbar", 18.0);
+        let s_acrylic = query(&mgr, "taskbar").expect("surface exists");
+        assert!(s_acrylic.underlay_shown);
+        assert_eq!(s_acrylic.applied_style, Some(acrylic_style));
+        assert!((s_acrylic.corner_radius_px - 18.0).abs() < 1e-4);
+        assert_eq!(s_acrylic.solid_rgb, (19, 15, 13));
+
+        // 4. Switch back to Matte -> hides underlay with 0 GPU blur while preserving logical_visible
+        mgr.set_backdrop_style(BackdropStyle::matte_default());
+        let s_back = query(&mgr, "taskbar").expect("surface exists");
+        assert!(s_back.logical_visible);
+        assert!(!s_back.underlay_shown, "Returning to Matte must hide underlay");
+        assert!(!unsafe { IsWindowVisible(underlay).as_bool() });
+        assert_eq!(s_back.solid_rgb, (14, 14, 17));
+
+        // 5. Invalid/zero owner_hwnd never leaves underlay_shown == true, and NaN radius sanitizes to 0.0 without poisoning later updates
+        mgr.attach_or_sync(
+            "ghost",
+            0,
+            PixelRect::new(60, 60, 320, 140),
+            BackdropInsets::uniform(16),
+            f32::NAN,
+            mica_style,
+            true,
+        );
+        let s_ghost = query(&mgr, "ghost").expect("ghost surface exists");
+        assert!(s_ghost.logical_visible);
+        assert!(!s_ghost.underlay_shown, "Zero owner_hwnd must keep underlay_shown false");
+        assert_eq!(s_ghost.corner_radius_px, 0.0, "NaN radius must sanitize to 0.0");
+        mgr.update_surface_radius("ghost", 14.0);
+        let s_ghost_r = query(&mgr, "ghost").expect("ghost surface still exists");
+        assert!(!s_ghost_r.underlay_shown);
+        assert!((s_ghost_r.corner_radius_px - 14.0).abs() < 1e-4);
 
         mgr.shutdown();
         unsafe {
