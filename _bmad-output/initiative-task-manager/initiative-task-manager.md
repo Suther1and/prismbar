@@ -3,7 +3,7 @@ type: initiative
 title: "PrismBar 2.0 — Unified Visual Theme, Obsidian Explorer, Task Manager & Alt+Tab/OSD"
 parent: none
 sources: [_bmad-output/initiative-task-manager/prd-task-manager/prd-task-manager.md]
-companions: [_bmad-output/initiative-task-manager/prd-task-manager/addendum.md, _bmad-output/initiative-task-manager/ux-task-manager/ux-task-manager.md, _bmad-output/initiative-task-manager/ux-task-manager/DESIGN.md, _bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md, _bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md]
+companions: [_bmad-output/initiative-task-manager/prd-task-manager/addendum.md, _bmad-output/initiative-task-manager/ux-task-manager/ux-task-manager.md, _bmad-output/initiative-task-manager/ux-task-manager/DESIGN.md, _bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md, _bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md, _bmad-output/initiative-task-manager/architecture-task-manager/architecture-task-manager.md]
 risk: high
 ---
 
@@ -66,7 +66,8 @@ Artyom runs **PrismBar 2.0** as his daily Windows 11 shell across Explorer (`Win
 - design — `_bmad-output/initiative-task-manager/ux-task-manager/DESIGN.md`, Architectural Obsidian tokens, 8 bases, typography, component specs, Do's and Don'ts
 - design — `_bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md`, IA, component behaviors, states, shortcuts, accessibility, key flows
 - design — `_bmad-output/initiative-task-manager/ux-task-manager/ux-task-manager.md`, UX specification index and interactive mockups
-- architecture — `_bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md`, Win11 shell baseline invariants `AD-1`..`AD-7` (extended by PrismBar 2.0 `bmad-architecture` before Epic 1 starts)
+- architecture — `_bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md`, Win11 shell baseline invariants `AD-1`..`AD-7`
+- architecture — `_bmad-output/initiative-task-manager/architecture-task-manager/architecture-task-manager.md`, finalized PrismBar 2.0 unified architecture spine (`AD-8`..`AD-15`, closing all 7 cross-epic decisions)
 
 ## Notes
 

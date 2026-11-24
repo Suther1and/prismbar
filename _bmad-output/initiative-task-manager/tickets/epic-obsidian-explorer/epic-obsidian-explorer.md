@@ -4,7 +4,7 @@ title: "Obsidian Explorer — Быстрый многовкладочный Пр
 parent: initiative-task-manager
 covers: [R4, R5, R6, R11]
 sources: [_bmad-output/initiative-task-manager/initiative-task-manager.md]
-companions: [_bmad-output/initiative-task-manager/prd-task-manager/addendum.md, _bmad-output/initiative-task-manager/ux-task-manager/DESIGN.md, _bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md, _bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md]
+companions: [_bmad-output/initiative-task-manager/prd-task-manager/addendum.md, _bmad-output/initiative-task-manager/ux-task-manager/DESIGN.md, _bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md, _bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md, _bmad-output/initiative-task-manager/architecture-task-manager/architecture-task-manager.md]
 after: []
 refined: true
 risk: high
@@ -57,6 +57,7 @@ Artyom handles 95%+ of daily file browsing, media review, and folder organizatio
 - design — `_bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md`, IA (`Obsidian Explorer`), Component Patterns, Shortcuts, Responsive Breakpoints
 - design — `_bmad-output/initiative-task-manager/ux-task-manager/mockups/02-obsidian-explorer.html`, interactive visual reference (spines win on conflict)
 - architecture — `_bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md`, invariants `AD-1`, `AD-4`, `AD-6`, `AD-7`
+- architecture — `_bmad-output/initiative-task-manager/architecture-task-manager/architecture-task-manager.md`, invariants `AD-8`, `AD-9`, `AD-10`, `AD-14`, `AD-15`
 
 ## Notes
 

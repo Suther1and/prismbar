@@ -1,0 +1,1256 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrismBar 2.0 — Obsidian Task Manager</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&family=Unbounded:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --k-bg-canvas: #0e0e11;
+      --k-bg-rail: #121216;
+      --k-bg-surface-1: #17171c;
+      --k-bg-surface-2: #1f1f26;
+      --k-bg-surface-3: #282831;
+      --k-bg-elevated: rgba(24, 24, 30, 0.97);
+      --k-border-hairline: rgba(244, 244, 246, 0.075);
+      --k-border-strong: rgba(244, 244, 246, 0.155);
+      --k-ink-primary: #f4f4f6;
+      --k-ink-secondary: #a6a6b2;
+      --k-ink-muted: #9696a5;
+      --k-accent: #d95826;
+      --k-accent-btn: #bd461a;
+      --k-accent-btn-hover: #a63a13;
+      --k-accent-hover: #e56c3c;
+      --k-accent-soft: rgba(217, 88, 38, 0.14);
+      --k-accent-border: rgba(217, 88, 38, 0.36);
+      --k-emerald: #2ea06b;
+      --k-amber: #d9912b;
+      --k-danger: #d95555;
+      --k-info: #38bdf8;
+      --k-font-display: 'Unbounded', 'Manrope', system-ui, sans-serif;
+      --k-font-sans: 'Manrope', 'Segoe UI Variable Text', system-ui, sans-serif;
+      --k-font-mono: 'JetBrains Mono', 'Cascadia Mono', monospace;
+      --k-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --k-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background: #09090b;
+      color: var(--k-ink-primary);
+      font-family: var(--k-font-sans);
+      font-size: 13px;
+      line-height: 1.42;
+      color-scheme: dark;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(244, 244, 246, 0.14); border-radius: 9999px; }
+    .mono { font-family: var(--k-font-mono); font-variant-numeric: tabular-nums; }
+
+    /* Top Mockup Switcher */
+    .mockup-nav {
+      height: 32px;
+      background: #09090b;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+    }
+    .mockup-nav-links { display: flex; align-items: center; gap: 6px; }
+    .mockup-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--k-ink-muted);
+      text-decoration: none;
+      transition: background-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+    }
+    .mockup-link:hover { color: var(--k-ink-primary); background: var(--k-bg-surface-1); }
+    .mockup-link.active { color: var(--k-ink-primary); background: var(--k-bg-surface-2); }
+    .mockup-link-dot { width: 6px; height: 6px; border-radius: 9999px; background: var(--k-accent); }
+    .mockup-badge { font-size: 11px; color: var(--k-ink-muted); font-family: var(--k-font-mono); }
+
+    /* Full Kapsula Split Shell */
+    .app-shell {
+      height: calc(100vh - 32px);
+      width: 100vw;
+      display: flex;
+    }
+
+    /* Left Rail (#121216) */
+    .sidebar {
+      width: 226px;
+      flex-shrink: 0;
+      background: var(--k-bg-rail);
+      border-right: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+    }
+    .sidebar-brand {
+      min-height: 46px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--k-border-hairline);
+    }
+    .brand-title-wrap { display: flex; align-items: center; gap: 9px; }
+    .brand-mark {
+      width: 24px; height: 24px; border-radius: 6px;
+      background: var(--k-accent-soft); border: 1px solid var(--k-accent-border);
+      display: flex; align-items: center; justify-content: center; color: var(--k-accent);
+    }
+    .brand-name {
+      font-family: var(--k-font-display);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .sidebar-body {
+      flex: 1;
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sidebar-btn {
+      position: relative;
+      height: 34px;
+      padding: 0 10px 0 12px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      cursor: pointer;
+      text-align: left;
+      transition: background-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+    }
+    .sidebar-btn:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .sidebar-btn.active { background: var(--k-accent-soft); color: var(--k-ink-primary); font-weight: 600; }
+    .sidebar-btn::before {
+      content: "";
+      position: absolute;
+      left: 3px;
+      top: 50%;
+      width: 2.5px;
+      height: 14px;
+      border-radius: 9999px;
+      background: var(--k-accent);
+      transform: translateY(-50%) scaleY(0);
+      opacity: 0;
+      transition: transform 160ms var(--k-ease-out), opacity 160ms var(--k-ease-out);
+    }
+    .sidebar-btn.active::before { transform: translateY(-50%) scaleY(1); opacity: 1; }
+    .sidebar-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+    .sidebar-btn.active svg { color: var(--k-accent); }
+    .sidebar-count { margin-left: auto; padding-left: 8px; font-size: 11px; color: var(--k-ink-muted); font-family: var(--k-font-mono); flex-shrink: 0; }
+
+    .sidebar-footer {
+      padding: 12px;
+      border-top: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .helper-btn {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      color: var(--k-ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: border-color 140ms var(--k-ease-out);
+    }
+    .helper-btn:hover { border-color: var(--k-border-strong); }
+    .helper-top { display: flex; align-items: center; justify-content: space-between; font-weight: 600; }
+    .dot-ok { width: 7px; height: 7px; border-radius: 9999px; background: var(--k-emerald); display: inline-block; margin-right: 6px; }
+    .dot-warn { background: var(--k-amber); }
+
+    /* Workspace Right */
+    .workspace {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--k-bg-canvas);
+      position: relative;
+      overflow: hidden;
+    }
+
+    /* Single 46px Topbar */
+    .topbar {
+      height: 46px;
+      flex-shrink: 0;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: grid;
+      grid-template-columns: auto minmax(180px, 340px) auto;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .topbar-left { display: flex; align-items: center; gap: 10px; }
+    .topbar h1 {
+      font-family: var(--k-font-display);
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .role-pill {
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(46, 160, 107, 0.14);
+      border: 1px solid rgba(46, 160, 107, 0.32);
+      color: #5cd49b;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .role-pill.user {
+      background: rgba(217, 145, 43, 0.14);
+      border-color: rgba(217, 145, 43, 0.32);
+      color: #f3b558;
+    }
+    .search-box {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .search-box:focus-within { border-color: var(--k-accent); }
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+    .search-input::placeholder { color: var(--k-ink-muted); }
+
+    .topbar-right { display: flex; align-items: center; gap: 8px; }
+    .btn {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--k-border-hairline);
+      background: var(--k-bg-surface-1);
+      color: var(--k-ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 140ms var(--k-ease-out), border-color 140ms var(--k-ease-out);
+    }
+    .btn:hover { background: var(--k-bg-surface-2); border-color: var(--k-border-strong); }
+    .btn-freeze.active {
+      background: rgba(217, 145, 43, 0.16);
+      border-color: rgba(217, 145, 43, 0.44);
+      color: #f6c06a;
+    }
+    .btn-danger {
+      background: rgba(217, 85, 85, 0.15);
+      border-color: rgba(217, 85, 85, 0.36);
+      color: #fca5a5;
+    }
+    .btn-danger:hover { background: rgba(217, 85, 85, 0.25); }
+    .btn-primary { background: var(--k-accent-btn); border-color: var(--k-accent-btn); color: #f4f4f6; font-weight: 600; }
+    .btn-primary:hover { background: var(--k-accent-btn-hover); }
+
+    /* Views */
+    .view-panel {
+      flex: 1;
+      min-height: 0;
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+      container-type: inline-size;
+      position: relative;
+    }
+    .view-panel.active { display: flex; }
+
+    /* Flat Tonal 5-Metric Strip (NOT 5 noisy boxes!) */
+    .telemetry-strip {
+      margin: 14px 18px 8px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .tel-cell {
+      padding: 10px 14px;
+      border: 0;
+      border-left: 1px solid var(--k-border-hairline);
+      background: transparent;
+      color: inherit;
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: background-color 130ms var(--k-ease-out);
+    }
+    .tel-cell:first-child { border-left: 0; }
+    .tel-cell:hover { background: var(--k-bg-surface-2); }
+    .tel-label { font-size: 12px; color: var(--k-ink-muted); font-weight: 600; }
+    .tel-val { font-family: var(--k-font-mono); font-size: 13px; font-weight: 600; color: var(--k-ink-primary); white-space: nowrap; }
+
+    /* Filter row inside Processes (calm matte chips) */
+    .subbar {
+      padding: 6px 18px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .chip-row { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+    .chip {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .chip:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .chip.active { background: var(--k-bg-surface-2); border-color: var(--k-border-hairline); color: var(--k-ink-primary); font-weight: 600; }
+
+    /* SegmentedControl */
+    .seg-control {
+      position: relative;
+      display: inline-grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      height: calc(100% - 6px);
+      border-radius: 8px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      pointer-events: none;
+      transition: transform 170ms var(--k-ease-out);
+      z-index: 0;
+    }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      height: 26px;
+      padding: 0 10px;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .seg-btn.active { color: var(--k-ink-primary); font-weight: 600; }
+
+    /* Process Table */
+    .table-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 0 18px 18px;
+    }
+    .proc-head, .proc-row {
+      display: grid;
+      grid-template-columns: minmax(210px, 1fr) 74px 92px 70px 78px 82px;
+      align-items: center;
+      gap: 8px;
+      padding: 0 10px;
+    }
+    .proc-head {
+      min-height: 36px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--k-ink-muted);
+      border-bottom: 1px solid var(--k-border-hairline);
+      margin-bottom: 4px;
+    }
+    .proc-head span:not(:first-child), .proc-row .num { text-align: right; }
+    .proc-section {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--k-ink-muted);
+      padding: 10px 10px 4px;
+    }
+    .proc-row {
+      height: 36px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background-color 110ms var(--k-ease-out);
+      position: relative;
+    }
+    .proc-row:hover { background: var(--k-bg-surface-2); }
+    .proc-row.selected { background: var(--k-accent-soft); border-color: var(--k-accent-border); }
+    .proc-row.child { padding-left: 34px; }
+    .proc-name-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .proc-title { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chev-btn {
+      width: 18px; height: 18px; border: 0; background: transparent; color: var(--k-ink-muted);
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .chev-btn svg { transition: transform 160ms var(--k-ease-out); }
+    .chev-btn.open svg { transform: rotate(90deg); }
+    .badge-hung {
+      padding: 2px 7px; border-radius: 6px; background: rgba(217, 85, 85, 0.16);
+      color: #fca5a5; font-size: 11px; font-weight: 600; flex-shrink: 0;
+    }
+    .inline-kill {
+      height: 22px; padding: 0 8px; border-radius: 6px; border: 1px solid rgba(217, 85, 85, 0.4);
+      background: rgba(217, 85, 85, 0.16); color: #fca5a5; font-family: inherit; font-size: 11px;
+      font-weight: 600; cursor: pointer; margin-left: 4px; flex-shrink: 0;
+    }
+    .num { font-family: var(--k-font-mono); font-size: 12px; color: var(--k-ink-secondary); }
+    .num.hot { color: var(--k-ink-primary); font-weight: 600; }
+
+    /* Responsive @container fold at 900px viewport (~674px container width) */
+    @container (max-width: 720px) {
+      .proc-head, .proc-row {
+        grid-template-columns: minmax(180px, 1fr) 74px 92px 70px;
+      }
+      .col-disk, .col-net { display: none; }
+      .tel-cell { padding: 8px 10px; }
+      .tel-val { font-size: 12px; }
+    }
+
+    /* Floating Overlay Details Drawer (0px reflow, opaque backing against text bleed!) */
+    .details-drawer {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 356px;
+      background: #16161b;
+      border-left: 1px solid var(--k-border-strong);
+      box-shadow: -18px 0 48px rgba(0, 0, 0, 0.78);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transform: translate3d(100%, 0, 0);
+      pointer-events: none;
+      transition: transform 220ms var(--k-ease-drawer);
+      z-index: 30;
+      overflow-y: auto;
+    }
+    .details-drawer.open {
+      transform: translate3d(0, 0, 0);
+      pointer-events: auto;
+    }
+    .detail-kv {
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .kv-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 12px; }
+    .kv-k { color: var(--k-ink-muted); flex-shrink: 0; }
+    .kv-v { color: var(--k-ink-primary); font-family: var(--k-font-mono); font-size: 12px; text-align: right; overflow-wrap: anywhere; }
+
+    /* Performance View */
+    .scroll-view { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px 24px; display: flex; flex-direction: column; gap: 16px; }
+    .perf-card {
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .chart-wrap {
+      position: relative;
+      height: 196px;
+      border-radius: 10px;
+      background: var(--k-bg-rail);
+      border: 1px solid var(--k-border-hairline);
+      overflow: hidden;
+    }
+    .chart-tooltip {
+      position: absolute;
+      top: 10px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      font-family: var(--k-font-mono);
+      font-size: 11px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 100ms ease;
+    }
+    .perf-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .sensor-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .sensor-cell {
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    /* Startup & Locks Lists */
+    .list-card {
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      border-radius: 12px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .startup-row {
+      min-height: 44px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      display: grid;
+      grid-template-columns: minmax(180px, 1.4fr) 150px 100px 60px;
+      align-items: center;
+      gap: 10px;
+    }
+    .startup-row:hover { background: var(--k-bg-surface-2); }
+    .tag-pill {
+      display: inline-flex;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+      color: var(--k-ink-secondary);
+      width: fit-content;
+    }
+    .tag-pill.new { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc; }
+    .tag-pill.broken { background: rgba(217, 85, 85, 0.14); border-color: rgba(217, 85, 85, 0.35); color: #fca5a5; }
+    .toggle-btn {
+      width: 40px; height: 22px; border-radius: 9999px; border: 1px solid var(--k-border-strong);
+      background: var(--k-bg-surface-3); cursor: pointer; position: relative; padding: 0;
+      transition: background-color 140ms var(--k-ease-out);
+    }
+    .toggle-btn.on { background: var(--k-accent); border-color: var(--k-accent); }
+    .toggle-knob {
+      position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 9999px;
+      background: #fff; transition: transform 150ms var(--k-ease-out);
+    }
+    .toggle-btn.on .toggle-knob { transform: translateX(18px); }
+
+    /* Context Menu Sliding Track */
+    .ctx-menu {
+      position: fixed; min-width: 236px; padding: 5px; border-radius: 12px;
+      background: var(--k-bg-elevated); border: 1px solid var(--k-border-strong);
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72); display: none; z-index: 80;
+    }
+    .ctx-menu.open { display: block; }
+    .ctx-inner { position: relative; display: flex; flex-direction: column; }
+    .ctx-track {
+      position: absolute; left: 0; right: 0; top: 0; height: 32px; border-radius: 8px;
+      background: var(--k-bg-surface-3); opacity: 0; pointer-events: none;
+      transition: transform 110ms var(--k-ease-out), opacity 100ms var(--k-ease-out);
+    }
+    .ctx-item {
+      position: relative; z-index: 1; height: 32px; padding: 0 10px; border: 0; border-radius: 8px;
+      background: transparent; color: var(--k-ink-primary); font-family: inherit; font-size: 12px;
+      font-weight: 500; display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+    }
+    .ctx-item.danger { color: #fca5a5; }
+    .ctx-sep { height: 1px; background: var(--k-border-hairline); margin: 4px 6px; position: relative; z-index: 1; }
+
+    .toast {
+      position: fixed; left: 50%; bottom: 24px; padding: 10px 16px; border-radius: 10px;
+      background: var(--k-bg-elevated); border: 1px solid var(--k-border-strong);
+      font-size: 12px; font-weight: 500; transform: translate3d(-50%, 10px, 0); opacity: 0;
+      pointer-events: none; transition: transform 180ms var(--k-ease-out), opacity 160ms var(--k-ease-out); z-index: 90;
+    }
+    .toast.show { opacity: 1; transform: translate3d(-50%, 0, 0); }
+  </style>
+</head>
+<body>
+  <nav class="mockup-nav" aria-label="Навигация по макетам PrismBar 2.0">
+    <div class="mockup-nav-links">
+      <a class="mockup-link" href="01-style-studio.html">Студия стиля</a>
+      <a class="mockup-link" href="02-obsidian-explorer.html">Obsidian Explorer</a>
+      <a class="mockup-link active" href="03-obsidian-task-manager.html"><span class="mockup-link-dot"></span>Obsidian Task Manager</a>
+      <a class="mockup-link" href="04-overlays-alttab-osd-clipboard.html">Alt+Tab · OSD · Буфер Win+V</a>
+    </div>
+    <span class="mockup-badge">Ctrl+Shift+Esc · Помощник активен · Ctrl+L</span>
+  </nav>
+
+  <div class="app-shell">
+    <!-- Left Rail -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-title-wrap">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          </div>
+          <span class="brand-name">Диспетчер задач</span>
+        </div>
+      </div>
+
+      <div class="sidebar-body">
+        <button type="button" class="sidebar-btn active" data-view="processes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>Процессы</span>
+          <span class="sidebar-count" id="navProcCount">142</span>
+        </button>
+        <button type="button" class="sidebar-btn" data-view="performance">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Производительность</span>
+          <span class="sidebar-count">34%</span>
+        </button>
+        <button type="button" class="sidebar-btn" data-view="startup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>
+          <span>Автозагрузка</span>
+          <span class="sidebar-count">5</span>
+        </button>
+        <button type="button" class="sidebar-btn" data-view="locks">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Блокировки</span>
+          <span class="sidebar-count">Ctrl+L</span>
+        </button>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" class="helper-btn" id="toggleAdminBtn" title="Переключить режим администратора для проверки деградации">
+          <div class="helper-top">
+            <span><span class="dot-ok" id="helperDot"></span><span id="helperTitle">Помощник активен</span></span>
+          </div>
+          <span style="font-size:12px;color:var(--k-ink-muted)" id="helperSub">UAC без повторных окон</span>
+        </button>
+        <button type="button" class="btn" id="btnRestartExplorer" style="justify-content:center;width:100%">Перезапуск explorer.exe</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="viewHeading">Процессы</h1>
+          <span class="role-pill" id="rolePill">Админ</span>
+        </div>
+
+        <div class="search-box">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#9696a5" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" class="search-input" id="procSearch" placeholder="Имя, PID или :порт (Ctrl+F)..." aria-label="Поиск процесса или порта" />
+        </div>
+
+        <div class="topbar-right">
+          <button type="button" class="btn btn-freeze" id="btnFreeze">Заморозка списка</button>
+          <a class="btn" href="01-style-studio.html">Стиль</a>
+        </div>
+      </header>
+
+      <!-- VIEW 1: PROCESSES -->
+      <section class="view-panel active" id="view-processes">
+        <div class="telemetry-strip">
+          <button type="button" class="tel-cell" data-jump="cpu">
+            <span class="tel-label">ЦП · R9 7950X</span>
+            <span class="tel-val">34% · <span id="cpuTempStrip">58°C</span></span>
+          </button>
+          <button type="button" class="tel-cell" data-jump="ram">
+            <span class="tel-label">ОЗУ · DDR5</span>
+            <span class="tel-val">18.4 / 32 ГБ</span>
+          </button>
+          <button type="button" class="tel-cell" data-jump="gpu">
+            <span class="tel-label">ГП · RTX 4080</span>
+            <span class="tel-val">22% · 54°C</span>
+          </button>
+          <button type="button" class="tel-cell" data-jump="disk">
+            <span class="tel-label">Диск NVMe</span>
+            <span class="tel-val" id="diskStrip">48 МБ/с · 41°C</span>
+          </button>
+          <button type="button" class="tel-cell" data-jump="net">
+            <span class="tel-label">Сеть · Ethernet</span>
+            <span class="tel-val" id="netStrip">12.4 Мбит/с</span>
+          </button>
+        </div>
+
+        <div class="subbar">
+          <div class="chip-row" id="procFilters">
+            <button type="button" class="chip active" data-f="all">Все (8)</button>
+            <button type="button" class="chip" data-f="app">Приложения (4)</button>
+            <button type="button" class="chip" data-f="bg">Фоновые (4)</button>
+            <button type="button" class="chip" data-f="hung">Зависшие (1)</button>
+          </div>
+          <span class="mono" style="font-size:12px;color:var(--k-ink-muted);white-space:nowrap" id="pollText">Опрос 1 с</span>
+        </div>
+
+        <div class="table-scroll">
+          <div class="proc-head">
+            <span>Имя процесса</span>
+            <span>ЦП %</span>
+            <span>ОЗУ</span>
+            <span>ГП %</span>
+            <span class="col-disk">Диск</span>
+            <span class="col-net">Сеть</span>
+          </div>
+          <div id="procList"></div>
+        </div>
+
+        <!-- Floating Details Overlay Drawer (0px Reflow!) -->
+        <aside class="details-drawer" id="detailsDrawer" aria-label="Панель деталей процесса">
+          <div style="display:flex;align-items:center;justify-content:space-between">
+            <h2 style="font-family:var(--k-font-display);font-size:14px" id="detName">Adobe Premiere Pro</h2>
+            <button type="button" class="btn" id="btnCloseDetails" style="height:26px;padding:0 9px">Закрыть</button>
+          </div>
+          <div class="detail-kv">
+            <div class="kv-row"><span class="kv-k">PID</span><span class="kv-v" id="detPid">14820</span></div>
+            <div class="kv-row"><span class="kv-k">Статус</span><span class="kv-v" id="detStatus">Не отвечает</span></div>
+            <div class="kv-row"><span class="kv-k">Путь</span><span class="kv-v" id="detPath">C:\Program Files\Adobe\Premiere.exe</span></div>
+            <div class="kv-row"><span class="kv-k">Порты</span><span class="kv-v" id="detPorts">TCP :49182</span></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <label style="font-size:12px;color:var(--k-ink-secondary)">Приоритет процесса</label>
+            <div class="seg-control" id="segPriority">
+              <div class="seg-thumb"></div>
+              <button type="button" class="seg-btn" data-val="below">Ниже норм.</button>
+              <button type="button" class="seg-btn active" data-val="normal">Обычный</button>
+              <button type="button" class="seg-btn" data-val="high">Высокий</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:auto">
+            <a class="btn" href="02-obsidian-explorer.html" style="flex:1;justify-content:center;text-decoration:none">Открыть папку</a>
+            <button type="button" class="btn btn-danger" id="btnDetKill" style="flex:1;justify-content:center">Снять дерево</button>
+          </div>
+        </aside>
+      </section>
+
+      <!-- VIEW 2: PERFORMANCE + 3-TIER SENSOR LAYER -->
+      <section class="view-panel" id="view-performance">
+        <div class="scroll-view">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <div class="seg-control" id="segSubsys">
+              <div class="seg-thumb"></div>
+              <button type="button" class="seg-btn active" data-val="cpu">ЦП</button>
+              <button type="button" class="seg-btn" data-val="ram">ОЗУ</button>
+              <button type="button" class="seg-btn" data-val="gpu">ГП</button>
+              <button type="button" class="seg-btn" data-val="disk">Диски</button>
+              <button type="button" class="seg-btn" data-val="net">Сеть</button>
+            </div>
+            <span class="mono" style="font-size:12px;color:var(--k-ink-secondary)" id="subsysSummary">AMD Ryzen 9 7950X · 4.92 ГГц · Аптайм 06:42:18</span>
+          </div>
+
+          <div class="perf-card">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong style="font-size:14px" id="chartTitle">Нагрузка ЦП (60 секунд)</strong>
+              <span class="mono" style="font-size:14px;color:var(--k-accent);font-weight:600" id="chartNow">34%</span>
+            </div>
+            <div class="chart-wrap" id="chartWrap">
+              <svg id="perfSvg" width="100%" height="100%" viewBox="0 0 600 180" preserveAspectRatio="none"></svg>
+              <div class="chart-tooltip" id="chartTooltip"></div>
+            </div>
+          </div>
+
+          <div class="perf-split">
+            <div class="perf-card">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong style="font-size:13px">Топ-3 потребителя</strong>
+                <span style="font-size:12px;color:var(--k-ink-muted)">Клик перейдёт к процессу</span>
+              </div>
+              <div id="topConsumers" style="display:flex;flex-direction:column;gap:4px">
+                <button type="button" class="btn" style="justify-content:space-between" data-find="Premiere"><span>Adobe Premiere Pro</span><span class="mono">18.4%</span></button>
+                <button type="button" class="btn" style="justify-content:space-between" data-find="Chrome"><span>Google Chrome (14)</span><span class="mono">7.8%</span></button>
+                <button type="button" class="btn" style="justify-content:space-between" data-find="Code"><span>VS Code (8)</span><span class="mono">4.2%</span></button>
+              </div>
+            </div>
+
+            <div class="perf-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:13px">Слой датчиков</strong>
+                <div class="seg-control" id="segSensors">
+                  <div class="seg-thumb"></div>
+                  <button type="button" class="seg-btn active" data-val="1">Штатные</button>
+                  <button type="button" class="seg-btn" data-val="2">HWiNFO</button>
+                  <button type="button" class="seg-btn" data-val="3">Полные</button>
+                </div>
+              </div>
+              <div class="sensor-grid">
+                <div class="sensor-cell"><span class="tel-label">ГП Ядро (NVML)</span><span class="tel-val">54°C</span></div>
+                <div class="sensor-cell"><span class="tel-label">NVMe C:</span><span class="tel-val" id="sNvme">41°C</span></div>
+                <div class="sensor-cell"><span class="tel-label">ЦП Пакет</span><span class="tel-val" id="sCpu">—</span></div>
+              </div>
+              <span style="font-size:12px;color:var(--k-ink-muted)" id="sensorNote">Уровень 1: без сторонних драйверов и конфликтов с античитами.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: STARTUP (4 SOURCES) -->
+      <section class="view-panel" id="view-startup">
+        <div class="scroll-view">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+            <div class="seg-control" id="segStartup">
+              <div class="seg-thumb"></div>
+              <button type="button" class="seg-btn active" data-val="all">Все (5)</button>
+              <button type="button" class="seg-btn" data-val="reg">Реестр</button>
+              <button type="button" class="seg-btn" data-val="folder">Папка</button>
+              <button type="button" class="seg-btn" data-val="sched">Планировщик</button>
+              <button type="button" class="seg-btn" data-val="sys">Система</button>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn" id="btnCleanBroken">Очистить битые</button>
+              <a class="btn" href="02-obsidian-explorer.html" style="text-decoration:none">Папка автозагрузки</a>
+            </div>
+          </div>
+          <div class="list-card" id="startupList"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: LOCK INSPECTOR (Ctrl+L) -->
+      <section class="view-panel" id="view-locks">
+        <div class="scroll-view">
+          <div class="perf-card">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong style="font-size:14px">Кто держит файл, папку или :порт?</strong>
+              <span class="mono" style="font-size:12px;color:var(--k-ink-muted)">Таймаут сканирования ≤ 8 с</span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn lock-sample" data-target="C:\Users\loki2\Downloads\release-demo.mp4">release-demo.mp4</button>
+              <button type="button" class="btn lock-sample" data-target="D:\Projects\PrismBar\theme.json">theme.json (свободен)</button>
+              <button type="button" class="btn lock-sample" data-target=":3000">Порт :3000</button>
+            </div>
+          </div>
+          <div class="list-card" id="lockResults"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Context Menu -->
+  <div class="ctx-menu" id="ctxMenu" role="menu">
+    <div class="ctx-inner" id="ctxInner">
+      <div class="ctx-track" id="ctxTrack"></div>
+      <button type="button" class="ctx-item" data-act="details"><span>Панель деталей</span></button>
+      <button type="button" class="ctx-item" data-act="folder"><span>Открыть расположение файла</span></button>
+      <button type="button" class="ctx-item" data-act="suspend"><span>Приостановить / Возобновить</span></button>
+      <div class="ctx-sep"></div>
+      <button type="button" class="ctx-item danger" data-act="kill"><span>Снять задачу (Del)</span></button>
+      <button type="button" class="ctx-item danger" data-act="tree"><span>Снять дерево процессов (Shift+Del)</span></button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const PROCS = [
+      { id: 1, name: 'Adobe Premiere Pro', cat: 'app', pid: 14820, cpu: 18.4, ram: '4 820 МБ', gpu: 14, disk: '32.1 МБ/с', net: '0.2 Мбит/с', hung: true, path: 'C:\\Program Files\\Adobe\\Premiere.exe', ports: 'TCP :49182' },
+      { id: 2, name: 'Google Chrome (14)', cat: 'app', pid: 8412, cpu: 7.8, ram: '3 140 МБ', gpu: 4, disk: '2.4 МБ/с', net: '6.8 Мбит/с', group: ['chrome.exe · Вкладка PrismBar', 'chrome.exe · GPU Process'], path: 'C:\\Program Files\\Google\\Chrome\\chrome.exe', ports: 'TCP :443' },
+      { id: 3, name: 'VS Code (8)', cat: 'app', pid: 10240, cpu: 4.2, ram: '1 920 МБ', gpu: 2, disk: '1.1 МБ/с', net: '0.4 Мбит/с', group: ['Code.exe · Workspace', 'node.exe · TypeScript Server'], path: 'C:\\Users\\loki2\\AppData\\Local\\Programs\\VS Code\\Code.exe', ports: 'TCP :5173' },
+      { id: 4, name: 'Kapsula', cat: 'app', pid: 5510, cpu: 1.6, ram: '410 МБ', gpu: 2, disk: '0.3 МБ/с', net: '0.1 Мбит/с', path: 'C:\\Program Files\\Kapsula\\Kapsula.exe', ports: '—' },
+      { id: 5, name: 'PrismBar Shell (4)', cat: 'bg', pid: 2140, cpu: 0.9, ram: '186 МБ', gpu: 0, disk: '0.1 МБ/с', net: '0.0 Мбит/с', path: 'C:\\Program Files\\PrismBar\\prismbar.exe', ports: 'NamedPipe' },
+      { id: 6, name: 'ffmpeg.exe', cat: 'bg', pid: 19404, cpu: 0.8, ram: '312 МБ', gpu: 0, disk: '12.0 МБ/с', net: '—', path: 'C:\\Tools\\ffmpeg\\ffmpeg.exe', ports: '—' },
+      { id: 7, name: 'vgc.exe (Античит PPL)', cat: 'bg', pid: 992, cpu: 0.2, ram: '48 МБ', gpu: 0, disk: '0.0 МБ/с', net: '0.1 Мбит/с', ppl: true, path: 'C:\\Program Files\\Riot Vanguard\\vgc.exe', ports: '—' },
+      { id: 8, name: 'dwm.exe', cat: 'bg', pid: 1120, cpu: 0.5, ram: '112 МБ', gpu: 0, disk: '0.0 МБ/с', net: '—', critical: true, path: 'C:\\Windows\\System32\\dwm.exe', ports: '—' }
+    ];
+
+    const STARTUP = [
+      { id: 1, name: 'PrismBar Shell', src: 'sched', srcLabel: 'Планировщик', cmd: 'prismbar.exe --silent', on: true, tag: 'normal' },
+      { id: 2, name: 'Kapsula Helper', src: 'reg', srcLabel: 'Реестр · Пользователь', cmd: 'Kapsula.exe --tray', on: true, tag: 'new' },
+      { id: 3, name: 'NVIDIA Container', src: 'sys', srcLabel: 'Реестр · Система', cmd: 'nvcontainer.exe', on: true, tag: 'normal' },
+      { id: 4, name: 'Obsidian Sync Tool', src: 'folder', srcLabel: 'Папка · Пользователь', cmd: 'sync-tool.lnk', on: false, tag: 'normal' },
+      { id: 5, name: 'Old Capture Plugin', src: 'folder', srcLabel: 'Папка · Общая', cmd: 'C:\\Old\\capture.exe', on: false, tag: 'broken' }
+    ];
+
+    const st = {
+      view: 'processes',
+      filter: 'all',
+      search: '',
+      frozen: false,
+      admin: true,
+      selectedPid: 14820,
+      expanded: new Set(),
+      startupFilter: 'all',
+      sensorTier: '1',
+      subsys: 'cpu'
+    };
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.classList.add('show');
+      setTimeout(() => t.classList.remove('show'), 2200);
+    }
+
+    function syncSeg(seg) {
+      const thumb = seg.querySelector('.seg-thumb');
+      const act = seg.querySelector('.seg-btn.active');
+      if (!thumb || !act) return;
+      const sr = seg.getBoundingClientRect();
+      const br = act.getBoundingClientRect();
+      thumb.style.width = `${Math.round(br.width)}px`;
+      thumb.style.transform = `translate3d(${Math.round(br.left - sr.left - 3)}px, 0, 0)`;
+    }
+
+    function initSeg(id, cb) {
+      const seg = document.getElementById(id);
+      if (!seg) return;
+      seg.querySelectorAll('.seg-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          seg.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          syncSeg(seg);
+          cb(btn.dataset.val);
+        });
+      });
+      requestAnimationFrame(() => syncSeg(seg));
+      window.addEventListener('resize', () => syncSeg(seg));
+    }
+
+    function renderProcs() {
+      const list = document.getElementById('procList');
+      const filtered = PROCS.filter(p => {
+        if (st.filter === 'app' && p.cat !== 'app') return false;
+        if (st.filter === 'bg' && p.cat !== 'bg') return false;
+        if (st.filter === 'hung' && !p.hung) return false;
+        if (st.search) {
+          const q = st.search.toLowerCase();
+          return p.name.toLowerCase().includes(q) || String(p.pid).includes(q) || p.ports.toLowerCase().includes(q);
+        }
+        return true;
+      });
+
+      const apps = filtered.filter(p => p.cat === 'app');
+      const bgs = filtered.filter(p => p.cat === 'bg');
+
+      const rowHtml = p => {
+        const sel = p.pid === st.selectedPid ? ' selected' : '';
+        const hasGroup = p.group && p.group.length;
+        const exp = st.expanded.has(p.id);
+        let html = `<div class="proc-row${sel}" data-pid="${p.pid}" data-id="${p.id}">
+          <div class="proc-name-cell">
+            ${hasGroup ? `<button type="button" class="chev-btn${exp ? ' open' : ''}" data-chev="${p.id}" aria-label="Раскрыть группу"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg></button>` : '<span style="width:18px;flex-shrink:0"></span>'}
+            <span class="proc-title">${p.name}</span>
+            ${p.hung ? '<span class="badge-hung">Не отвечает</span><button type="button" class="inline-kill" data-kill="' + p.pid + '">Снять</button>' : ''}
+          </div>
+          <span class="num${p.cpu > 10 ? ' hot' : ''}">${p.cpu.toFixed(1)}%</span>
+          <span class="num">${p.ram}</span>
+          <span class="num">${p.gpu}%</span>
+          <span class="num col-disk">${p.disk}</span>
+          <span class="num col-net">${st.admin ? p.net : '—'}</span>
+        </div>`;
+        if (hasGroup && exp) {
+          html += p.group.map(c => `<div class="proc-row child">
+            <div class="proc-name-cell"><span class="proc-title" style="color:var(--k-ink-secondary)">${c}</span></div>
+            <span class="num">${(p.cpu / 3).toFixed(1)}%</span>
+            <span class="num">420 МБ</span>
+            <span class="num">1%</span>
+            <span class="num col-disk">0.2 МБ/с</span>
+            <span class="num col-net">${st.admin ? '0.4 Мбит/с' : '—'}</span>
+          </div>`).join('');
+        }
+        return html;
+      };
+
+      list.innerHTML =
+        (apps.length ? `<div class="proc-section">Приложения (${apps.length})</div>` + apps.map(rowHtml).join('') : '') +
+        (bgs.length ? `<div class="proc-section">Фоновые процессы (${bgs.length})</div>` + bgs.map(rowHtml).join('') : '');
+
+      list.querySelectorAll('.chev-btn').forEach(btn => {
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          const id = Number(btn.dataset.chev);
+          st.expanded.has(id) ? st.expanded.delete(id) : st.expanded.add(id);
+          renderProcs();
+        });
+      });
+
+      list.querySelectorAll('.inline-kill').forEach(btn => {
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          const pid = Number(btn.dataset.kill);
+          const idx = PROCS.findIndex(x => x.pid === pid);
+          if (idx >= 0) {
+            const removed = PROCS.splice(idx, 1)[0];
+            document.getElementById('detailsDrawer').classList.remove('open');
+            renderProcs();
+            showToast(`Процесс ${removed.name} (PID ${pid}) снят`);
+          }
+        });
+      });
+
+      list.querySelectorAll('.proc-row[data-pid]').forEach(row => {
+        row.addEventListener('click', () => {
+          st.selectedPid = Number(row.dataset.pid);
+          const p = PROCS.find(x => x.pid === st.selectedPid);
+          if (p) {
+            document.getElementById('detName').textContent = p.name;
+            document.getElementById('detPid').textContent = p.pid;
+            document.getElementById('detStatus').textContent = p.hung ? 'Не отвечает' : (p.ppl ? 'Защищён ядром PPL' : 'Работает');
+            document.getElementById('detPath').textContent = p.path;
+            document.getElementById('detPorts').textContent = p.ports;
+            document.getElementById('detailsDrawer').classList.add('open');
+          }
+          renderProcs();
+        });
+        row.addEventListener('contextmenu', e => {
+          e.preventDefault();
+          st.selectedPid = Number(row.dataset.pid);
+          renderProcs();
+          const menu = document.getElementById('ctxMenu');
+          menu.classList.add('open');
+          menu.style.left = Math.min(e.clientX, window.innerWidth - 250) + 'px';
+          menu.style.top = Math.min(e.clientY, window.innerHeight - 200) + 'px';
+        });
+      });
+    }
+
+    // View switching
+    function switchView(v) {
+      st.view = v;
+      const titles = { processes: 'Процессы', performance: 'Производительность', startup: 'Автозагрузка', locks: 'Инспектор блокировок' };
+      document.getElementById('viewHeading').textContent = titles[v];
+      document.querySelectorAll('.sidebar-btn').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+      document.querySelectorAll('.view-panel').forEach(p => p.classList.toggle('active', p.id === 'view-' + v));
+      requestAnimationFrame(() => {
+        document.querySelectorAll('.seg-control').forEach(syncSeg);
+      });
+    }
+
+    document.querySelectorAll('.sidebar-btn').forEach(b => b.addEventListener('click', () => switchView(b.dataset.view)));
+    document.querySelectorAll('.tel-cell').forEach(c => c.addEventListener('click', () => switchView('performance')));
+
+    // Performance Chart + Hover Crosshair
+    const SERIES = {
+      cpu: [26, 29, 31, 28, 35, 42, 38, 36, 33, 39, 44, 37, 34, 32, 34],
+      ram: [54, 54, 55, 55, 56, 56, 57, 57, 57, 58, 58, 58, 58, 58, 58],
+      gpu: [14, 18, 25, 31, 28, 22, 19, 24, 29, 26, 21, 20, 22, 23, 22],
+      disk: [12, 18, 64, 48, 22, 15, 30, 52, 41, 19, 14, 28, 48, 36, 48],
+      net: [4, 8, 12, 18, 24, 15, 11, 9, 14, 19, 16, 11, 13, 12, 12]
+    };
+
+    function drawChart() {
+      const pts = SERIES[st.subsys];
+      const svg = document.getElementById('perfSvg');
+      const w = 600, h = 180;
+      const step = w / (pts.length - 1);
+      const coords = pts.map((v, i) => [i * step, h - (v / 100) * (h - 24) - 10]);
+      const line = 'M ' + coords.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join(' L ');
+      const area = `${line} L ${w} ${h} L 0 ${h} Z`;
+      svg.innerHTML = `
+        <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#d95826" stop-opacity="0.28"/><stop offset="100%" stop-color="#d95826" stop-opacity="0.0"/></linearGradient></defs>
+        <line x1="0" y1="45" x2="600" y2="45" stroke="rgba(244,244,246,0.06)"/>
+        <line x1="0" y1="90" x2="600" y2="90" stroke="rgba(244,244,246,0.06)"/>
+        <line x1="0" y1="135" x2="600" y2="135" stroke="rgba(244,244,246,0.06)"/>
+        <path d="${area}" fill="url(#g)"/>
+        <path d="${line}" fill="none" stroke="#d95826" stroke-width="2" stroke-linejoin="round"/>
+      `;
+      document.getElementById('chartNow').textContent = pts[pts.length - 1] + (st.subsys === 'disk' ? ' МБ/с' : st.subsys === 'net' ? ' Мбит/с' : '%');
+    }
+
+    document.getElementById('chartWrap').addEventListener('mousemove', e => {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const rel = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const pts = SERIES[st.subsys];
+      const idx = Math.min(pts.length - 1, Math.round(rel * (pts.length - 1)));
+      const tip = document.getElementById('chartTooltip');
+      tip.textContent = `-${(pts.length - 1 - idx) * 4} с: ${pts[idx]}%`;
+      tip.style.left = Math.min(rect.width - 110, Math.max(10, e.clientX - rect.left + 10)) + 'px';
+      tip.style.opacity = '1';
+    });
+    document.getElementById('chartWrap').addEventListener('mouseleave', () => {
+      document.getElementById('chartTooltip').style.opacity = '0';
+    });
+
+    // Startup rendering
+    function renderStartup() {
+      const list = document.getElementById('startupList');
+      const items = STARTUP.filter(x => st.startupFilter === 'all' || x.src === st.startupFilter);
+      list.innerHTML = items.map(it => `<div class="startup-row">
+        <div>
+          <div style="font-weight:500">${it.name}</div>
+          <div class="mono" style="font-size:12px;color:var(--k-ink-muted)">${it.cmd}</div>
+        </div>
+        <span class="tag-pill">${it.srcLabel}</span>
+        <span>${it.tag === 'new' ? '<span class="tag-pill new">Новая запись</span>' : it.tag === 'broken' ? '<span class="tag-pill broken">Битая запись</span>' : '<span style="font-size:12px;color:var(--k-ink-secondary)">Нормально</span>'}</span>
+        <button type="button" class="toggle-btn${it.on ? ' on' : ''}" data-st="${it.id}" aria-label="Переключить ${it.name}"><span class="toggle-knob"></span></button>
+      </div>`).join('');
+      list.querySelectorAll('.toggle-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = STARTUP.find(x => x.id === Number(btn.dataset.st));
+          item.on = !item.on;
+          renderStartup();
+          showToast(`${item.name}: ${item.on ? 'включено' : 'отключено (обратимо)'}`);
+        });
+      });
+    }
+
+    // Lock Inspector rendering
+    function renderLocks(target) {
+      const box = document.getElementById('lockResults');
+      if (target.includes('theme.json')) {
+        box.innerHTML = `<div style="padding:28px;text-align:center;color:var(--k-ink-secondary)">Ресурс никем не занят (${target})</div>`;
+      } else {
+        const proc = target.includes(':3000') ? 'node.exe (PID 10240)' : 'ffmpeg.exe (PID 19404)';
+        box.innerHTML = `<div class="startup-row" style="grid-template-columns:1fr auto auto">
+          <div>
+            <div style="font-weight:600">${proc}</div>
+            <div class="mono" style="font-size:12px;color:var(--k-ink-muted)">Удерживает: ${target}</div>
+          </div>
+          <button type="button" class="btn" id="btnLockShow">Показать в списке</button>
+          <button type="button" class="btn btn-danger" id="btnLockKill">Снять и освободить</button>
+        </div>`;
+        document.getElementById('btnLockShow').addEventListener('click', () => { switchView('processes'); });
+        document.getElementById('btnLockKill').addEventListener('click', () => {
+          box.innerHTML = `<div style="padding:28px;text-align:center;color:#5cd49b">Ресурс освобождён — блокировок не осталось</div>`;
+          showToast('Блокирующий процесс снят');
+        });
+      }
+    }
+
+    // Events
+    document.getElementById('procFilters').querySelectorAll('.chip').forEach(c => {
+      c.addEventListener('click', () => {
+        document.getElementById('procFilters').querySelectorAll('.chip').forEach(x => x.classList.remove('active'));
+        c.classList.add('active');
+        st.filter = c.dataset.f;
+        renderProcs();
+      });
+    });
+
+    document.getElementById('procSearch').addEventListener('input', e => { st.search = e.target.value; renderProcs(); });
+    document.getElementById('btnFreeze').addEventListener('click', e => {
+      st.frozen = !st.frozen;
+      e.currentTarget.classList.toggle('active', st.frozen);
+      showToast(st.frozen ? 'Заморозка списка включена (строки не сдвинутся)' : 'Сортировка возобновлена');
+    });
+    document.getElementById('btnCloseDetails').addEventListener('click', () => document.getElementById('detailsDrawer').classList.remove('open'));
+    document.getElementById('btnDetKill').addEventListener('click', () => {
+      const p = PROCS.find(x => x.pid === st.selectedPid);
+      if (p?.ppl) { showToast('Защищено ядром Windows / античитом (PPL)'); return; }
+      if (p?.critical) { showToast('Критический процесс Windows: требуется подтверждение'); return; }
+      document.getElementById('detailsDrawer').classList.remove('open');
+      showToast('Команда снятия дерева процессов отправлена');
+    });
+
+    document.getElementById('toggleAdminBtn').addEventListener('click', () => {
+      st.admin = !st.admin;
+      const role = document.getElementById('rolePill');
+      role.textContent = st.admin ? 'Админ' : 'Обычный';
+      role.classList.toggle('user', !st.admin);
+      document.getElementById('helperDot').classList.toggle('dot-warn', !st.admin);
+      document.getElementById('helperTitle').textContent = st.admin ? 'Помощник активен' : 'Режим без UAC выкл.';
+      document.getElementById('netStrip').textContent = st.admin ? '12.4 Мбит/с' : '—';
+      document.getElementById('diskStrip').textContent = st.admin ? '48 МБ/с · 41°C' : '48 МБ/с · —';
+      renderProcs();
+    });
+
+    document.getElementById('btnRestartExplorer').addEventListener('click', () => showToast('Штатный explorer.exe перезапущен, окна сохранены'));
+    document.getElementById('btnCleanBroken').addEventListener('click', () => {
+      const idx = STARTUP.findIndex(x => x.tag === 'broken');
+      if (idx >= 0) STARTUP.splice(idx, 1);
+      renderStartup();
+      showToast('Битые записи автозагрузки очищены');
+    });
+    document.querySelectorAll('.lock-sample').forEach(b => b.addEventListener('click', () => renderLocks(b.dataset.target)));
+    document.getElementById('topConsumers').querySelectorAll('button').forEach(b => {
+      b.addEventListener('click', () => {
+        st.search = b.dataset.find;
+        document.getElementById('procSearch').value = st.search;
+        switchView('processes');
+        renderProcs();
+      });
+    });
+
+    // Context menu sliding track
+    const ctxMenu = document.getElementById('ctxMenu');
+    const ctxTrack = document.getElementById('ctxTrack');
+    document.getElementById('ctxInner').querySelectorAll('.ctx-item').forEach(item => {
+      item.addEventListener('mouseenter', () => {
+        ctxTrack.style.transform = `translate3d(0, ${item.offsetTop}px, 0)`;
+        ctxTrack.style.opacity = '1';
+      });
+      item.addEventListener('click', () => {
+        ctxMenu.classList.remove('open');
+        if (item.dataset.act === 'details') document.getElementById('detailsDrawer').classList.add('open');
+        else if (item.dataset.act === 'folder') window.location.href = '02-obsidian-explorer.html';
+        else showToast('Действие: ' + item.textContent);
+      });
+    });
+    document.addEventListener('click', e => { if (!ctxMenu.contains(e.target)) ctxMenu.classList.remove('open'); });
+
+    initSeg('segPriority', v => showToast('Приоритет изменён: ' + v));
+    initSeg('segSubsys', v => { st.subsys = v; drawChart(); });
+    initSeg('segSensors', v => {
+      st.sensorTier = v;
+      document.getElementById('sCpu').textContent = v === '1' ? '—' : '58°C';
+      document.getElementById('sensorNote').textContent =
+        v === '1' ? 'Уровень 1: без сторонних драйверов и конфликтов с античитами.' :
+        v === '2' ? 'Уровень 2: подхвачены датчики из HWiNFO (без драйвера).' :
+        'Уровень 3: встроенный датчик активен (возможен конфликт с жёсткими античитами).';
+    });
+    initSeg('segStartup', v => { st.startupFilter = v; renderStartup(); });
+
+    if (window.location.hash === '#locks') switchView('locks');
+    renderProcs();
+    drawChart();
+    renderStartup();
+    renderLocks('C:\\Users\\loki2\\Downloads\\release-demo.mp4');
+  </script>
+</body>
+</html>

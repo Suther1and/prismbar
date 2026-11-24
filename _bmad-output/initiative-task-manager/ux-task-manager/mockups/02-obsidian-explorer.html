@@ -1,0 +1,1414 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrismBar 2.0 — Obsidian Explorer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&family=Unbounded:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --k-bg-canvas: #0e0e11;
+      --k-bg-rail: #121216;
+      --k-bg-surface-1: #17171c;
+      --k-bg-surface-2: #1f1f26;
+      --k-bg-surface-3: #282831;
+      --k-bg-elevated: rgba(22, 22, 27, 0.98);
+      --k-border-hairline: rgba(244, 244, 246, 0.075);
+      --k-border-strong: rgba(244, 244, 246, 0.155);
+      --k-ink-primary: #f4f4f6;
+      --k-ink-secondary: #a6a6b2;
+      --k-ink-muted: #9696a5;
+      --k-accent: #d95826;
+      --k-accent-btn: #bd461a;
+      --k-accent-soft: rgba(217, 88, 38, 0.14);
+      --k-accent-border: rgba(217, 88, 38, 0.36);
+      --k-danger: #d95555;
+      --k-font-display: 'Unbounded', 'Manrope', system-ui, sans-serif;
+      --k-font-sans: 'Manrope', 'Segoe UI Variable Text', system-ui, sans-serif;
+      --k-font-mono: 'JetBrains Mono', 'Cascadia Mono', monospace;
+      --k-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --k-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+      --k-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      min-height: 100%;
+      width: 100%;
+      background: #0e0e11;
+      color: var(--k-ink-primary);
+      font-family: var(--k-font-sans);
+      font-size: 13px;
+      line-height: 1.42;
+      color-scheme: dark;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(244, 244, 246, 0.14); border-radius: 9999px; }
+    .mono { font-family: var(--k-font-mono); font-variant-numeric: tabular-nums; }
+
+    /* Top Mockup Switcher */
+    .mockup-nav {
+      min-height: 36px;
+      background: #09090b;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 16px;
+      gap: 12px;
+    }
+    .mockup-nav-links { display: flex; align-items: center; gap: 6px; }
+    .mockup-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--k-ink-muted);
+      text-decoration: none;
+      transition: background-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+    }
+    .mockup-link:hover { color: var(--k-ink-primary); background: var(--k-bg-surface-1); }
+    .mockup-link.active { color: var(--k-ink-primary); background: var(--k-bg-surface-2); }
+    .mockup-link-dot { width: 6px; height: 6px; border-radius: 9999px; background: var(--k-accent); }
+    .mockup-badge { font-size: 12px; color: var(--k-ink-muted); font-family: var(--k-font-mono); }
+
+    /* Shell */
+    .app-shell {
+      height: calc(100vh - 38px);
+      width: 100vw;
+      display: flex;
+    }
+
+    /* Left Rail */
+    .sidebar {
+      width: 218px;
+      flex-shrink: 0;
+      background: var(--k-bg-rail);
+      border-right: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+    }
+    .sidebar-brand {
+      min-height: 46px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--k-border-hairline);
+    }
+    .brand-title-wrap { display: flex; align-items: center; gap: 9px; }
+    .brand-mark {
+      width: 24px; height: 24px; border-radius: 6px;
+      background: var(--k-accent-soft); border: 1px solid var(--k-accent-border);
+      display: flex; align-items: center; justify-content: center; color: var(--k-accent);
+    }
+    .brand-name { font-family: var(--k-font-display); font-size: 13px; font-weight: 600; letter-spacing: -0.02em; }
+    .sidebar-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 10px; display: flex; flex-direction: column; gap: 18px; }
+    .nav-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px 6px 10px;
+    }
+    .nav-group-label { font-size: 11px; font-weight: 600; color: var(--k-ink-muted); padding: 0 10px 6px; }
+    .nav-group-head .nav-group-label { padding: 0; }
+    .mini-add-btn {
+      width: 22px; height: 22px; border-radius: 6px; border: 0; background: transparent;
+      color: var(--k-ink-muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .mini-add-btn:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .sidebar-bottom { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--k-border-hairline); }
+    .nav-list { display: flex; flex-direction: column; gap: 2px; }
+    .sidebar-btn {
+      position: relative;
+      height: 32px;
+      padding: 0 10px 0 12px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      cursor: pointer;
+      text-align: left;
+      transition: background-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+    }
+    .sidebar-btn:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .sidebar-btn.active { background: var(--k-accent-soft); color: var(--k-ink-primary); font-weight: 600; }
+    .sidebar-btn::before {
+      content: "";
+      position: absolute;
+      left: 3px;
+      top: 50%;
+      width: 2.5px;
+      height: 14px;
+      border-radius: 9999px;
+      background: var(--k-accent);
+      transform: translateY(-50%) scaleY(0);
+      opacity: 0;
+      transition: transform 160ms var(--k-ease-out), opacity 160ms var(--k-ease-out);
+    }
+    .sidebar-btn.active::before { transform: translateY(-50%) scaleY(1); opacity: 1; }
+    .sidebar-btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+    .sidebar-btn.active svg { color: var(--k-accent); }
+    .sidebar-count { margin-left: auto; font-size: 11px; color: var(--k-ink-muted); font-family: var(--k-font-mono); }
+
+    .drive-item {
+      padding: 8px 10px 10px;
+      border-radius: 8px;
+      background: transparent;
+      border: 0;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .drive-item:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .drive-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 500; }
+    .drive-bar { height: 4px; border-radius: 9999px; background: var(--k-bg-surface-3); overflow: hidden; }
+    .drive-fill { height: 100%; background: var(--k-accent); border-radius: 9999px; }
+
+    /* Main Column */
+    .main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--k-bg-canvas); position: relative; }
+
+    /* Tab Strip */
+    .tab-strip {
+      min-height: 42px;
+      padding: 6px 14px;
+      background: var(--k-bg-rail);
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .tab-list { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .explorer-tab {
+      min-height: 30px;
+      min-width: 132px;
+      max-width: 204px;
+      padding: 6px 10px 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--k-border-hairline);
+      background: var(--k-bg-surface-1);
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      transition: background-color 140ms var(--k-ease-out), border-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+    }
+    .explorer-tab:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .explorer-tab.active {
+      background: var(--k-bg-surface-2);
+      border-color: var(--k-border-strong);
+      color: var(--k-ink-primary);
+      font-weight: 600;
+    }
+    .tab-close {
+      width: 22px; height: 22px; border-radius: 6px; border: 0; background: transparent;
+      color: var(--k-ink-secondary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+    }
+    .tab-close:hover { background: var(--k-bg-surface-3); color: var(--k-ink-primary); }
+
+    .icon-btn {
+      width: 28px; height: 28px; border-radius: 6px; border: 0; background: transparent;
+      color: var(--k-ink-secondary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      transition: background-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+      flex-shrink: 0;
+    }
+    .icon-btn:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .icon-btn:disabled { opacity: 0.35; cursor: default; }
+
+    /* Unified Single 48px Header Bar */
+    .topbar {
+      min-height: 48px;
+      flex-shrink: 0;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--k-bg-canvas);
+      position: relative;
+      z-index: 20;
+      container-type: inline-size;
+    }
+    .nav-crumb-group { display: flex; align-items: center; gap: 3px; min-width: 0; flex: 1 1 0%; overflow: hidden; }
+    .crumbs {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+      padding: 4px 6px;
+      border-radius: 8px;
+      cursor: text;
+      overflow: hidden;
+    }
+    .crumbs:hover { background: var(--k-bg-surface-1); }
+    .crumb-btn {
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .crumb-btn:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .crumb-btn.current { font-family: var(--k-font-display); font-size: 15px; font-weight: 600; color: var(--k-ink-primary); overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; }
+    .crumb-sep { color: var(--k-ink-muted); font-size: 12px; flex-shrink: 0; }
+    @container (max-width: 1120px) {
+      .crumb-btn:not(.current), .crumb-sep { display: none; }
+    }
+    .path-edit {
+      width: 100%; height: 32px; padding: 0 10px; border-radius: 8px;
+      background: var(--k-bg-surface-1); border: 1px solid var(--k-accent);
+      color: var(--k-ink-primary); font-family: var(--k-font-mono); font-size: 12px; outline: none; display: none;
+    }
+
+    /* Search + Filter Popover */
+    .search-wrap { position: relative; width: clamp(160px, 16vw, 224px); flex-shrink: 0; }
+    .search-box {
+      height: 32px;
+      padding: 0 6px 0 10px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .search-box:focus-within { border-color: var(--k-accent); }
+    .search-input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--k-ink-primary); font-family: inherit; font-size: 12px; outline: none; }
+    .search-input::placeholder { color: var(--k-ink-muted); }
+    .filter-trigger {
+      width: 24px; height: 24px; border-radius: 6px; border: 0; background: transparent;
+      color: var(--k-ink-muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .filter-trigger:hover, .filter-trigger.has-filter { background: var(--k-bg-surface-2); color: var(--k-accent); }
+
+    .popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      min-width: 240px;
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 50;
+    }
+    .popover.open { display: flex; }
+    .popover-item {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      text-align: left;
+    }
+    .popover-item:hover { background: var(--k-bg-surface-2); }
+
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; position: relative; }
+    .seg-control {
+      position: relative;
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      padding: 3px;
+      border-radius: 8px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      height: calc(100% - 6px);
+      border-radius: 6px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      pointer-events: none;
+      transition: transform 170ms var(--k-ease-out);
+      z-index: 0;
+    }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      height: 24px;
+      padding: 0 9px;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .seg-btn.active { color: var(--k-ink-primary); font-weight: 600; }
+
+    .btn-subtle {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--k-border-hairline);
+      background: var(--k-bg-surface-1);
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-subtle:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); border-color: var(--k-border-strong); }
+    .btn-subtle.active { background: var(--k-accent-soft); border-color: var(--k-accent-border); color: var(--k-ink-primary); }
+
+    /* Workspace Area: Panes + Optional Collapsible Inspector */
+    .work-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      position: relative;
+    }
+    .panes-wrap { flex: 1; min-width: 0; display: flex; }
+    .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; container-type: inline-size; }
+    .pane + .pane { border-left: 1px solid var(--k-border-hairline); }
+    .pane-indicator { height: 2px; width: 100%; background: transparent; flex-shrink: 0; }
+    .panes-wrap.dual .pane.active-pane .pane-indicator { background: var(--k-accent); }
+    .pane-subheader {
+      display: none;
+      min-height: 36px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--k-ink-secondary);
+      background: var(--k-bg-rail);
+    }
+    .panes-wrap.dual .pane-subheader { display: flex; }
+
+    .pane-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 14px 14px; }
+    .tbl-head {
+      display: grid;
+      grid-template-columns: minmax(200px, 1fr) 136px 124px 88px;
+      align-items: center;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--k-ink-muted);
+      margin-bottom: 4px;
+    }
+    .tbl-head span:last-child { text-align: right; }
+    .file-list { display: flex; flex-direction: column; gap: 2px; }
+    .file-row {
+      min-height: 36px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      display: grid;
+      grid-template-columns: minmax(200px, 1fr) 136px 124px 88px;
+      align-items: center;
+      cursor: pointer;
+      user-select: none;
+    }
+    .file-row:hover { background: var(--k-bg-surface-2); }
+    .file-row.selected { background: var(--k-accent-soft); border-color: var(--k-accent-border); }
+    .file-row.cut { opacity: 0.48; }
+    .file-name-cell { display: flex; align-items: center; gap: 10px; min-width: 0; padding-right: 8px; }
+    .file-name-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 500; }
+    .file-meta { font-size: 12px; color: var(--k-ink-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .col-size { text-align: right; font-family: var(--k-font-mono); font-size: 12px; color: var(--k-ink-secondary); }
+
+    @container (max-width: 560px) {
+      .tbl-head, .file-row { grid-template-columns: minmax(160px, 1fr) 88px; }
+      .col-date, .col-type { display: none !important; }
+    }
+
+    /* Grid View */
+    .file-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; padding-top: 6px; }
+    .tile {
+      padding: 10px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      cursor: pointer;
+    }
+    .tile:hover { background: var(--k-bg-surface-2); border-color: var(--k-border-strong); }
+    .tile.selected { background: var(--k-accent-soft); border-color: var(--k-accent); }
+    .tile-thumb {
+      height: 82px; border-radius: 6px; background: var(--k-bg-rail); border: 1px solid var(--k-border-hairline);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .tile-name { font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tile-size { font-family: var(--k-font-mono); font-size: 11px; color: var(--k-ink-muted); }
+
+    /* macOS Finder-Style Miller Columns Drill-Down Mode */
+    .miller-wrap {
+      display: flex;
+      height: 100%;
+      width: 100%;
+      overflow-x: auto;
+      background: var(--k-bg-canvas);
+    }
+    .miller-col {
+      width: 248px;
+      flex-shrink: 0;
+      border-right: 1px solid var(--k-border-hairline);
+      padding: 8px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .miller-item {
+      min-height: 32px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .miller-item:hover { background: var(--k-bg-surface-2); }
+    .miller-item.active { background: var(--k-accent-soft); border-color: var(--k-accent-border); font-weight: 600; }
+    .miller-preview {
+      flex: 1 0 260px;
+      min-width: 260px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+    }
+
+    /* Right Collapsible Inspector Panel */
+    .inspector {
+      width: 292px;
+      flex-shrink: 0;
+      border-left: 1px solid var(--k-border-hairline);
+      background: var(--k-bg-rail);
+      padding: 16px;
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+    }
+    .inspector.open { display: flex; }
+    .insp-preview-box {
+      height: 132px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .insp-kv {
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .kv-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+    .kv-k { color: var(--k-ink-muted); }
+    .kv-v { color: var(--k-ink-primary); font-family: var(--k-font-mono); text-align: right; overflow-wrap: anywhere; }
+
+    /* Footer */
+    .status-footer {
+      min-height: 34px;
+      flex-shrink: 0;
+      padding: 8px 16px;
+      border-top: 1px solid var(--k-border-hairline);
+      background: var(--k-bg-rail);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--k-ink-muted);
+    }
+
+    /* Comprehensive 1-Level Context Menu (Kapsula Sliding Highlight Track) */
+    .ctx-menu {
+      position: fixed;
+      min-width: 268px;
+      padding: 6px;
+      border-radius: 12px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.78);
+      display: none;
+      z-index: 80;
+    }
+    .ctx-menu.open { display: block; }
+    .ctx-inner { position: relative; display: flex; flex-direction: column; }
+    .ctx-track {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 30px;
+      border-radius: 8px;
+      background: var(--k-bg-surface-3);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform 110ms var(--k-ease-out), opacity 100ms var(--k-ease-out);
+      z-index: 0;
+    }
+    .ctx-item {
+      position: relative;
+      z-index: 1;
+      height: 30px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--k-ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .ctx-key { font-family: var(--k-font-mono); font-size: 11px; color: var(--k-ink-muted); }
+    .ctx-item.danger { color: #fca5a5; }
+    .ctx-item.muted-item { color: var(--k-ink-secondary); }
+    .ctx-sep { height: 1px; background: var(--k-border-hairline); margin: 4px 6px; position: relative; z-index: 1; }
+
+    /* QuickLook Modal */
+    .ql-backdrop {
+      position: fixed; inset: 0; background: rgba(6, 6, 9, 0.8); backdrop-filter: blur(8px);
+      display: none; align-items: center; justify-content: center; z-index: 90; padding: 24px 72px;
+    }
+    .ql-backdrop.open { display: flex; }
+    .ql-nav-btn {
+      position: fixed; top: 50%; width: 40px; height: 40px; border-radius: 9999px;
+      background: var(--k-bg-surface-2); border: 1px solid var(--k-border-strong); color: var(--k-ink-primary);
+      display: flex; align-items: center; justify-content: center; cursor: pointer; transform: translateY(-50%); z-index: 92;
+    }
+    .ql-prev { left: 24px; }
+    .ql-next { right: 24px; }
+    .ql-card {
+      width: 100%; max-width: 720px; border-radius: 16px; background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong); box-shadow: 0 28px 70px rgba(0, 0, 0, 0.78); overflow: hidden;
+      display: flex; flex-direction: column;
+      transform: perspective(1100px) rotateX(-5deg) translate3d(0, 12px, 0) scale(0.96);
+      opacity: 0; transition: transform 240ms var(--k-ease-spring), opacity 180ms var(--k-ease-out);
+    }
+    .ql-backdrop.open .ql-card.entered { transform: perspective(1100px) rotateX(0deg) translate3d(0, 0, 0) scale(1); opacity: 1; }
+    .ql-head { min-height: 48px; padding: 10px 16px; border-bottom: 1px solid var(--k-border-hairline); display: flex; align-items: center; justify-content: space-between; }
+    .ql-title { font-family: var(--k-font-display); font-size: 15px; font-weight: 600; }
+    .ql-body { min-height: 320px; max-height: 60vh; overflow: auto; padding: 18px; background: var(--k-bg-rail); }
+    .ql-code { width: 100%; font-family: var(--k-font-mono); font-size: 12px; line-height: 1.55; color: var(--k-ink-primary); white-space: pre-wrap; }
+    .ql-foot { min-height: 44px; padding: 10px 16px; border-top: 1px solid var(--k-border-hairline); display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--k-ink-secondary); }
+
+    .toast {
+      position: fixed; left: 50%; bottom: 44px; padding: 10px 16px; border-radius: 10px;
+      background: var(--k-bg-elevated); border: 1px solid var(--k-border-strong); font-size: 12px; font-weight: 500;
+      transform: translate3d(-50%, 10px, 0); opacity: 0; pointer-events: none;
+      transition: transform 180ms var(--k-ease-out), opacity 160ms var(--k-ease-out); z-index: 95;
+    }
+    .toast.show { opacity: 1; transform: translate3d(-50%, 0, 0); }
+  </style>
+</head>
+<body>
+  <nav class="mockup-nav" aria-label="Навигация по макетам PrismBar 2.0">
+    <div class="mockup-nav-links">
+      <a class="mockup-link" href="01-style-studio.html">Студия стиля</a>
+      <a class="mockup-link active" href="02-obsidian-explorer.html"><span class="mockup-link-dot"></span>Obsidian Explorer</a>
+      <a class="mockup-link" href="03-obsidian-task-manager.html">Obsidian Task Manager</a>
+      <a class="mockup-link" href="04-overlays-alttab-osd-clipboard.html">Alt+Tab · OSD · Буфер Win+V</a>
+    </div>
+    <span class="mockup-badge">Win+E · Колонки · F3 Две панели · Пробел QuickLook</span>
+  </nav>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-title-wrap">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          </div>
+          <span class="brand-name">Explorer</span>
+        </div>
+      </div>
+
+      <div class="sidebar-body">
+        <div>
+          <div class="nav-group-head">
+            <span class="nav-group-label">ИЗБРАННОЕ</span>
+            <button type="button" class="mini-add-btn" id="btnAddSidebar" title="Закрепить папку или раздел" aria-label="Добавить раздел">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+          </div>
+          <div class="nav-list" id="favNavList">
+            <button type="button" class="sidebar-btn active" data-folder="prismbar">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              <span>PrismBar</span><span class="sidebar-count">12</span>
+            </button>
+            <button type="button" class="sidebar-btn" data-folder="recent">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+              <span>Недавние</span><span class="sidebar-count">4</span>
+            </button>
+            <button type="button" class="sidebar-btn" data-folder="downloads">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Загрузки</span><span class="sidebar-count">5</span>
+            </button>
+            <button type="button" class="sidebar-btn" data-folder="screenshots">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+              <span>Скриншоты</span><span class="sidebar-count">4</span>
+            </button>
+            <button type="button" class="sidebar-btn" data-folder="docs">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <span>Документы</span><span class="sidebar-count">3</span>
+            </button>
+          </div>
+        </div>
+        <div>
+          <div class="nav-group-label">ДИСКИ</div>
+          <div class="nav-list">
+            <button type="button" class="drive-item" data-folder="prismbar">
+              <div class="drive-top"><span>C: Система</span><span class="mono">218 / 500 ГБ</span></div>
+              <div class="drive-bar"><div class="drive-fill" style="width:44%"></div></div>
+            </button>
+            <button type="button" class="drive-item" data-folder="downloads">
+              <div class="drive-top"><span>D: Архив</span><span class="mono">640 / 1000 ГБ</span></div>
+              <div class="drive-bar"><div class="drive-fill" style="width:64%"></div></div>
+            </button>
+          </div>
+        </div>
+        <div class="sidebar-bottom">
+          <div class="nav-group-label">СИСТЕМА</div>
+          <div class="nav-list">
+            <button type="button" class="sidebar-btn" data-folder="trash">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+              <span>Корзина</span><span class="sidebar-count">3</span>
+            </button>
+            <button type="button" class="sidebar-btn" data-folder="network">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+              <span>Сеть</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-col">
+      <!-- Slim Tab Strip -->
+      <div class="tab-strip">
+        <div class="tab-list" id="tabList">
+          <button type="button" class="explorer-tab active" data-folder="prismbar"><span>Projects / PrismBar</span><span class="tab-close" aria-label="Закрыть вкладку"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></span></button>
+          <button type="button" class="explorer-tab" data-folder="downloads"><span>Загрузки</span><span class="tab-close" aria-label="Закрыть вкладку"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></span></button>
+          <button type="button" class="explorer-tab" data-folder="screenshots"><span>Скриншоты</span><span class="tab-close" aria-label="Закрыть вкладку"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></span></button>
+          <button type="button" class="icon-btn" id="btnNewTab" title="Новая вкладка (Ctrl+T)" aria-label="Новая вкладка"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+        </div>
+
+        <div style="position:relative">
+          <button type="button" class="icon-btn" id="btnMoreMenu" title="Параметры окна" aria-label="Дополнительные действия">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+          </button>
+          <div class="popover" id="morePopover">
+            <button type="button" class="popover-item" id="actToggleHidden"><span>Показывать скрытые файлы</span><span class="mono" style="font-size:11px">Ctrl+H</span></button>
+            <button type="button" class="popover-item" id="actOpenStudio"><span>Студия стиля</span></button>
+            <button type="button" class="popover-item" id="actWinExplorer"><span>Открыть в штатном Проводнике</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Unified 48px Header -->
+      <header class="topbar">
+        <div class="nav-crumb-group">
+          <button type="button" class="icon-btn" id="btnBack" title="Назад (Alt+←)" aria-label="Назад">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="btnFwd" title="Вперёд (Alt+→)" aria-label="Вперёд" disabled>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="btnRefresh" title="Обновить (F5)" aria-label="Обновить">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
+          </button>
+          <div class="crumbs" id="crumbsBar"></div>
+          <input type="text" class="path-edit" id="pathEdit" value="D:\Projects\PrismBar" aria-label="Путь" />
+        </div>
+
+        <div class="search-wrap">
+          <div class="search-box">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#9696a5" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" class="search-input" id="searchInput" placeholder="Поиск (Ctrl+F)..." aria-label="Поиск" />
+            <button type="button" class="filter-trigger" id="filterBtn" title="Фильтр" aria-label="Фильтр по типу">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+            </button>
+          </div>
+          <div class="popover" id="filterPopover" style="width:270px;padding:12px">
+            <div style="font-size:11px;font-weight:600;color:var(--k-ink-muted)">ТИП ФАЙЛА</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px" id="typeFilters">
+              <button type="button" class="btn-subtle active" data-type="all" style="height:26px">Все</button>
+              <button type="button" class="btn-subtle" data-type="folder" style="height:26px">Папки</button>
+              <button type="button" class="btn-subtle" data-type="code" style="height:26px">Код</button>
+              <button type="button" class="btn-subtle" data-type="media" style="height:26px">Медиа</button>
+              <button type="button" class="btn-subtle" data-type="doc" style="height:26px">Документы</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div style="position:relative">
+            <button type="button" class="btn-subtle" id="btnCreate">+ Создать</button>
+            <div class="popover" id="createPopover" style="left:0;right:auto">
+              <button type="button" class="popover-item" data-create="folder"><span>Новая папка</span><span class="mono" style="font-size:11px">Ctrl+Shift+N</span></button>
+              <button type="button" class="popover-item" data-create="md"><span>Markdown-документ</span></button>
+              <button type="button" class="popover-item" data-create="txt"><span>Текстовый файл</span></button>
+            </div>
+          </div>
+
+          <div class="seg-control" id="segView">
+            <div class="seg-thumb"></div>
+            <button type="button" class="seg-btn active" data-val="list">Список</button>
+            <button type="button" class="seg-btn" data-val="grid">Сетка</button>
+            <button type="button" class="seg-btn" data-val="columns">Колонки</button>
+          </div>
+
+          <button type="button" class="btn-subtle" id="btnDualPane" title="Две панели (F3)">2 панели</button>
+          <button type="button" class="btn-subtle" id="btnQuickLook" title="Быстрый просмотр (Пробел)" aria-label="Быстрый просмотр">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button type="button" class="btn-subtle" id="btnInspector">Инспектор</button>
+        </div>
+      </header>
+
+      <!-- Workspace Body -->
+      <div class="work-body">
+        <div class="panes-wrap" id="panesWrap">
+          <section class="pane active-pane" id="paneLeft">
+            <div class="pane-indicator"></div>
+            <div class="pane-subheader"><span class="mono" id="leftPathLabel">D:\Projects\PrismBar</span><span>Левая панель</span></div>
+            <div class="pane-scroll" id="leftScroll"></div>
+          </section>
+          <section class="pane" id="paneRight" style="display:none">
+            <div class="pane-indicator"></div>
+            <div class="pane-subheader"><span class="mono">C:\Users\loki2\Downloads</span><span>Правая панель (Tab)</span></div>
+            <div class="pane-scroll" id="rightScroll"></div>
+          </section>
+        </div>
+
+        <!-- Collapsible Right Inspector Panel -->
+        <aside class="inspector" id="inspectorPane" aria-label="Инспектор файла">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-family:var(--k-font-display);font-size:13px" id="inspTitle">theme.json</strong>
+            <button type="button" class="icon-btn" id="btnCloseInsp" aria-label="Закрыть инспектор">×</button>
+          </div>
+          <div class="insp-preview-box" id="inspPreview"></div>
+          <div class="insp-kv">
+            <div class="kv-row"><span class="kv-k">Тип</span><span class="kv-v" id="inspType">JSON-конфиг</span></div>
+            <div class="kv-row"><span class="kv-k">Размер</span><span class="kv-v" id="inspSize">4.2 КБ</span></div>
+            <div class="kv-row"><span class="kv-k">Изменён</span><span class="kv-v" id="inspDate">Сегодня, 14:12</span></div>
+            <div class="kv-row"><span class="kv-k">SHA-256</span><span class="kv-v" id="inspHash">8f4e...c91b</span></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <button type="button" class="btn-subtle" id="inspBtnQL" style="justify-content:center">Быстрый просмотр (Пробел)</button>
+            <button type="button" class="btn-subtle" id="inspBtnLock" style="justify-content:center">Кто держит файл?</button>
+          </div>
+        </aside>
+      </div>
+
+      <footer class="status-footer">
+        <span id="statusSummary">12 элементов · Выбран: theme.json (4.2 КБ)</span>
+        <span class="mono" id="statusFree">Свободно на D: 360 ГБ</span>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Comprehensive 1-Level Context Menu (Kapsula Sliding Highlight Track) -->
+  <div class="ctx-menu" id="ctxMenu" role="menu">
+    <div class="ctx-inner" id="ctxInner">
+      <div class="ctx-track" id="ctxTrack"></div>
+    </div>
+  </div>
+
+  <!-- QuickLook Modal -->
+  <div class="ql-backdrop" id="qlModal" role="dialog" aria-modal="true">
+    <button type="button" class="ql-nav-btn ql-prev" id="qlPrev" aria-label="Предыдущий файл">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
+    </button>
+    <div class="ql-card" id="qlCard">
+      <div class="ql-head">
+        <span class="ql-title" id="qlTitle">theme.json</span>
+        <div style="display:flex;gap:8px"><button type="button" class="btn-subtle" id="qlCopyBtn">Копировать</button><button type="button" class="btn-subtle" id="qlCloseBtn">Закрыть</button></div>
+      </div>
+      <div class="ql-body" id="qlBody"></div>
+      <div class="ql-foot"><span id="qlMeta" class="mono"></span><span id="qlPos" class="mono"></span></div>
+    </div>
+    <button type="button" class="ql-nav-btn ql-next" id="qlNext" aria-label="Следующий файл">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
+    </button>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const TREE = {
+      prismbar: {
+        path: 'D:\\Projects\\PrismBar',
+        crumbs: ['D:', 'Projects', 'PrismBar'],
+        items: [
+          { name: 'src-tauri', type: 'Папка', cat: 'folder', size: '—', date: 'Сегодня, 14:10', children: [
+            { name: 'src', type: 'Папка', cat: 'folder', size: '—', date: 'Сегодня, 14:08', children: [
+              { name: 'file_explorer.rs', type: 'Код Rust', cat: 'code', size: '64.8 КБ', date: 'Сегодня, 14:05', preview: 'pub fn list_directory_fast(path: &Path) -> Result<Vec<Entry>> {\n  // Виртуализация 10 000+ записей\n}' },
+              { name: 'window_manager.rs', type: 'Код Rust', cat: 'code', size: '41.2 КБ', date: 'Сегодня, 13:20', preview: 'pub fn toggle_alttab_overlay() { ... }' },
+              { name: 'theme_profile.rs', type: 'Код Rust', cat: 'code', size: '18.9 КБ', date: 'Сегодня, 12:14', preview: 'pub struct EcosystemTheme { pub base: String, pub accent: String }' }
+            ]},
+            { name: 'Cargo.toml', type: 'TOML', cat: 'code', size: '2.1 КБ', date: 'Вчера, 19:00', preview: '[package]\nname = "prismbar"\nversion = "2.0.0"' }
+          ]},
+          { name: 'components', type: 'Папка', cat: 'folder', size: '—', date: 'Сегодня, 13:45', children: [
+            { name: 'ContextMenu.tsx', type: 'TypeScript', cat: 'code', size: '11.4 КБ', date: 'Сегодня, 13:40', preview: '// Скользящий трек подсветки' },
+            { name: 'QuickLookModal.tsx', type: 'TypeScript', cat: 'code', size: '9.8 КБ', date: 'Сегодня, 11:15', preview: '// 3D-пружина предпросмотра' }
+          ]},
+          { name: 'docs', type: 'Папка', cat: 'folder', size: '—', date: 'Сегодня, 14:30', children: [
+            { name: 'UX-Contract.md', type: 'Markdown', cat: 'doc', size: '14.2 КБ', date: 'Сегодня, 14:30', preview: '# UX-контракт PrismBar 2.0' }
+          ]},
+          { name: 'assets', type: 'Папка', cat: 'folder', size: '—', date: 'Вчера, 20:10', children: [
+            { name: 'icon-terracotta.svg', type: 'SVG', cat: 'media', size: '4.1 КБ', date: 'Вчера, 20:10', preview: '<svg>...</svg>' }
+          ]},
+          { name: 'theme.json', type: 'JSON-конфиг', cat: 'code', size: '4.2 КБ', date: 'Сегодня, 14:12', preview: '{\n  "schema": "prismbar.theme.v2",\n  "base": "obsidian",\n  "accent": "#d95826",\n  "opacity": 100\n}' },
+          { name: 'tokens.css', type: 'Таблица стилей', cat: 'code', size: '28.1 КБ', date: 'Вчера, 21:08', preview: ':root { --k-bg-canvas: #0e0e11; --k-accent: #d95826; }' },
+          { name: 'file_explorer.rs', type: 'Код Rust', cat: 'code', size: '64.8 КБ', date: 'Сегодня, 14:05', preview: 'pub fn scan_dir_entries() -> Vec<FileEntry> { ... }' },
+          { name: 'window_manager.rs', type: 'Код Rust', cat: 'code', size: '41.2 КБ', date: 'Сегодня, 13:20', preview: 'pub fn hook_win_e_instant() { ... }' },
+          { name: 'dashboard-preview.png', type: 'Изображение PNG', cat: 'media', size: '1.84 МБ', date: 'Сегодня, 12:30', preview: 'IMAGE' },
+          { name: 'release-demo.mp4', type: 'Видео MP4', cat: 'media', size: '142.6 МБ', date: 'Сегодня, 13:55', preview: 'MP4 · 2560×1440 · 60 кадров/с' },
+          { name: 'architecture-v2.pdf', type: 'Документ PDF', cat: 'doc', size: '3.12 МБ', date: '22 ноя, 19:15', preview: 'PDF · Страница 1 из 14 · Шина IPC и Помощник' },
+          { name: 'prismbar-2.0-build.zip', type: 'Архив ZIP', cat: 'archive', size: '48.9 МБ', date: 'Сегодня, 09:40', preview: 'ZIP-архив · 112 файлов' }
+        ]
+      },
+      downloads: {
+        path: 'C:\\Users\\loki2\\Downloads',
+        crumbs: ['C:', 'Users', 'loki2', 'Downloads'],
+        items: [
+          { name: 'Installers', type: 'Папка', cat: 'folder', size: '—', date: 'Сегодня, 11:20', children: [] },
+          { name: 'release-demo.mp4', type: 'Видео MP4', cat: 'media', size: '142.6 МБ', date: 'Сегодня, 13:55', preview: 'MP4 · 2560×1440' },
+          { name: 'hwinfo-telemetry.json', type: 'JSON-конфиг', cat: 'code', size: '18.4 КБ', date: 'Сегодня, 10:14', preview: '{"cpu": 58, "gpu": 54}' },
+          { name: 'kapsula-spec.pdf', type: 'Документ PDF', cat: 'doc', size: '2.05 МБ', date: 'Вчера, 18:40', preview: 'PDF · Kapsula System' },
+          { name: 'obsidian-pack.zip', type: 'Архив ZIP', cat: 'archive', size: '48.9 МБ', date: '21 ноя, 09:12', preview: 'ZIP-архив' }
+        ]
+      },
+      screenshots: {
+        path: 'C:\\Users\\loki2\\Pictures\\Screenshots',
+        crumbs: ['C:', 'Pictures', 'Screenshots'],
+        items: [
+          { name: 'explorer-quicklook.png', type: 'Изображение PNG', cat: 'media', size: '1.12 МБ', date: 'Сегодня, 14:01', preview: 'IMAGE' },
+          { name: 'task-manager-sensors.png', type: 'Изображение PNG', cat: 'media', size: '940 КБ', date: 'Сегодня, 13:18', preview: 'IMAGE' },
+          { name: 'alttab-grid.png', type: 'Изображение PNG', cat: 'media', size: '820 КБ', date: 'Вчера, 23:04', preview: 'IMAGE' },
+          { name: 'color-notes.txt', type: 'Текст', cat: 'doc', size: '1.2 КБ', date: 'Вчера, 20:11', preview: 'Терракота #d95826' }
+        ]
+      },
+      docs: {
+        path: 'C:\\Users\\loki2\\Documents',
+        crumbs: ['C:', 'Users', 'loki2', 'Documents'],
+        items: [
+          { name: 'UX-PrismBar-2.0.md', type: 'Markdown', cat: 'doc', size: '24.5 КБ', date: 'Сегодня, 14:15', preview: '# UX PrismBar 2.0' },
+          { name: 'keyboard-shortcuts.txt', type: 'Текст', cat: 'doc', size: '3.1 КБ', date: 'Вчера, 17:02', preview: 'Win+E, F3, Пробел' },
+          { name: 'presets-backup.json', type: 'JSON-конфиг', cat: 'code', size: '5.8 КБ', date: '20 ноя, 14:40', preview: '{}' }
+        ]
+      },
+      recent: {
+        path: 'Недавние',
+        crumbs: ['Недавние'],
+        items: [
+          { name: 'theme.json', type: 'JSON-конфиг', cat: 'code', size: '4.2 КБ', date: 'Сегодня, 14:12', preview: '{ "accent": "#d95826" }' },
+          { name: 'file_explorer.rs', type: 'Код Rust', cat: 'code', size: '64.8 КБ', date: 'Сегодня, 14:05', preview: 'pub fn list_directory_fast() {}' },
+          { name: 'release-demo.mp4', type: 'Видео MP4', cat: 'media', size: '142.6 МБ', date: 'Сегодня, 13:55', preview: 'MP4 · 2560×1440' },
+          { name: 'UX-PrismBar-2.0.md', type: 'Markdown', cat: 'doc', size: '24.5 КБ', date: 'Сегодня, 14:15', preview: '# UX PrismBar 2.0' }
+        ]
+      },
+      trash: {
+        path: 'Корзина',
+        crumbs: ['Корзина'],
+        items: [
+          { name: 'old-theme-backup.json', type: 'JSON-конфиг', cat: 'code', size: '2.1 КБ', date: 'Вчера, 19:20', preview: '{}' },
+          { name: 'draft-capture.png', type: 'Изображение PNG', cat: 'media', size: '1.1 МБ', date: '21 ноя, 15:10', preview: 'IMAGE' },
+          { name: 'temp-log.txt', type: 'Текст', cat: 'doc', size: '14.0 КБ', date: '20 ноя, 11:02', preview: 'Log output' }
+        ]
+      },
+      network: {
+        path: 'Сеть',
+        crumbs: ['Сеть'],
+        items: [
+          { name: 'NAS-Home (SMB)', type: 'Сетевой диск', cat: 'folder', size: '—', date: 'Онлайн', children: [] },
+          { name: 'Media-Server', type: 'Устройство', cat: 'folder', size: '—', date: 'Онлайн', children: [] }
+        ]
+      }
+    };
+
+    const st = {
+      leftFolder: 'prismbar',
+      rightFolder: 'downloads',
+      activePane: 'left',
+      selectedName: 'theme.json',
+      cutName: null,
+      view: 'list',
+      dual: false,
+      inspector: false,
+      search: '',
+      typeFilter: 'all',
+      history: ['prismbar'],
+      histIdx: 0,
+      millerTrail: ['src-tauri', 'src', 'file_explorer.rs'],
+      qlOpen: false
+    };
+
+    function showToast(txt) {
+      const t = document.getElementById('toast');
+      t.textContent = txt;
+      t.classList.add('show');
+      setTimeout(() => t.classList.remove('show'), 2200);
+    }
+
+    function esc(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function iconSvg(cat) {
+      if (cat === 'folder') return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#d95826" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+      if (cat === 'media') return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="1.7"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+      if (cat === 'archive') return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e59f30" stroke-width="1.7"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>';
+      if (cat === 'code') return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a6a6b2" stroke-width="1.7"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
+      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a6a6b2" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+    }
+
+    function getFiltered(key, filter) {
+      const list = TREE[key].items;
+      if (!filter) return list;
+      return list.filter(it => (!st.search || it.name.toLowerCase().includes(st.search.toLowerCase())) && (st.typeFilter === 'all' || it.cat === st.typeFilter));
+    }
+
+    function updateInspector() {
+      const all = [...TREE[st.leftFolder].items, ...(TREE[st.leftFolder].items.flatMap(x => x.children || []))];
+      const item = all.find(x => x.name === st.selectedName) || TREE[st.leftFolder].items[0];
+      if (!item) return;
+      document.getElementById('inspTitle').textContent = item.name;
+      document.getElementById('inspType').textContent = item.type;
+      document.getElementById('inspSize').textContent = item.size;
+      document.getElementById('inspDate').textContent = item.date;
+      document.getElementById('inspPreview').innerHTML = item.preview === 'IMAGE'
+        ? `<div style="flex:1;border-radius:6px;background:var(--k-bg-surface-2);display:flex;align-items:center;justify-content:center">${iconSvg('media')}</div>`
+        : `<pre class="mono" style="font-size:11px;color:var(--k-ink-secondary);overflow:hidden;white-space:pre-wrap">${esc(item.preview || item.type)}</pre>`;
+    }
+
+    function renderColumns(container) {
+      let cols = [];
+      let currentItems = TREE[st.leftFolder].items;
+      let selectedItem = null;
+
+      cols.push({ items: currentItems, active: st.millerTrail[0], depth: 0 });
+      for (let d = 0; d < st.millerTrail.length; d++) {
+        const picked = currentItems.find(x => x.name === st.millerTrail[d]);
+        if (!picked) break;
+        selectedItem = picked;
+        if (picked.children) {
+          currentItems = picked.children;
+          cols.push({ items: currentItems, active: st.millerTrail[d + 1], depth: d + 1 });
+        } else break;
+      }
+
+      const previewHtml = selectedItem ? `<div class="miller-preview">
+        <div style="display:flex;align-items:center;gap:10px">
+          ${iconSvg(selectedItem.cat)}
+          <strong style="font-family:var(--k-font-display);font-size:15px">${selectedItem.name}</strong>
+        </div>
+        <div style="padding:14px;border-radius:10px;background:var(--k-bg-surface-1);border:1px solid var(--k-border-hairline)">
+          <pre class="mono" style="font-size:12px;color:var(--k-ink-primary);white-space:pre-wrap">${esc(selectedItem.preview || selectedItem.type)}</pre>
+        </div>
+        <div class="insp-kv">
+          <div class="kv-row"><span class="kv-k">Тип</span><span class="kv-v">${selectedItem.type}</span></div>
+          <div class="kv-row"><span class="kv-k">Размер</span><span class="kv-v">${selectedItem.size}</span></div>
+          <div class="kv-row"><span class="kv-k">Изменён</span><span class="kv-v">${selectedItem.date}</span></div>
+        </div>
+      </div>` : '';
+
+      container.innerHTML = `<div class="miller-wrap">` + cols.map(col => `<div class="miller-col">
+        ${col.items.map(it => `<div class="miller-item${it.name === col.active ? ' active' : ''}" data-mname="${it.name}" data-mdepth="${col.depth}">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${iconSvg(it.cat)}<span style="overflow:hidden;text-overflow:ellipsis">${it.name}</span></span>
+          ${it.children ? '<span style="color:var(--k-ink-muted)">›</span>' : ''}
+        </div>`).join('')}
+      </div>`).join('') + previewHtml + `</div>`;
+
+      container.querySelectorAll('.miller-item').forEach(el => {
+        el.addEventListener('click', () => {
+          const d = Number(el.dataset.mdepth);
+          const name = el.dataset.mname;
+          st.millerTrail = st.millerTrail.slice(0, d).concat([name]);
+          st.selectedName = name;
+          renderAll();
+        });
+        el.addEventListener('contextmenu', e => {
+          e.preventDefault();
+          st.selectedName = el.dataset.mname;
+          openContextMenu(e.clientX, e.clientY, st.selectedName);
+        });
+      });
+    }
+
+    function renderPane(containerId, folderKey, isLeft) {
+      const container = document.getElementById(containerId);
+      if (st.view === 'columns' && isLeft && !st.dual) {
+        container.style.padding = '0';
+        renderColumns(container);
+        return;
+      }
+      container.style.padding = '8px 14px 14px';
+      const items = getFiltered(folderKey, isLeft || st.activePane === 'right');
+
+      if (!items.length) {
+        container.innerHTML = `<div style="padding:48px 16px;text-align:center;color:var(--k-ink-muted)">Папка пуста или ничего не найдено</div>`;
+        return;
+      }
+      if (st.view === 'grid') {
+        container.innerHTML = '<div class="file-grid">' + items.map(it => `<div class="tile${it.name === st.selectedName ? ' selected' : ''}" data-name="${it.name}">
+          <div class="tile-thumb">${iconSvg(it.cat)}</div>
+          <div class="tile-name">${it.name}</div>
+          <div class="tile-size">${it.size === '—' ? it.type : it.size}</div>
+        </div>`).join('') + '</div>';
+      } else {
+        const head = `<div class="tbl-head"><span>Имя</span><span class="col-date">Изменён</span><span class="col-type">Тип</span><span class="col-size">Размер</span></div>`;
+        const rows = items.map(it => `<div class="file-row${it.name === st.selectedName ? ' selected' : ''}${it.name === st.cutName ? ' cut' : ''}" data-name="${it.name}">
+          <div class="file-name-cell">${iconSvg(it.cat)}<span class="file-name-text">${it.name}</span></div>
+          <div class="file-meta col-date">${it.date}</div>
+          <div class="file-meta col-type">${it.type}</div>
+          <div class="col-size">${it.size}</div>
+        </div>`).join('');
+        container.innerHTML = head + '<div class="file-list">' + rows + '</div>';
+      }
+
+      container.querySelectorAll('[data-name]').forEach(row => {
+        row.addEventListener('click', () => {
+          st.activePane = isLeft ? 'left' : 'right';
+          st.selectedName = row.dataset.name;
+          renderAll();
+        });
+        row.addEventListener('dblclick', () => openQuickLook(row.dataset.name));
+        row.addEventListener('contextmenu', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          st.selectedName = row.dataset.name;
+          renderAll();
+          openContextMenu(e.clientX, e.clientY, row.dataset.name);
+        });
+      });
+
+      container.oncontextmenu = e => {
+        if (!e.target.closest('[data-name]')) {
+          e.preventDefault();
+          openContextMenu(e.clientX, e.clientY, null);
+        }
+      };
+    }
+
+    function renderAll() {
+      const f = TREE[st.leftFolder];
+      document.getElementById('crumbsBar').innerHTML = f.crumbs.map((c, idx) => (idx > 0 ? '<span class="crumb-sep">›</span>' : '') + `<button type="button" class="crumb-btn${idx === f.crumbs.length - 1 ? ' current' : ''}">${c}</button>`).join('');
+      document.getElementById('pathEdit').value = f.path;
+      document.getElementById('leftPathLabel').textContent = f.path;
+      document.getElementById('btnBack').disabled = st.histIdx <= 0;
+      document.getElementById('btnFwd').disabled = st.histIdx >= st.history.length - 1;
+      renderPane('leftScroll', st.leftFolder, true);
+      if (st.dual) renderPane('rightScroll', st.rightFolder, false);
+      updateInspector();
+      const visible = getFiltered(st.leftFolder, true);
+      const selItem = visible.find(x => x.name === st.selectedName);
+      const selSize = selItem && selItem.size !== '—' ? ` (${selItem.size})` : '';
+      document.getElementById('statusSummary').textContent = `${visible.length} элементов · Выбран: ${st.selectedName || 'нет'}${selSize}`;
+      document.getElementById('statusFree').textContent = f.path.startsWith('D:') ? 'Свободно на D: 360 ГБ' : f.path.startsWith('C:') ? 'Свободно на C: 282 ГБ' : '';
+    }
+
+    function switchFolder(key, pushHist = true) {
+      if (!TREE[key]) return;
+      if (pushHist && st.history[st.histIdx] !== key) {
+        st.history = st.history.slice(0, st.histIdx + 1).concat([key]);
+        st.histIdx = st.history.length - 1;
+      }
+      st.leftFolder = key;
+      st.selectedName = TREE[key].items[0]?.name || '';
+      document.querySelectorAll('.sidebar-btn').forEach(b => b.classList.toggle('active', b.dataset.folder === key));
+      document.querySelectorAll('.explorer-tab').forEach(t => t.classList.toggle('active', t.dataset.folder === key));
+      renderAll();
+    }
+
+    document.querySelectorAll('.sidebar-btn, .drive-item').forEach(b => b.addEventListener('click', () => switchFolder(b.dataset.folder)));
+    const CLOSE_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+    document.querySelectorAll('.explorer-tab').forEach(t => t.addEventListener('click', e => {
+      if (e.target.closest('.tab-close')) { if (document.querySelectorAll('.explorer-tab').length > 1) t.remove(); return; }
+      switchFolder(t.dataset.folder);
+    }));
+    document.getElementById('btnAddSidebar').addEventListener('click', () => {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'sidebar-btn'; btn.dataset.folder = 'docs';
+      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Мой раздел</span>`;
+      document.getElementById('favNavList').appendChild(btn);
+      btn.addEventListener('click', () => switchFolder('docs'));
+      showToast('Закреплён пользовательский раздел');
+    });
+    document.getElementById('btnNewTab').addEventListener('click', () => {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'explorer-tab'; btn.dataset.folder = 'docs';
+      btn.innerHTML = `<span>Документы</span><span class="tab-close" aria-label="Закрыть вкладку">${CLOSE_SVG}</span>`;
+      document.getElementById('tabList').insertBefore(btn, document.getElementById('btnNewTab'));
+      btn.addEventListener('click', e => { if (e.target.closest('.tab-close')) { btn.remove(); return; } switchFolder('docs'); });
+      switchFolder('docs');
+    });
+    document.getElementById('btnBack').addEventListener('click', () => { if (st.histIdx > 0) { st.histIdx--; switchFolder(st.history[st.histIdx], false); } });
+    document.getElementById('btnFwd').addEventListener('click', () => { if (st.histIdx < st.history.length - 1) { st.histIdx++; switchFolder(st.history[st.histIdx], false); } });
+    document.getElementById('btnRefresh').addEventListener('click', () => { renderAll(); showToast('Папка обновлена'); });
+
+    // Segmented View (Список / Сетка / Колонки)
+    function syncViewThumb() {
+      const seg = document.getElementById('segView'), thumb = seg.querySelector('.seg-thumb'), act = seg.querySelector('.seg-btn.active');
+      const sr = seg.getBoundingClientRect(), br = act.getBoundingClientRect();
+      thumb.style.width = `${Math.round(br.width)}px`;
+      thumb.style.transform = `translate3d(${Math.round(br.left - sr.left - 3)}px, 0, 0)`;
+    }
+    document.getElementById('segView').querySelectorAll('.seg-btn').forEach(btn => btn.addEventListener('click', () => {
+      document.getElementById('segView').querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      st.view = btn.dataset.val;
+      if (st.view === 'columns') {
+        if (st.dual) toggleDualPane();
+        if (st.inspector) toggleInspector();
+      }
+      syncViewThumb();
+      renderAll();
+    }));
+    requestAnimationFrame(syncViewThumb);
+
+    function toggleDualPane() {
+      st.dual = !st.dual;
+      if (st.dual && st.view === 'columns') {
+        st.view = 'list';
+        document.getElementById('segView').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === 'list'));
+        syncViewThumb();
+      }
+      document.getElementById('btnDualPane').classList.toggle('active', st.dual);
+      document.getElementById('panesWrap').classList.toggle('dual', st.dual);
+      document.getElementById('paneRight').style.display = st.dual ? 'flex' : 'none';
+      renderAll();
+    }
+    document.getElementById('btnDualPane').addEventListener('click', toggleDualPane);
+
+    // Inspector toggle
+    function toggleInspector() {
+      st.inspector = !st.inspector;
+      document.getElementById('btnInspector').classList.toggle('active', st.inspector);
+      document.getElementById('inspectorPane').classList.toggle('open', st.inspector);
+    }
+    document.getElementById('btnInspector').addEventListener('click', toggleInspector);
+    document.getElementById('btnCloseInsp').addEventListener('click', toggleInspector);
+    document.getElementById('inspBtnQL').addEventListener('click', () => openQuickLook(st.selectedName));
+    document.getElementById('inspBtnLock').addEventListener('click', () => { window.location.href = '03-obsidian-task-manager.html#locks'; });
+
+    // Popovers (+ Создать, Фильтры, Меню ⋯)
+    function bindPopover(btnId, popId) {
+      document.getElementById(btnId).addEventListener('click', e => {
+        e.stopPropagation();
+        document.querySelectorAll('.popover').forEach(p => { if (p.id !== popId) p.classList.remove('open'); });
+        document.getElementById(popId).classList.toggle('open');
+      });
+    }
+    bindPopover('btnCreate', 'createPopover');
+    bindPopover('filterBtn', 'filterPopover');
+    bindPopover('btnMoreMenu', 'morePopover');
+
+    document.getElementById('createPopover').querySelectorAll('.popover-item').forEach(it => it.addEventListener('click', () => {
+      const k = it.dataset.create;
+      const name = k === 'folder' ? 'Новая папка' : k === 'md' ? 'Заметка.md' : 'Документ.txt';
+      TREE[st.leftFolder].items.unshift({ name, type: k === 'folder' ? 'Папка' : 'Текст', cat: k === 'folder' ? 'folder' : 'doc', size: k === 'folder' ? '—' : '0.1 КБ', date: 'Только что', children: k === 'folder' ? [] : undefined });
+      st.selectedName = name;
+      document.getElementById('createPopover').classList.remove('open');
+      renderAll();
+      showToast('Создано: ' + name);
+    }));
+
+    document.getElementById('typeFilters').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      document.getElementById('typeFilters').querySelectorAll('button').forEach(x => x.classList.remove('active'));
+      b.classList.add('active');
+      st.typeFilter = b.dataset.type;
+      document.getElementById('filterBtn').classList.toggle('has-filter', st.typeFilter !== 'all');
+      renderAll();
+    }));
+    document.getElementById('searchInput').addEventListener('input', e => { st.search = e.target.value; renderAll(); });
+    document.getElementById('actOpenStudio').addEventListener('click', () => { window.location.href = '01-style-studio.html'; });
+    document.getElementById('actWinExplorer').addEventListener('click', () => showToast('Открыто в штатном Проводнике Windows'));
+    document.getElementById('actToggleHidden').addEventListener('click', () => showToast('Скрытые файлы переключены'));
+
+    // Comprehensive 1-Level Context Menu Builder
+    const ctxMenu = document.getElementById('ctxMenu');
+    const ctxInner = document.getElementById('ctxInner');
+    function openContextMenu(x, y, itemName) {
+      const item = TREE[st.leftFolder].items.find(i => i.name === itemName);
+      const isZip = item?.cat === 'archive';
+      const isFolder = item?.cat === 'folder';
+      const isPdf = item?.name.toLowerCase().endsWith('.pdf');
+      const isExe = /\.(exe|bat|msi|ps1)$/i.test(item?.name || '');
+      const isCodeOrText = item?.cat === 'code' || (item?.cat === 'doc' && !isPdf && !isZip);
+
+      const extRows = [];
+      if (isExe) extRows.push({ act: 'admin', label: 'Запустить от имени администратора', key: '' });
+      if (isPdf) extRows.push({ act: 'pdf', label: 'PDFelement · Открыть / Создать PDF', key: 'Shell' });
+      if (isCodeOrText) extRows.push({ act: 'editor', label: 'Открыть в Блокноте / VS Code', key: '' });
+
+      const rows = itemName ? [
+        { act: 'open', label: 'Открыть', key: 'Enter' },
+        ...extRows,
+        { act: 'openwith', label: 'Открыть с помощью…', key: '' },
+        { act: 'quicklook', label: 'Быстрый просмотр', key: 'Пробел' },
+        { sep: true },
+        { act: 'cut', label: 'Вырезать', key: 'Ctrl+X' },
+        { act: 'copy', label: 'Копировать', key: 'Ctrl+C' },
+        { act: 'paste', label: 'Вставить', key: 'Ctrl+V' },
+        { act: 'rename', label: 'Переименовать', key: 'F2' },
+        { act: 'zip', label: isZip ? 'Распаковать архив сюда' : 'Сжать в ZIP-архив', key: '' },
+        { sep: true },
+        { act: 'copypath', label: 'Копировать путь', key: 'Ctrl+Shift+C' },
+        { act: 'terminal', label: 'Открыть терминал здесь', key: '' },
+        isFolder ? { act: 'pin', label: 'Закрепить в избранном', key: '' } : { act: 'transfer', label: 'Копировать во вторую панель', key: 'F5' },
+        { act: 'lock', label: 'Кто держит файл?', key: 'Ctrl+L' },
+        { act: 'props', label: 'Свойства', key: 'Alt+Enter' },
+        { sep: true },
+        { act: 'delete', label: 'Удалить в корзину', key: 'Del', cls: 'danger' },
+        { act: 'native', label: 'Другие расширения Windows…', key: 'Shift+ПКМ', cls: 'muted-item' }
+      ] : [
+        { act: 'newfolder', label: 'Создать папку', key: 'Ctrl+Shift+N' },
+        { act: 'paste', label: 'Вставить сюда', key: 'Ctrl+V' },
+        { act: 'terminal', label: 'Открыть терминал здесь', key: '' },
+        { sep: true },
+        { act: 'native', label: 'Системное меню Windows…', key: 'Shift+ПКМ', cls: 'muted-item' }
+      ];
+
+      ctxInner.innerHTML = '<div class="ctx-track" id="ctxTrack"></div>' + rows.map(r => r.sep
+        ? '<div class="ctx-sep"></div>'
+        : `<button type="button" class="ctx-item ${r.cls || ''}" data-act="${r.act}"><span>${r.label}</span><span class="ctx-key">${r.key}</span></button>`
+      ).join('');
+
+      ctxMenu.classList.add('open');
+      const rect = ctxMenu.getBoundingClientRect();
+      ctxMenu.style.left = Math.min(x, window.innerWidth - rect.width - 12) + 'px';
+      ctxMenu.style.top = Math.min(y, window.innerHeight - rect.height - 12) + 'px';
+
+      const track = document.getElementById('ctxTrack');
+      ctxInner.querySelectorAll('.ctx-item').forEach(btn => {
+        btn.addEventListener('mouseenter', () => { track.style.transform = `translate3d(0, ${btn.offsetTop}px, 0)`; track.style.opacity = '1'; });
+        btn.addEventListener('click', () => {
+          const act = btn.dataset.act;
+          ctxMenu.classList.remove('open');
+          if (act === 'quicklook') openQuickLook(st.selectedName);
+          else if (act === 'props') { if (!st.inspector) toggleInspector(); }
+          else if (act === 'cut') { st.cutName = st.selectedName; renderAll(); showToast('Вырезано'); }
+          else if (act === 'lock') { window.location.href = '03-obsidian-task-manager.html#locks'; }
+          else if (act === 'transfer') { if (!st.dual) toggleDualPane(); showToast('Скопировано во вторую панель'); }
+          else showToast(btn.querySelector('span').textContent);
+        });
+      });
+    }
+
+    // QuickLook
+    const qlModal = document.getElementById('qlModal'), qlCard = document.getElementById('qlCard');
+    function openQuickLook(name) {
+      const list = getFiltered(st.leftFolder, true);
+      const item = list.find(i => i.name === name) || list[0];
+      if (!item) return;
+      st.selectedName = item.name; st.qlOpen = true;
+      document.getElementById('qlTitle').textContent = item.name;
+      document.getElementById('qlMeta').textContent = `${item.size === '—' ? item.type : item.size} · ${item.date}`;
+      const pos = list.findIndex(i => i.name === item.name) + 1;
+      document.getElementById('qlPos').textContent = `${pos} из ${list.length}`;
+      document.getElementById('qlBody').innerHTML = item.preview === 'IMAGE'
+        ? `<div style="height:260px;border-radius:10px;background:#17171c;border:1px solid var(--k-border-hairline);padding:16px;display:flex;flex-direction:column;justify-content:space-between"><span>PNG · 2560 × 1440</span><span class="mono" style="color:var(--k-ink-muted)">Масштаб 100%</span></div>`
+        : `<pre class="ql-code">${esc(item.preview || item.type)}</pre>`;
+      qlModal.classList.add('open'); qlCard.classList.remove('entered');
+      requestAnimationFrame(() => requestAnimationFrame(() => qlCard.classList.add('entered')));
+    }
+    function closeQuickLook() { st.qlOpen = false; qlCard.classList.remove('entered'); setTimeout(() => qlModal.classList.remove('open'), 140); }
+    function stepQuickLook(dir) {
+      const list = getFiltered(st.leftFolder, true);
+      const idx = Math.max(0, list.findIndex(i => i.name === st.selectedName));
+      openQuickLook(list[(idx + dir + list.length) % list.length].name);
+      renderAll();
+    }
+    document.getElementById('btnQuickLook').addEventListener('click', () => openQuickLook(st.selectedName));
+    document.getElementById('qlCloseBtn').addEventListener('click', closeQuickLook);
+    document.getElementById('qlPrev').addEventListener('click', () => stepQuickLook(-1));
+    document.getElementById('qlNext').addEventListener('click', () => stepQuickLook(1));
+    document.getElementById('qlCopyBtn').addEventListener('click', () => showToast('Скопировано'));
+
+    document.addEventListener('click', e => {
+      if (!ctxMenu.contains(e.target)) ctxMenu.classList.remove('open');
+      if (!e.target.closest('.popover') && !e.target.closest('button')) document.querySelectorAll('.popover').forEach(p => p.classList.remove('open'));
+    });
+    document.addEventListener('keydown', e => {
+      if (document.activeElement.tagName === 'INPUT') return;
+      if (e.key === 'F3') { e.preventDefault(); toggleDualPane(); }
+      else if (e.code === 'Space') { e.preventDefault(); st.qlOpen ? closeQuickLook() : openQuickLook(st.selectedName); }
+      else if (e.key === 'Escape') { ctxMenu.classList.remove('open'); document.querySelectorAll('.popover').forEach(p => p.classList.remove('open')); if (st.qlOpen) closeQuickLook(); }
+      else if (st.qlOpen && (e.key === 'ArrowRight' || e.key === 'ArrowDown')) { e.preventDefault(); stepQuickLook(1); }
+      else if (st.qlOpen && (e.key === 'ArrowLeft' || e.key === 'ArrowUp')) { e.preventDefault(); stepQuickLook(-1); }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>

@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrismBar 2.0 — Alt+Tab, OSD и Буфер обмена (Win+V)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&family=Unbounded:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --k-bg-canvas: #0e0e11;
+      --k-bg-rail: #121216;
+      --k-bg-surface-1: #17171c;
+      --k-bg-surface-2: #1f1f26;
+      --k-bg-surface-3: #282831;
+      --k-bg-elevated: rgba(22, 22, 27, 0.96);
+      --k-border-hairline: rgba(244, 244, 246, 0.08);
+      --k-border-strong: rgba(244, 244, 246, 0.16);
+      --k-ink-primary: #f4f4f6;
+      --k-ink-secondary: #a6a6b2;
+      --k-ink-muted: #9696a5;
+      --k-accent: #d95826;
+      --k-accent-soft: rgba(217, 88, 38, 0.16);
+      --k-accent-border: rgba(217, 88, 38, 0.45);
+      --k-danger: #d95555;
+      --k-font-display: 'Unbounded', 'Manrope', system-ui, sans-serif;
+      --k-font-sans: 'Manrope', 'Segoe UI Variable Text', system-ui, sans-serif;
+      --k-font-mono: 'JetBrains Mono', 'Cascadia Mono', monospace;
+      --k-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --k-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background: #09090b;
+      color: var(--k-ink-primary);
+      font-family: var(--k-font-sans);
+      font-size: 13px;
+      line-height: 1.42;
+      color-scheme: dark;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(244, 244, 246, 0.14); border-radius: 9999px; }
+    .mono { font-family: var(--k-font-mono); font-variant-numeric: tabular-nums; }
+
+    /* Top Mockup Switcher */
+    .mockup-nav {
+      height: 32px;
+      background: #09090b;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+    }
+    .mockup-nav-links { display: flex; align-items: center; gap: 6px; }
+    .mockup-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--k-ink-muted);
+      text-decoration: none;
+      transition: background-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+    }
+    .mockup-link:hover { color: var(--k-ink-primary); background: var(--k-bg-surface-1); }
+    .mockup-link.active { color: var(--k-ink-primary); background: var(--k-bg-surface-2); }
+    .mockup-link-dot { width: 6px; height: 6px; border-radius: 9999px; background: var(--k-accent); }
+    .mockup-badge { font-size: 11px; color: var(--k-ink-muted); font-family: var(--k-font-mono); }
+
+    /* Calm Matte Desktop Showcase Stage (zero neon wallpaper clutter) */
+    .stage {
+      height: calc(100vh - 32px);
+      width: 100vw;
+      background:
+        radial-gradient(circle at 50% 20%, rgba(255, 255, 255, 0.025), transparent 55%),
+        linear-gradient(180deg, #0e0e12 0%, #08080a 100%);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .stage-topbar {
+      height: 52px;
+      padding: 0 24px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: rgba(14, 14, 17, 0.85);
+      flex-shrink: 0;
+    }
+    .stage-topbar h1 {
+      font-family: var(--k-font-display);
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .seg-control {
+      position: relative;
+      display: inline-grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      height: calc(100% - 6px);
+      border-radius: 8px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      pointer-events: none;
+      transition: transform 170ms var(--k-ease-out);
+      z-index: 0;
+    }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      height: 28px;
+      padding: 0 12px;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .seg-btn.active { color: var(--k-ink-primary); font-weight: 600; }
+
+    .stage-grid {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 28px;
+      flex-wrap: wrap;
+    }
+    .overlay-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+    .overlay-caption {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--k-ink-secondary);
+    }
+
+    /* OVERLAY 1: ALT+TAB WINDOW SWITCHER */
+    .alttab-shell {
+      width: 690px;
+      max-width: 94vw;
+      padding: 16px;
+      border-radius: 16px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .alttab-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+      font-size: 12px;
+      color: var(--k-ink-secondary);
+    }
+    .alttab-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .win-card {
+      position: relative;
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: background-color 130ms var(--k-ease-out), border-color 130ms var(--k-ease-out);
+    }
+    .win-card:hover { background: var(--k-bg-surface-2); border-color: var(--k-border-strong); }
+    .win-card.active {
+      background: var(--k-bg-surface-2);
+      border-color: var(--k-accent);
+      box-shadow: 0 0 0 1px var(--k-accent-border);
+    }
+    .win-close {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      border: 1px solid var(--k-border-hairline);
+      background: rgba(14, 14, 17, 0.9);
+      color: var(--k-ink-secondary);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      transition: opacity 120ms var(--k-ease-out), background-color 120ms var(--k-ease-out);
+      z-index: 2;
+    }
+    .win-card:hover .win-close, .win-card.active .win-close, .win-card:focus-within .win-close { opacity: 1; }
+    .win-close:hover { background: rgba(217, 85, 85, 0.25); color: #fca5a5; }
+    .win-thumb {
+      height: 92px;
+      border-radius: 8px;
+      background: #0d0d10;
+      border: 1px solid var(--k-border-hairline);
+      overflow: hidden;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .win-title {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--k-ink-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* OVERLAY 2: SYSTEM OSD CAPSULE */
+    .osd-panel {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 16px;
+      border-radius: 14px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      width: 690px;
+      max-width: 94vw;
+    }
+    .osd-triggers { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+    .btn {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--k-border-hairline);
+      background: var(--k-bg-surface-2);
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: color 130ms var(--k-ease-out), border-color 130ms var(--k-ease-out);
+    }
+    .btn:hover, .btn.active { color: var(--k-ink-primary); border-color: var(--k-accent); }
+
+    .osd-capsule {
+      width: 268px;
+      height: 50px;
+      padding: 0 16px;
+      border-radius: 12px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.72);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      transition: transform 180ms var(--k-ease-spring);
+    }
+    .osd-bar-track {
+      flex: 1;
+      height: 5px;
+      border-radius: 9999px;
+      background: var(--k-bg-surface-3);
+      overflow: hidden;
+    }
+    .osd-bar-fill {
+      width: 100%;
+      height: 100%;
+      background: var(--k-accent);
+      transform-origin: left center;
+      transform: scaleX(0.68);
+      transition: transform 160ms var(--k-ease-out), background-color 160ms ease;
+    }
+    .osd-bar-fill.muted { background: var(--k-danger); }
+
+    /* OVERLAY 3: WIN+V CLIPBOARD HUD (Kapsula CommandHudSurface style) */
+    .clip-hud {
+      width: 364px;
+      height: 488px;
+      border-radius: 14px;
+      background: var(--k-bg-rail);
+      border: 1px solid var(--k-border-strong);
+      box-shadow: 0 26px 68px rgba(0, 0, 0, 0.78);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .clip-head {
+      padding: 12px 12px 10px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .clip-search {
+      height: 34px;
+      padding: 0 10px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .clip-search:focus-within { border-color: var(--k-accent); }
+    .clip-search input {
+      flex: 1;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+    .clip-search input::placeholder { color: var(--k-ink-muted); }
+
+    .clip-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .clip-card {
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      transition: background-color 120ms var(--k-ease-out), border-color 120ms var(--k-ease-out);
+    }
+    .clip-card:hover { background: var(--k-bg-surface-2); border-color: var(--k-border-strong); }
+    .clip-card.selected { background: var(--k-bg-surface-2); border-color: var(--k-accent); }
+    .clip-card.pinned { border-color: var(--k-accent-border); }
+    .clip-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--k-ink-muted);
+    }
+    .pin-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-muted);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .pin-btn.active { color: var(--k-accent); }
+    .pin-btn:active svg { transform: scale(0.84); }
+    .pin-btn svg { transition: transform 140ms var(--k-ease-spring); }
+
+    .clip-foot {
+      min-height: 40px;
+      padding: 8px 12px;
+      border-top: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--k-ink-muted);
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 20px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      font-size: 12px;
+      font-weight: 500;
+      transform: translate3d(-50%, 10px, 0);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform 180ms var(--k-ease-out), opacity 160ms var(--k-ease-out);
+      z-index: 90;
+    }
+    .toast.show { opacity: 1; transform: translate3d(-50%, 0, 0); }
+  </style>
+</head>
+<body>
+  <nav class="mockup-nav" aria-label="Навигация по макетам PrismBar 2.0">
+    <div class="mockup-nav-links">
+      <a class="mockup-link" href="01-style-studio.html">Студия стиля</a>
+      <a class="mockup-link" href="02-obsidian-explorer.html">Obsidian Explorer</a>
+      <a class="mockup-link" href="03-obsidian-task-manager.html">Obsidian Task Manager</a>
+      <a class="mockup-link active" href="04-overlays-alttab-osd-clipboard.html"><span class="mockup-link-dot"></span>Alt+Tab · OSD · Буфер Win+V</a>
+    </div>
+    <span class="mockup-badge">Alt+Tab ≤ 40 мс · OSD · Win+V ≤ 50 мс</span>
+  </nav>
+
+  <div class="stage">
+    <header class="stage-topbar">
+      <h1>Лёгкие системные оверлеи</h1>
+      <div class="seg-control" id="segMode">
+        <div class="seg-thumb"></div>
+        <button type="button" class="seg-btn active" data-val="all">Все вместе</button>
+        <button type="button" class="seg-btn" data-val="alttab">Alt+Tab</button>
+        <button type="button" class="seg-btn" data-val="osd">OSD плашка</button>
+        <button type="button" class="seg-btn" data-val="clip">Буфер Win+V</button>
+      </div>
+      <span class="mono" style="font-size:11px;color:var(--k-ink-muted)">Без кражи фокуса · СКМ закрывает окно</span>
+    </header>
+
+    <div class="stage-grid">
+      <!-- Column Left: Alt+Tab + OSD -->
+      <div class="overlay-col" id="colLeft">
+        <div class="alttab-shell" id="boxAltTab">
+          <div class="alttab-head">
+            <span style="font-weight:600;color:var(--k-ink-primary)">Переключатель окон · Alt+Tab</span>
+            <span class="mono" style="font-size:11px">← / → или Tab · × или СКМ закрыть</span>
+          </div>
+          <div class="alttab-grid" id="alttabGrid"></div>
+        </div>
+
+        <div class="osd-panel" id="boxOsd">
+          <div class="osd-triggers" id="osdTriggers">
+            <button type="button" class="btn active" data-osd="vol">Громкость 68%</button>
+            <button type="button" class="btn" data-osd="mute">Звук выкл</button>
+            <button type="button" class="btn" data-osd="bright">Яркость 85%</button>
+            <button type="button" class="btn" data-osd="lang">Раскладка RU</button>
+            <button type="button" class="btn" data-osd="caps">Caps Lock Вкл</button>
+          </div>
+          <div class="osd-capsule" role="status" aria-label="Системная плашка">
+            <span id="osdIcon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+            </span>
+            <span id="osdLabel" style="font-size:12px;font-weight:500;display:none"></span>
+            <div class="osd-bar-track" id="osdTrack"><div class="osd-bar-fill" id="osdFill"></div></div>
+            <span class="mono" style="font-size:12px;font-weight:600;min-width:34px;text-align:right" id="osdVal">68%</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Column Right: Win+V Clipboard HUD -->
+      <div class="overlay-col" id="colRight">
+        <aside class="clip-hud" aria-label="Буфер обмена Win+V">
+          <div class="clip-head">
+            <div class="clip-search">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#9696a5" stroke-width="1.8"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="text" id="clipSearch" placeholder="Поиск в истории (Win+V)..." aria-label="Поиск в буфере обмена" />
+            </div>
+            <div class="seg-control" id="segClip" style="width:100%">
+              <div class="seg-thumb"></div>
+              <button type="button" class="seg-btn active" data-val="all">Всё</button>
+              <button type="button" class="seg-btn" data-val="pinned">Закреплённые</button>
+              <button type="button" class="seg-btn" data-val="image">Картинки</button>
+            </div>
+          </div>
+
+          <div class="clip-list" id="clipList"></div>
+
+          <div class="clip-foot">
+            <span>Enter вставить · Shift+Enter без стиля</span>
+            <button type="button" class="btn" id="btnClearClips" style="height:24px;padding:0 8px;font-size:11px">Очистить</button>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const WINDOWS = [
+      { id: 1, title: 'Kapsula — Заметки и Хранилище', app: 'Kapsula', accent: '#d95826', bars: ['26%', '68%'] },
+      { id: 2, title: 'Obsidian Explorer · D:\\Projects\\PrismBar', app: 'Explorer', accent: '#38bdf8', bars: ['34%', '54%'] },
+      { id: 3, title: 'Obsidian Task Manager · 142 процесса', app: 'TaskMgr', accent: '#2ea06b', bars: ['22%', '80%'] },
+      { id: 4, title: 'VS Code — theme_profile.rs', app: 'Code', accent: '#4f86f7', bars: ['18%', '62%'] },
+      { id: 5, title: 'Google Chrome — Документация Tauri', app: 'Chrome', accent: '#e59f30', bars: ['48%', '70%'] },
+      { id: 6, title: 'Windows Terminal — cargo test', app: 'pwsh', accent: '#9a75f5', bars: ['30%', '44%'] }
+    ];
+
+    let CLIPS = [
+      { id: 1, kind: 'hex', meta: 'Цвет · 1 мин назад', text: '#d95826', pin: true },
+      { id: 2, kind: 'code', meta: 'Rust · theme_profile.rs', text: 'pub const CANVAS_OBSIDIAN: &str = "#0e0e11";', pin: true },
+      { id: 3, kind: 'image', meta: 'Скриншот · 1920 × 1080 PNG', text: 'Макет окна Студия стиля', pin: false },
+      { id: 4, kind: 'text', meta: 'Текст · 12 мин назад', text: 'Синхронизация Профиля темы экосистемы ≤ 150 мс между PrismBar и Kapsula.', pin: false },
+      { id: 5, kind: 'text', meta: 'Ссылка · 18 мин назад', text: 'https://tauri.app/reference/javascript/api/', pin: false }
+    ];
+
+    const st = { activeWinId: 1, clipFilter: 'all', clipSearch: '', activeClipId: 1 };
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.classList.add('show');
+      setTimeout(() => t.classList.remove('show'), 2200);
+    }
+
+    function syncSeg(seg) {
+      const thumb = seg.querySelector('.seg-thumb');
+      const act = seg.querySelector('.seg-btn.active');
+      if (!thumb || !act) return;
+      const sr = seg.getBoundingClientRect();
+      const br = act.getBoundingClientRect();
+      thumb.style.width = `${Math.round(br.width)}px`;
+      thumb.style.transform = `translate3d(${Math.round(br.left - sr.left - 3)}px, 0, 0)`;
+    }
+
+    function initSeg(id, cb) {
+      const seg = document.getElementById(id);
+      if (!seg) return;
+      seg.querySelectorAll('.seg-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          seg.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          syncSeg(seg);
+          cb(btn.dataset.val);
+        });
+      });
+      requestAnimationFrame(() => syncSeg(seg));
+      window.addEventListener('resize', () => syncSeg(seg));
+    }
+
+    function renderWindows() {
+      const grid = document.getElementById('alttabGrid');
+      grid.innerHTML = WINDOWS.map(w => `<div class="win-card${w.id === st.activeWinId ? ' active' : ''}" tabindex="0" data-wid="${w.id}">
+        <button type="button" class="win-close" data-close="${w.id}" aria-label="Закрыть ${w.title}">×</button>
+        <div class="win-thumb">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span class="mono" style="font-size:11px;color:${w.accent}">${w.app}</span>
+            <span style="width:18px;height:4px;border-radius:9999px;background:#282831"></span>
+          </div>
+          <div style="flex:1;display:grid;grid-template-columns:36px 1fr;gap:6px">
+            <div style="background:#17171c;border-radius:6px"></div>
+            <div style="background:#17171c;border-radius:6px;padding:6px;display:flex;flex-direction:column;gap:4px">
+              <div style="height:6px;width:${w.bars[0]};background:#282831;border-radius:6px"></div>
+              <div style="height:6px;width:${w.bars[1]};background:${w.accent};opacity:0.45;border-radius:6px"></div>
+            </div>
+          </div>
+        </div>
+        <div class="win-title">${w.title}</div>
+      </div>`).join('');
+
+      grid.querySelectorAll('.win-card').forEach(card => {
+        card.addEventListener('click', e => {
+          if (e.target.dataset.close) {
+            const wid = Number(e.target.dataset.close);
+            const idx = WINDOWS.findIndex(x => x.id === wid);
+            if (idx >= 0 && WINDOWS.length > 1) {
+              const rem = WINDOWS.splice(idx, 1)[0];
+              if (st.activeWinId === wid) st.activeWinId = WINDOWS[0].id;
+              renderWindows();
+              showToast('Окно закрыто: ' + rem.app);
+            }
+            return;
+          }
+          st.activeWinId = Number(card.dataset.wid);
+          renderWindows();
+        });
+        card.addEventListener('auxclick', e => {
+          if (e.button === 1 && WINDOWS.length > 1) {
+            const wid = Number(card.dataset.wid);
+            const idx = WINDOWS.findIndex(x => x.id === wid);
+            if (idx >= 0) {
+              const rem = WINDOWS.splice(idx, 1)[0];
+              if (st.activeWinId === wid) st.activeWinId = WINDOWS[0].id;
+              renderWindows();
+              showToast('Закрыто средним кликом: ' + rem.app);
+            }
+          }
+        });
+      });
+    }
+
+    // OSD triggers
+    document.getElementById('osdTriggers').querySelectorAll('.btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.getElementById('osdTriggers').querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const mode = btn.dataset.osd;
+        const track = document.getElementById('osdTrack');
+        const fill = document.getElementById('osdFill');
+        const val = document.getElementById('osdVal');
+        const lbl = document.getElementById('osdLabel');
+        fill.classList.remove('muted');
+        track.style.display = 'block';
+        lbl.style.display = 'none';
+
+        if (mode === 'vol') { fill.style.transform = 'scaleX(0.68)'; val.textContent = '68%'; }
+        else if (mode === 'mute') { fill.style.transform = 'scaleX(0.68)'; fill.classList.add('muted'); val.textContent = 'Выкл'; }
+        else if (mode === 'bright') { fill.style.transform = 'scaleX(0.85)'; val.textContent = '85%'; }
+        else if (mode === 'lang') { track.style.display = 'none'; lbl.style.display = 'inline'; lbl.textContent = 'Раскладка клавиатуры'; val.textContent = 'RU'; }
+        else if (mode === 'caps') { track.style.display = 'none'; lbl.style.display = 'inline'; lbl.textContent = 'Caps Lock'; val.textContent = 'Вкл'; }
+      });
+    });
+
+    // Clipboard rendering
+    function renderClips() {
+      const box = document.getElementById('clipList');
+      const items = CLIPS.filter(c => {
+        if (st.clipFilter === 'pinned' && !c.pin) return false;
+        if (st.clipFilter === 'image' && c.kind !== 'image') return false;
+        if (st.clipSearch && !c.text.toLowerCase().includes(st.clipSearch.toLowerCase())) return false;
+        return true;
+      });
+      box.innerHTML = items.length ? items.map(c => {
+        let body = '';
+        if (c.kind === 'hex') {
+          body = `<div style="display:flex;align-items:center;gap:10px"><span style="width:18px;height:18px;border-radius:6px;background:${c.text};border:1px solid rgba(255,255,255,0.2)"></span><span class="mono" style="font-size:13px;font-weight:600">${c.text}</span></div>`;
+        } else if (c.kind === 'code') {
+          body = `<div class="mono" style="font-size:12px;padding:7px 9px;border-radius:6px;background:#121216;color:#f4f4f6">${c.text}</div>`;
+        } else if (c.kind === 'image') {
+          body = `<div style="height:56px;border-radius:6px;background:#121216;border:1px solid var(--k-border-hairline);display:flex;align-items:center;justify-content:space-between;padding:0 12px"><span style="font-size:12px">${c.text}</span><span class="mono" style="font-size:11px;color:var(--k-ink-muted)">PNG</span></div>`;
+        } else {
+          body = `<div style="font-size:12px;color:var(--k-ink-primary)">${c.text}</div>`;
+        }
+
+        return `<div class="clip-card${c.id === st.activeClipId ? ' selected' : ''}${c.pin ? ' pinned' : ''}" data-cid="${c.id}">
+          <div class="clip-top">
+            <span>${c.meta}</span>
+            <button type="button" class="pin-btn${c.pin ? ' active' : ''}" data-pin="${c.id}" aria-label="Закрепить">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="${c.pin ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.8"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+            </button>
+          </div>
+          ${body}
+        </div>`;
+      }).join('') : `<div style="padding:36px 12px;text-align:center;color:var(--k-ink-muted)">Ничего не найдено</div>`;
+
+      box.querySelectorAll('.clip-card').forEach(card => {
+        card.addEventListener('click', e => {
+          const pinBtn = e.target.closest('[data-pin]');
+          if (pinBtn) {
+            const item = CLIPS.find(x => x.id === Number(pinBtn.dataset.pin));
+            item.pin = !item.pin;
+            renderClips();
+            return;
+          }
+          st.activeClipId = Number(card.dataset.cid);
+          renderClips();
+          showToast('Вставлено в активное окно');
+        });
+      });
+    }
+
+    document.getElementById('clipSearch').addEventListener('input', e => { st.clipSearch = e.target.value; renderClips(); });
+    document.getElementById('btnClearClips').addEventListener('click', () => {
+      CLIPS = CLIPS.filter(c => c.pin);
+      renderClips();
+      showToast('Незакреплённые записи удалены');
+    });
+
+    initSeg('segClip', v => { st.clipFilter = v; renderClips(); });
+    initSeg('segMode', v => {
+      document.getElementById('colLeft').style.display = (v === 'all' || v === 'alttab' || v === 'osd') ? 'flex' : 'none';
+      document.getElementById('boxAltTab').style.display = (v === 'all' || v === 'alttab') ? 'flex' : 'none';
+      document.getElementById('boxOsd').style.display = (v === 'all' || v === 'osd') ? 'flex' : 'none';
+      document.getElementById('colRight').style.display = (v === 'all' || v === 'clip') ? 'flex' : 'none';
+    });
+
+    document.addEventListener('keydown', e => {
+      if (document.activeElement.tagName === 'INPUT') return;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        const idx = WINDOWS.findIndex(w => w.id === st.activeWinId);
+        const next = WINDOWS[(idx + (e.key === 'ArrowRight' ? 1 : -1) + WINDOWS.length) % WINDOWS.length];
+        st.activeWinId = next.id;
+        renderWindows();
+      }
+    });
+
+    renderWindows();
+    renderClips();
+  </script>
+</body>
+</html>

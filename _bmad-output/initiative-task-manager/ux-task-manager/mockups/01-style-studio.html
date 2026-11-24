@@ -1,0 +1,1035 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrismBar 2.0 — Студия стиля</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&family=Unbounded:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --k-bg-canvas: #0e0e11;
+      --k-bg-rail: #121216;
+      --k-bg-surface-1: #17171c;
+      --k-bg-surface-2: #1f1f26;
+      --k-bg-surface-3: #282831;
+      --k-bg-elevated: rgba(24, 24, 30, 0.98);
+      --k-border-hairline: rgba(244, 244, 246, 0.075);
+      --k-border-strong: rgba(244, 244, 246, 0.155);
+      --k-ink-primary: #f4f4f6;
+      --k-ink-secondary: #a6a6b2;
+      --k-ink-muted: #9696a5;
+      --k-accent: #d95826;
+      --k-accent-btn: #bd461a;
+      --k-accent-btn-hover: #a63a13;
+      --k-accent-soft: rgba(217, 88, 38, 0.14);
+      --k-accent-border: rgba(217, 88, 38, 0.36);
+      --k-emerald: #2ea06b;
+      --k-amber: #d9912b;
+      --k-danger: #d95555;
+      --k-font-display: 'Unbounded', 'Manrope', system-ui, sans-serif;
+      --k-font-sans: 'Manrope', 'Segoe UI Variable Text', system-ui, sans-serif;
+      --k-font-mono: 'JetBrains Mono', 'Cascadia Mono', monospace;
+      --k-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+      --pv-canvas: #0e0e11;
+      --pv-rail: #121216;
+      --pv-surface-1: #17171c;
+      --pv-surface-2: #1f1f26;
+      --pv-accent: #d95826;
+      --pv-accent-soft: rgba(217, 88, 38, 0.14);
+      --pv-accent-border: rgba(217, 88, 38, 0.38);
+      --pv-radius-card: 10px;
+      --pv-radius-row: 8px;
+      --pv-row-h: 36px;
+      --pv-blur: 0px;
+      --pv-ok: #2ea06b;
+      --pv-warn: #d9912b;
+      --pv-danger: #d95555;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      min-height: 100%;
+      width: 100%;
+      background: #0e0e11;
+      color: var(--k-ink-primary);
+      font-family: var(--k-font-sans);
+      font-size: 13px;
+      line-height: 1.42;
+      color-scheme: dark;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(244, 244, 246, 0.14); border-radius: 9999px; }
+    .mono { font-family: var(--k-font-mono); font-variant-numeric: tabular-nums; }
+
+    /* Top Mockup Switcher */
+    .mockup-nav {
+      min-height: 36px;
+      background: #09090b;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 16px;
+      gap: 12px;
+    }
+    .mockup-nav-links { display: flex; align-items: center; gap: 6px; }
+    .mockup-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--k-ink-muted);
+      text-decoration: none;
+      transition: background-color 140ms var(--k-ease-out), color 140ms var(--k-ease-out);
+    }
+    .mockup-link:hover { color: var(--k-ink-primary); background: var(--k-bg-surface-1); }
+    .mockup-link.active { color: var(--k-ink-primary); background: var(--k-bg-surface-2); }
+    .mockup-link-dot { width: 6px; height: 6px; border-radius: 9999px; background: var(--k-accent); }
+    .mockup-badge { font-size: 12px; color: var(--k-ink-muted); font-family: var(--k-font-mono); }
+
+    /* Focused Sidebar-Free Studio Workspace */
+    .studio-shell {
+      height: calc(100vh - 38px);
+      width: 100vw;
+      display: flex;
+      flex-direction: column;
+      background: var(--k-bg-canvas);
+    }
+
+    .topbar {
+      min-height: 52px;
+      flex-shrink: 0;
+      padding: 10px 24px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      background: var(--k-bg-canvas);
+    }
+    .topbar-left { display: flex; align-items: center; gap: 12px; }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--k-accent-soft);
+      border: 1px solid var(--k-accent-border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--k-accent);
+      flex-shrink: 0;
+    }
+    .topbar h1 {
+      font-family: var(--k-font-display);
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--k-ink-primary);
+    }
+    .rev-pill {
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      font-size: 12px;
+      color: var(--k-ink-secondary);
+      font-family: var(--k-font-mono);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .status-dot { width: 7px; height: 7px; border-radius: 9999px; background: var(--k-emerald); display: inline-block; }
+
+    .topbar-actions { display: flex; align-items: center; gap: 8px; }
+    .btn {
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--k-border-hairline);
+      background: var(--k-bg-surface-1);
+      color: var(--k-ink-primary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 140ms var(--k-ease-out), border-color 140ms var(--k-ease-out), transform 120ms var(--k-ease-out);
+    }
+    .btn:hover { background: var(--k-bg-surface-2); border-color: var(--k-border-strong); }
+    .btn:active { transform: scale(0.98); }
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--k-ink-secondary); }
+    .btn-ghost:hover { background: var(--k-bg-surface-2); color: var(--k-ink-primary); }
+    .btn-primary {
+      background: var(--k-accent-btn);
+      border-color: var(--k-accent-btn);
+      color: #f4f4f6;
+    }
+    .btn-primary:hover { background: var(--k-accent-btn-hover); border-color: var(--k-accent-btn-hover); }
+
+    /* Clean 2-Column Content Grid */
+    .studio-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(430px, 500px) minmax(0, 1fr);
+    }
+    .controls-pane {
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 24px;
+      border-right: 1px solid var(--k-border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .preview-pane {
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .studio-card {
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .card-head h2 { font-family: var(--k-font-display); font-size: 14px; font-weight: 600; letter-spacing: -0.015em; }
+    .card-meta { font-size: 12px; color: var(--k-ink-secondary); }
+
+    .preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .preset-chip {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+    }
+    .preset-chip:hover { color: var(--k-ink-primary); border-color: var(--k-border-strong); }
+    .preset-chip.active { background: var(--k-accent-soft); border-color: var(--k-accent-border); color: var(--k-ink-primary); font-weight: 600; }
+    .preset-dot { width: 10px; height: 10px; border-radius: 9999px; border: 1px solid rgba(255, 255, 255, 0.25); }
+
+    .base-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    .base-tile {
+      padding: 10px 8px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+    }
+    .base-tile:hover { color: var(--k-ink-primary); border-color: var(--k-border-strong); }
+    .base-tile.active { border-color: var(--k-accent); background: var(--k-bg-surface-3); color: var(--k-ink-primary); font-weight: 600; }
+    .split-swatch { width: 100%; height: 24px; border-radius: 6px; overflow: hidden; display: flex; border: 1px solid rgba(244, 244, 246, 0.12); }
+    .split-swatch span { flex: 1; height: 100%; }
+
+    .accordion-toggle {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+    }
+    .accordion-toggle:hover { color: var(--k-ink-primary); border-color: var(--k-border-strong); }
+    .accordion-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+    .accordion-body { display: none; flex-direction: column; gap: 12px; padding-top: 4px; }
+    .accordion-body.open { display: flex; }
+
+    .slider-field { display: flex; flex-direction: column; gap: 6px; }
+    .slider-label-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--k-ink-secondary); }
+    .k-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border-radius: 9999px;
+      background: var(--k-bg-surface-3);
+      outline: none;
+      cursor: pointer;
+    }
+    .k-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 15px;
+      height: 15px;
+      border-radius: 9999px;
+      background: var(--k-ink-primary);
+      border: 2px solid var(--k-bg-canvas);
+      cursor: pointer;
+    }
+    .k-slider.rainbow { background: linear-gradient(90deg, #ef4444, #f59e0b, #22c55e, #06b6d4, #6366f1, #ec4899, #ef4444); }
+
+    .accent-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .swatch-list { display: flex; align-items: center; gap: 8px; }
+    .swatch-btn { width: 26px; height: 26px; border-radius: 9999px; border: 2px solid transparent; cursor: pointer; }
+    .swatch-btn.active { border-color: var(--k-ink-primary); box-shadow: 0 0 0 2px var(--k-bg-surface-1); }
+    .hex-input {
+      width: 88px;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 8px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+      color: var(--k-ink-primary);
+      font-family: var(--k-font-mono);
+      font-size: 12px;
+      outline: none;
+    }
+    .contrast-chip {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 8px;
+      background: rgba(46, 160, 107, 0.14);
+      border: 1px solid rgba(46, 160, 107, 0.32);
+      color: #5cd49b;
+      font-family: var(--k-font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .seg-control {
+      position: relative;
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--k-bg-surface-2);
+      border: 1px solid var(--k-border-hairline);
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      height: calc(100% - 6px);
+      border-radius: 8px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      pointer-events: none;
+      transition: transform 170ms var(--k-ease-out);
+      z-index: 0;
+    }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      height: 28px;
+      padding: 0 10px;
+      border: 0;
+      background: transparent;
+      color: var(--k-ink-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .seg-btn.active { color: var(--k-ink-primary); font-weight: 600; }
+
+    .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .setting-label { font-size: 13px; font-weight: 500; }
+    .setting-sub { font-size: 12px; color: var(--k-ink-muted); }
+
+    .scrim-badge {
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      color: #7dd3fc;
+      font-size: 12px;
+      font-weight: 600;
+      display: none;
+    }
+    .scrim-badge.visible { display: inline-flex; }
+
+    /* Live Preview Stage */
+    .preview-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .preview-head h2 { font-family: var(--k-font-display); font-size: 15px; font-weight: 600; letter-spacing: -0.015em; }
+    .target-pills { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+    .target-pill {
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: var(--k-bg-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      font-size: 12px;
+      color: var(--k-ink-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .preview-stage {
+      flex: 1;
+      min-height: 460px;
+      border-radius: 14px;
+      border: 1px solid var(--k-border-hairline);
+      background:
+        radial-gradient(circle at 22% 18%, rgba(255, 255, 255, 0.03), transparent 46%),
+        linear-gradient(155deg, #101218 0%, #09090c 100%);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      gap: 14px;
+    }
+
+    .pv-explorer {
+      border-radius: var(--pv-radius-card);
+      border: 1px solid var(--k-border-strong);
+      background-color: var(--pv-canvas);
+      backdrop-filter: blur(var(--pv-blur));
+      display: grid;
+      grid-template-columns: 162px minmax(0, 1fr);
+      overflow: hidden;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+    }
+    .pv-rail {
+      background: var(--pv-rail);
+      border-right: 1px solid var(--k-border-hairline);
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .pv-rail-title { font-family: var(--k-font-display); font-size: 12px; font-weight: 600; margin-bottom: 6px; padding: 0 6px; }
+    .pv-rail-item {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--pv-radius-row);
+      font-size: 12px;
+      color: var(--k-ink-secondary);
+      display: flex;
+      align-items: center;
+      position: relative;
+    }
+    .pv-rail-item.active { background: var(--pv-accent-soft); color: var(--k-ink-primary); font-weight: 600; }
+    .pv-rail-item.active::before {
+      content: "";
+      position: absolute;
+      left: 2px;
+      top: 6px;
+      bottom: 6px;
+      width: 2.5px;
+      border-radius: 9999px;
+      background: var(--pv-accent);
+    }
+    .pv-main { display: flex; flex-direction: column; min-width: 0; }
+    .pv-topbar {
+      min-height: 42px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--k-border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .pv-crumb { font-size: 12px; color: var(--k-ink-secondary); display: flex; align-items: center; gap: 6px; }
+    .pv-crumb strong { color: var(--k-ink-primary); }
+    .pv-search {
+      height: 28px;
+      width: 170px;
+      padding: 0 10px;
+      border-radius: var(--pv-radius-row);
+      background: var(--pv-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      font-size: 12px;
+      color: var(--k-ink-muted);
+      display: flex;
+      align-items: center;
+    }
+    .pv-list { padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+    .pv-list.scrim-on { background: rgba(9, 9, 12, 0.78); }
+    .pv-row {
+      min-height: var(--pv-row-h);
+      padding: 7px 10px;
+      border-radius: var(--pv-radius-row);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--k-ink-primary);
+    }
+    .pv-row.selected { background: var(--pv-accent-soft); border: 1px solid var(--pv-accent-border); }
+    .pv-row-meta { font-family: var(--k-font-mono); font-size: 12px; color: var(--k-ink-muted); }
+
+    .pv-telemetry {
+      background: var(--pv-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      border-radius: var(--pv-radius-card);
+      padding: 12px 14px;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .pv-metric {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--k-bg-rail);
+    }
+    .pv-metric-k { font-size: 12px; color: var(--k-ink-muted); white-space: nowrap; }
+    .pv-metric-v { font-family: var(--k-font-mono); font-size: 12px; font-weight: 600; white-space: nowrap; }
+
+    .pv-mid-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: stretch;
+    }
+    .pv-alert-card {
+      background: var(--pv-surface-1);
+      border: 1px solid var(--k-border-hairline);
+      border-radius: var(--pv-radius-card);
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .pv-osd-mini {
+      background: var(--pv-rail);
+      border: 1px solid var(--k-border-strong);
+      border-radius: var(--pv-radius-card);
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 210px;
+    }
+
+    /* Locked 52px PrismBar Dock Invariant */
+    .pv-dock {
+      height: 52px;
+      margin-top: auto;
+      flex-shrink: 0;
+      border-radius: 12px;
+      background: var(--pv-rail);
+      border: 1px solid var(--k-border-strong);
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .pv-dock-group { display: flex; align-items: center; gap: 6px; }
+    .pv-dock-app {
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: var(--pv-surface-2);
+      border: 1px solid var(--k-border-hairline);
+      display: inline-flex;
+      align-items: center;
+      font-size: 12px;
+      color: var(--k-ink-primary);
+      position: relative;
+      white-space: nowrap;
+    }
+    .pv-dock-app.active::after {
+      content: "";
+      position: absolute;
+      bottom: 3px;
+      left: 50%;
+      width: 14px;
+      height: 2px;
+      border-radius: 9999px;
+      background: var(--pv-accent);
+      transform: translateX(-50%);
+    }
+    .pv-dock-tray { display: flex; align-items: center; gap: 10px; font-family: var(--k-font-mono); font-size: 12px; color: var(--k-ink-secondary); white-space: nowrap; }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      font-size: 12px;
+      font-weight: 500;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      opacity: 0;
+      transform: translate3d(0, 10px, 0);
+      pointer-events: none;
+      transition: transform 200ms var(--k-ease-out), opacity 180ms var(--k-ease-out);
+      z-index: 60;
+    }
+    .toast.show { opacity: 1; transform: translate3d(0, 0, 0); }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 6, 9, 0.72);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 70;
+      padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-box {
+      width: 100%;
+      max-width: 480px;
+      background: var(--k-bg-elevated);
+      border: 1px solid var(--k-border-strong);
+      border-radius: 14px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .json-area {
+      width: 100%;
+      height: 180px;
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--k-bg-rail);
+      border: 1px solid var(--k-border-hairline);
+      color: var(--k-ink-primary);
+      font-family: var(--k-font-mono);
+      font-size: 12px;
+      resize: none;
+      outline: none;
+    }
+  </style>
+</head>
+<body>
+  <nav class="mockup-nav" aria-label="Навигация по макетам PrismBar 2.0">
+    <div class="mockup-nav-links">
+      <a class="mockup-link active" href="01-style-studio.html"><span class="mockup-link-dot"></span>Студия стиля</a>
+      <a class="mockup-link" href="02-obsidian-explorer.html">Obsidian Explorer</a>
+      <a class="mockup-link" href="03-obsidian-task-manager.html">Obsidian Task Manager</a>
+      <a class="mockup-link" href="04-overlays-alttab-osd-clipboard.html">Alt+Tab · OSD · Буфер Win+V</a>
+    </div>
+    <span class="mockup-badge">Architectural Obsidian · theme.json v2</span>
+  </nav>
+
+  <div class="studio-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        </div>
+        <h1>Студия стиля</h1>
+        <span class="rev-pill"><span class="status-dot"></span>theme.json · <span id="revText">r42</span></span>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn" id="btnJsonModal">Экспорт / Импорт</button>
+        <button type="button" class="btn btn-ghost" id="btnReset">Сбросить</button>
+        <button type="button" class="btn btn-primary" id="btnApplyAll">Применить ко всей экосистеме</button>
+      </div>
+    </header>
+
+    <div class="studio-grid">
+      <section class="controls-pane" aria-label="Настройки стиля">
+        <div class="studio-card">
+          <div class="card-head">
+            <h2>База поверхности</h2>
+            <span class="card-meta" id="activeBaseLabel">Обсидиан</span>
+          </div>
+
+          <div class="preset-row">
+            <button type="button" class="preset-chip active" data-preset="kapsula"><span class="preset-dot" style="background:#d95826"></span>Обсидиан</button>
+            <button type="button" class="preset-chip" data-preset="oled"><span class="preset-dot" style="background:#4f86f7"></span>Ночной OLED</button>
+            <button type="button" class="preset-chip" data-preset="frosted"><span class="preset-dot" style="background:#2db57d"></span>Матовое стекло</button>
+            <button type="button" class="preset-chip" id="btnSavePreset">+ Сохранить</button>
+          </div>
+
+          <div class="base-grid">
+            <button type="button" class="base-tile active" data-base="obsidian" data-canvas="#0e0e11" data-rail="#121216" data-s1="#17171c" data-s2="#1f1f26" data-name="Обсидиан">
+              <div class="split-swatch"><span style="background:#0e0e11"></span><span style="background:#17171c"></span></div><span>Обсидиан</span>
+            </button>
+            <button type="button" class="base-tile" data-base="midnight" data-canvas="#0b101b" data-rail="#0e1422" data-s1="#131a29" data-s2="#1b2438" data-name="Полночь">
+              <div class="split-swatch"><span style="background:#0b101b"></span><span style="background:#131a29"></span></div><span>Полночь</span>
+            </button>
+            <button type="button" class="base-tile" data-base="espresso" data-canvas="#130f0d" data-rail="#171210" data-s1="#1d1714" data-s2="#271f1b" data-name="Эспрессо">
+              <div class="split-swatch"><span style="background:#130f0d"></span><span style="background:#1d1714"></span></div><span>Эспрессо</span>
+            </button>
+            <button type="button" class="base-tile" data-base="pine" data-canvas="#0b1310" data-rail="#0e1714" data-s1="#131e19" data-s2="#1a2822" data-name="Хвоя">
+              <div class="split-swatch"><span style="background:#0b1310"></span><span style="background:#131e19"></span></div><span>Хвоя</span>
+            </button>
+            <button type="button" class="base-tile" data-base="graphite" data-canvas="#16161a" data-rail="#1a1a20" data-s1="#202026" data-s2="#292932" data-name="Графит">
+              <div class="split-swatch"><span style="background:#16161a"></span><span style="background:#202026"></span></div><span>Графит</span>
+            </button>
+            <button type="button" class="base-tile" data-base="oled" data-canvas="#050507" data-rail="#0a0a0d" data-s1="#101014" data-s2="#18181f" data-name="OLED">
+              <div class="split-swatch"><span style="background:#050507"></span><span style="background:#101014"></span></div><span>OLED</span>
+            </button>
+            <button type="button" class="base-tile" data-base="basalt" data-canvas="#111318" data-rail="#14171d" data-s1="#1a1d24" data-s2="#222630" data-name="Базальт">
+              <div class="split-swatch"><span style="background:#111318"></span><span style="background:#1a1d24"></span></div><span>Базальт</span>
+            </button>
+            <button type="button" class="base-tile" data-base="amethyst" data-canvas="#13101a" data-rail="#16131f" data-s1="#1d1827" data-s2="#272034" data-name="Аметист">
+              <div class="split-swatch"><span style="background:#13101a"></span><span style="background:#1d1827"></span></div><span>Аметист</span>
+            </button>
+          </div>
+
+          <button type="button" class="accordion-toggle" id="fineToggle" aria-expanded="false">
+            <span>Тонкая настройка базы и движения</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="accordion-body" id="fineBody">
+            <div class="slider-field">
+              <div class="slider-label-row"><span>Оттенок базы</span><span class="mono" id="bgTintVal">0°</span></div>
+              <input type="range" class="k-slider" id="bgHueSlider" min="0" max="360" value="240" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-label-row"><span>Палитра статусов</span><span id="semVal">Стандартная</span></div>
+              <div class="seg-control" id="segSemantic">
+                <div class="seg-thumb"></div>
+                <button type="button" class="seg-btn active" data-val="standard">Стандарт</button>
+                <button type="button" class="seg-btn" data-val="muted">Приглуш.</button>
+                <button type="button" class="seg-btn" data-val="high">Контраст</button>
+              </div>
+            </div>
+            <div class="slider-field">
+              <div class="slider-label-row"><span>Профиль движения</span><span id="motionVal">Плавная пружина</span></div>
+              <div class="seg-control" id="segMotion">
+                <div class="seg-thumb"></div>
+                <button type="button" class="seg-btn active" data-val="spring">Пружина</button>
+                <button type="button" class="seg-btn" data-val="fast">Быстрый</button>
+                <button type="button" class="seg-btn" data-val="none">Без аним.</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="studio-card">
+          <div class="card-head">
+            <h2>Акцентный цвет</h2>
+            <div class="contrast-chip" id="contrastChip">AA 4.9:1</div>
+          </div>
+          <div class="accent-row">
+            <div class="swatch-list">
+              <button type="button" class="swatch-btn active" style="background:#d95826" data-hex="#d95826" aria-label="Терракота"></button>
+              <button type="button" class="swatch-btn" style="background:#4f86f7" data-hex="#4f86f7" aria-label="Кобальт"></button>
+              <button type="button" class="swatch-btn" style="background:#2db57d" data-hex="#2db57d" aria-label="Изумруд"></button>
+              <button type="button" class="swatch-btn" style="background:#9a75f5" data-hex="#9a75f5" aria-label="Аметист"></button>
+              <button type="button" class="swatch-btn" style="background:#e59f30" data-hex="#e59f30" aria-label="Янтарь"></button>
+              <button type="button" class="swatch-btn" style="background:#e65d78" data-hex="#e65d78" aria-label="Гранат"></button>
+            </div>
+            <input type="text" class="hex-input" id="hexInput" value="#d95826" maxlength="7" aria-label="HEX цвет акцента" />
+          </div>
+          <div class="slider-field">
+            <div class="slider-label-row"><span>Спектр акцента</span><span class="mono" id="hueVal">17°</span></div>
+            <input type="range" class="k-slider rainbow" id="hueSlider" min="0" max="360" value="17" />
+          </div>
+        </div>
+
+        <div class="studio-card">
+          <div class="card-head">
+            <h2>Материал и прозрачность</h2>
+            <span class="scrim-badge" id="scrimBadge">Защита контраста &lt;70%</span>
+          </div>
+          <div class="seg-control" id="segGlass">
+            <div class="seg-thumb"></div>
+            <button type="button" class="seg-btn active" data-val="off">Матовый</button>
+            <button type="button" class="seg-btn" data-val="subtle">Лёгкое</button>
+            <button type="button" class="seg-btn" data-val="frosted">Матовое</button>
+            <button type="button" class="seg-btn" data-val="liquid">Жидкое</button>
+          </div>
+          <div class="setting-row" id="nativeRow" style="display:none">
+            <div>
+              <div class="setting-label">Подложка Windows</div>
+              <div class="setting-sub">Аппаратный композитор окон</div>
+            </div>
+            <div class="seg-control" id="segNative" style="min-width:210px">
+              <div class="seg-thumb"></div>
+              <button type="button" class="seg-btn" data-val="none">Нет</button>
+              <button type="button" class="seg-btn active" data-val="mica">Mica</button>
+              <button type="button" class="seg-btn" data-val="acrylic">Acrylic</button>
+            </div>
+          </div>
+          <div class="slider-field">
+            <div class="slider-label-row"><span>Непрозрачность окон</span><span class="mono" id="alphaVal">100%</span></div>
+            <input type="range" class="k-slider" id="alphaSlider" min="55" max="100" value="100" />
+          </div>
+        </div>
+
+        <div class="studio-card">
+          <div class="card-head">
+            <h2>Плотность и радиусы</h2>
+            <span class="card-meta">Панель задач всегда 52px</span>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">Плотность списков</div><div class="setting-sub">Высота строк и отступы</div></div>
+            <div class="seg-control" id="segDensity" style="min-width:216px">
+              <div class="seg-thumb"></div>
+              <button type="button" class="seg-btn active" data-val="comfortable">Комфорт</button>
+              <button type="button" class="seg-btn" data-val="compact">Компакт</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">Скругления границ</div><div class="setting-sub">Окна, карточки и кнопки</div></div>
+            <div class="seg-control" id="segRadius" style="min-width:228px">
+              <div class="seg-thumb"></div>
+              <button type="button" class="seg-btn" data-val="6">6px</button>
+              <button type="button" class="seg-btn active" data-val="10">10px</button>
+              <button type="button" class="seg-btn" data-val="14">14px</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live Preview -->
+      <section class="preview-pane" aria-label="Живой предпросмотр экосистемы">
+        <div class="preview-head">
+          <h2>Предпросмотр Экосистемы</h2>
+          <div class="target-pills">
+            <span class="target-pill"><span class="status-dot"></span>PrismBar</span>
+            <span class="target-pill"><span class="status-dot"></span>Explorer</span>
+            <span class="target-pill"><span class="status-dot"></span>Диспетчер</span>
+            <span class="target-pill"><span class="status-dot"></span>Kapsula</span>
+          </div>
+        </div>
+
+        <div class="preview-stage">
+          <div class="pv-explorer">
+            <div class="pv-rail">
+              <div class="pv-rail-title">Obsidian Explorer</div>
+              <div class="pv-rail-item active">Проекты</div>
+              <div class="pv-rail-item">Загрузки</div>
+              <div class="pv-rail-item">Скриншоты</div>
+              <div class="pv-rail-item">Диск C:</div>
+            </div>
+            <div class="pv-main">
+              <div class="pv-topbar">
+                <div class="pv-crumb">Projects <span>/</span> <strong>PrismBar</strong></div>
+                <div class="pv-search">Поиск...</div>
+              </div>
+              <div class="pv-list" id="pvList">
+                <div class="pv-row selected"><span>theme.json</span><span class="pv-row-meta">4.2 КБ</span></div>
+                <div class="pv-row"><span>file_explorer.rs</span><span class="pv-row-meta">64.8 КБ</span></div>
+                <div class="pv-row"><span>tokens.css</span><span class="pv-row-meta">28.1 КБ</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="pv-telemetry">
+            <div class="pv-metric"><span class="pv-metric-k">ЦП</span><span class="pv-metric-v">34% · 58°C</span></div>
+            <div class="pv-metric"><span class="pv-metric-k">ОЗУ</span><span class="pv-metric-v">18.4 / 32 ГБ</span></div>
+            <div class="pv-metric"><span class="pv-metric-k">ГП dGPU</span><span class="pv-metric-v" style="color:var(--pv-ok)">22% · 54°C</span></div>
+            <div class="pv-metric"><span class="pv-metric-k">Диск NVMe</span><span class="pv-metric-v">48 МБ/с</span></div>
+          </div>
+
+          <div class="pv-mid-row">
+            <div class="pv-alert-card">
+              <div style="display:flex;align-items:center;gap:10px">
+                <span style="width:8px;height:8px;border-radius:9999px;background:var(--pv-danger)"></span>
+                <span style="font-size:12px;font-weight:500">Adobe Premiere Pro · Не отвечает</span>
+              </div>
+              <span style="padding:4px 10px;border-radius:6px;background:rgba(217,85,85,0.16);color:#fca5a5;font-size:12px;font-weight:600">Снять</span>
+            </div>
+            <div class="pv-osd-mini">
+              <span style="font-size:12px;color:var(--k-ink-secondary)">Звук</span>
+              <div style="flex:1;height:4px;border-radius:9999px;background:var(--k-bg-surface-3);overflow:hidden"><div style="width:68%;height:100%;background:var(--pv-accent)"></div></div>
+              <span class="mono" style="font-size:12px">68%</span>
+            </div>
+          </div>
+
+          <div class="pv-dock" aria-label="Панель задач PrismBar 52px">
+            <div class="pv-dock-group">
+              <div class="pv-dock-app active">Студия</div>
+              <div class="pv-dock-app">Explorer</div>
+              <div class="pv-dock-app">Kapsula</div>
+              <div class="pv-dock-app">Диспетчер</div>
+            </div>
+            <div class="pv-dock-tray"><span>РУС</span><span>34%</span><span>14:20</span></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="jsonModal" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="card-head">
+        <h2>Профиль темы экосистемы (theme.json)</h2>
+        <button type="button" class="btn btn-ghost" id="btnCloseModal">Закрыть</button>
+      </div>
+      <textarea class="json-area" id="jsonArea" spellcheck="false"></textarea>
+      <div class="topbar-actions" style="justify-content:flex-end">
+        <button type="button" class="btn" id="btnCopyJson">Копировать</button>
+        <button type="button" class="btn btn-primary" id="btnApplyJson">Применить JSON</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"><span class="status-dot"></span><span id="toastText">Синхронизировано</span></div>
+
+  <script>
+    const state = { base: 'obsidian', baseName: 'Обсидиан', canvas: '#0e0e11', rail: '#121216', s1: '#17171c', s2: '#1f1f26', accent: '#d95826', hue: 17, glass: 'off', nativeMat: 'mica', alpha: 100, density: 'comfortable', radius: 10, semantic: 'standard', motion: 'spring', rev: 42 };
+    const root = document.documentElement;
+    const toastEl = document.getElementById('toast');
+    let toastTimer = null;
+
+    function showToast(msg) {
+      document.getElementById('toastText').textContent = msg;
+      toastEl.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+    }
+    function hexToRgb(hex) {
+      const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+      return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [217, 88, 38];
+    }
+    function hslToHex(h, s, l) {
+      s /= 100; l /= 100;
+      const a = s * Math.min(l, 1 - l);
+      const f = n => { const k = (n + h / 30) % 12; const c = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1); return Math.round(255 * c).toString(16).padStart(2, '0'); };
+      return '#' + f(0) + f(8) + f(4);
+    }
+    function lum([r, g, b]) {
+      return [r, g, b].map(v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); })
+        .reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+    }
+    function rgbaFromHex(hex, a) { const [r, g, b] = hexToRgb(hex); return `rgba(${r}, ${g}, ${b}, ${a})`; }
+    function syncSegThumb(seg) {
+      const thumb = seg.querySelector('.seg-thumb'), active = seg.querySelector('.seg-btn.active');
+      if (!thumb || !active) return;
+      const sr = seg.getBoundingClientRect(), br = active.getBoundingClientRect();
+      thumb.style.width = `${Math.round(br.width)}px`;
+      thumb.style.transform = `translate3d(${Math.round(br.left - sr.left - 3)}px, 0, 0)`;
+    }
+    function initSegmented(id, cb) {
+      const seg = document.getElementById(id);
+      if (!seg) return;
+      seg.querySelectorAll('.seg-btn').forEach(btn => btn.addEventListener('click', () => {
+        seg.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        syncSegThumb(seg);
+        cb(btn.dataset.val, btn.textContent.trim());
+      }));
+      requestAnimationFrame(() => syncSegThumb(seg));
+      window.addEventListener('resize', () => syncSegThumb(seg));
+    }
+    function applyPreview() {
+      const a = state.alpha / 100;
+      const blurMap = { off: '0px', subtle: '8px', frosted: '18px', liquid: '28px' };
+      root.style.setProperty('--pv-canvas', a < 1 ? rgbaFromHex(state.canvas, a) : state.canvas);
+      root.style.setProperty('--pv-rail', a < 1 ? rgbaFromHex(state.rail, Math.min(1, a + 0.06)) : state.rail);
+      root.style.setProperty('--pv-surface-1', state.s1);
+      root.style.setProperty('--pv-surface-2', state.s2);
+      root.style.setProperty('--pv-accent', state.accent);
+      root.style.setProperty('--pv-accent-soft', rgbaFromHex(state.accent, 0.16));
+      root.style.setProperty('--pv-accent-border', rgbaFromHex(state.accent, 0.4));
+      root.style.setProperty('--pv-blur', state.glass === 'off' ? '0px' : blurMap[state.glass]);
+      root.style.setProperty('--pv-radius-card', state.radius + 'px');
+      root.style.setProperty('--pv-radius-row', Math.max(6, state.radius - 2) + 'px');
+      root.style.setProperty('--pv-row-h', state.density === 'compact' ? '30px' : '36px');
+      const [ok, warn, danger] = { standard: ['#2ea06b', '#d9912b', '#d95555'], muted: ['#429972', '#bf8c40', '#c46268'], high: ['#4ade80', '#fbbf24', '#f87171'] }[state.semantic];
+      root.style.setProperty('--pv-ok', ok); root.style.setProperty('--pv-warn', warn); root.style.setProperty('--pv-danger', danger);
+      document.getElementById('pvList').classList.toggle('scrim-on', state.alpha < 70);
+      document.getElementById('scrimBadge').classList.toggle('visible', state.alpha < 70);
+      document.getElementById('activeBaseLabel').textContent = state.baseName;
+      document.getElementById('alphaVal').textContent = state.alpha + '%';
+      const l1 = lum(hexToRgb(state.accent)), l2 = lum(hexToRgb(state.canvas));
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      document.getElementById('contrastChip').textContent = (ratio >= 4.5 ? 'AA ' : 'Низкий ') + ratio.toFixed(1) + ':1';
+    }
+    document.querySelectorAll('.base-tile').forEach(tile => tile.addEventListener('click', () => {
+      document.querySelectorAll('.base-tile').forEach(t => t.classList.remove('active'));
+      tile.classList.add('active');
+      Object.assign(state, { base: tile.dataset.base, baseName: tile.dataset.name, canvas: tile.dataset.canvas, rail: tile.dataset.rail, s1: tile.dataset.s1, s2: tile.dataset.s2 });
+      applyPreview();
+    }));
+    document.querySelectorAll('.preset-chip[data-preset]').forEach(chip => chip.addEventListener('click', () => {
+      document.querySelectorAll('.preset-chip[data-preset]').forEach(c => c.classList.remove('active'));
+      chip.classList.add('active');
+      const p = chip.dataset.preset;
+      if (p === 'kapsula') { document.querySelector('.base-tile[data-base="obsidian"]').click(); setAccent('#d95826', 17); setGlass('off', 100); }
+      else if (p === 'oled') { document.querySelector('.base-tile[data-base="oled"]').click(); setAccent('#4f86f7', 220); setGlass('off', 100); }
+      else { document.querySelector('.base-tile[data-base="basalt"]').click(); setAccent('#2db57d', 156); setGlass('frosted', 76); }
+      showToast('Пресет применён к предпросмотру');
+    }));
+    function setAccent(hex, hue) {
+      state.accent = hex;
+      if (typeof hue === 'number') { state.hue = hue; document.getElementById('hueSlider').value = hue; document.getElementById('hueVal').textContent = hue + '°'; }
+      document.getElementById('hexInput').value = hex;
+      document.querySelectorAll('.swatch-btn').forEach(b => b.classList.toggle('active', b.dataset.hex === hex));
+      applyPreview();
+    }
+    function setGlass(mode, alpha) {
+      state.glass = mode; state.alpha = alpha; document.getElementById('alphaSlider').value = alpha;
+      document.getElementById('nativeRow').style.display = mode === 'off' ? 'none' : 'flex';
+      const seg = document.getElementById('segGlass');
+      seg.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.val === mode));
+      syncSegThumb(seg); applyPreview();
+    }
+    document.querySelectorAll('.swatch-btn').forEach(b => b.addEventListener('click', () => setAccent(b.dataset.hex)));
+    document.getElementById('hueSlider').addEventListener('input', e => { const h = Number(e.target.value); document.getElementById('hueVal').textContent = h + '°'; setAccent(hslToHex(h, 72, 54)); });
+    document.getElementById('hexInput').addEventListener('change', e => { const v = e.target.value.trim(); if (/^#[0-9a-f]{6}$/i.test(v)) setAccent(v.toLowerCase()); });
+    document.getElementById('alphaSlider').addEventListener('input', e => { state.alpha = Number(e.target.value); if (state.alpha < 100 && state.glass === 'off') setGlass('subtle', state.alpha); applyPreview(); });
+    document.getElementById('bgHueSlider').addEventListener('input', e => { const h = Number(e.target.value); document.getElementById('bgTintVal').textContent = h + '°'; Object.assign(state, { baseName: 'Своя база', canvas: hslToHex(h, 16, 6), rail: hslToHex(h, 16, 8), s1: hslToHex(h, 15, 11), s2: hslToHex(h, 14, 15) }); applyPreview(); });
+    initSegmented('segGlass', val => setGlass(val, { off: 100, subtle: 88, frosted: 74, liquid: 62 }[val]));
+    initSegmented('segNative', val => { state.nativeMat = val; });
+    initSegmented('segDensity', val => { state.density = val; applyPreview(); });
+    initSegmented('segRadius', val => { state.radius = Number(val); applyPreview(); });
+    initSegmented('segSemantic', (val, t) => { state.semantic = val; document.getElementById('semVal').textContent = t; applyPreview(); });
+    initSegmented('segMotion', (val, t) => { state.motion = val; document.getElementById('motionVal').textContent = t; });
+    document.getElementById('fineToggle').addEventListener('click', e => {
+      const exp = e.currentTarget.getAttribute('aria-expanded') === 'true';
+      e.currentTarget.setAttribute('aria-expanded', String(!exp));
+      document.getElementById('fineBody').classList.toggle('open', !exp);
+      requestAnimationFrame(() => { syncSegThumb(document.getElementById('segSemantic')); syncSegThumb(document.getElementById('segMotion')); });
+    });
+    document.getElementById('btnApplyAll').addEventListener('click', () => { state.rev++; document.getElementById('revText').textContent = 'r' + state.rev; showToast('Профиль theme.json синхронизирован по всей экосистеме'); });
+    document.getElementById('btnReset').addEventListener('click', () => { document.querySelector('.preset-chip[data-preset="kapsula"]').click(); showToast('Сброшено к эталону Architectural Obsidian'); });
+    document.getElementById('btnSavePreset').addEventListener('click', () => showToast('Пресет «Мой стиль» сохранён'));
+    const modal = document.getElementById('jsonModal'), jsonArea = document.getElementById('jsonArea');
+    document.getElementById('btnJsonModal').addEventListener('click', () => { jsonArea.value = JSON.stringify({ schema: 'prismbar.theme.v2', revision: state.rev, base: state.base, accent: state.accent, glass: state.glass, opacity: state.alpha, density: state.density, radius: state.radius }, null, 2); modal.classList.add('open'); });
+    document.getElementById('btnCloseModal').addEventListener('click', () => modal.classList.remove('open'));
+    document.getElementById('btnApplyJson').addEventListener('click', () => { try { const p = JSON.parse(jsonArea.value); if (p.accent) setAccent(p.accent); if (p.opacity) setGlass(p.glass || 'subtle', Number(p.opacity)); modal.classList.remove('open'); showToast('JSON импортирован'); } catch { showToast('Неверный JSON'); } });
+    document.getElementById('btnCopyJson').addEventListener('click', () => { navigator.clipboard?.writeText(jsonArea.value).catch(() => {}); showToast('JSON скопирован'); });
+    applyPreview();
+  </script>
+</body>
+</html>

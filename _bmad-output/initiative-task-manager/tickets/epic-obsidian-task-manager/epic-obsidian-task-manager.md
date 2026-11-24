@@ -4,7 +4,7 @@ title: "Obsidian Task Manager, Привилегированный помощни
 parent: initiative-task-manager
 covers: [R7, R8, R9, R11]
 sources: [_bmad-output/initiative-task-manager/initiative-task-manager.md]
-companions: [_bmad-output/initiative-task-manager/prd-task-manager/addendum.md, _bmad-output/initiative-task-manager/ux-task-manager/DESIGN.md, _bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md, _bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md]
+companions: [_bmad-output/initiative-task-manager/prd-task-manager/addendum.md, _bmad-output/initiative-task-manager/ux-task-manager/DESIGN.md, _bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md, _bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md, _bmad-output/initiative-task-manager/architecture-task-manager/architecture-task-manager.md]
 after: []
 refined: true
 risk: high
@@ -57,6 +57,7 @@ Artyom diagnoses CPU/GPU/VRAM/RAM/Disk/Network bottlenecks and honest temperatur
 - design — `_bmad-output/initiative-task-manager/ux-task-manager/EXPERIENCE.md`, IA (`Obsidian Task Manager`), Component Patterns, State Patterns, Shortcuts, Responsive Breakpoints
 - design — `_bmad-output/initiative-task-manager/ux-task-manager/mockups/03-obsidian-task-manager.html`, interactive visual reference (spines win on conflict)
 - architecture — `_bmad-output/initiative-testbar/architecture-testbar/architecture-testbar.md`, invariants `AD-1`, `AD-2`, `AD-4`, `AD-5`, `AD-6`, `AD-7`
+- architecture — `_bmad-output/initiative-task-manager/architecture-task-manager/architecture-task-manager.md`, invariants `AD-8`, `AD-9`, `AD-11`, `AD-14`, `AD-15`
 
 ## Notes
 
@@ -64,6 +65,6 @@ Artyom diagnoses CPU/GPU/VRAM/RAM/Disk/Network bottlenecks and honest temperatur
 - Decision: 2026-11-24 — Stories `3.1 -> 3.2 -> 3.3 -> 3.4 -> 3.5 -> 3.6` run sequentially because they share the Elevated Helper RPC schema, consolidated telemetry engine, and Task Manager UI shell.
 - Decision: 2026-11-24 — Story `3.4` wires the live «Кто держит файл?» entry into **Obsidian Explorer**'s context menu and File Inspector slots (`2.2`/`2.4`), eliminating any placeholder across epics.
 - Decision: 2026-11-24 — Includes closing pure-cleanup `Refactor sweep` (entry `6`) with `covers = []`; each feature story (`3.1`–`3.5`) carries its own functional, NFR, and rendered UI verification.
-- Unknown: Tier 3 signed `PawnIO` CPU sensor module delivery and 1-click uninstall packaging (bundled in release, on-demand signed download, or external installer) — gates entry `3.3` until settled in `bmad-architecture`.
+- Decision: 2026-11-24 — Settled Tier 3 `PawnIO` delivery & 1-click uninstall in `architecture-task-manager.md` (`AD-14`): clean driverless base `.exe`, detect existing `\\.\PawnIO`, on-demand WinHTTP download of pinned official `PawnIO_setup.exe` + signed `PawnIO.Modules` (`IntelMSR`/`RyzenSMU`) verified inside Elevated Helper admin-ACL staging via compiled-in SHA-256 + `WinVerifyTrust`, silent install/uninstall (`-silent` / `-uninstall -silent`) closing handles first.
 - Brownfield paths for builders (informational): `src-tauri/src/telemetry.rs`, `src-tauri/src/network_monitor.rs`, `src-tauri/src/system_widgets.rs`, `src-tauri/src/win_shell.rs`, `src-tauri/src/lib.rs`, `src-tauri/tauri.conf.json`, `src-tauri/capabilities/default.json`.
 - High-risk check: Verify Named Pipe rejects connections from non-owner SIDs and non-allow-listed commands, verify processes launched from PrismBar Start and Obsidian Explorer remain medium-integrity while Elevated Helper is running, verify Critical OS Process kill confirmation and native Explorer folder recovery in `3.2`, and verify zero `WinRing0` binary/driver references exist anywhere in the codebase or build artifacts.

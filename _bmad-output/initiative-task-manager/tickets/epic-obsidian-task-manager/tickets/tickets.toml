@@ -33,7 +33,6 @@ covers = ["R3", "R6"]
 after = [2]
 hitl = false
 risk = "high"
-unknown = "How should the opt-in Tier 3 signed PawnIO CPU sensor module be delivered and uninstalled in 1 click (bundled in release, on-demand signed download, or external installer)? Settle in bmad-architecture before starting 3.3."
 
 [[entry]]
 id = 4
