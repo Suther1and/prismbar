@@ -265,6 +265,7 @@ pub struct AppState {
     pub suppress_native_start_auto_open_until_ms: Arc<AtomicU64>,
     pub index_refresh_running: Arc<AtomicBool>,
     pub start_hydration_running: Arc<AtomicBool>,
+    pub explorer_services: Arc<file_explorer::ExplorerRuntimeServices>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3393,6 +3394,9 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
                 Some(restore_rect),
             );
         }
+        if label == "explorer" {
+            st.explorer_services.resume();
+        }
         win_shell::set_window_bounds_atomic(
             hwnd,
             resolved.rect_px.left,
@@ -3485,6 +3489,9 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     {
         let mut coord = lock_unpoisoned(&st.coordinator);
         let _ = coord.hide_shell_window(label);
+    }
+    if label == "explorer" {
+        st.explorer_services.suspend_all();
     }
     let _ = app.emit_to(
         label,
@@ -6622,6 +6629,120 @@ fn save_explorer_session(
 }
 
 #[tauri::command]
+async fn fs_compute_sha256(
+    state: State<'_, AppState>,
+    path: String,
+    request_id: Option<String>,
+) -> Result<file_explorer::Sha256Result, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        services.compute_file_sha256(&path, request_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn fs_cancel_sha256(state: State<AppState>, request_id: Option<String>) -> Result<(), String> {
+    state
+        .explorer_services
+        .cancel_sha256_request(request_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+async fn fs_get_item_inspector(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<file_explorer::ItemInspectorDetails, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.get_item_inspector_details(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn explorer_set_watched_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    let explorer_visible = lock_unpoisoned(&state.coordinator)
+        .shell_window_state("explorer")
+        .map(|s| s.visible)
+        .unwrap_or(false);
+    let services = Arc::clone(&state.explorer_services);
+    if !explorer_visible {
+        tauri::async_runtime::spawn_blocking(move || {
+            services.watcher.clear();
+            Ok(0)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+    } else {
+        let h = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            services.set_watched_paths(paths, move |ev| {
+                let _ = h.emit_to("explorer", "explorer-fs-changed", &ev);
+            })
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+    }
+}
+
+#[tauri::command]
+fn explorer_start_search(
+    app: AppHandle,
+    state: State<AppState>,
+    root_path: String,
+    filter: file_explorer::ExplorerSearchFilter,
+    search_id: Option<String>,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .search
+        .start_search(&root_path, filter, search_id, move |batch| {
+            let _ = h.emit_to("explorer", "explorer-search-batch", &batch);
+        })
+}
+
+#[tauri::command]
+fn explorer_cancel_search(state: State<AppState>, search_id: Option<String>) -> Result<(), String> {
+    state.explorer_services.search.cancel(search_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+fn explorer_compute_folder_sizes(
+    app: AppHandle,
+    state: State<AppState>,
+    paths: Vec<String>,
+    request_id: Option<String>,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .folder_sizes
+        .start_compute(paths, request_id, move |update| {
+            let _ = h.emit_to("explorer", "explorer-folder-size", &update);
+        })
+}
+
+#[tauri::command]
+fn explorer_cancel_folder_sizes(
+    state: State<AppState>,
+    request_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .explorer_services
+        .folder_sizes
+        .cancel(request_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_weather(
     app: AppHandle,
     city: Option<String>,
@@ -6998,6 +7119,7 @@ pub fn run(hide_native: bool) {
         ),
         index_refresh_running: Arc::clone(&index_refresh_running),
         start_hydration_running: Arc::clone(&start_hydration_running),
+        explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
     };
 
     let app = tauri::Builder::default()
@@ -7147,6 +7269,14 @@ pub fn run(hide_native: bool) {
             list_subfolders,
             eject_drive,
             save_explorer_session,
+            fs_compute_sha256,
+            fs_cancel_sha256,
+            fs_get_item_inspector,
+            explorer_set_watched_paths,
+            explorer_start_search,
+            explorer_cancel_search,
+            explorer_compute_folder_sizes,
+            explorer_cancel_folder_sizes,
             get_weather,
             search_weather_cities,
             get_tray_apps,
@@ -7989,6 +8119,7 @@ mod integration_tests {
             config: Mutex::new(cfg),
             theme: Arc::new(Mutex::new(ThemeService::in_memory_default_for_tests())),
             theme_watcher: Mutex::new(None),
+            explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
             last_window_groups: Mutex::new(Vec::new()),
@@ -9671,6 +9802,33 @@ mod integration_tests {
             win_shell::hotkey_mask_from_settings(&all_on),
             win_shell::HOTKEY_MASK_ALL
         );
+    }
+
+    #[test]
+    fn story22_explorer_runtime_commands_and_sw_hide_suspend_invariants() {
+        let src = include_str!("lib.rs");
+        for cmd in [
+            "fs_compute_sha256",
+            "fs_cancel_sha256",
+            "fs_get_item_inspector",
+            "explorer_set_watched_paths",
+            "explorer_start_search",
+            "explorer_cancel_search",
+            "explorer_compute_folder_sizes",
+            "explorer_cancel_folder_sizes",
+        ] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 2.2 command `{cmd}`"
+            );
+        }
+        assert!(
+            src.contains("explorer_services.suspend_all()"),
+            "hide_shell_window_internal must synchronously tear down Explorer watchers/search/hash/folder-size workers on SW_HIDE (AD-9 §5)"
+        );
+        assert!(src.contains("explorer-fs-changed"));
+        assert!(src.contains("explorer-search-batch"));
+        assert!(src.contains("explorer-folder-size"));
     }
 }
 }

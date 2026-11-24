@@ -14,6 +14,7 @@ export type FileCategory =
 export type ExplorerSortBy = 'name' | 'date' | 'size' | 'type';
 export type ExplorerSortDir = 'asc' | 'desc';
 export type ExplorerViewMode = 'grid' | 'list';
+export type ExplorerStandaloneViewMode = 'list' | 'grid' | 'columns';
 
 export interface BreadcrumbPart {
   name: string;

@@ -28,7 +28,7 @@ import {
   type DriveEntry,
   type ExplorerSortBy,
   type ExplorerSortDir,
-  type ExplorerViewMode,
+  type ExplorerStandaloneViewMode,
   type FileEntry,
 } from '../../lib/fileExplorerLogic';
 import {
@@ -37,10 +37,13 @@ import {
   applySelectionClick,
   closeTab,
   computeGridRowHeightForTileSize,
+  computeMockFolderSize,
+  computeMockSha256,
   cycleActiveTab,
   deriveTabLabel,
   getActiveTab,
   getMockDirectoryListing,
+  getMockItemInspectorDetails,
   getMockSubfolders,
   getPaneState,
   hydrateWorkspaceFromConfig,
@@ -53,8 +56,10 @@ import {
   reopenLastClosedTab,
   reorderFavorites,
   reorderTabs,
+  searchMockSubfolders,
   serializeWorkspaceToPatch,
   setActivePane,
+  setTabViewMode,
   stepGridTileSize,
   switchActivePane,
   toggleDualPane,
@@ -67,10 +72,36 @@ import {
   type ExplorerTabState,
   type ExplorerWorkspaceState,
 } from '../../lib/explorerSessionLogic';
+import {
+  applyExplorerFilters,
+  collectVisibleWatchedPaths,
+  countActiveFilters,
+  createMillerTrail,
+  DEFAULT_EXPLORER_FILTER,
+  doesWatcherEventAffectPath,
+  getMillerDeepestDir,
+  hasActiveFilters,
+  isPathWithinDir,
+  isSearchOrFilterActive,
+  millerSelectDirectory,
+  millerSelectFile,
+  reconcileSelectionAfterRefresh,
+  syncMillerTrailToPath,
+  type ExplorerFilterState,
+  type MillerTrailState,
+} from '../../lib/explorerSearchLogic';
 import { formatIpcError } from '../../lib/flyoutLogic';
 import {
   consumePendingHandoff,
   ejectDrive,
+  explorerCancelFolderSizes,
+  explorerCancelSearch,
+  explorerComputeFolderSizes,
+  explorerSetWatchedPaths,
+  explorerStartSearch,
+  fsCancelSha256,
+  fsComputeSha256,
+  fsGetItemInspector,
   fsOpenInExplorer,
   fsOpenItem,
   getFileThumbnails,
@@ -88,8 +119,14 @@ import {
   startFramelessResize,
   toggleMaximizeShellWindow,
   type ExplorerFavorite,
+  type ExplorerFsChangedEvent,
+  type ExplorerSearchBatchEvent,
+  type ExplorerSearchMatch,
+  type FolderSizeUpdate,
+  type ItemInspectorDetails,
   type OpenLocationHandoff,
   type ResizeEdge,
+  type Sha256Result,
   type ShellWindowState,
   type TestBarConfig,
   type WindowVisibilityEvent,
@@ -122,8 +159,12 @@ import {
   PaletteIcon,
   PlusIcon,
   RefreshIcon,
+  SearchIcon,
   TrashIcon,
 } from '../Icons';
+import { FileInspector } from './FileInspector';
+import { MillerColumnsView, type MillerColumnRecord } from './MillerColumnsView';
+import { SearchFilterPopover } from './SearchFilterPopover';
 
 const LIST_OVERSCAN = 6;
 const GRID_CELL_GAP = 10;
@@ -135,10 +176,12 @@ const THUMB_DEBOUNCE_MS = 40;
 const FAILED_THUMB_MAX = 800;
 const SESSION_SAVE_DEBOUNCE_MS = 350;
 const DRAG_THRESHOLD_PX = 5;
+const SUBSEARCH_DEBOUNCE_MS = 140;
 
-const VIEW_MODE_OPTIONS: ReadonlyArray<SegmentedOption<ExplorerViewMode>> = [
+const VIEW_MODE_OPTIONS: ReadonlyArray<SegmentedOption<ExplorerStandaloneViewMode>> = [
   { value: 'list', label: 'Список', title: 'Табличный список' },
   { value: 'grid', label: 'Сетка', title: 'Сетка эскизов (Ctrl+Колесо — масштаб)' },
+  { value: 'columns', label: 'Колонки', title: 'Колонки Miller Columns' },
 ];
 
 interface TabListingRecord {
@@ -280,6 +323,27 @@ const DualPaneGlyph: React.FC = () => (
   </svg>
 );
 
+const InspectorPanelGlyph: React.FC = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <line x1="15" y1="4" x2="15" y2="20" />
+  </svg>
+);
+
+const FilterFunnelGlyph: React.FC = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <polygon points="3 5 21 5 14 13 14 19 10 21 10 13 3 5" />
+  </svg>
+);
+
+const FolderSizeGlyph: React.FC = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    <line x1="8" y1="14" x2="16" y2="14" />
+    <line x1="12" y1="11" x2="12" y2="17" />
+  </svg>
+);
+
 const MoreDotsGlyph: React.FC = () => (
   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
     <circle cx="5" cy="12" r="1.2" fill="currentColor" />
@@ -322,6 +386,14 @@ function readDocumentRowHeight(): number {
   return document.documentElement.dataset.density === 'compact' ? 30 : 36;
 }
 
+interface SubfolderSearchBannerState {
+  active: boolean;
+  totalMatched: number;
+  scannedCount: number;
+  truncated: boolean;
+  error: string | null;
+}
+
 interface ExplorerPaneSurfaceProps {
   paneId: ExplorerPaneId;
   isDual: boolean;
@@ -329,9 +401,15 @@ interface ExplorerPaneSurfaceProps {
   paneTabs: ExplorerTabState[];
   activeTab: ExplorerTabState;
   tabRecord: TabListingRecord;
+  displayEntries: FileEntry[];
+  relativeDirMap: Map<string, string> | null;
+  searchActive: boolean;
+  subSearchBanner: SubfolderSearchBannerState | null;
   rowHeight: number;
   gridTileSize: number;
   thumbMap: Record<string, string>;
+  folderSizeMap: Record<string, FolderSizeUpdate>;
+  showFolderSizes: boolean;
   pendingScrollTarget: { tabId: string; path: string; seq: number } | null;
   tabDrag: TabDragState | null;
   onActivatePane: (pane: ExplorerPaneId) => void;
@@ -347,6 +425,9 @@ interface ExplorerPaneSurfaceProps {
   onGridWheelZoom: (deltaY: number) => void;
   onRetryLoad: (pane: ExplorerPaneId, tabId: string) => void;
   onGoUpOrHome: (pane: ExplorerPaneId, tabId: string) => void;
+  onResetSearch: () => void;
+  onSearchSubfolders: () => void;
+  onCancelSubSearch: () => void;
   onVisibleEntriesChange: (
     paneId: ExplorerPaneId,
     tabId: string,
@@ -364,9 +445,15 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   paneTabs,
   activeTab,
   tabRecord,
+  displayEntries,
+  relativeDirMap,
+  searchActive,
+  subSearchBanner,
   rowHeight,
   gridTileSize,
   thumbMap,
+  folderSizeMap,
+  showFolderSizes,
   pendingScrollTarget,
   tabDrag,
   onActivatePane,
@@ -382,6 +469,9 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   onGridWheelZoom,
   onRetryLoad,
   onGoUpOrHome,
+  onResetSearch,
+  onSearchSubfolders,
+  onCancelSubSearch,
   onVisibleEntriesChange,
   onConsumePendingScroll,
 }) => {
@@ -421,12 +511,13 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     return () => ro.disconnect();
   }, [activeTab.viewMode, isDual]);
 
-  const entries = tabRecord.listing?.entries ?? [];
+  const entries = displayEntries;
   const selectedSet = useMemo(() => new Set(activeTab.selectedPaths), [activeTab.selectedPaths]);
   const gridRowHeight = useMemo(
     () => computeGridRowHeightForTileSize(gridTileSize),
     [gridTileSize],
   );
+  const effectiveRenderMode = activeTab.viewMode === 'grid' ? 'grid' : 'list';
 
   const listRange = useMemo(
     () =>
@@ -455,13 +546,13 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     [entries.length, localScrollTop, viewportSize.height, viewportSize.width, gridTileSize, gridRowHeight],
   );
 
-  const activeRange = activeTab.viewMode === 'grid' ? gridRange : listRange;
+  const activeRange = effectiveRenderMode === 'grid' ? gridRange : listRange;
   const visibleEntries = useMemo(
     () => entries.slice(activeRange.startIndex, activeRange.endIndex),
     [entries, activeRange.startIndex, activeRange.endIndex],
   );
 
-  const thumbSize = activeTab.viewMode === 'grid' ? 96 : 32;
+  const thumbSize = effectiveRenderMode === 'grid' ? 96 : 32;
 
   useEffect(() => {
     const dirPath = tabRecord.listing?.currentPath;
@@ -480,10 +571,10 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
 
     const viewH = Math.max(
       100,
-      el.clientHeight - VIEWPORT_PADDING_PX - (activeTab.viewMode === 'list' ? 34 : 0),
+      el.clientHeight - VIEWPORT_PADDING_PX - (effectiveRenderMode === 'list' ? 34 : 0),
     );
     const nextTop =
-      activeTab.viewMode === 'grid'
+      effectiveRenderMode === 'grid'
         ? computeScrollTopForGridIndex(idx, gridRange.columns, el.scrollTop, viewH, gridRowHeight)
         : computeScrollTopForListIndex(idx, el.scrollTop, viewH, rowHeight);
 
@@ -494,7 +585,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   }, [
     pendingScrollTarget,
     activeTab.id,
-    activeTab.viewMode,
+    effectiveRenderMode,
     entries,
     gridRange.columns,
     gridRowHeight,
@@ -506,12 +597,12 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
 
   const handleWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
-      if (e.ctrlKey && activeTab.viewMode === 'grid') {
+      if (e.ctrlKey && effectiveRenderMode === 'grid') {
         e.preventDefault();
         onGridWheelZoom(e.deltaY);
       }
     },
-    [activeTab.viewMode, onGridWheelZoom],
+    [effectiveRenderMode, onGridWheelZoom],
   );
 
   const emptyMessage = useMemo(() => {
@@ -530,6 +621,16 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       <ChevronDownIcon className="ic12" />
     );
   };
+
+  const renderSizeText = (entry: FileEntry): string => {
+    if (!entry.isDir) return formatFileSize(entry.sizeBytes, false);
+    if (!showFolderSizes) return '—';
+    const fsInfo = folderSizeMap[normalizeLocationKey(entry.path)];
+    if (!fsInfo || fsInfo.error) return '—';
+    return `${fsInfo.truncated ? '> ' : ''}${formatFileSize(fsInfo.sizeBytes, false)}`;
+  };
+
+  const isVirtualTab = isVirtualLocation(activeTab.path);
 
   return (
     <section
@@ -613,7 +714,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       <div
         ref={viewportRef}
         className="exp-pane-viewport"
-        data-view-mode={activeTab.viewMode}
+        data-view-mode={effectiveRenderMode}
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop;
           setLocalScrollTop(top);
@@ -622,7 +723,44 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
         onWheel={handleWheel}
         style={{ '--exp-row-h': `${rowHeight}px` } as React.CSSProperties}
       >
-        {tabRecord.error ? (
+        {subSearchBanner && (
+          <div className="exp-search-stream-bar" role="status" aria-live="polite">
+            <div className="exp-search-stream-left">
+              <span
+                className={`exp-search-stream-dot${subSearchBanner.active ? ' is-pulsing' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="exp-search-stream-text">
+                {subSearchBanner.error
+                  ? subSearchBanner.error
+                  : subSearchBanner.active
+                    ? `Поиск в подпапках… Найдено: ${subSearchBanner.totalMatched}`
+                    : `В подпапках найдено: ${subSearchBanner.totalMatched}${subSearchBanner.truncated ? ' (лимит 5 000)' : ''}`}
+              </span>
+            </div>
+            <div className="exp-search-stream-actions">
+              {subSearchBanner.active ? (
+                <button
+                  type="button"
+                  className="exp-inline-link"
+                  onClick={onCancelSubSearch}
+                >
+                  Отмена
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="exp-inline-link"
+                  onClick={onResetSearch}
+                >
+                  Сбросить
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tabRecord.error && !subSearchBanner ? (
           <div className="exp-state-box" role="alert">
             <div className="exp-state-icon is-error" aria-hidden="true">
               <FolderSvg className="ic20" />
@@ -648,33 +786,60 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
               </button>
             </div>
           </div>
-        ) : entries.length === 0 && !tabRecord.loading ? (
-          <div className="exp-state-box">
-            <div className="exp-state-icon" aria-hidden="true">
-              <FolderSvg className="ic20" />
-            </div>
-            <div className="exp-state-title">{emptyMessage}</div>
-            <div className="exp-state-actions">
-              {tabRecord.listing?.parentPath && (
+        ) : entries.length === 0 && !tabRecord.loading && !subSearchBanner?.active ? (
+          searchActive ? (
+            <div className="exp-state-box" data-empty-search="true">
+              <div className="exp-state-icon" aria-hidden="true">
+                <SearchIcon className="ic20" />
+              </div>
+              <div className="exp-state-title">Ничего не найдено</div>
+              <div className="exp-state-actions">
                 <button
                   type="button"
                   className="exp-btn-subtle"
-                  onClick={() => onGoUpOrHome(paneId, activeTab.id)}
+                  onClick={onResetSearch}
                 >
-                  <span>На уровень выше</span>
+                  <span>Сбросить поиск</span>
                 </button>
-              )}
-              <button
-                type="button"
-                className="exp-btn-subtle"
-                onClick={() => onRetryLoad(paneId, activeTab.id)}
-              >
-                <RefreshIcon className="ic14" />
-                <span>Обновить</span>
-              </button>
+                {!subSearchBanner && !isVirtualTab && (
+                  <button
+                    type="button"
+                    className="exp-btn-subtle is-active"
+                    onClick={onSearchSubfolders}
+                  >
+                    <span>Искать в подпапках</span>
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        ) : activeTab.viewMode === 'list' ? (
+          ) : (
+            <div className="exp-state-box">
+              <div className="exp-state-icon" aria-hidden="true">
+                <FolderSvg className="ic20" />
+              </div>
+              <div className="exp-state-title">{emptyMessage}</div>
+              <div className="exp-state-actions">
+                {tabRecord.listing?.parentPath && (
+                  <button
+                    type="button"
+                    className="exp-btn-subtle"
+                    onClick={() => onGoUpOrHome(paneId, activeTab.id)}
+                  >
+                    <span>На уровень выше</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="exp-btn-subtle"
+                  onClick={() => onRetryLoad(paneId, activeTab.id)}
+                >
+                  <RefreshIcon className="ic14" />
+                  <span>Обновить</span>
+                </button>
+              </div>
+            </div>
+          )
+        ) : effectiveRenderMode === 'list' ? (
           <div className="exp-list-surface" role="grid" aria-label="Список файлов">
             <div className="exp-tbl-head" role="row">
               <button
@@ -718,6 +883,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
             {visibleEntries.map((entry) => {
               const isSelected = selectedSet.has(entry.path);
               const thumbUri = thumbMap[makeThumbKey(entry, thumbSize)];
+              const relSubpath = relativeDirMap?.get(entry.path) ?? '';
               return (
                 <div
                   key={entry.path}
@@ -747,15 +913,20 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                         {renderEntryIcon(entry, 'ic16')}
                       </span>
                     )}
-                    <span className="exp-row-name" title={entry.name}>
-                      {entry.name}
-                    </span>
+                    <div className="exp-row-name-stack">
+                      <span className="exp-row-name" title={entry.name}>
+                        {entry.name}
+                      </span>
+                      {relSubpath && (
+                        <span className="exp-row-subpath" title={relSubpath}>
+                          {relSubpath}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <span className="exp-col-date">{formatFileDate(entry.modifiedMs)}</span>
                   <span className="exp-col-type">{getEntryTypeLabel(entry)}</span>
-                  <span className="exp-col-size">
-                    {formatFileSize(entry.sizeBytes, entry.isDir)}
-                  </span>
+                  <span className="exp-col-size">{renderSizeText(entry)}</span>
                 </div>
               );
             })}
@@ -779,6 +950,11 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
               {visibleEntries.map((entry) => {
                 const isSelected = selectedSet.has(entry.path);
                 const thumbUri = thumbMap[makeThumbKey(entry, thumbSize)];
+                const relSubpath = relativeDirMap?.get(entry.path) ?? '';
+                const dirSize =
+                  entry.isDir && showFolderSizes
+                    ? folderSizeMap[normalizeLocationKey(entry.path)]
+                    : null;
                 return (
                   <div
                     key={entry.path}
@@ -786,6 +962,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                     aria-selected={isSelected}
                     data-entry-path={entry.path}
                     className={`exp-tile${isSelected ? ' is-selected' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}`}
+                    title={relSubpath ? `${entry.name} (${relSubpath})` : entry.name}
                     onClick={(e) => onSelectEntry(paneId, activeTab.id, entry, e)}
                     onDoubleClick={() => onOpenEntry(paneId, activeTab.id, entry)}
                     onMouseDown={(e) => {
@@ -816,7 +993,11 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                       {entry.name}
                     </div>
                     <div className="exp-tile-size">
-                      {entry.isDir ? 'Папка' : formatFileSize(entry.sizeBytes, false)}
+                      {entry.isDir
+                        ? dirSize && !dirSize.error
+                          ? `${dirSize.truncated ? '> ' : ''}${formatFileSize(dirSize.sizeBytes, false)}`
+                          : 'Папка'
+                        : formatFileSize(entry.sizeBytes, false)}
                     </div>
                   </div>
                 );
@@ -861,11 +1042,52 @@ export const ExplorerView: React.FC = () => {
     return { drives: initial.drives, quickRoots: initial.quickRoots };
   });
 
-  // Path editing, breadcrumb subfolder dropdown, ⋯ overflow, toast
+  // Path editing, breadcrumb subfolder dropdown, ⋯ overflow, search/filter popover, toast
   const [pathEditing, setPathEditing] = useState(false);
   const [pathDraft, setPathDraft] = useState('');
   const [crumbDropdown, setCrumbDropdown] = useState<CrumbDropdownState | null>(null);
   const [moreMenuPos, setMoreMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [filter, setFilter] = useState<ExplorerFilterState>(DEFAULT_EXPLORER_FILTER);
+  const [filterPopoverPos, setFilterPopoverPos] = useState<{ left: number; top: number } | null>(
+    null,
+  );
+  const [subSearch, setSubSearch] = useState<{
+    active: boolean;
+    searchId: string | null;
+    rootPath: string;
+    matches: ExplorerSearchMatch[];
+    totalMatched: number;
+    scannedCount: number;
+    truncated: boolean;
+    error: string | null;
+  }>({
+    active: false,
+    searchId: null,
+    rootPath: '',
+    matches: [],
+    totalMatched: 0,
+    scannedCount: 0,
+    truncated: false,
+    error: null,
+  });
+
+  // Miller Columns (Колонки) state
+  const [millerTrail, setMillerTrail] = useState<MillerTrailState>(() =>
+    createMillerTrail(tauriEnv ? '' : MOCK_DEFAULT_PATH),
+  );
+  const [millerRecords, setMillerRecords] = useState<Record<string, MillerColumnRecord>>({});
+
+  // File Inspector, shared SHA-256, & optional folder-size state
+  const [inspectorDetails, setInspectorDetails] = useState<ItemInspectorDetails | null>(null);
+  const [inspectorLoading, setInspectorLoading] = useState(false);
+  const [inspectorError, setInspectorError] = useState<string | null>(null);
+  const [sha256Result, setSha256Result] = useState<Sha256Result | null>(null);
+  const [sha256Computing, setSha256Computing] = useState(false);
+  const [sha256Error, setSha256Error] = useState<string | null>(null);
+  const [folderSizeMap, setFolderSizeMap] = useState<Record<string, FolderSizeUpdate>>({});
+  const [inspectorFolderSizeComputing, setInspectorFolderSizeComputing] = useState(false);
+  const [inspectorRefreshNonce, setInspectorRefreshNonce] = useState(0);
+
   const [ejectingDrive, setEjectingDrive] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [pendingScroll, setPendingScroll] = useState<{
@@ -892,6 +1114,14 @@ export const ExplorerView: React.FC = () => {
   workspaceRef.current = workspace;
   const tabRecordsRef = useRef(tabRecords);
   tabRecordsRef.current = tabRecords;
+  const millerTrailRef = useRef(millerTrail);
+  millerTrailRef.current = millerTrail;
+  const millerRecordsRef = useRef(millerRecords);
+  millerRecordsRef.current = millerRecords;
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+  const folderSizeMapRef = useRef(folderSizeMap);
+  folderSizeMapRef.current = folderSizeMap;
   const sidebarMetaRef = useRef(sidebarMeta);
   sidebarMetaRef.current = sidebarMeta;
   const visibleRef = useRef(winState.visible);
@@ -899,6 +1129,7 @@ export const ExplorerView: React.FC = () => {
   const mountedRef = useRef(true);
   const globalGenRef = useRef(0);
   const tabSeqRef = useRef<Map<string, number>>(new Map());
+  const millerSeqRef = useRef<Map<string, number>>(new Map());
   const pendingSelectByTabRef = useRef<Map<string, { dirKey: string; selectPath: string }>>(
     new Map(),
   );
@@ -907,9 +1138,27 @@ export const ExplorerView: React.FC = () => {
   const dirtySessionRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const lastHandoffSigRef = useRef<{ sig: string; at: number } | null>(null);
+  const lastWatchedKeyRef = useRef<string>('');
+  const activeSearchIdRef = useRef<string | null>(null);
+  const searchSeqRef = useRef(0);
+  const searchDebounceRef = useRef<number | null>(null);
+  const mockSearchTimerRef = useRef<number | null>(null);
+  const mockShaTimerRef = useRef<number | null>(null);
+  const mockFolderTimerRef = useRef<number | null>(null);
+  const inspectorSeqRef = useRef(0);
+  const inspectorTargetPathRef = useRef<string | null>(null);
+  const shaSeqRef = useRef(0);
+  const activeShaReqIdRef = useRef<string | null>(null);
+  const folderSizeSeqRef = useRef(0);
+  const activeInspectorFolderReqIdRef = useRef<string | null>(null);
+  const activeListFolderReqIdRef = useRef<string | null>(null);
+  const handleFsChangedRef = useRef<(ev: ExplorerFsChangedEvent) => void>(() => {});
+  const activeDisplayEntriesRef = useRef<FileEntry[]>([]);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const filterBtnRef = useRef<HTMLButtonElement>(null);
   const crumbsRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -922,6 +1171,16 @@ export const ExplorerView: React.FC = () => {
     loading: true,
     error: null,
   };
+  const isMillerView = !workspace.dualPane && leftActiveTab.viewMode === 'columns';
+  const activeSubSearchRootPath = isMillerView
+    ? getMillerDeepestDir(millerTrail, leftActiveTab.path)
+    : activeTab.path;
+  const searchOrFilterActive = isSearchOrFilterActive(filter);
+  const isSubfolderSearchMode =
+    filter.scope === 'subfolders' &&
+    searchOrFilterActive &&
+    !isVirtualLocation(activeSubSearchRootPath);
+  const activeFilterCount = countActiveFilters(filter);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -1089,6 +1348,32 @@ export const ExplorerView: React.FC = () => {
           );
           scrollSeqRef.current += 1;
           setPendingScroll({ tabId, path: selPath, seq: scrollSeqRef.current });
+        } else if (opts.silent) {
+          // Preserve surviving selection across live watcher refreshes without resetting scrollTop
+          updateWorkspace(
+            (prev) =>
+              updateTabInPane(prev, pane, tabId, (t) => {
+                if (t.selectedPaths.length === 0) return t;
+                const reconciled = reconcileSelectionAfterRefresh(
+                  t.selectedPaths,
+                  t.anchorPath,
+                  res.entries,
+                );
+                if (
+                  reconciled.selectedPaths.length === t.selectedPaths.length &&
+                  reconciled.anchorPath === t.anchorPath &&
+                  reconciled.selectedPaths.every((p, idx) => p === t.selectedPaths[idx])
+                ) {
+                  return t;
+                }
+                return {
+                  ...t,
+                  selectedPaths: reconciled.selectedPaths,
+                  anchorPath: reconciled.anchorPath,
+                };
+              }),
+            false,
+          );
         }
 
         return res;
@@ -1101,16 +1386,9 @@ export const ExplorerView: React.FC = () => {
           return null;
         }
         const msg = formatIpcError(err);
-        const prevListing = tabRecordsRef.current[tabId]?.listing ?? null;
-        const keepPrevOnSilentRefresh =
-          Boolean(opts.silent) &&
-          Boolean(prevListing) &&
-          normalizeLocationKey(prevListing?.currentPath) === normalizeLocationKey(path);
         setTabRecords((prev) => ({
           ...prev,
-          [tabId]: keepPrevOnSilentRefresh
-            ? { listing: prev[tabId]?.listing ?? null, loading: false, error: null }
-            : { listing: null, loading: false, error: msg },
+          [tabId]: { listing: null, loading: false, error: msg },
         }));
         if (tauriEnv && sidebarMetaRef.current.drives.length === 0 && path.trim().length > 0) {
           void listDirectory('', { sortBy: 'name', sortDir: 'asc', showHidden: false })
@@ -1232,6 +1510,40 @@ export const ExplorerView: React.FC = () => {
           }
         });
 
+        await register<ExplorerFsChangedEvent>('explorer-fs-changed', (payload) => {
+          if (payload && Array.isArray(payload.paths) && payload.paths.length > 0) {
+            handleFsChangedRef.current(payload);
+          }
+        });
+
+        await register<ExplorerSearchBatchEvent>('explorer-search-batch', (batch) => {
+          if (!batch || batch.searchId !== activeSearchIdRef.current) return;
+          setSubSearch((prev) => {
+            if (prev.searchId !== batch.searchId) return prev;
+            const merged =
+              batch.matches.length > 0 ? [...prev.matches, ...batch.matches] : prev.matches;
+            return {
+              ...prev,
+              active: !batch.done,
+              matches: merged,
+              totalMatched: batch.totalMatched,
+              scannedCount: batch.scannedCount,
+              truncated: batch.truncated,
+              error: batch.error,
+            };
+          });
+        });
+
+        await register<FolderSizeUpdate>('explorer-folder-size', (update) => {
+          if (!update?.path) return;
+          const key = normalizeLocationKey(update.path);
+          setFolderSizeMap((prev) => ({ ...prev, [key]: update }));
+          if (update.requestId === activeInspectorFolderReqIdRef.current && update.done) {
+            setInspectorFolderSizeComputing(false);
+            activeInspectorFolderReqIdRef.current = null;
+          }
+        });
+
         await register<WindowVisibilityEvent>('window-visibility', (payload) => {
           if (!shouldApplyWindowVisibility('explorer', payload)) return;
           sawLiveVisEvent = true;
@@ -1242,15 +1554,32 @@ export const ExplorerView: React.FC = () => {
             idleSuspended: !payload.visible,
           }));
           if (!payload.visible) {
-            // Hidden-window idle suspension (AD-9 §5): cancel async timers & flush session
+            // Hidden-window idle suspension (AD-9 §5): cancel async timers, workers, & flush session
             globalGenRef.current += 1;
+            lastWatchedKeyRef.current = '';
+            activeSearchIdRef.current = null;
+            activeShaReqIdRef.current = null;
+            activeInspectorFolderReqIdRef.current = null;
+            if (searchDebounceRef.current !== null) {
+              window.clearTimeout(searchDebounceRef.current);
+              searchDebounceRef.current = null;
+            }
+            if (mockSearchTimerRef.current !== null) {
+              window.clearTimeout(mockSearchTimerRef.current);
+              mockSearchTimerRef.current = null;
+            }
             cancelAllThumbnailTimers();
             flushSessionSave();
             setCrumbDropdown(null);
             setMoreMenuPos(null);
+            setFilterPopoverPos(null);
             setPathEditing(false);
+            setSha256Computing(false);
+            setInspectorFolderSizeComputing(false);
+            setSubSearch((prev) => (prev.active ? { ...prev, active: false } : prev));
           } else {
             globalGenRef.current += 1;
+            lastWatchedKeyRef.current = '';
             void (async () => {
               const recentHandoff =
                 lastHandoffSigRef.current !== null &&
@@ -1345,6 +1674,16 @@ export const ExplorerView: React.FC = () => {
       active = false;
       mountedRef.current = false;
       cancelAllThumbnailTimers();
+      if (searchDebounceRef.current !== null) window.clearTimeout(searchDebounceRef.current);
+      if (mockSearchTimerRef.current !== null) window.clearTimeout(mockSearchTimerRef.current);
+      if (mockShaTimerRef.current !== null) window.clearTimeout(mockShaTimerRef.current);
+      if (mockFolderTimerRef.current !== null) window.clearTimeout(mockFolderTimerRef.current);
+      if (tauriEnv) {
+        void explorerSetWatchedPaths([]).catch(() => {});
+        void explorerCancelSearch().catch(() => {});
+        void explorerCancelFolderSizes().catch(() => {});
+        void fsCancelSha256().catch(() => {});
+      }
       flushSessionSave();
       window.removeEventListener('beforeunload', onBeforeUnload);
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
@@ -1487,27 +1826,1045 @@ export const ExplorerView: React.FC = () => {
     [tauriEnv],
   );
 
+  const handleMillerVisibleEntries = useCallback(
+    (dirPath: string, visibleEntries: FileEntry[]) => {
+      if (!tauriEnv || !visibleRef.current || visibleEntries.length === 0) return;
+      const missing: FileEntry[] = [];
+      const seen = new Set<string>();
+      const cache = thumbLruRef.current;
+      for (const entry of visibleEntries) {
+        if (isVirtualLocation(entry.path)) continue;
+        const key = makeThumbKey(entry, 32);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (
+          cache.get(key) !== undefined ||
+          failedThumbsRef.current.has(key) ||
+          inFlightThumbsRef.current.has(key)
+        ) {
+          continue;
+        }
+        missing.push(entry);
+      }
+      if (missing.length === 0) return;
+      const timerKey = `miller:${normalizeLocationKey(dirPath)}`;
+      const existing = thumbTimersRef.current.get(timerKey);
+      if (existing !== undefined) window.clearTimeout(existing);
+      const genAtSchedule = globalGenRef.current;
+      const timerId = window.setTimeout(() => {
+        thumbTimersRef.current.delete(timerKey);
+        const chunks = chunkList(missing, THUMB_BATCH_LIMIT);
+        void (async () => {
+          for (const chunk of chunks) {
+            if (!mountedRef.current || !visibleRef.current || globalGenRef.current !== genAtSchedule) {
+              return;
+            }
+            const keys = chunk.map((e) => makeThumbKey(e, 32));
+            keys.forEach((k) => inFlightThumbsRef.current.add(k));
+            let batch: Record<string, string> = {};
+            try {
+              batch = (await getFileThumbnails(chunk.map((e) => e.path), 32)) ?? {};
+            } catch {
+              batch = {};
+            } finally {
+              keys.forEach((k) => inFlightThumbsRef.current.delete(k));
+            }
+            if (!mountedRef.current || !visibleRef.current || globalGenRef.current !== genAtSchedule) {
+              return;
+            }
+            let updated = 0;
+            for (const entry of chunk) {
+              const key = makeThumbKey(entry, 32);
+              const uri = batch[entry.path];
+              if (typeof uri === 'string' && uri.length > 0) {
+                thumbLruRef.current.set(key, uri);
+                updated += 1;
+              } else {
+                if (failedThumbsRef.current.size >= FAILED_THUMB_MAX) {
+                  failedThumbsRef.current.clear();
+                }
+                failedThumbsRef.current.add(key);
+              }
+            }
+            if (updated > 0) {
+              setThumbMap(Object.fromEntries(thumbLruRef.current.entries()));
+            }
+          }
+        })();
+      }, THUMB_DEBOUNCE_MS);
+      thumbTimersRef.current.set(timerKey, timerId);
+    },
+    [tauriEnv],
+  );
+
+  // Miller Columns fetching & trail synchronization
+  const fetchMillerColumn = useCallback(
+    async (
+      dirPath: string,
+      opts: {
+        sortBy: ExplorerSortBy;
+        sortDir: ExplorerSortDir;
+        showHidden: boolean;
+        silent?: boolean;
+      },
+    ) => {
+      const key = normalizeLocationKey(dirPath);
+      if (!key) return;
+      const gen = globalGenRef.current;
+      const nextSeq = (millerSeqRef.current.get(key) ?? 0) + 1;
+      millerSeqRef.current.set(key, nextSeq);
+
+      if (!opts.silent) {
+        setMillerRecords((prev) => ({
+          ...prev,
+          [key]: { listing: prev[key]?.listing ?? null, loading: true, error: null },
+        }));
+      }
+      try {
+        const res = tauriEnv
+          ? await listDirectory(dirPath, {
+              sortBy: opts.sortBy,
+              sortDir: opts.sortDir,
+              showHidden: opts.showHidden,
+            })
+          : getMockDirectoryListing(dirPath, {
+              sortBy: opts.sortBy,
+              sortDir: opts.sortDir,
+              showHidden: opts.showHidden,
+            });
+        if (
+          !mountedRef.current ||
+          globalGenRef.current !== gen ||
+          millerSeqRef.current.get(key) !== nextSeq
+        ) {
+          return;
+        }
+        setMillerRecords((prev) => ({
+          ...prev,
+          [key]: { listing: res, loading: false, error: null },
+        }));
+        // Reconcile Miller trail so deleted child columns or focused leaves never linger after live refreshes
+        setMillerTrail((prev) => {
+          const colIdx = prev.columnPaths.findIndex((p) => normalizeLocationKey(p) === key);
+          if (colIdx < 0) return prev;
+          const entryKeys = new Set(res.entries.map((e) => normalizeLocationKey(e.path)));
+          let nextCols = prev.columnPaths;
+          let nextSelected = { ...prev.selectedByCol };
+          let nextActive = prev.activeColIndex;
+          let nextFocused = prev.focusedEntryPath;
+          let nextFocusedIsFile = prev.focusedIsFile;
+          let changed = false;
+
+          if (colIdx + 1 < nextCols.length) {
+            const childKey = normalizeLocationKey(nextCols[colIdx + 1]);
+            if (!entryKeys.has(childKey)) {
+              nextCols = nextCols.slice(0, colIdx + 1);
+              for (const kStr of Object.keys(nextSelected)) {
+                if (Number(kStr) >= colIdx) delete nextSelected[Number(kStr)];
+              }
+              nextActive = Math.min(nextActive, nextCols.length - 1);
+              if (nextFocused && isPathWithinDir(normalizeLocationKey(nextFocused), childKey)) {
+                nextFocused = null;
+                nextFocusedIsFile = false;
+              }
+              changed = true;
+            }
+          }
+
+          const selAtCol = nextSelected[colIdx];
+          if (selAtCol && !entryKeys.has(normalizeLocationKey(selAtCol))) {
+            delete nextSelected[colIdx];
+            if (
+              nextFocused &&
+              normalizeLocationKey(nextFocused) === normalizeLocationKey(selAtCol)
+            ) {
+              nextFocused = null;
+              nextFocusedIsFile = false;
+            }
+            changed = true;
+          }
+
+          if (!changed) return prev;
+          return {
+            columnPaths: nextCols,
+            activeColIndex: nextActive,
+            selectedByCol: nextSelected,
+            focusedEntryPath: nextFocused,
+            focusedIsFile: nextFocusedIsFile,
+          };
+        });
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          globalGenRef.current !== gen ||
+          millerSeqRef.current.get(key) !== nextSeq
+        ) {
+          return;
+        }
+        const msg = formatIpcError(err);
+        setMillerRecords((prev) => ({
+          ...prev,
+          [key]: { listing: null, loading: false, error: msg },
+        }));
+      }
+    },
+    [tauriEnv],
+  );
+
+  // Sync Miller trail whenever active left tab path changes or switching into Columns view
+  useEffect(() => {
+    if (!leftActiveTab.path) return;
+    setMillerTrail((prev) => syncMillerTrailToPath(prev, leftActiveTab.path));
+  }, [leftActiveTab.path, isMillerView]);
+
+  const millerColsSig = millerTrail.columnPaths.map(normalizeLocationKey).join('|');
+  useEffect(() => {
+    if (!hydrated || !isMillerView || isSubfolderSearchMode || (tauriEnv && !winState.visible)) {
+      return;
+    }
+    const cols = millerTrailRef.current.columnPaths;
+    for (const colPath of cols) {
+      if (!colPath) continue;
+      const key = normalizeLocationKey(colPath);
+      const existing = millerRecordsRef.current[key];
+      void fetchMillerColumn(colPath, {
+        sortBy: leftActiveTab.sortBy,
+        sortDir: leftActiveTab.sortDir,
+        showHidden: workspace.showHidden,
+        silent: Boolean(existing?.listing),
+      });
+    }
+  }, [
+    hydrated,
+    isMillerView,
+    isSubfolderSearchMode,
+    tauriEnv,
+    winState.visible,
+    millerColsSig,
+    leftActiveTab.sortBy,
+    leftActiveTab.sortDir,
+    workspace.showHidden,
+    fetchMillerColumn,
+  ]);
+
+  // Visible-path-scoped live filesystem watcher (AD-9 §5: 0 paths when hidden)
+  const watchedPaths = useMemo(
+    () =>
+      tauriEnv && !winState.visible
+        ? []
+        : collectVisibleWatchedPaths(
+            workspace,
+            isMillerView && !isSubfolderSearchMode ? millerTrail : null,
+          ),
+    [
+      tauriEnv,
+      winState.visible,
+      workspace,
+      isMillerView,
+      isSubfolderSearchMode,
+      millerTrail,
+    ],
+  );
+  const watchedPathsKey = watchedPaths.join('|');
+
+  useEffect(() => {
+    if (!tauriEnv || !hydrated) return;
+    if (watchedPathsKey === lastWatchedKeyRef.current) return;
+    lastWatchedKeyRef.current = watchedPathsKey;
+    void explorerSetWatchedPaths(watchedPaths).catch(() => {});
+  }, [tauriEnv, hydrated, watchedPathsKey, watchedPaths]);
+
+  // Live `explorer-fs-changed` handler: invalidate folder sizes + silently refresh visible views
+  handleFsChangedRef.current = (ev: ExplorerFsChangedEvent) => {
+    if (!visibleRef.current) return;
+    const changedKeys = new Set(ev.paths.map(normalizeLocationKey).filter(Boolean));
+    if (changedKeys.size === 0) return;
+
+    // Evict cached folder sizes for mutated directories & their ancestors
+    setFolderSizeMap((prev) => {
+      let mutated = false;
+      const next: Record<string, FolderSizeUpdate> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        let invalidated = false;
+        for (const ck of changedKeys) {
+          if (isPathWithinDir(ck, k) || isPathWithinDir(k, ck)) {
+            invalidated = true;
+            break;
+          }
+        }
+        if (invalidated) {
+          mutated = true;
+        } else {
+          next[k] = v;
+        }
+      }
+      return mutated ? next : prev;
+    });
+    failedThumbsRef.current.clear();
+
+    const wsNow = workspaceRef.current;
+    const leftTab = getActiveTab(wsNow, 'left');
+    if (doesWatcherEventAffectPath(ev.paths, leftTab.path)) {
+      void fetchListingForTab('left', leftTab.id, leftTab.path, {
+        sortBy: leftTab.sortBy,
+        sortDir: leftTab.sortDir,
+        showHidden: wsNow.showHidden,
+        silent: true,
+      });
+    }
+    if (wsNow.dualPane && wsNow.right.tabs.length > 0) {
+      const rightTab = getActiveTab(wsNow, 'right');
+      if (doesWatcherEventAffectPath(ev.paths, rightTab.path)) {
+        void fetchListingForTab('right', rightTab.id, rightTab.path, {
+          sortBy: rightTab.sortBy,
+          sortDir: rightTab.sortDir,
+          showHidden: wsNow.showHidden,
+          silent: true,
+        });
+      }
+    }
+    if (!wsNow.dualPane && leftTab.viewMode === 'columns') {
+      for (const colPath of millerTrailRef.current.columnPaths) {
+        if (doesWatcherEventAffectPath(ev.paths, colPath)) {
+          void fetchMillerColumn(colPath, {
+            sortBy: leftTab.sortBy,
+            sortDir: leftTab.sortDir,
+            showHidden: wsNow.showHidden,
+            silent: true,
+          });
+        }
+      }
+    }
+    if (inspectorTargetPathRef.current) {
+      const targetKey = normalizeLocationKey(inspectorTargetPathRef.current);
+      for (const ck of changedKeys) {
+        if (isPathWithinDir(targetKey, ck)) {
+          setInspectorRefreshNonce((n) => n + 1);
+          break;
+        }
+      }
+    }
+  };
+
+  // Search / filter cancellation helper
+  const cancelActiveSubSearch = useCallback(
+    (clearMatches = false) => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+      if (mockSearchTimerRef.current !== null) {
+        window.clearTimeout(mockSearchTimerRef.current);
+        mockSearchTimerRef.current = null;
+      }
+      if (activeSearchIdRef.current) {
+        const sid = activeSearchIdRef.current;
+        activeSearchIdRef.current = null;
+        if (tauriEnv) {
+          void explorerCancelSearch(sid).catch(() => {});
+        }
+      }
+      setSubSearch((prev) =>
+        clearMatches
+          ? {
+              active: false,
+              searchId: null,
+              rootPath: '',
+              matches: [],
+              totalMatched: 0,
+              scannedCount: 0,
+              truncated: false,
+              error: null,
+            }
+          : prev.active
+            ? { ...prev, active: false }
+            : prev,
+      );
+    },
+    [tauriEnv],
+  );
+
+  // Debounced parallel streaming subfolder search
+  useEffect(() => {
+    if (!hydrated || !isSubfolderSearchMode || (tauriEnv && !winState.visible)) {
+      cancelActiveSubSearch(true);
+      return;
+    }
+
+    // Abort any prior in-flight Rust search immediately when query/filters/root change
+    cancelActiveSubSearch(false);
+
+    const rootPath = activeSubSearchRootPath;
+    const filterSnapshot: ExplorerFilterState = { ...filter };
+    const showHiddenSnap = workspace.showHidden;
+
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null;
+      if (!mountedRef.current || (tauriEnv && !visibleRef.current)) return;
+
+      searchSeqRef.current += 1;
+      const sid = `exp-search-${searchSeqRef.current}`;
+      activeSearchIdRef.current = sid;
+      setSubSearch({
+        active: true,
+        searchId: sid,
+        rootPath,
+        matches: [],
+        totalMatched: 0,
+        scannedCount: 0,
+        truncated: false,
+        error: null,
+      });
+
+      const ipcSearchFilter = {
+        query: filterSnapshot.query,
+        category: filterSnapshot.category === 'all' ? null : filterSnapshot.category,
+        sizePreset: filterSnapshot.sizePreset === 'any' ? null : filterSnapshot.sizePreset,
+        datePreset: filterSnapshot.datePreset === 'any' ? null : filterSnapshot.datePreset,
+        showHidden: showHiddenSnap,
+      };
+
+      if (tauriEnv) {
+        void explorerStartSearch(rootPath, ipcSearchFilter, sid).catch((err) => {
+          if (activeSearchIdRef.current !== sid || !mountedRef.current) return;
+          setSubSearch((prev) =>
+            prev.searchId === sid
+              ? { ...prev, active: false, error: formatIpcError(err) }
+              : prev,
+          );
+        });
+      } else {
+        // Browser preview: simulate chunked streaming results so live banner + relative subpaths are real
+        const allMatches = searchMockSubfolders(rootPath, ipcSearchFilter);
+        const mid = Math.ceil(allMatches.length / 2);
+        mockSearchTimerRef.current = window.setTimeout(() => {
+          if (activeSearchIdRef.current !== sid || !mountedRef.current) return;
+          setSubSearch({
+            active: allMatches.length > mid,
+            searchId: sid,
+            rootPath,
+            matches: allMatches.slice(0, mid),
+            totalMatched: mid,
+            scannedCount: Math.max(24, mid * 3),
+            truncated: false,
+            error: null,
+          });
+          if (allMatches.length > mid) {
+            mockSearchTimerRef.current = window.setTimeout(() => {
+              mockSearchTimerRef.current = null;
+              if (activeSearchIdRef.current !== sid || !mountedRef.current) return;
+              setSubSearch({
+                active: false,
+                searchId: sid,
+                rootPath,
+                matches: allMatches,
+                totalMatched: allMatches.length,
+                scannedCount: Math.max(48, allMatches.length * 4),
+                truncated: false,
+                error: null,
+              });
+            }, 90);
+          } else {
+            mockSearchTimerRef.current = null;
+          }
+        }, 70);
+      }
+    }, SUBSEARCH_DEBOUNCE_MS);
+
+    return () => {
+      cancelActiveSubSearch(false);
+    };
+  }, [
+    hydrated,
+    isSubfolderSearchMode,
+    tauriEnv,
+    winState.visible,
+    activeSubSearchRootPath,
+    filter.query,
+    filter.category,
+    filter.sizePreset,
+    filter.datePreset,
+    workspace.showHidden,
+    cancelActiveSubSearch,
+  ]);
+
+  // Filtered entries for left & right panes (<= 16 ms in-memory for 10,500 items)
+  const leftRawEntries = tabRecords[leftActiveTab.id]?.listing?.entries ?? [];
+  const rightRawEntries = rightActiveTab
+    ? (tabRecords[rightActiveTab.id]?.listing?.entries ?? [])
+    : [];
+
+  const subSearchMatchesEntries = useMemo(
+    () => subSearch.matches.map((m) => m.entry),
+    [subSearch.matches],
+  );
+  const subSearchMatchesCurrentRoot =
+    normalizeLocationKey(subSearch.rootPath) === normalizeLocationKey(activeSubSearchRootPath);
+  const subSearchRelativeDirMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!subSearchMatchesCurrentRoot) return map;
+    for (const m of subSearch.matches) {
+      map.set(m.entry.path, m.relativeDir);
+    }
+    return map;
+  }, [subSearch.matches, subSearchMatchesCurrentRoot]);
+
+  const leftDisplayEntries = useMemo(() => {
+    if (activePaneId !== 'left') return leftRawEntries;
+    if (isSubfolderSearchMode) {
+      return subSearchMatchesCurrentRoot ? subSearchMatchesEntries : [];
+    }
+    if (searchOrFilterActive) return applyExplorerFilters(leftRawEntries, filter);
+    return leftRawEntries;
+  }, [
+    activePaneId,
+    leftRawEntries,
+    isSubfolderSearchMode,
+    subSearchMatchesCurrentRoot,
+    subSearchMatchesEntries,
+    searchOrFilterActive,
+    filter,
+  ]);
+
+  const rightDisplayEntries = useMemo(() => {
+    if (!rightActiveTab) return [];
+    if (activePaneId !== 'right') return rightRawEntries;
+    if (isSubfolderSearchMode) {
+      return subSearchMatchesCurrentRoot ? subSearchMatchesEntries : [];
+    }
+    if (searchOrFilterActive) return applyExplorerFilters(rightRawEntries, filter);
+    return rightRawEntries;
+  }, [
+    rightActiveTab,
+    activePaneId,
+    rightRawEntries,
+    isSubfolderSearchMode,
+    subSearchMatchesCurrentRoot,
+    subSearchMatchesEntries,
+    searchOrFilterActive,
+    filter,
+  ]);
+
+  const activeDisplayEntries = activePaneId === 'left' ? leftDisplayEntries : rightDisplayEntries;
+  activeDisplayEntriesRef.current = activeDisplayEntries;
+
+  const activeSubSearchBanner: SubfolderSearchBannerState | null = isSubfolderSearchMode
+    ? {
+        active: subSearch.active,
+        totalMatched: subSearchMatchesCurrentRoot ? subSearch.totalMatched : 0,
+        scannedCount: subSearchMatchesCurrentRoot ? subSearch.scannedCount : 0,
+        truncated: subSearchMatchesCurrentRoot ? subSearch.truncated : false,
+        error: subSearchMatchesCurrentRoot ? subSearch.error : null,
+      }
+    : null;
+
+  // Filtered Miller Column records when local search/filter is active in Columns mode:
+  // filter the deepest open folder column cleanly so drilling down searches the visible destination folder.
+  const millerFilterColIndex = Math.max(0, millerTrail.columnPaths.length - 1);
+  const filteredMillerRecords = useMemo(() => {
+    if (!isMillerView || !searchOrFilterActive || isSubfolderSearchMode) {
+      return millerRecords;
+    }
+    const targetColPath = millerTrail.columnPaths[millerFilterColIndex];
+    if (!targetColPath) return millerRecords;
+    const key = normalizeLocationKey(targetColPath);
+    const rec = millerRecords[key];
+    if (!rec?.listing) return millerRecords;
+    return {
+      ...millerRecords,
+      [key]: {
+        ...rec,
+        listing: {
+          ...rec.listing,
+          entries: applyExplorerFilters(rec.listing.entries, filter),
+        },
+      },
+    };
+  }, [
+    isMillerView,
+    searchOrFilterActive,
+    isSubfolderSearchMode,
+    millerRecords,
+    millerTrail.columnPaths,
+    millerFilterColIndex,
+    filter,
+  ]);
+
+  // Optional automatic folder sizes when `workspace.showFolderSizes` is enabled
+  const visibleDirPathsForSizing = useMemo(() => {
+    if (!workspace.showFolderSizes) return [] as string[];
+    const seen = new Set<string>();
+    const dirs: string[] = [];
+    const pushDirs = (entries: FileEntry[]) => {
+      for (const e of entries) {
+        if (!e.isDir || isVirtualLocation(e.path)) continue;
+        const key = normalizeLocationKey(e.path);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        dirs.push(e.path);
+        if (dirs.length >= 64) return;
+      }
+    };
+    if (isMillerView && !isSubfolderSearchMode) {
+      for (const colPath of millerTrail.columnPaths) {
+        const rec = millerRecords[normalizeLocationKey(colPath)];
+        if (rec?.listing) pushDirs(rec.listing.entries);
+      }
+    } else {
+      pushDirs(leftDisplayEntries);
+      if (workspace.dualPane) pushDirs(rightDisplayEntries);
+    }
+    return dirs;
+  }, [
+    workspace.showFolderSizes,
+    workspace.dualPane,
+    isMillerView,
+    isSubfolderSearchMode,
+    millerTrail.columnPaths,
+    millerRecords,
+    leftDisplayEntries,
+    rightDisplayEntries,
+  ]);
+  const visibleDirPathsKey = visibleDirPathsForSizing.map(normalizeLocationKey).join('|');
+
+  const cancelActiveListFolderSizes = useCallback(() => {
+    if (activeListFolderReqIdRef.current) {
+      const reqId = activeListFolderReqIdRef.current;
+      activeListFolderReqIdRef.current = null;
+      if (tauriEnv) {
+        void explorerCancelFolderSizes(reqId).catch(() => {});
+      }
+    }
+  }, [tauriEnv]);
+
+  useEffect(() => {
+    if (!hydrated || !workspace.showFolderSizes || (tauriEnv && !winState.visible)) {
+      cancelActiveListFolderSizes();
+      return;
+    }
+    const missing = visibleDirPathsForSizing.filter(
+      (p) => !folderSizeMapRef.current[normalizeLocationKey(p)],
+    );
+    if (missing.length === 0) {
+      cancelActiveListFolderSizes();
+      return;
+    }
+
+    if (tauriEnv) {
+      folderSizeSeqRef.current += 1;
+      const reqId = `list:${folderSizeSeqRef.current}`;
+      activeListFolderReqIdRef.current = reqId;
+      void explorerComputeFolderSizes(missing, reqId).catch(() => {});
+    } else {
+      const computed: Record<string, FolderSizeUpdate> = {};
+      for (const p of missing) {
+        computed[normalizeLocationKey(p)] = computeMockFolderSize(p);
+      }
+      setFolderSizeMap((prev) => ({ ...prev, ...computed }));
+    }
+  }, [
+    hydrated,
+    workspace.showFolderSizes,
+    tauriEnv,
+    winState.visible,
+    visibleDirPathsKey,
+    visibleDirPathsForSizing,
+    cancelActiveListFolderSizes,
+  ]);
+
+  // Resolve inspected item(s) for FileInspector (sidebar or Miller rightmost column)
+  const millerFocusedEntry = useMemo<FileEntry | null>(() => {
+    if (!isMillerView || isSubfolderSearchMode || !millerTrail.focusedEntryPath) return null;
+    const targetKey = normalizeLocationKey(millerTrail.focusedEntryPath);
+    for (const colPath of millerTrail.columnPaths) {
+      const entries = millerRecords[normalizeLocationKey(colPath)]?.listing?.entries;
+      if (!entries) continue;
+      const found = entries.find((e) => normalizeLocationKey(e.path) === targetKey);
+      if (found) return found;
+    }
+    return null;
+  }, [isMillerView, isSubfolderSearchMode, millerTrail.focusedEntryPath, millerTrail.columnPaths, millerRecords]);
+
+  const inspectorSelectedEntries = useMemo<FileEntry[]>(() => {
+    if (isMillerView && !isSubfolderSearchMode) {
+      return millerFocusedEntry ? [millerFocusedEntry] : [];
+    }
+    if (activeTab.selectedPaths.length === 0) return [];
+    const byKey = new Map<string, FileEntry>();
+    for (const e of activeDisplayEntries) byKey.set(normalizeLocationKey(e.path), e);
+    for (const e of activeRecord.listing?.entries ?? []) {
+      const k = normalizeLocationKey(e.path);
+      if (!byKey.has(k)) byKey.set(k, e);
+    }
+    const resolved: FileEntry[] = [];
+    for (const p of activeTab.selectedPaths) {
+      const match = byKey.get(normalizeLocationKey(p));
+      if (match) resolved.push(match);
+    }
+    return resolved;
+  }, [
+    isMillerView,
+    isSubfolderSearchMode,
+    millerFocusedEntry,
+    activeTab.selectedPaths,
+    activeDisplayEntries,
+    activeRecord.listing,
+  ]);
+
+  const singleInspectedEntry =
+    inspectorSelectedEntries.length === 1 ? inspectorSelectedEntries[0] : null;
+  const inspectorSurfaceActive =
+    (workspace.inspectorOpen || (isMillerView && !isSubfolderSearchMode)) &&
+    (!tauriEnv || winState.visible);
+
+  const cancelActiveSha256 = useCallback(() => {
+    if (mockShaTimerRef.current !== null) {
+      window.clearTimeout(mockShaTimerRef.current);
+      mockShaTimerRef.current = null;
+    }
+    if (activeShaReqIdRef.current) {
+      const reqId = activeShaReqIdRef.current;
+      activeShaReqIdRef.current = null;
+      if (tauriEnv) {
+        void fsCancelSha256(reqId).catch(() => {});
+      }
+    }
+    setSha256Computing(false);
+  }, [tauriEnv]);
+
+  const cancelActiveInspectorFolderSize = useCallback(() => {
+    if (mockFolderTimerRef.current !== null) {
+      window.clearTimeout(mockFolderTimerRef.current);
+      mockFolderTimerRef.current = null;
+    }
+    if (activeInspectorFolderReqIdRef.current) {
+      const reqId = activeInspectorFolderReqIdRef.current;
+      activeInspectorFolderReqIdRef.current = null;
+      if (tauriEnv) {
+        void explorerCancelFolderSizes(reqId).catch(() => {});
+      }
+    }
+    setInspectorFolderSizeComputing(false);
+  }, [tauriEnv]);
+
+  // Load Inspector metadata & 128px thumbnail on single selection change
+  useEffect(() => {
+    cancelActiveSha256();
+    cancelActiveInspectorFolderSize();
+    setSha256Error(null);
+
+    if (!inspectorSurfaceActive || !singleInspectedEntry) {
+      inspectorTargetPathRef.current = null;
+      setInspectorDetails(null);
+      setInspectorError(null);
+      setInspectorLoading(false);
+      setSha256Result(null);
+      return;
+    }
+
+    const targetPath = singleInspectedEntry.path;
+    inspectorTargetPathRef.current = targetPath;
+    inspectorSeqRef.current += 1;
+    const seq = inspectorSeqRef.current;
+
+    setInspectorDetails(null);
+    setInspectorLoading(true);
+    setInspectorError(null);
+    setSha256Result(null);
+
+    void (async () => {
+      try {
+        const details = tauriEnv
+          ? await fsGetItemInspector(targetPath)
+          : getMockItemInspectorDetails(targetPath);
+        if (!mountedRef.current || inspectorSeqRef.current !== seq) return;
+        setInspectorDetails(details);
+        setInspectorLoading(false);
+        setSha256Result(details.cachedSha256 ?? null);
+        if (details.isDir && details.cachedFolderSize) {
+          const k = normalizeLocationKey(details.path);
+          const cachedSize = details.cachedFolderSize;
+          setFolderSizeMap((prev) => ({
+            ...prev,
+            [k]: cachedSize,
+          }));
+        }
+      } catch (err) {
+        if (!mountedRef.current || inspectorSeqRef.current !== seq) return;
+        setInspectorDetails(null);
+        setInspectorLoading(false);
+        setInspectorError(formatIpcError(err));
+      }
+    })();
+
+    // Fetch 128px preview thumbnail for images/media in Tauri
+    if (tauriEnv && singleInspectedEntry.hasPreview && !isVirtualLocation(targetPath)) {
+      const tKey = makeThumbKey(singleInspectedEntry, 128);
+      if (
+        thumbLruRef.current.get(tKey) === undefined &&
+        !inFlightThumbsRef.current.has(tKey) &&
+        !failedThumbsRef.current.has(tKey)
+      ) {
+        inFlightThumbsRef.current.add(tKey);
+        void getFileThumbnails([targetPath], 128)
+          .then((batch) => {
+            const uri = batch?.[targetPath];
+            if (mountedRef.current && typeof uri === 'string' && uri.length > 0) {
+              thumbLruRef.current.set(tKey, uri);
+              setThumbMap(Object.fromEntries(thumbLruRef.current.entries()));
+            } else {
+              failedThumbsRef.current.add(tKey);
+            }
+          })
+          .catch(() => {
+            failedThumbsRef.current.add(tKey);
+          })
+          .finally(() => {
+            inFlightThumbsRef.current.delete(tKey);
+          });
+      }
+    }
+  }, [
+    inspectorSurfaceActive,
+    singleInspectedEntry?.path,
+    singleInspectedEntry?.modifiedMs,
+    singleInspectedEntry?.sizeBytes,
+    inspectorRefreshNonce,
+    tauriEnv,
+    cancelActiveSha256,
+    cancelActiveInspectorFolderSize,
+  ]);
+
+  const inspectorThumbUri = singleInspectedEntry
+    ? (thumbMap[makeThumbKey(singleInspectedEntry, 128)] ??
+        thumbMap[makeThumbKey(singleInspectedEntry, 32)] ??
+        null)
+    : null;
+  const inspectorFolderSize = singleInspectedEntry?.isDir
+    ? (folderSizeMap[normalizeLocationKey(singleInspectedEntry.path)] ?? null)
+    : null;
+
+  const handleComputeSha256 = useCallback(
+    (path: string) => {
+      cancelActiveSha256();
+      shaSeqRef.current += 1;
+      const reqId = `sha-${shaSeqRef.current}`;
+      activeShaReqIdRef.current = reqId;
+      setSha256Computing(true);
+      setSha256Error(null);
+
+      if (tauriEnv) {
+        void fsComputeSha256(path, reqId)
+          .then((res) => {
+            if (!mountedRef.current || activeShaReqIdRef.current !== reqId) return;
+            activeShaReqIdRef.current = null;
+            setSha256Computing(false);
+            if (
+              normalizeLocationKey(inspectorTargetPathRef.current) !==
+              normalizeLocationKey(path)
+            ) {
+              return;
+            }
+            setSha256Result(res);
+          })
+          .catch((err) => {
+            if (!mountedRef.current || activeShaReqIdRef.current !== reqId) return;
+            activeShaReqIdRef.current = null;
+            setSha256Computing(false);
+            const msg = formatIpcError(err);
+            if (!msg.toLowerCase().includes('отменено')) {
+              setSha256Error(msg);
+            }
+          });
+      } else {
+        mockShaTimerRef.current = window.setTimeout(() => {
+          mockShaTimerRef.current = null;
+          if (!mountedRef.current || activeShaReqIdRef.current !== reqId) return;
+          activeShaReqIdRef.current = null;
+          setSha256Computing(false);
+          if (
+            normalizeLocationKey(inspectorTargetPathRef.current) !==
+            normalizeLocationKey(path)
+          ) {
+            return;
+          }
+          setSha256Result(computeMockSha256(path));
+        }, 120);
+      }
+    },
+    [tauriEnv, cancelActiveSha256],
+  );
+
+  const handleComputeInspectorFolderSize = useCallback(
+    (path: string) => {
+      cancelActiveInspectorFolderSize();
+      folderSizeSeqRef.current += 1;
+      const reqId = `inspector:${folderSizeSeqRef.current}`;
+      activeInspectorFolderReqIdRef.current = reqId;
+      setInspectorFolderSizeComputing(true);
+
+      if (tauriEnv) {
+        void explorerComputeFolderSizes([path], reqId).catch((err) => {
+          if (!mountedRef.current || activeInspectorFolderReqIdRef.current !== reqId) return;
+          activeInspectorFolderReqIdRef.current = null;
+          setInspectorFolderSizeComputing(false);
+          showToast(formatIpcError(err));
+        });
+      } else {
+        mockFolderTimerRef.current = window.setTimeout(() => {
+          mockFolderTimerRef.current = null;
+          if (!mountedRef.current || activeInspectorFolderReqIdRef.current !== reqId) return;
+          activeInspectorFolderReqIdRef.current = null;
+          setInspectorFolderSizeComputing(false);
+          const result = computeMockFolderSize(path);
+          setFolderSizeMap((prev) => ({
+            ...prev,
+            [normalizeLocationKey(path)]: result,
+          }));
+        }, 110);
+      }
+    },
+    [tauriEnv, cancelActiveInspectorFolderSize, showToast],
+  );
+
+  const handleCopyText = useCallback(
+    (text: string, label: string) => {
+      void (async () => {
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else if (tauriEnv) {
+            await ipc('copy_to_clipboard', { text });
+          }
+          showToast(`Скопировано: ${label}`);
+        } catch {
+          if (tauriEnv) {
+            try {
+              await ipc('copy_to_clipboard', { text });
+              showToast(`Скопировано: ${label}`);
+              return;
+            } catch {
+              // ignore
+            }
+          }
+          showToast(`Не удалось скопировать ${label}`);
+        }
+      })();
+    },
+    [tauriEnv, showToast],
+  );
+
+  // Miller Columns selection & focus handlers
+  const handleMillerSelectItem = useCallback(
+    (colIndex: number, entry: FileEntry) => {
+      setCrumbDropdown(null);
+      setFilterPopoverPos(null);
+      setMillerTrail((prev) =>
+        entry.isDir
+          ? millerSelectDirectory(prev, colIndex, entry.path)
+          : millerSelectFile(prev, colIndex, entry.path),
+      );
+      updateWorkspace(
+        (prev) =>
+          updateTabInPane(prev, 'left', getActiveTab(prev, 'left').id, (t) =>
+            colIndex === 0
+              ? {
+                  ...t,
+                  selectedPaths: [entry.path],
+                  anchorPath: entry.path,
+                }
+              : t.selectedPaths.length > 0 || t.anchorPath !== null
+                ? {
+                    ...t,
+                    selectedPaths: [],
+                    anchorPath: null,
+                  }
+                : t,
+          ),
+        false,
+      );
+    },
+    [updateWorkspace],
+  );
+
+  const handleMillerFocusColumn = useCallback((colIndex: number) => {
+    setMillerTrail((prev) => {
+      const clamped = Math.max(0, Math.min(colIndex, prev.columnPaths.length - 1));
+      if (prev.activeColIndex === clamped) return prev;
+      const selInCol = prev.selectedByCol[clamped] ?? null;
+      const isDirSelected =
+        selInCol !== null &&
+        clamped + 1 < prev.columnPaths.length &&
+        normalizeLocationKey(prev.columnPaths[clamped + 1]) === normalizeLocationKey(selInCol);
+      return {
+        ...prev,
+        activeColIndex: clamped,
+        focusedEntryPath: selInCol,
+        focusedIsFile: selInCol !== null && !isDirSelected,
+      };
+    });
+  }, []);
+
+  const handleMillerRetryColumn = useCallback(
+    (dirPath: string) => {
+      const ws = workspaceRef.current;
+      const left = getActiveTab(ws, 'left');
+      void fetchMillerColumn(dirPath, {
+        sortBy: left.sortBy,
+        sortDir: left.sortDir,
+        showHidden: ws.showHidden,
+      });
+    },
+    [fetchMillerColumn],
+  );
+
   // Close popovers on outside click
   useEffect(() => {
-    if (!crumbDropdown && !moreMenuPos) return;
+    if (!crumbDropdown && !moreMenuPos && !filterPopoverPos) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target?.closest('.exp-popover, .exp-crumb-chevron, [data-more-trigger="true"]')) {
+      if (
+        target?.closest(
+          '.exp-popover, .exp-crumb-chevron, [data-more-trigger="true"], [data-filter-trigger="true"]',
+        )
+      ) {
         return;
       }
       setCrumbDropdown(null);
       setMoreMenuPos(null);
+      setFilterPopoverPos(null);
     };
     window.addEventListener('pointerdown', onPointerDown);
     return () => window.removeEventListener('pointerdown', onPointerDown);
-  }, [crumbDropdown, moreMenuPos]);
+  }, [crumbDropdown, moreMenuPos, filterPopoverPos]);
 
   // Auto-scroll breadcrumb strip to end on path change
+  const millerDeepestPath = isMillerView && !isSubfolderSearchMode
+    ? getMillerDeepestDir(millerTrail, leftActiveTab.path)
+    : activeTab.path;
   useEffect(() => {
     if (crumbsRef.current && !pathEditing) {
       crumbsRef.current.scrollLeft = crumbsRef.current.scrollWidth;
     }
-  }, [activeTab.path, pathEditing]);
+  }, [activeTab.path, millerDeepestPath, pathEditing]);
+
+  const getEffectiveCurrentPath = useCallback((): string => {
+    const ws = workspaceRef.current;
+    const pane = ws.dualPane ? ws.activePane : 'left';
+    const tab = getActiveTab(ws, pane);
+    if (!ws.dualPane && tab.viewMode === 'columns') {
+      return getMillerDeepestDir(millerTrailRef.current, tab.path);
+    }
+    return tab.path;
+  }, []);
+
+  const cancelSearchAndFolderWorkForNav = useCallback(() => {
+    cancelActiveSubSearch(true);
+    cancelActiveListFolderSizes();
+    if (filterRef.current.scope !== 'folder') {
+      setFilter((prev) => (prev.scope === 'folder' ? prev : { ...prev, scope: 'folder' }));
+    }
+  }, [cancelActiveSubSearch, cancelActiveListFolderSizes]);
 
   // Navigation & actions
   const navigatePaneTab = useCallback(
@@ -1516,10 +2873,15 @@ export const ExplorerView: React.FC = () => {
       if (!clean) return;
       pendingSelectByTabRef.current.delete(tabId);
       setCrumbDropdown(null);
+      setFilterPopoverPos(null);
       setPathEditing(false);
+      cancelSearchAndFolderWorkForNav();
+      if (pane === 'left') {
+        setMillerTrail((prev) => syncMillerTrailToPath(prev, clean));
+      }
       updateWorkspace((prev) => navigateTabInPane(prev, pane, tabId, clean));
     },
-    [updateWorkspace],
+    [updateWorkspace, cancelSearchAndFolderWorkForNav],
   );
 
   const navigateActiveTo = useCallback(
@@ -1539,10 +2901,12 @@ export const ExplorerView: React.FC = () => {
     const nav = navigateHistoryBack(tab.history);
     if (!nav.path) return;
     setCrumbDropdown(null);
+    setFilterPopoverPos(null);
+    cancelSearchAndFolderWorkForNav();
     updateWorkspace((prev) =>
       navigateTabInPane(prev, pane, tab.id, nav.path!, { nextHistory: nav.state }),
     );
-  }, [updateWorkspace]);
+  }, [updateWorkspace, cancelSearchAndFolderWorkForNav]);
 
   const handleGoForward = useCallback(() => {
     const ws = workspaceRef.current;
@@ -1551,15 +2915,25 @@ export const ExplorerView: React.FC = () => {
     const nav = navigateHistoryForward(tab.history);
     if (!nav.path) return;
     setCrumbDropdown(null);
+    setFilterPopoverPos(null);
+    cancelSearchAndFolderWorkForNav();
     updateWorkspace((prev) =>
       navigateTabInPane(prev, pane, tab.id, nav.path!, { nextHistory: nav.state }),
     );
-  }, [updateWorkspace]);
+  }, [updateWorkspace, cancelSearchAndFolderWorkForNav]);
 
   const handleGoUp = useCallback(() => {
     const ws = workspaceRef.current;
     const pane = ws.dualPane ? ws.activePane : 'left';
     const tab = getActiveTab(ws, pane);
+    if (!ws.dualPane && tab.viewMode === 'columns' && millerTrailRef.current.columnPaths.length > 1) {
+      const parentCol =
+        millerTrailRef.current.columnPaths[millerTrailRef.current.columnPaths.length - 2];
+      if (parentCol) {
+        setMillerTrail((prev) => syncMillerTrailToPath(prev, parentCol));
+        return;
+      }
+    }
     const parent = tabRecordsRef.current[tab.id]?.listing?.parentPath;
     if (!parent) return;
     navigatePaneTab(pane, tab.id, parent);
@@ -1575,7 +2949,18 @@ export const ExplorerView: React.FC = () => {
       sortDir: tab.sortDir,
       showHidden: ws.showHidden,
     });
-  }, [fetchListingForTab]);
+    if (!ws.dualPane && tab.viewMode === 'columns') {
+      for (const colPath of millerTrailRef.current.columnPaths) {
+        void fetchMillerColumn(colPath, {
+          sortBy: tab.sortBy,
+          sortDir: tab.sortDir,
+          showHidden: ws.showHidden,
+          silent: true,
+        });
+      }
+    }
+    setInspectorRefreshNonce((n) => n + 1);
+  }, [fetchListingForTab, fetchMillerColumn]);
 
   const handleToggleMaximize = useCallback(async () => {
     if (!tauriEnv) {
@@ -1597,15 +2982,25 @@ export const ExplorerView: React.FC = () => {
 
   const handleHideWindow = useCallback(() => {
     flushSessionSave();
+    cancelActiveSubSearch(false);
+    cancelActiveSha256();
+    cancelActiveInspectorFolderSize();
     setCrumbDropdown(null);
     setMoreMenuPos(null);
+    setFilterPopoverPos(null);
     setPathEditing(false);
     if (!tauriEnv) {
       setWinState((prev) => ({ ...prev, visible: false, idleSuspended: true }));
       return;
     }
     void hideShellWindow('explorer').catch(() => {});
-  }, [tauriEnv, flushSessionSave]);
+  }, [
+    tauriEnv,
+    flushSessionSave,
+    cancelActiveSubSearch,
+    cancelActiveSha256,
+    cancelActiveInspectorFolderSize,
+  ]);
 
   const handleResizeStart = useCallback(
     (edge: ResizeEdge, event: React.MouseEvent<HTMLDivElement>) => {
@@ -1678,16 +3073,70 @@ export const ExplorerView: React.FC = () => {
   const handleActivateTabAction = useCallback(
     (pane: ExplorerPaneId, tabId: string) => {
       setCrumbDropdown(null);
+      setFilterPopoverPos(null);
       setPathEditing(false);
+      cancelSearchAndFolderWorkForNav();
       updateWorkspace((prev) => activateTab(prev, pane, tabId));
     },
-    [updateWorkspace],
+    [updateWorkspace, cancelSearchAndFolderWorkForNav],
+  );
+
+  const handleActivatePaneAction = useCallback(
+    (pane: ExplorerPaneId) => {
+      if (workspaceRef.current.activePane !== pane) {
+        cancelSearchAndFolderWorkForNav();
+      }
+      updateWorkspace((prev) => setActivePane(prev, pane), false);
+    },
+    [updateWorkspace, cancelSearchAndFolderWorkForNav],
   );
 
   const handleToggleDualPane = useCallback(() => {
     setCrumbDropdown(null);
+    setFilterPopoverPos(null);
     updateWorkspace((prev) => toggleDualPane(prev));
   }, [updateWorkspace]);
+
+  const handleViewModeChange = useCallback(
+    (nextMode: ExplorerStandaloneViewMode) => {
+      setCrumbDropdown(null);
+      setFilterPopoverPos(null);
+      const ws = workspaceRef.current;
+      const pane = ws.dualPane ? ws.activePane : 'left';
+      const tab = getActiveTab(ws, pane);
+      updateWorkspace((prev) => setTabViewMode(prev, pane, tab.id, nextMode));
+    },
+    [updateWorkspace],
+  );
+
+  const handleToggleInspector = useCallback(() => {
+    setFilterPopoverPos(null);
+    updateWorkspace((prev) => ({ ...prev, inspectorOpen: !prev.inspectorOpen }));
+  }, [updateWorkspace]);
+
+  const handleToggleFolderSizes = useCallback(() => {
+    setMoreMenuPos(null);
+    updateWorkspace((prev) => ({ ...prev, showFolderSizes: !prev.showFolderSizes }));
+  }, [updateWorkspace]);
+
+  const handleResetSearch = useCallback(() => {
+    cancelActiveSubSearch(true);
+    setFilter(DEFAULT_EXPLORER_FILTER);
+    setFilterPopoverPos(null);
+  }, [cancelActiveSubSearch]);
+
+  const handleSearchSubfolders = useCallback(() => {
+    const targetPath = getEffectiveCurrentPath();
+    if (isVirtualLocation(targetPath)) {
+      showToast('Поиск по подпапкам недоступен в виртуальном разделе');
+      return;
+    }
+    setFilter((prev) => ({ ...prev, scope: 'subfolders' }));
+  }, [getEffectiveCurrentPath, showToast]);
+
+  const handleCancelSubSearch = useCallback(() => {
+    cancelActiveSubSearch(false);
+  }, [cancelActiveSubSearch]);
 
   const handleToggleHidden = useCallback(() => {
     setMoreMenuPos(null);
@@ -1696,13 +3145,13 @@ export const ExplorerView: React.FC = () => {
 
   const handleOpenInNativeExplorer = useCallback(() => {
     setMoreMenuPos(null);
-    const target = getActiveTab(workspaceRef.current).path;
+    const target = getEffectiveCurrentPath();
     if (!tauriEnv) {
       showToast(`Штатный Проводник: ${target}`);
       return;
     }
     void fsOpenInExplorer(target).catch((err) => showToast(formatIpcError(err)));
-  }, [tauriEnv, showToast]);
+  }, [tauriEnv, getEffectiveCurrentPath, showToast]);
 
   const handleOpenStyleStudio = useCallback(() => {
     setMoreMenuPos(null);
@@ -1714,24 +3163,25 @@ export const ExplorerView: React.FC = () => {
   }, [tauriEnv, showToast]);
 
   const handlePinCurrentFolder = useCallback(() => {
-    const cur = getActiveTab(workspaceRef.current);
-    if (isVirtualLocation(cur.path)) {
+    const targetPath = getEffectiveCurrentPath();
+    const targetLabel = deriveTabLabel(targetPath);
+    if (isVirtualLocation(targetPath)) {
       showToast('Виртуальные разделы уже закреплены в боковой панели');
       return;
     }
     const alreadyPinned = workspaceRef.current.favorites.some(
-      (f) => normalizeLocationKey(f.path) === normalizeLocationKey(cur.path),
+      (f) => normalizeLocationKey(f.path) === normalizeLocationKey(targetPath),
     );
     if (alreadyPinned) {
-      showToast(`«${cur.label}» уже в избранном`);
+      showToast(`«${targetLabel}» уже в избранном`);
       return;
     }
     updateWorkspace((prev) => ({
       ...prev,
-      favorites: pinFavorite(prev.favorites, cur.path, cur.label),
+      favorites: pinFavorite(prev.favorites, targetPath, targetLabel),
     }));
-    showToast(`Закреплено в избранном: ${cur.label}`);
-  }, [updateWorkspace, showToast]);
+    showToast(`Закреплено в избранном: ${targetLabel}`);
+  }, [getEffectiveCurrentPath, updateWorkspace, showToast]);
 
   const handleEjectDrive = useCallback(
     async (drive: DriveEntry, e: React.MouseEvent) => {
@@ -1825,8 +3275,8 @@ export const ExplorerView: React.FC = () => {
   const startPathEdit = useCallback(() => {
     setCrumbDropdown(null);
     setMoreMenuPos(null);
-    const cur = getActiveTab(workspaceRef.current);
-    setPathDraft(cur.path);
+    setFilterPopoverPos(null);
+    setPathDraft(getEffectiveCurrentPath());
     setPathEditing(true);
     requestAnimationFrame(() => {
       const inp = pathInputRef.current;
@@ -1835,7 +3285,7 @@ export const ExplorerView: React.FC = () => {
         inp.select();
       }
     });
-  }, []);
+  }, [getEffectiveCurrentPath]);
 
   const commitPathEdit = useCallback(async () => {
     const target = pathDraft.trim();
@@ -1846,7 +3296,7 @@ export const ExplorerView: React.FC = () => {
     const ws = workspaceRef.current;
     const pane = ws.dualPane ? ws.activePane : 'left';
     const tab = getActiveTab(ws, pane);
-    if (normalizeLocationKey(target) === normalizeLocationKey(tab.path)) {
+    if (normalizeLocationKey(target) === normalizeLocationKey(getEffectiveCurrentPath())) {
       setPathEditing(false);
       return;
     }
@@ -1869,12 +3319,16 @@ export const ExplorerView: React.FC = () => {
       }));
       setSidebarMeta({ drives: res.drives, quickRoots: res.quickRoots });
       setPathEditing(false);
+      cancelSearchAndFolderWorkForNav();
+      if (pane === 'left') {
+        setMillerTrail((prev) => syncMillerTrailToPath(prev, res.currentPath));
+      }
       updateWorkspace((prev) => navigateTabInPane(prev, pane, tab.id, res.currentPath));
     } catch (err) {
       showToast(formatIpcError(err));
       setPathEditing(false);
     }
-  }, [pathDraft, tauriEnv, updateWorkspace, showToast]);
+  }, [pathDraft, tauriEnv, getEffectiveCurrentPath, cancelSearchAndFolderWorkForNav, updateWorkspace, showToast]);
 
   // Pointer-event drag-reorder for tabs (AD-9 §4) — StrictMode-pure with ref mirror & non-committing cancel
   const handleTabPointerDown = useCallback(
@@ -2031,7 +3485,12 @@ export const ExplorerView: React.FC = () => {
   // Pane entry callbacks
   const handleSelectEntry = useCallback(
     (pane: ExplorerPaneId, tabId: string, entry: FileEntry, e: React.MouseEvent) => {
-      const entries = tabRecordsRef.current[tabId]?.listing?.entries ?? [];
+      const ws = workspaceRef.current;
+      const curActivePane = ws.dualPane ? ws.activePane : 'left';
+      const entries =
+        pane === curActivePane
+          ? activeDisplayEntriesRef.current
+          : (tabRecordsRef.current[tabId]?.listing?.entries ?? []);
       updateWorkspace(
         (prev) => {
           const tab = getPaneState(prev, pane).tabs.find((t) => t.id === tabId);
@@ -2066,6 +3525,16 @@ export const ExplorerView: React.FC = () => {
       }
     },
     [navigatePaneTab, tauriEnv, showToast],
+  );
+
+  const handleOpenInspectedEntry = useCallback(
+    (entry: FileEntry) => {
+      const ws = workspaceRef.current;
+      const pane = ws.dualPane ? ws.activePane : 'left';
+      const tab = getActiveTab(ws, pane);
+      handleOpenEntry(pane, tab.id, entry);
+    },
+    [handleOpenEntry],
   );
 
   const handleMiddleOpenFolder = useCallback(
@@ -2190,6 +3659,20 @@ export const ExplorerView: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       const editing = isEditableTarget(e.target);
 
+      // Ctrl+F -> focus inline search input
+      if (e.ctrlKey && !e.altKey && e.code === 'KeyF') {
+        e.preventDefault();
+        setCrumbDropdown(null);
+        setMoreMenuPos(null);
+        setPathEditing(false);
+        const inp = searchInputRef.current;
+        if (inp) {
+          inp.focus();
+          inp.select();
+        }
+        return;
+      }
+
       // Ctrl+L / Alt+D -> focus path bar
       if ((e.ctrlKey && e.code === 'KeyL') || (e.altKey && e.code === 'KeyD')) {
         e.preventDefault();
@@ -2198,10 +3681,11 @@ export const ExplorerView: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
-        if (crumbDropdown || moreMenuPos) {
+        if (crumbDropdown || moreMenuPos || filterPopoverPos) {
           e.preventDefault();
           setCrumbDropdown(null);
           setMoreMenuPos(null);
+          setFilterPopoverPos(null);
           return;
         }
         if (pathEditing) {
@@ -2209,10 +3693,47 @@ export const ExplorerView: React.FC = () => {
           setPathEditing(false);
           return;
         }
-        const cur = getActiveTab(workspaceRef.current);
+        if (isSearchOrFilterActive(filterRef.current) || filterRef.current.scope !== 'folder') {
+          e.preventDefault();
+          handleResetSearch();
+          return;
+        }
+        if (document.activeElement === searchInputRef.current) {
+          e.preventDefault();
+          searchInputRef.current?.blur();
+          return;
+        }
+        const wsEsc = workspaceRef.current;
+        const cur = getActiveTab(wsEsc);
+        const inMillerEsc = !wsEsc.dualPane && cur.viewMode === 'columns';
+        const trailEsc = millerTrailRef.current;
+        if (
+          inMillerEsc &&
+          (trailEsc.focusedEntryPath !== null || Object.keys(trailEsc.selectedByCol).length > 0)
+        ) {
+          e.preventDefault();
+          setMillerTrail((prev) => ({
+            ...prev,
+            selectedByCol: {},
+            focusedEntryPath: null,
+            focusedIsFile: false,
+          }));
+          if (cur.selectedPaths.length > 0) {
+            updateWorkspace(
+              (prev) =>
+                updateTabInPane(prev, 'left', cur.id, (t) => ({
+                  ...t,
+                  selectedPaths: [],
+                  anchorPath: null,
+                })),
+              false,
+            );
+          }
+          return;
+        }
         if (cur.selectedPaths.length > 0) {
           e.preventDefault();
-          const p = workspaceRef.current.dualPane ? workspaceRef.current.activePane : 'left';
+          const p = wsEsc.dualPane ? wsEsc.activePane : 'left';
           updateWorkspace(
             (prev) =>
               updateTabInPane(prev, p, cur.id, (t) => ({
@@ -2270,12 +3791,14 @@ export const ExplorerView: React.FC = () => {
         e.preventDefault();
         const ws = workspaceRef.current;
         const pane = ws.dualPane ? ws.activePane : 'left';
+        cancelSearchAndFolderWorkForNav();
         updateWorkspace((prev) => cycleActiveTab(prev, pane, e.shiftKey ? -1 : 1));
         return;
       }
 
       if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && workspaceRef.current.dualPane) {
         e.preventDefault();
+        cancelSearchAndFolderWorkForNav();
         updateWorkspace((prev) => switchActivePane(prev));
         return;
       }
@@ -2308,8 +3831,8 @@ export const ExplorerView: React.FC = () => {
         const ws = workspaceRef.current;
         const pane = ws.dualPane ? ws.activePane : 'left';
         const tab = getActiveTab(ws, pane);
-        const entries = tabRecordsRef.current[tab.id]?.listing?.entries ?? [];
-        if (entries.length > 0) {
+        const entries = activeDisplayEntriesRef.current;
+        if (entries.length > 0 && !(tab.viewMode === 'columns' && !ws.dualPane)) {
           e.preventDefault();
           updateWorkspace(
             (prev) =>
@@ -2324,21 +3847,110 @@ export const ExplorerView: React.FC = () => {
         return;
       }
 
-      // Keyboard item navigation (ArrowDown / ArrowUp / Home / End / Enter)
-      // Preserve native keyboard activation for focused buttons, tabs, menus, and SegmentedControl.
+      // Preserve native keyboard activation for focused buttons, tabs, menus, and SegmentedControl,
+      // while allowing focused Miller Columns items (`.exp-miller-item`) to handle arrow/Home/End/Enter keys.
+      const targetEl = e.target as HTMLElement | null;
+      const isMillerItemFocus = Boolean(targetEl?.closest('.exp-miller-item'));
       if (
         e.defaultPrevented ||
-        (e.target as HTMLElement | null)?.closest(
-          'button, a, [role="tab"], [role="radio"], [role="radiogroup"], [role="menu"], [role="menuitem"], [role="menuitemcheckbox"]',
-        )
+        (!isMillerItemFocus &&
+          targetEl?.closest(
+            'button, a, [role="tab"], [role="radio"], [role="radiogroup"], [role="menu"], [role="menuitem"], [role="menuitemcheckbox"]',
+          ))
       ) {
         return;
       }
+
+      // Miller Columns keyboard navigation (↑ / ↓ / ← / → / Home / End / Enter)
+      const wsCur = workspaceRef.current;
+      const leftTabCur = getActiveTab(wsCur, 'left');
+      const deepestCur = getMillerDeepestDir(millerTrailRef.current, leftTabCur.path);
+      const inMillerNow =
+        !wsCur.dualPane &&
+        leftTabCur.viewMode === 'columns' &&
+        !(
+          filterRef.current.scope === 'subfolders' &&
+          isSearchOrFilterActive(filterRef.current) &&
+          !isVirtualLocation(deepestCur)
+        );
+      if (
+        inMillerNow &&
+        (e.key === 'ArrowDown' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'Home' ||
+          e.key === 'End' ||
+          e.key === 'Enter')
+      ) {
+        const trail = millerTrailRef.current;
+        const colIdx = trail.activeColIndex;
+        const colPath = trail.columnPaths[colIdx];
+        if (!colPath) return;
+        const colKey = normalizeLocationKey(colPath);
+        const rawColEntries = millerRecordsRef.current[colKey]?.listing?.entries ?? [];
+        const filterColIdx = Math.max(0, trail.columnPaths.length - 1);
+        const colEntries =
+          isSearchOrFilterActive(filterRef.current) && colIdx === filterColIdx
+            ? applyExplorerFilters(rawColEntries, filterRef.current)
+            : rawColEntries;
+
+        if (e.key === 'ArrowLeft') {
+          if (colIdx > 0) {
+            e.preventDefault();
+            handleMillerFocusColumn(colIdx - 1);
+          }
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          if (colIdx + 1 < trail.columnPaths.length) {
+            e.preventDefault();
+            const nextColIdx = colIdx + 1;
+            handleMillerFocusColumn(nextColIdx);
+            const nextKey = normalizeLocationKey(trail.columnPaths[nextColIdx]);
+            const nextEntries = millerRecordsRef.current[nextKey]?.listing?.entries ?? [];
+            if (nextEntries.length > 0) {
+              handleMillerSelectItem(nextColIdx, nextEntries[0]);
+            }
+          }
+          return;
+        }
+        if (e.key === 'Enter') {
+          const focusedKey = normalizeLocationKey(trail.focusedEntryPath ?? '');
+          const focused = colEntries.find((it) => normalizeLocationKey(it.path) === focusedKey);
+          if (focused) {
+            e.preventDefault();
+            handleOpenInspectedEntry(focused);
+          }
+          return;
+        }
+        if (colEntries.length === 0) return;
+        e.preventDefault();
+        const curSelKey = normalizeLocationKey(
+          colIdx + 1 < trail.columnPaths.length
+            ? trail.columnPaths[colIdx + 1]
+            : (trail.focusedEntryPath ?? ''),
+        );
+        const curIdx = curSelKey
+          ? colEntries.findIndex((it) => normalizeLocationKey(it.path) === curSelKey)
+          : -1;
+        let nextIdx = 0;
+        if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = colEntries.length - 1;
+        else if (e.key === 'ArrowDown') nextIdx = curIdx < 0 ? 0 : Math.min(colEntries.length - 1, curIdx + 1);
+        else if (e.key === 'ArrowUp') nextIdx = curIdx <= 0 ? 0 : curIdx - 1;
+        const nextEntry = colEntries[nextIdx];
+        if (nextEntry) {
+          handleMillerSelectItem(colIdx, nextEntry);
+        }
+        return;
+      }
+
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
         const ws = workspaceRef.current;
         const pane = ws.dualPane ? ws.activePane : 'left';
         const tab = getActiveTab(ws, pane);
-        const entries = tabRecordsRef.current[tab.id]?.listing?.entries ?? [];
+        const entries = activeDisplayEntriesRef.current;
         if (entries.length === 0) return;
         e.preventDefault();
         const curSel = tab.selectedPaths[tab.selectedPaths.length - 1] ?? null;
@@ -2369,7 +3981,7 @@ export const ExplorerView: React.FC = () => {
         const ws = workspaceRef.current;
         const pane = ws.dualPane ? ws.activePane : 'left';
         const tab = getActiveTab(ws, pane);
-        const entries = tabRecordsRef.current[tab.id]?.listing?.entries ?? [];
+        const entries = activeDisplayEntriesRef.current;
         const sel = tab.selectedPaths[0];
         if (!sel) return;
         const target = entries.find((item) => item.path === sel);
@@ -2399,6 +4011,7 @@ export const ExplorerView: React.FC = () => {
   }, [
     crumbDropdown,
     moreMenuPos,
+    filterPopoverPos,
     pathEditing,
     startPathEdit,
     updateWorkspace,
@@ -2412,18 +4025,39 @@ export const ExplorerView: React.FC = () => {
     handleGoForward,
     handleGoUp,
     handleOpenEntry,
+    handleOpenInspectedEntry,
+    handleResetSearch,
+    cancelSearchAndFolderWorkForNav,
+    handleMillerFocusColumn,
+    handleMillerSelectItem,
   ]);
 
   // Status bar summary
-  const activeEntries = activeRecord.listing?.entries ?? [];
+  const activeRawEntries = activeRecord.listing?.entries ?? [];
   const selectedSummary = useMemo(() => {
+    if (isMillerView && !isSubfolderSearchMode) {
+      if (millerFocusedEntry) {
+        return millerFocusedEntry.isDir
+          ? `Папка: ${millerFocusedEntry.name}`
+          : `${millerFocusedEntry.name} · ${formatFileSize(millerFocusedEntry.sizeBytes, false)}`;
+      }
+      const deepKey = normalizeLocationKey(getMillerDeepestDir(millerTrail, leftActiveTab.path));
+      const deepEntries = millerRecords[deepKey]?.listing?.entries ?? activeRawEntries;
+      return formatCountRu(deepEntries.length);
+    }
     if (activeTab.selectedPaths.length === 0) {
-      return formatCountRu(activeEntries.length);
+      if (isSubfolderSearchMode) {
+        return `Найдено: ${formatCountRu(activeDisplayEntries.length)}`;
+      }
+      if (searchOrFilterActive && activeDisplayEntries.length !== activeRawEntries.length) {
+        return `Показано: ${activeDisplayEntries.length} из ${activeRawEntries.length}`;
+      }
+      return formatCountRu(activeDisplayEntries.length);
     }
     const selSet = new Set(activeTab.selectedPaths);
     let totalBytes = 0;
     let fileCount = 0;
-    for (const entry of activeEntries) {
+    for (const entry of activeDisplayEntries) {
       if (selSet.has(entry.path) && !entry.isDir) {
         totalBytes += entry.sizeBytes;
         fileCount += 1;
@@ -2431,7 +4065,17 @@ export const ExplorerView: React.FC = () => {
     }
     const base = `Выбрано: ${activeTab.selectedPaths.length}`;
     return fileCount > 0 ? `${base} · ${formatFileSize(totalBytes, false)}` : base;
-  }, [activeEntries, activeTab.selectedPaths]);
+  }, [
+    isMillerView,
+    isSubfolderSearchMode,
+    millerFocusedEntry,
+    millerTrail,
+    millerRecords,
+    activeRawEntries,
+    activeDisplayEntries,
+    activeTab.selectedPaths,
+    searchOrFilterActive,
+  ]);
 
   const activeDrive = useMemo(() => {
     const key = normalizeLocationKey(activeTab.path);
@@ -2441,6 +4085,13 @@ export const ExplorerView: React.FC = () => {
   const activePathKey = normalizeLocationKey(activeTab.path);
 
   const activeBreadcrumbs = useMemo<BreadcrumbPart[]>(() => {
+    if (isMillerView && !isSubfolderSearchMode) {
+      const deepDir = getMillerDeepestDir(millerTrail, leftActiveTab.path);
+      const deepRec = millerRecords[normalizeLocationKey(deepDir)];
+      if (deepRec?.listing && deepRec.listing.breadcrumbs.length > 0) {
+        return deepRec.listing.breadcrumbs;
+      }
+    }
     if (
       !activeRecord.error &&
       activeRecord.listing &&
@@ -2450,10 +4101,27 @@ export const ExplorerView: React.FC = () => {
       return activeRecord.listing.breadcrumbs;
     }
     return [{ name: activeTab.label, path: activeTab.path }];
-  }, [activeRecord.error, activeRecord.listing, activePathKey, activeTab.label, activeTab.path]);
+  }, [
+    isMillerView,
+    isSubfolderSearchMode,
+    millerTrail,
+    millerRecords,
+    activeRecord.error,
+    activeRecord.listing,
+    activePathKey,
+    activeTab.label,
+    activeTab.path,
+  ]);
 
   const canNavigateBack = canGoBack(activeTab.history);
   const canNavigateForward = canGoForward(activeTab.history);
+
+  // Keep the deepest/current breadcrumb segment visible when drilling into deep folders or Miller Columns
+  useEffect(() => {
+    const el = crumbsRef.current;
+    if (!el || pathEditing) return;
+    el.scrollLeft = el.scrollWidth;
+  }, [activeBreadcrumbs, pathEditing]);
 
   return (
     <div ref={rootRef} className="exp-root" data-shell-window="explorer" tabIndex={-1}>
@@ -2964,20 +4632,81 @@ export const ExplorerView: React.FC = () => {
             </div>
 
             <div className="exp-topbar-right">
+              <div className="exp-search-wrap">
+                <div
+                  className={`exp-search-box${searchOrFilterActive || filter.scope === 'subfolders' ? ' is-filtered' : ''}`}
+                >
+                  <span className="exp-search-icon" aria-hidden="true">
+                    <SearchIcon className="ic13" />
+                  </span>
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    className="exp-search-input"
+                    aria-label="Поиск файлов"
+                    placeholder="Поиск… (Ctrl+F)"
+                    value={filter.query}
+                    onChange={(e) => {
+                      const nextQuery = e.target.value;
+                      setFilter((prev) => ({ ...prev, query: nextQuery }));
+                    }}
+                  />
+                  {filter.query.length > 0 && (
+                    <button
+                      type="button"
+                      className="exp-search-clear-btn"
+                      title="Очистить поиск (Esc)"
+                      aria-label="Очистить поиск"
+                      onClick={() => setFilter((prev) => ({ ...prev, query: '' }))}
+                    >
+                      <CloseWindowIcon className="ic10" />
+                    </button>
+                  )}
+                  <button
+                    ref={filterBtnRef}
+                    type="button"
+                    data-filter-trigger="true"
+                    className={`exp-filter-trigger${filterPopoverPos || hasActiveFilters(filter) || filter.scope === 'subfolders' ? ' is-active' : ''}`}
+                    title="Фильтры поиска (область, тип, размер, дата)"
+                    aria-label="Фильтры поиска"
+                    aria-expanded={Boolean(filterPopoverPos)}
+                    onClick={() => {
+                      setCrumbDropdown(null);
+                      setMoreMenuPos(null);
+                      if (filterPopoverPos) {
+                        setFilterPopoverPos(null);
+                        return;
+                      }
+                      const rect = filterBtnRef.current?.getBoundingClientRect();
+                      setFilterPopoverPos({
+                        left: Math.max(
+                          8,
+                          Math.min((rect?.right ?? window.innerWidth - 16) - 304, window.innerWidth - 312),
+                        ),
+                        top: Math.max(
+                          8,
+                          Math.min((rect?.bottom ?? 86) + 6, Math.max(8, window.innerHeight - 360)),
+                        ),
+                      });
+                    }}
+                  >
+                    <FilterFunnelGlyph />
+                    {(activeFilterCount > 0 || filter.scope === 'subfolders') && (
+                      <span className="exp-filter-count">
+                        {activeFilterCount > 0 ? activeFilterCount : '↓'}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </div>
+
               <SegmentedControl
                 compact
                 className="exp-seg-view"
                 ariaLabel="Режим отображения файлов"
                 options={VIEW_MODE_OPTIONS}
                 value={activeTab.viewMode}
-                onChange={(nextMode) =>
-                  updateWorkspace((prev) =>
-                    updateTabInPane(prev, activePaneId, activeTab.id, (t) => ({
-                      ...t,
-                      viewMode: nextMode,
-                    })),
-                  )
-                }
+                onChange={handleViewModeChange}
               />
 
               <button
@@ -2988,76 +4717,177 @@ export const ExplorerView: React.FC = () => {
                 onClick={handleToggleDualPane}
               >
                 <DualPaneGlyph />
-                <span>2 панели</span>
-                <span className="exp-kbd-chip">F3</span>
+                <span className="exp-btn-label-collapsible">2 панели</span>
+                <span className="exp-kbd-chip exp-topbar-kbd">F3</span>
+              </button>
+
+              <button
+                type="button"
+                className={`exp-btn-subtle${workspace.inspectorOpen ? ' is-active' : ''}`}
+                aria-pressed={workspace.inspectorOpen}
+                title="Боковая панель инспектора файлов"
+                onClick={handleToggleInspector}
+              >
+                <InspectorPanelGlyph />
+                <span className="exp-btn-label-collapsible">Инспектор</span>
               </button>
             </div>
           </header>
 
-          {/* Panes Workspace */}
-          <div className={`exp-panes-wrap${workspace.dualPane ? ' is-dual' : ''}`}>
-            <ExplorerPaneSurface
-              paneId="left"
-              isDual={workspace.dualPane}
-              isActivePane={!workspace.dualPane || activePaneId === 'left'}
-              paneTabs={workspace.left.tabs}
-              activeTab={leftActiveTab}
-              tabRecord={
-                tabRecords[leftActiveTab.id] ?? { listing: null, loading: true, error: null }
-              }
-              rowHeight={rowHeight}
-              gridTileSize={workspace.gridTileSize}
-              thumbMap={thumbMap}
-              pendingScrollTarget={pendingScroll}
-              tabDrag={tabDrag}
-              onActivatePane={(p) => updateWorkspace((prev) => setActivePane(prev, p), false)}
-              onActivateTab={handleActivateTabAction}
-              onCloseTab={handleCloseTabAction}
-              onNewTab={(p) => handleNewTabAction(p)}
-              onTabPointerDown={handleTabPointerDown}
-              onSelectEntry={handleSelectEntry}
-              onOpenEntry={handleOpenEntry}
-              onMiddleOpenFolder={handleMiddleOpenFolder}
-              onSortColumn={handleSortColumn}
-              onScrollChange={handleScrollChange}
-              onGridWheelZoom={handleGridWheelZoom}
-              onRetryLoad={handleRetryLoad}
-              onGoUpOrHome={handleGoUpOrHome}
-              onVisibleEntriesChange={handleVisibleEntriesChange}
-              onConsumePendingScroll={handleConsumePendingScroll}
-            />
-
-            {workspace.dualPane && rightActiveTab && (
-              <ExplorerPaneSurface
-                paneId="right"
-                isDual={true}
-                isActivePane={activePaneId === 'right'}
-                paneTabs={workspace.right.tabs}
-                activeTab={rightActiveTab}
-                tabRecord={
-                  tabRecords[rightActiveTab.id] ?? { listing: null, loading: true, error: null }
-                }
+          {/* Panes / Miller Columns Workspace + Collapsible 292px File Inspector */}
+          <div className="exp-work-body">
+            {isMillerView && !isSubfolderSearchMode ? (
+              <MillerColumnsView
+                trail={millerTrail}
+                columnRecords={filteredMillerRecords}
                 rowHeight={rowHeight}
-                gridTileSize={workspace.gridTileSize}
                 thumbMap={thumbMap}
-                pendingScrollTarget={pendingScroll}
-                tabDrag={tabDrag}
-                onActivatePane={(p) => updateWorkspace((prev) => setActivePane(prev, p), false)}
-                onActivateTab={handleActivateTabAction}
-                onCloseTab={handleCloseTabAction}
-                onNewTab={(p) => handleNewTabAction(p)}
-                onTabPointerDown={handleTabPointerDown}
-                onSelectEntry={handleSelectEntry}
-                onOpenEntry={handleOpenEntry}
-                onMiddleOpenFolder={handleMiddleOpenFolder}
-                onSortColumn={handleSortColumn}
-                onScrollChange={handleScrollChange}
-                onGridWheelZoom={handleGridWheelZoom}
-                onRetryLoad={handleRetryLoad}
-                onGoUpOrHome={handleGoUpOrHome}
-                onVisibleEntriesChange={handleVisibleEntriesChange}
-                onConsumePendingScroll={handleConsumePendingScroll}
+                folderSizeMap={folderSizeMap}
+                showFolderSizes={workspace.showFolderSizes}
+                focusedEntry={millerFocusedEntry}
+                inspectorDetails={inspectorDetails}
+                inspectorLoading={inspectorLoading}
+                inspectorError={inspectorError}
+                inspectorThumbUri={inspectorThumbUri}
+                sha256={sha256Result}
+                sha256Computing={sha256Computing}
+                sha256Error={sha256Error}
+                folderSizeComputing={inspectorFolderSizeComputing}
+                onSelectItem={handleMillerSelectItem}
+                onOpenEntry={handleOpenInspectedEntry}
+                onFocusColumn={handleMillerFocusColumn}
+                onRetryColumn={handleMillerRetryColumn}
+                onComputeSha256={handleComputeSha256}
+                onCancelSha256={cancelActiveSha256}
+                onCopyText={handleCopyText}
+                onComputeFolderSize={handleComputeInspectorFolderSize}
+                onCancelFolderSize={cancelActiveInspectorFolderSize}
+                onVisibleEntriesChange={handleMillerVisibleEntries}
+                searchActive={searchOrFilterActive}
+                filteredColIndex={millerFilterColIndex}
+                onResetSearch={handleResetSearch}
+                onSearchSubfolders={handleSearchSubfolders}
               />
+            ) : (
+              <>
+                <div className={`exp-panes-wrap${workspace.dualPane ? ' is-dual' : ''}`}>
+                  <ExplorerPaneSurface
+                    paneId="left"
+                    isDual={workspace.dualPane}
+                    isActivePane={!workspace.dualPane || activePaneId === 'left'}
+                    paneTabs={workspace.left.tabs}
+                    activeTab={leftActiveTab}
+                    tabRecord={
+                      tabRecords[leftActiveTab.id] ?? { listing: null, loading: true, error: null }
+                    }
+                    displayEntries={leftDisplayEntries}
+                    relativeDirMap={
+                      activePaneId === 'left' && isSubfolderSearchMode
+                        ? subSearchRelativeDirMap
+                        : null
+                    }
+                    searchActive={activePaneId === 'left' && searchOrFilterActive}
+                    subSearchBanner={activePaneId === 'left' ? activeSubSearchBanner : null}
+                    rowHeight={rowHeight}
+                    gridTileSize={workspace.gridTileSize}
+                    thumbMap={thumbMap}
+                    folderSizeMap={folderSizeMap}
+                    showFolderSizes={workspace.showFolderSizes}
+                    pendingScrollTarget={pendingScroll}
+                    tabDrag={tabDrag}
+                    onActivatePane={handleActivatePaneAction}
+                    onActivateTab={handleActivateTabAction}
+                    onCloseTab={handleCloseTabAction}
+                    onNewTab={(p) => handleNewTabAction(p)}
+                    onTabPointerDown={handleTabPointerDown}
+                    onSelectEntry={handleSelectEntry}
+                    onOpenEntry={handleOpenEntry}
+                    onMiddleOpenFolder={handleMiddleOpenFolder}
+                    onSortColumn={handleSortColumn}
+                    onScrollChange={handleScrollChange}
+                    onGridWheelZoom={handleGridWheelZoom}
+                    onRetryLoad={handleRetryLoad}
+                    onGoUpOrHome={handleGoUpOrHome}
+                    onResetSearch={handleResetSearch}
+                    onSearchSubfolders={handleSearchSubfolders}
+                    onCancelSubSearch={handleCancelSubSearch}
+                    onVisibleEntriesChange={handleVisibleEntriesChange}
+                    onConsumePendingScroll={handleConsumePendingScroll}
+                  />
+
+                  {workspace.dualPane && rightActiveTab && (
+                    <ExplorerPaneSurface
+                      paneId="right"
+                      isDual={true}
+                      isActivePane={activePaneId === 'right'}
+                      paneTabs={workspace.right.tabs}
+                      activeTab={rightActiveTab}
+                      tabRecord={
+                        tabRecords[rightActiveTab.id] ?? { listing: null, loading: true, error: null }
+                      }
+                      displayEntries={rightDisplayEntries}
+                      relativeDirMap={
+                        activePaneId === 'right' && isSubfolderSearchMode
+                          ? subSearchRelativeDirMap
+                          : null
+                      }
+                      searchActive={activePaneId === 'right' && searchOrFilterActive}
+                      subSearchBanner={activePaneId === 'right' ? activeSubSearchBanner : null}
+                      rowHeight={rowHeight}
+                      gridTileSize={workspace.gridTileSize}
+                      thumbMap={thumbMap}
+                      folderSizeMap={folderSizeMap}
+                      showFolderSizes={workspace.showFolderSizes}
+                      pendingScrollTarget={pendingScroll}
+                      tabDrag={tabDrag}
+                      onActivatePane={handleActivatePaneAction}
+                      onActivateTab={handleActivateTabAction}
+                      onCloseTab={handleCloseTabAction}
+                      onNewTab={(p) => handleNewTabAction(p)}
+                      onTabPointerDown={handleTabPointerDown}
+                      onSelectEntry={handleSelectEntry}
+                      onOpenEntry={handleOpenEntry}
+                      onMiddleOpenFolder={handleMiddleOpenFolder}
+                      onSortColumn={handleSortColumn}
+                      onScrollChange={handleScrollChange}
+                      onGridWheelZoom={handleGridWheelZoom}
+                      onRetryLoad={handleRetryLoad}
+                      onGoUpOrHome={handleGoUpOrHome}
+                      onResetSearch={handleResetSearch}
+                      onSearchSubfolders={handleSearchSubfolders}
+                      onCancelSubSearch={handleCancelSubSearch}
+                      onVisibleEntriesChange={handleVisibleEntriesChange}
+                      onConsumePendingScroll={handleConsumePendingScroll}
+                    />
+                  )}
+                </div>
+
+                {workspace.inspectorOpen && (
+                  <FileInspector
+                    variant="sidebar"
+                    selectedEntries={inspectorSelectedEntries}
+                    currentFolderPath={activeTab.path}
+                    details={inspectorDetails}
+                    detailsLoading={inspectorLoading}
+                    detailsError={inspectorError}
+                    previewThumbUri={inspectorThumbUri}
+                    sha256={sha256Result}
+                    sha256Computing={sha256Computing}
+                    sha256Error={sha256Error}
+                    folderSize={inspectorFolderSize}
+                    folderSizeComputing={inspectorFolderSizeComputing}
+                    onComputeSha256={handleComputeSha256}
+                    onCancelSha256={cancelActiveSha256}
+                    onCopyText={handleCopyText}
+                    onComputeFolderSize={handleComputeInspectorFolderSize}
+                    onCancelFolderSize={cancelActiveInspectorFolderSize}
+                    onOpenEntry={handleOpenInspectedEntry}
+                    onClose={() =>
+                      updateWorkspace((prev) => ({ ...prev, inspectorOpen: false }))
+                    }
+                  />
+                )}
+              </>
             )}
           </div>
 
@@ -3066,6 +4896,7 @@ export const ExplorerView: React.FC = () => {
             <div className="exp-status-left">
               <span>{selectedSummary}</span>
               {workspace.showHidden && <span>· Скрытые показаны</span>}
+              {workspace.showFolderSizes && <span>· Размеры папок</span>}
             </div>
             <div className="exp-status-right exp-mono">
               {activeTab.viewMode === 'grid' && <span>{workspace.gridTileSize}px</span>}
@@ -3079,6 +4910,18 @@ export const ExplorerView: React.FC = () => {
           </footer>
         </div>
       </div>
+
+      {/* Search Filter Funnel Popover */}
+      {filterPopoverPos && (
+        <SearchFilterPopover
+          anchorLeft={filterPopoverPos.left}
+          anchorTop={filterPopoverPos.top}
+          filter={filter}
+          isVirtualRoot={isVirtualLocation(activeSubSearchRootPath)}
+          onChange={setFilter}
+          onReset={handleResetSearch}
+        />
+      )}
 
       {/* Breadcrumb Per-Segment Subfolder Dropdown Popover */}
       {crumbDropdown && (
@@ -3132,6 +4975,19 @@ export const ExplorerView: React.FC = () => {
               <span className="exp-popover-item-label">Показывать скрытые файлы</span>
             </span>
             <span className="exp-kbd-chip">Ctrl+H</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={workspace.showFolderSizes}
+            className="exp-popover-item"
+            onClick={handleToggleFolderSizes}
+          >
+            <span className="exp-popover-item-left">
+              {workspace.showFolderSizes ? <CheckIcon className="ic14" /> : <FolderSizeGlyph />}
+              <span className="exp-popover-item-label">Показывать размер папок</span>
+            </span>
           </button>
 
           <button

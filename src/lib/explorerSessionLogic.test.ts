@@ -32,6 +32,7 @@ import {
   reorderFavorites,
   reorderTabs,
   serializeWorkspaceToPatch,
+  setTabViewMode,
   stepGridTileSize,
   switchActivePane,
   toggleDualPane,
@@ -350,7 +351,7 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
       expect(html).toContain(`data-edge="${h.edge}"`);
     }
 
-    // Core Story 2.1 navigation surfaces present
+    // Core Story 2.1 + 2.2 navigation surfaces present
     expect(html).toContain('Избранное');
     expect(html).toContain('Недавние');
     expect(html).toContain('Диски');
@@ -358,12 +359,14 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(html).toContain('Сеть');
     expect(html).toContain('Список');
     expect(html).toContain('Сетка');
+    expect(html).toContain('Колонки');
     expect(html).toContain('2 панели');
+    expect(html).toContain('Инспектор');
 
-    // Strictly ZERO dead placeholder buttons from Story 2.2-2.5
-    expect(html).not.toContain('Колонки');
-    expect(html).not.toContain('Инспектор');
+    // Strictly ZERO dead placeholder buttons from Stories 2.3-2.5 / 3.4
     expect(html).not.toContain('+ Создать');
+    expect(html).not.toContain('Быстрый просмотр');
+    expect(html).not.toContain('Кто держит файл?');
 
     // CSS invariants: @container <560px narrow folding, <70% WCAG scrim, Architectural Obsidian surfaces, zero vertical hover jump
     expect(explorerCss).toContain('@container (max-width: 560px)');
@@ -372,5 +375,52 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(themesCss).toContain('.exp-pane-viewport');
     expect(themesCss).toContain('.exp-list-surface');
     expect(themesCss).toContain('.exp-grid-surface');
+    expect(themesCss).toContain('.exp-miller-wrap');
+    expect(themesCss).toContain('.exp-inspector');
+  });
+
+  it('persists columns viewMode, inspectorOpen, showFolderSizes, and enforces columns <-> dualPane exclusivity', () => {
+    const ws = hydrateWorkspaceFromConfig(
+      {
+        leftPane: {
+          tabs: [
+            { id: 'c1', path: MOCK_DEFAULT_PATH, viewMode: 'columns', sortBy: 'name', sortDir: 'asc' },
+          ],
+          activeTabId: 'c1',
+        },
+        rightPane: {
+          tabs: [],
+          activeTabId: '',
+        },
+        dualPane: false,
+        activePane: 'left',
+        sidebarCollapsed: false,
+        showHidden: false,
+        gridTileSize: GRID_TILE_DEFAULT_PX,
+        favorites: [],
+        inspectorOpen: true,
+        showFolderSizes: true,
+      },
+      MOCK_DEFAULT_PATH,
+    );
+    expect(ws.left.tabs[0].viewMode).toBe('columns');
+    expect(ws.inspectorOpen).toBe(true);
+    expect(ws.showFolderSizes).toBe(true);
+
+    const patch = serializeWorkspaceToPatch(ws);
+    expect(patch.inspectorOpen).toBe(true);
+    expect(patch.showFolderSizes).toBe(true);
+    expect(patch.leftPane?.tabs[0].viewMode).toBe('columns');
+
+    // Enabling F3 dualPane coerces columns -> list cleanly
+    const dual = toggleDualPane(ws, 'D:\\Archive');
+    expect(dual.dualPane).toBe(true);
+    expect(dual.left.tabs[0].viewMode).toBe('list');
+
+    // Switching back to columns exits dualPane cleanly
+    const backToCols = setTabViewMode(dual, 'left', dual.left.tabs[0].id, 'columns');
+    expect(backToCols.dualPane).toBe(false);
+    expect(backToCols.activePane).toBe('left');
+    expect(backToCols.left.tabs[0].viewMode).toBe('columns');
   });
 });

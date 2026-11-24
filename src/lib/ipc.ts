@@ -233,7 +233,7 @@ export interface ExplorerFavorite {
 export interface ExplorerTabSession {
   id: string;
   path: string;
-  viewMode: 'list' | 'grid';
+  viewMode: 'list' | 'grid' | 'columns';
   sortBy: 'name' | 'date' | 'size' | 'type';
   sortDir: 'asc' | 'desc';
 }
@@ -251,6 +251,8 @@ export interface ExplorerSessionConfig {
   sidebarCollapsed: boolean;
   showHidden: boolean;
   gridTileSize: number;
+  inspectorOpen?: boolean;
+  showFolderSizes?: boolean;
   favorites: ExplorerFavorite[];
 }
 
@@ -262,6 +264,8 @@ export interface ExplorerSessionPatch {
   sidebarCollapsed?: boolean;
   showHidden?: boolean;
   gridTileSize?: number;
+  inspectorOpen?: boolean;
+  showFolderSizes?: boolean;
   favorites?: ExplorerFavorite[];
 }
 
@@ -554,6 +558,76 @@ export interface DirectoryListing {
   totalCount: number;
   drives: DriveEntry[];
   quickRoots: QuickRoot[];
+}
+
+export interface Sha256Result {
+  path: string;
+  hash: string;
+  sizeBytes: number;
+  modifiedMs: number;
+  cached: boolean;
+}
+
+export interface FolderSizeUpdate {
+  requestId: string;
+  path: string;
+  sizeBytes: number;
+  itemCount: number;
+  truncated: boolean;
+  cached: boolean;
+  done: boolean;
+  error: string | null;
+}
+
+export interface ItemInspectorDetails {
+  name: string;
+  path: string;
+  parentPath: string | null;
+  isDir: boolean;
+  isHidden: boolean;
+  isReadonly: boolean;
+  sizeBytes: number;
+  createdMs: number;
+  modifiedMs: number;
+  extension: string;
+  category: string;
+  hasPreview: boolean;
+  directChildCount: number | null;
+  textPreview: string | null;
+  textTruncated: boolean;
+  isBinary: boolean;
+  cachedSha256: Sha256Result | null;
+  cachedFolderSize: FolderSizeUpdate | null;
+}
+
+export interface ExplorerFsChangedEvent {
+  paths: string[];
+  timestampMs: number;
+}
+
+export interface ExplorerSearchFilter {
+  query: string;
+  category?: string | null;
+  sizePreset?: string | null;
+  datePreset?: string | null;
+  showHidden: boolean;
+}
+
+export interface ExplorerSearchMatch {
+  entry: FileEntry;
+  relativeDir: string;
+}
+
+export interface ExplorerSearchBatchEvent {
+  searchId: string;
+  rootPath: string;
+  matches: ExplorerSearchMatch[];
+  totalMatched: number;
+  scannedCount: number;
+  done: boolean;
+  truncated: boolean;
+  canceled: boolean;
+  error: string | null;
 }
 
 export type WeatherConditionKey =
@@ -1689,6 +1763,64 @@ export function ejectDrive(path: string): Promise<void> {
 
 export function saveExplorerSession(patch: ExplorerSessionPatch): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('save_explorer_session', { patch });
+}
+
+export function fsComputeSha256(
+  path: string,
+  requestId?: string | null,
+): Promise<Sha256Result> {
+  return ipc<Sha256Result>('fs_compute_sha256', {
+    path,
+    requestId: requestId ?? null,
+  });
+}
+
+export function fsCancelSha256(requestId?: string | null): Promise<void> {
+  return ipc<void>('fs_cancel_sha256', {
+    requestId: requestId ?? null,
+  });
+}
+
+export function fsGetItemInspector(path: string): Promise<ItemInspectorDetails> {
+  return ipc<ItemInspectorDetails>('fs_get_item_inspector', { path });
+}
+
+export function explorerSetWatchedPaths(paths: string[]): Promise<number> {
+  return ipc<number>('explorer_set_watched_paths', { paths });
+}
+
+export function explorerStartSearch(
+  rootPath: string,
+  filter: ExplorerSearchFilter,
+  searchId?: string | null,
+): Promise<string> {
+  return ipc<string>('explorer_start_search', {
+    rootPath,
+    filter,
+    searchId: searchId ?? null,
+  });
+}
+
+export function explorerCancelSearch(searchId?: string | null): Promise<void> {
+  return ipc<void>('explorer_cancel_search', {
+    searchId: searchId ?? null,
+  });
+}
+
+export function explorerComputeFolderSizes(
+  paths: string[],
+  requestId?: string | null,
+): Promise<string> {
+  return ipc<string>('explorer_compute_folder_sizes', {
+    paths,
+    requestId: requestId ?? null,
+  });
+}
+
+export function explorerCancelFolderSizes(requestId?: string | null): Promise<void> {
+  return ipc<void>('explorer_cancel_folder_sizes', {
+    requestId: requestId ?? null,
+  });
 }
 
 export function getWeather(params?: {

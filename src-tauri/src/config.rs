@@ -860,6 +860,10 @@ pub struct ExplorerSessionConfig {
     #[serde(default = "default_explorer_grid_tile_size")]
     pub grid_tile_size: u32,
     #[serde(default)]
+    pub inspector_open: bool,
+    #[serde(default)]
+    pub show_folder_sizes: bool,
+    #[serde(default)]
     pub favorites: Vec<ExplorerFavorite>,
 }
 
@@ -873,6 +877,8 @@ impl Default for ExplorerSessionConfig {
             sidebar_collapsed: false,
             show_hidden: false,
             grid_tile_size: default_explorer_grid_tile_size(),
+            inspector_open: false,
+            show_folder_sizes: false,
             favorites: Vec::new(),
         }
     }
@@ -888,6 +894,8 @@ pub struct ExplorerSessionPatch {
     pub sidebar_collapsed: Option<bool>,
     pub show_hidden: Option<bool>,
     pub grid_tile_size: Option<u32>,
+    pub inspector_open: Option<bool>,
+    pub show_folder_sizes: Option<bool>,
     pub favorites: Option<Vec<ExplorerFavorite>>,
 }
 
@@ -912,6 +920,7 @@ fn normalize_explorer_pane(pane: &mut ExplorerPaneSession) -> bool {
         }
         tab.view_mode = match tab.view_mode.trim().to_ascii_lowercase().as_str() {
             "grid" => "grid".to_string(),
+            "columns" => "columns".to_string(),
             _ => "list".to_string(),
         };
         tab.sort_by = match tab.sort_by.trim().to_ascii_lowercase().as_str() {
@@ -1032,6 +1041,12 @@ pub fn set_explorer_session(cfg: &mut TestBarConfig, patch: ExplorerSessionPatch
     }
     if let Some(tile_size) = patch.grid_tile_size {
         cfg.explorer.grid_tile_size = tile_size;
+    }
+    if let Some(inspector_open) = patch.inspector_open {
+        cfg.explorer.inspector_open = inspector_open;
+    }
+    if let Some(show_folder_sizes) = patch.show_folder_sizes {
+        cfg.explorer.show_folder_sizes = show_folder_sizes;
     }
     if let Some(favorites) = patch.favorites {
         cfg.explorer.favorites = favorites;
@@ -6016,6 +6031,8 @@ mod tests {
                 sidebar_collapsed: Some(true),
                 show_hidden: Some(true),
                 grid_tile_size: Some(300), // clamps to 156
+                inspector_open: None,
+                show_folder_sizes: None,
                 favorites: Some(vec![
                     ExplorerFavorite {
                         id: "f1".into(),
@@ -8740,5 +8757,68 @@ mod tests {
         assert!(primary.exists(), "migrated PrismBar config must be persisted");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explorer_session_persists_columns_view_mode_inspector_and_folder_sizes() {
+        let mut cfg = TestBarConfig::default();
+        assert!(!cfg.explorer.inspector_open);
+        assert!(!cfg.explorer.show_folder_sizes);
+
+        let patch = ExplorerSessionPatch {
+            left_pane: Some(ExplorerPaneSession {
+                tabs: vec![ExplorerTabSession {
+                    id: "t-col".to_string(),
+                    path: r"C:\Projects\PrismBar".to_string(),
+                    view_mode: "COLUMNS".to_string(),
+                    sort_by: "name".to_string(),
+                    sort_dir: "asc".to_string(),
+                }],
+                active_tab_id: "t-col".to_string(),
+            }),
+            inspector_open: Some(true),
+            show_folder_sizes: Some(true),
+            ..Default::default()
+        };
+
+        assert!(set_explorer_session(&mut cfg, patch));
+        assert_eq!(cfg.explorer.left_pane.tabs.len(), 1);
+        assert_eq!(cfg.explorer.left_pane.tabs[0].view_mode, "columns");
+        assert!(cfg.explorer.inspector_open);
+        assert!(cfg.explorer.show_folder_sizes);
+
+        // Idempotent re-apply returns false
+        assert!(!set_explorer_session(
+            &mut cfg,
+            ExplorerSessionPatch {
+                inspector_open: Some(true),
+                show_folder_sizes: Some(true),
+                ..Default::default()
+            }
+        ));
+
+        // Partial update toggles only inspector_open while keeping show_folder_sizes and view_mode intact
+        assert!(set_explorer_session(
+            &mut cfg,
+            ExplorerSessionPatch {
+                inspector_open: Some(false),
+                ..Default::default()
+            }
+        ));
+        assert!(!cfg.explorer.inspector_open);
+        assert!(cfg.explorer.show_folder_sizes);
+        assert_eq!(cfg.explorer.left_pane.tabs[0].view_mode, "columns");
+
+        // Invalid view_mode falls back cleanly to "list" while "columns" survives normalize_and_migrate
+        cfg.explorer.left_pane.tabs.push(ExplorerTabSession {
+            id: "t-bad".to_string(),
+            path: r"C:\Temp".to_string(),
+            view_mode: "bogus".to_string(),
+            sort_by: "name".to_string(),
+            sort_dir: "asc".to_string(),
+        });
+        assert!(normalize_and_migrate(&mut cfg));
+        assert_eq!(cfg.explorer.left_pane.tabs[0].view_mode, "columns");
+        assert_eq!(cfg.explorer.left_pane.tabs[1].view_mode, "list");
     }
 }

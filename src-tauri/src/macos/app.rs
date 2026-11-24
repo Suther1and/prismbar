@@ -223,6 +223,7 @@ pub struct MacAppState {
     pub command_tap: Arc<Mutex<CommandTapMachine>>,
     pub command_tap_started: Arc<AtomicBool>,
     pub tray_icon: Mutex<Option<TrayIcon>>,
+    pub explorer_services: Arc<file_explorer::ExplorerRuntimeServices>,
 }
 
 impl MacAppState {
@@ -1141,7 +1142,13 @@ fn start_frameless_resize(_label: String, _edge: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn show_shell_window(label: String) -> Result<MacShellWindowState, String> {
+fn show_shell_window(
+    state: State<MacAppState>,
+    label: String,
+) -> Result<MacShellWindowState, String> {
+    if label == "explorer" {
+        state.explorer_services.resume();
+    }
     Ok(MacShellWindowState {
         label,
         visible: true,
@@ -1152,7 +1159,13 @@ fn show_shell_window(label: String) -> Result<MacShellWindowState, String> {
 }
 
 #[tauri::command]
-fn hide_shell_window(label: String) -> Result<MacShellWindowState, String> {
+fn hide_shell_window(
+    state: State<MacAppState>,
+    label: String,
+) -> Result<MacShellWindowState, String> {
+    if label == "explorer" {
+        state.explorer_services.suspend_all();
+    }
     Ok(MacShellWindowState {
         label,
         visible: false,
@@ -2488,6 +2501,110 @@ fn save_explorer_session(
 }
 
 #[tauri::command]
+async fn fs_compute_sha256(
+    state: State<'_, MacAppState>,
+    path: String,
+    request_id: Option<String>,
+) -> Result<file_explorer::Sha256Result, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || {
+        services.compute_file_sha256(&path, request_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn fs_cancel_sha256(state: State<MacAppState>, request_id: Option<String>) -> Result<(), String> {
+    state
+        .explorer_services
+        .cancel_sha256_request(request_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+async fn fs_get_item_inspector(
+    state: State<'_, MacAppState>,
+    path: String,
+) -> Result<file_explorer::ItemInspectorDetails, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.get_item_inspector_details(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn explorer_set_watched_paths(
+    app: AppHandle,
+    state: State<'_, MacAppState>,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    let services = Arc::clone(&state.explorer_services);
+    let h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        services.set_watched_paths(paths, move |ev| {
+            let _ = h.emit_to("explorer", "explorer-fs-changed", &ev);
+        })
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn explorer_start_search(
+    app: AppHandle,
+    state: State<MacAppState>,
+    root_path: String,
+    filter: file_explorer::ExplorerSearchFilter,
+    search_id: Option<String>,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .search
+        .start_search(&root_path, filter, search_id, move |batch| {
+            let _ = h.emit_to("explorer", "explorer-search-batch", &batch);
+        })
+}
+
+#[tauri::command]
+fn explorer_cancel_search(
+    state: State<MacAppState>,
+    search_id: Option<String>,
+) -> Result<(), String> {
+    state.explorer_services.search.cancel(search_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+fn explorer_compute_folder_sizes(
+    app: AppHandle,
+    state: State<MacAppState>,
+    paths: Vec<String>,
+    request_id: Option<String>,
+) -> Result<String, String> {
+    let h = app.clone();
+    state
+        .explorer_services
+        .folder_sizes
+        .start_compute(paths, request_id, move |update| {
+            let _ = h.emit_to("explorer", "explorer-folder-size", &update);
+        })
+}
+
+#[tauri::command]
+fn explorer_cancel_folder_sizes(
+    state: State<MacAppState>,
+    request_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .explorer_services
+        .folder_sizes
+        .cancel(request_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_weather(
     app: AppHandle,
     city: Option<String>,
@@ -2656,6 +2773,7 @@ pub fn run() {
         command_tap: Arc::clone(&command_tap),
         command_tap_started: Arc::clone(&command_tap_started),
         tray_icon: Mutex::new(None),
+        explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
     };
 
     let app = tauri::Builder::default()
@@ -2771,6 +2889,14 @@ pub fn run() {
             list_subfolders,
             eject_drive,
             save_explorer_session,
+            fs_compute_sha256,
+            fs_cancel_sha256,
+            fs_get_item_inspector,
+            explorer_set_watched_paths,
+            explorer_start_search,
+            explorer_cancel_search,
+            explorer_compute_folder_sizes,
+            explorer_cancel_folder_sizes,
             get_weather,
             search_weather_cities,
             get_network_snapshot,

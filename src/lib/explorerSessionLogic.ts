@@ -8,16 +8,22 @@ import {
   type ExplorerHistoryState,
   type ExplorerSortBy,
   type ExplorerSortDir,
-  type ExplorerViewMode,
+  type ExplorerStandaloneViewMode,
   type FileEntry,
   type QuickRoot,
 } from './fileExplorerLogic';
+import { swapLayout } from './layoutMap';
 import type {
   ExplorerFavorite,
   ExplorerPaneSession,
+  ExplorerSearchFilter,
+  ExplorerSearchMatch,
   ExplorerSessionConfig,
   ExplorerSessionPatch,
   ExplorerTabSession,
+  FolderSizeUpdate,
+  ItemInspectorDetails,
+  Sha256Result,
 } from './ipc';
 
 export const VIRTUAL_RECENT_URI = 'explorer://recent';
@@ -43,7 +49,7 @@ export interface ExplorerTabState {
   path: string;
   label: string;
   history: ExplorerHistoryState;
-  viewMode: ExplorerViewMode;
+  viewMode: ExplorerStandaloneViewMode;
   sortBy: ExplorerSortBy;
   sortDir: ExplorerSortDir;
   scrollTop: number;
@@ -70,6 +76,8 @@ export interface ExplorerWorkspaceState {
   sidebarCollapsed: boolean;
   showHidden: boolean;
   gridTileSize: number;
+  inspectorOpen: boolean;
+  showFolderSizes: boolean;
   favorites: ExplorerFavorite[];
   closedTabs: ClosedTabRecord[];
 }
@@ -144,8 +152,10 @@ export function computeGridRowHeightForTileSize(tileWidthPx: number): number {
   return thumbHeight + 78;
 }
 
-function sanitizeViewMode(raw: unknown): ExplorerViewMode {
-  return raw === 'grid' ? 'grid' : 'list';
+function sanitizeViewMode(raw: unknown): ExplorerStandaloneViewMode {
+  if (raw === 'grid') return 'grid';
+  if (raw === 'columns') return 'columns';
+  return 'list';
 }
 
 function sanitizeSortBy(raw: unknown): ExplorerSortBy {
@@ -226,6 +236,19 @@ export function hydrateWorkspaceFromConfig(
     left.tabs[0]?.path ?? fallbackPath,
     dualPane,
   );
+  // Dual-pane and Miller Columns are mutually exclusive; sanitize any mixed hydrated config
+  const normalizedLeft: ExplorerPaneState = dualPane
+    ? {
+        ...left,
+        tabs: left.tabs.map((t) => (t.viewMode === 'columns' ? { ...t, viewMode: 'list' } : t)),
+      }
+    : left;
+  const normalizedRight: ExplorerPaneState = dualPane
+    ? {
+        ...right,
+        tabs: right.tabs.map((t) => (t.viewMode === 'columns' ? { ...t, viewMode: 'list' } : t)),
+      }
+    : right;
   const activePane: ExplorerPaneId =
     dualPane && configSession?.activePane === 'right' ? 'right' : 'left';
 
@@ -252,13 +275,15 @@ export function hydrateWorkspaceFromConfig(
   }
 
   return {
-    left,
-    right,
+    left: normalizedLeft,
+    right: normalizedRight,
     dualPane,
     activePane,
     sidebarCollapsed: Boolean(configSession?.sidebarCollapsed),
     showHidden: Boolean(configSession?.showHidden),
     gridTileSize: clampGridTileSize(configSession?.gridTileSize ?? GRID_TILE_DEFAULT_PX),
+    inspectorOpen: Boolean(configSession?.inspectorOpen),
+    showFolderSizes: Boolean(configSession?.showFolderSizes),
     favorites,
     closedTabs: [],
   };
@@ -287,6 +312,8 @@ export function serializeWorkspaceToPatch(state: ExplorerWorkspaceState): Explor
     sidebarCollapsed: state.sidebarCollapsed,
     showHidden: state.showHidden,
     gridTileSize: clampGridTileSize(state.gridTileSize),
+    inspectorOpen: state.inspectorOpen,
+    showFolderSizes: state.showFolderSizes,
     favorites: state.favorites.slice(0, MAX_FAVORITES).map((f) => ({
       id: f.id,
       label: f.label,
@@ -519,22 +546,75 @@ export function toggleDualPane(
       activePane: 'left',
     };
   }
-  const activeLeft = getActiveTab(state, 'left');
+  // Enabling F3 dual-pane exits Miller Columns cleanly into List mode on both panes
+  const left: ExplorerPaneState = {
+    ...state.left,
+    tabs: state.left.tabs.map((t) => (t.viewMode === 'columns' ? { ...t, viewMode: 'list' } : t)),
+  };
+  const activeLeft =
+    left.tabs.find((t) => t.id === left.activeTabId) ?? left.tabs[0];
   let right = state.right;
   if (right.tabs.length === 0) {
     const seedPath = fallbackRightPath?.trim() || activeLeft.path;
     const rightTab = createExplorerTab(seedPath, {
-      viewMode: activeLeft.viewMode,
+      viewMode: activeLeft.viewMode === 'grid' ? 'grid' : 'list',
       sortBy: activeLeft.sortBy,
       sortDir: activeLeft.sortDir,
     });
     right = { tabs: [rightTab], activeTabId: rightTab.id };
+  } else {
+    right = {
+      ...right,
+      tabs: right.tabs.map((t) => (t.viewMode === 'columns' ? { ...t, viewMode: 'list' } : t)),
+    };
   }
   return {
     ...state,
+    left,
     right,
     dualPane: true,
   };
+}
+
+/**
+ * Sets the view mode for `tabId` inside `pane`, coordinating Miller Columns (`columns`)
+ * and `F3` dual-pane mutual exclusivity cleanly (switching to `columns` exits `dualPane`,
+ * preserving the focused pane's tabs on the left so the user stays in the same directory).
+ */
+export function setTabViewMode(
+  state: ExplorerWorkspaceState,
+  pane: ExplorerPaneId,
+  tabId: string,
+  viewMode: ExplorerStandaloneViewMode,
+): ExplorerWorkspaceState {
+  if (viewMode === 'columns' && state.dualPane) {
+    if (pane === 'right' && state.right.tabs.length > 0) {
+      const promotedLeft: ExplorerPaneState = {
+        ...state.right,
+        tabs: state.right.tabs.map((t) => (t.id === tabId ? { ...t, viewMode: 'columns' } : t)),
+      };
+      return {
+        ...state,
+        left: promotedLeft,
+        right: state.left,
+        dualPane: false,
+        activePane: 'left',
+      };
+    }
+    const nextLeft: ExplorerPaneState = {
+      ...state.left,
+      tabs: state.left.tabs.map((t) => (t.id === tabId ? { ...t, viewMode: 'columns' } : t)),
+    };
+    return {
+      ...state,
+      left: nextLeft,
+      dualPane: false,
+      activePane: 'left',
+    };
+  }
+  return updateTabInPane(state, pane, tabId, (tab) =>
+    tab.viewMode === viewMode ? tab : { ...tab, viewMode },
+  );
 }
 
 export function setActivePane(
@@ -867,15 +947,51 @@ const MOCK_FOLDERS: Record<string, FileEntry[]> = {
     mkMockEntry('D:\\Projects\\PrismBar', 'PrismBar.exe', { category: 'app', extension: 'exe', sizeBytes: 14_200_000, modifiedMs: MOCK_NOW_MS - 240_000_000 }),
   ],
   'd:\\projects\\prismbar\\src': [
-    mkMockEntry('D:\\Projects\\PrismBar\\src', 'components', { isDir: true }),
-    mkMockEntry('D:\\Projects\\PrismBar\\src', 'lib', { isDir: true }),
-    mkMockEntry('D:\\Projects\\PrismBar\\src', 'styles', { isDir: true }),
-    mkMockEntry('D:\\Projects\\PrismBar\\src', 'main.tsx', { category: 'code', extension: 'tsx', sizeBytes: 4_120 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src', 'components', { isDir: true, modifiedMs: MOCK_NOW_MS - 140_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src', 'lib', { isDir: true, modifiedMs: MOCK_NOW_MS - 220_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src', 'styles', { isDir: true, modifiedMs: MOCK_NOW_MS - 310_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src', 'main.tsx', { category: 'code', extension: 'tsx', sizeBytes: 4_120, modifiedMs: MOCK_NOW_MS - 160_000 }),
+  ],
+  'd:\\projects\\prismbar\\src\\components': [
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components', 'explorer', { isDir: true, modifiedMs: MOCK_NOW_MS - 110_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components', 'studio', { isDir: true, modifiedMs: MOCK_NOW_MS - 480_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components', 'SegmentedControl.tsx', { category: 'code', extension: 'tsx', sizeBytes: 5_240, modifiedMs: MOCK_NOW_MS - 540_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components', 'Icons.tsx', { category: 'code', extension: 'tsx', sizeBytes: 24_180, modifiedMs: MOCK_NOW_MS - 820_000 }),
+  ],
+  'd:\\projects\\prismbar\\src\\components\\explorer': [
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components\\explorer', 'ExplorerView.tsx', { category: 'code', extension: 'tsx', sizeBytes: 54_820, modifiedMs: MOCK_NOW_MS - 90_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components\\explorer', 'MillerColumnsView.tsx', { category: 'code', extension: 'tsx', sizeBytes: 14_320, modifiedMs: MOCK_NOW_MS - 60_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components\\explorer', 'FileInspector.tsx', { category: 'code', extension: 'tsx', sizeBytes: 11_940, modifiedMs: MOCK_NOW_MS - 75_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components\\explorer', 'SearchFilterPopover.tsx', { category: 'code', extension: 'tsx', sizeBytes: 7_410, modifiedMs: MOCK_NOW_MS - 80_000 }),
+  ],
+  'd:\\projects\\prismbar\\src\\components\\studio': [
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\components\\studio', 'StyleStudio.tsx', { category: 'code', extension: 'tsx', sizeBytes: 31_400, modifiedMs: MOCK_NOW_MS - 1_400_000 }),
+  ],
+  'd:\\projects\\prismbar\\src\\lib': [
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\lib', 'explorerSearchLogic.ts', { category: 'code', extension: 'ts', sizeBytes: 10_640, modifiedMs: MOCK_NOW_MS - 100_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\lib', 'explorerSessionLogic.ts', { category: 'code', extension: 'ts', sizeBytes: 28_920, modifiedMs: MOCK_NOW_MS - 200_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\lib', 'fileExplorerLogic.ts', { category: 'code', extension: 'ts', sizeBytes: 12_480, modifiedMs: MOCK_NOW_MS - 420_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\lib', 'layoutMap.ts', { category: 'code', extension: 'ts', sizeBytes: 2_890, modifiedMs: MOCK_NOW_MS - 900_000 }),
+  ],
+  'd:\\projects\\prismbar\\src\\styles': [
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\styles', 'obsidian-explorer.css', { category: 'code', extension: 'css', sizeBytes: 32_150, modifiedMs: MOCK_NOW_MS - 115_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\styles', 'themes.css', { category: 'code', extension: 'css', sizeBytes: 15_680, modifiedMs: MOCK_NOW_MS - 350_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src\\styles', 'tokens.css', { category: 'code', extension: 'css', sizeBytes: 8_210, modifiedMs: MOCK_NOW_MS - 720_000 }),
+  ],
+  'd:\\projects\\prismbar\\assets': [
+    mkMockEntry('D:\\Projects\\PrismBar\\assets', 'hero-obsidian-dark.png', { category: 'image', extension: 'png', sizeBytes: 1_920_400, hasPreview: true, modifiedMs: MOCK_NOW_MS - 1_500_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\assets', 'palette-swatch.svg', { category: 'image', extension: 'svg', sizeBytes: 4_820, hasPreview: true, modifiedMs: MOCK_NOW_MS - 2_400_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\assets', 'demo-scroll-240hz.mp4', { category: 'video', extension: 'mp4', sizeBytes: 62_400_000, hasPreview: true, modifiedMs: MOCK_NOW_MS - 120_000_000 }),
   ],
   'd:\\projects\\prismbar\\src-tauri': [
-    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri', 'src', { isDir: true }),
-    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri', 'Cargo.toml', { category: 'code', extension: 'toml', sizeBytes: 2_980 }),
-    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri', 'tauri.conf.json', { category: 'code', extension: 'json', sizeBytes: 4_410 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri', 'src', { isDir: true, modifiedMs: MOCK_NOW_MS - 180_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri', 'Cargo.toml', { category: 'code', extension: 'toml', sizeBytes: 2_980, modifiedMs: MOCK_NOW_MS - 240_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri', 'tauri.conf.json', { category: 'code', extension: 'json', sizeBytes: 4_410, modifiedMs: MOCK_NOW_MS - 500_000 }),
+  ],
+  'd:\\projects\\prismbar\\src-tauri\\src': [
+    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri\\src', 'file_explorer.rs', { category: 'code', extension: 'rs', sizeBytes: 94_120, modifiedMs: MOCK_NOW_MS - 95_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri\\src', 'lib.rs', { category: 'code', extension: 'rs', sizeBytes: 318_400, modifiedMs: MOCK_NOW_MS - 180_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar\\src-tauri\\src', 'config.rs', { category: 'code', extension: 'rs', sizeBytes: 215_900, modifiedMs: MOCK_NOW_MS - 290_000 }),
   ],
   'd:\\projects': [
     mkMockEntry('D:\\Projects', 'PrismBar', { isDir: true }),
@@ -1089,4 +1205,326 @@ export function getMockSubfolders(path: string, showHidden = false): BreadcrumbP
   return listing.entries
     .filter((e) => e.isDir)
     .map((e) => ({ name: e.name, path: e.path }));
+}
+
+const MOCK_TEXT_SNIPPETS: Record<string, string> = {
+  'explorerview.tsx': [
+    "import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';",
+    "import { MillerColumnsView } from './MillerColumnsView';",
+    "import { FileInspector } from './FileInspector';",
+    "import { SearchFilterPopover } from './SearchFilterPopover';",
+    '',
+    'export const ExplorerView: React.FC = () => {',
+    '  // Architectural Obsidian single-bar file workspace',
+    '  const activePane = workspace.dualPane ? workspace.activePane : "left";',
+    '  return <div className="exp-root" data-shell-window="explorer" />;',
+    '};',
+  ].join('\n'),
+  'file_explorer.rs': [
+    'pub struct ExplorerRuntimeServices {',
+    '    sha256_cache: Mutex<Sha256LruCache>,',
+    '    pub watcher: ExplorerWatcherManager,',
+    '    pub search: ExplorerSearchManager,',
+    '    pub folder_sizes: Arc<ExplorerFolderSizeManager>,',
+    '}',
+    '',
+    'impl ExplorerRuntimeServices {',
+    '    pub fn suspend_all(&self) {',
+    '        self.watcher.clear();',
+    '        self.search.cancel_all();',
+    '        self.folder_sizes.cancel_all();',
+    '    }',
+    '}',
+  ].join('\n'),
+  'theme.json': JSON.stringify(
+    {
+      schemaVersion: 1,
+      activePresetId: 'architectural-obsidian',
+      palette: { basePreset: 'obsidian', surfaceContrast: 1.0 },
+      glass: { depthPreset: 'matte', opacity: 1.0, backdropMode: 'none' },
+      accent: { mode: 'custom', hex: '#d95826', rgb: '217, 88, 38' },
+    },
+    null,
+    2,
+  ),
+  'millercolumnsview.tsx': [
+    'export const MillerColumnsView: React.FC<MillerColumnsViewProps> = (props) => {',
+    '  // Virtualized 248px horizontal columns + live rightmost Inspector preview',
+    '  return <div className="exp-miller-wrap" />;',
+    '};',
+  ].join('\n'),
+  'cargo.toml': [
+    '[package]',
+    'name = "prismbar"',
+    'version = "3.3.2"',
+    'edition = "2021"',
+    '',
+    '[dependencies]',
+    'notify = "9.0.0"',
+    'sha2 = "0.11"',
+    'ignore = "0.4"',
+  ].join('\n'),
+};
+
+const mockShaCache = new Map<string, Sha256Result>();
+const mockFolderSizeCache = new Map<string, FolderSizeUpdate>();
+
+function findMockEntryByPath(targetPath: string): FileEntry | null {
+  const key = normalizeLocationKey(targetPath);
+  for (const list of Object.values(MOCK_FOLDERS)) {
+    for (const entry of list) {
+      if (normalizeLocationKey(entry.path) === key) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+function deterministicMockHex64(seed: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const parts: string[] = [];
+  for (let round = 0; round < 8; round += 1) {
+    for (let i = 0; i < seed.length; i += 1) {
+      const code = seed.charCodeAt(i) ^ (round * 31 + i);
+      h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ ((code << 5) | (code >>> 3)), 0x85ebca6b) >>> 0;
+    }
+    parts.push(((h1 ^ h2) >>> 0).toString(16).padStart(8, '0'));
+  }
+  return parts.join('');
+}
+
+export function computeMockSha256(path: string): Sha256Result {
+  const entry = findMockEntryByPath(path);
+  if (!entry) {
+    throw new Error(`Файл не найден: ${path}`);
+  }
+  if (entry.isDir) {
+    throw new Error('SHA-256 вычисляется только для файлов, не для папок');
+  }
+  const cacheKey = `${normalizeLocationKey(entry.path)}|${entry.sizeBytes}|${entry.modifiedMs}`;
+  const existing = mockShaCache.get(cacheKey);
+  if (existing) {
+    return { ...existing, cached: true };
+  }
+  const result: Sha256Result = {
+    path: entry.path,
+    hash: deterministicMockHex64(cacheKey),
+    sizeBytes: entry.sizeBytes,
+    modifiedMs: entry.modifiedMs,
+    cached: false,
+  };
+  mockShaCache.set(cacheKey, result);
+  return result;
+}
+
+export function computeMockFolderSize(path: string, requestId = 'mock'): FolderSizeUpdate {
+  const key = normalizeLocationKey(path);
+  const cached = mockFolderSizeCache.get(key);
+  if (cached) {
+    return { ...cached, requestId, cached: true };
+  }
+  let sizeBytes = 0;
+  let itemCount = 0;
+  const stack = [key];
+  const visited = new Set<string>();
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const entries =
+      cur === normalizeLocationKey(MOCK_STRESS_10K_PATH)
+        ? getMockStress10kEntries()
+        : (MOCK_FOLDERS[cur] ?? []);
+    for (const entry of entries) {
+      itemCount += 1;
+      if (entry.isDir) {
+        stack.push(normalizeLocationKey(entry.path));
+      } else {
+        sizeBytes += entry.sizeBytes;
+      }
+    }
+  }
+  const res: FolderSizeUpdate = {
+    requestId,
+    path,
+    sizeBytes,
+    itemCount,
+    truncated: false,
+    cached: false,
+    done: true,
+    error: null,
+  };
+  mockFolderSizeCache.set(key, res);
+  return res;
+}
+
+export function getMockItemInspectorDetails(path: string): ItemInspectorDetails {
+  const entry = findMockEntryByPath(path);
+  const key = normalizeLocationKey(path);
+  const crumbs = buildMockBreadcrumbs(path);
+  const parentPath = crumbs.length > 1 ? crumbs[crumbs.length - 2].path : null;
+
+  if (!entry) {
+    const children = MOCK_FOLDERS[key];
+    if (children) {
+      return {
+        name: deriveTabLabel(path),
+        path,
+        parentPath,
+        isDir: true,
+        isHidden: false,
+        isReadonly: false,
+        sizeBytes: 0,
+        createdMs: MOCK_NOW_MS - 86_400_000 * 14,
+        modifiedMs: MOCK_NOW_MS - 120_000,
+        extension: '',
+        category: 'folder',
+        hasPreview: false,
+        directChildCount: children.length,
+        textPreview: null,
+        textTruncated: false,
+        isBinary: false,
+        cachedSha256: null,
+        cachedFolderSize: mockFolderSizeCache.get(key) ?? null,
+      };
+    }
+    throw new Error(`Элемент не найден: ${path}`);
+  }
+
+  if (entry.isDir) {
+    const childList =
+      key === normalizeLocationKey(MOCK_STRESS_10K_PATH)
+        ? getMockStress10kEntries()
+        : (MOCK_FOLDERS[key] ?? []);
+    return {
+      name: entry.name,
+      path: entry.path,
+      parentPath,
+      isDir: true,
+      isHidden: entry.isHidden,
+      isReadonly: false,
+      sizeBytes: 0,
+      createdMs: entry.modifiedMs - 86_400_000 * 7,
+      modifiedMs: entry.modifiedMs,
+      extension: '',
+      category: 'folder',
+      hasPreview: false,
+      directChildCount: childList.length,
+      textPreview: null,
+      textTruncated: false,
+      isBinary: false,
+      cachedSha256: null,
+      cachedFolderSize: mockFolderSizeCache.get(key) ?? null,
+    };
+  }
+
+  const shaKey = `${key}|${entry.sizeBytes}|${entry.modifiedMs}`;
+  const cachedSha = mockShaCache.get(shaKey) ?? null;
+  const snippet =
+    MOCK_TEXT_SNIPPETS[entry.name.toLowerCase()] ??
+    (entry.category === 'code' || entry.extension === 'md' || entry.extension === 'txt'
+      ? `// ${entry.name}\n// Architectural Obsidian preview snippet\nexport const modulePath = "${entry.path.replace(/\\/g, '\\\\')}";\n`
+      : null);
+  const isBinary = snippet === null;
+
+  return {
+    name: entry.name,
+    path: entry.path,
+    parentPath,
+    isDir: false,
+    isHidden: entry.isHidden,
+    isReadonly: false,
+    sizeBytes: entry.sizeBytes,
+    createdMs: entry.modifiedMs - 86_400_000 * 3,
+    modifiedMs: entry.modifiedMs,
+    extension: entry.extension,
+    category: entry.category,
+    hasPreview: entry.hasPreview,
+    directChildCount: null,
+    textPreview: snippet,
+    textTruncated: snippet !== null && entry.sizeBytes > 4096,
+    isBinary,
+    cachedSha256: cachedSha ? { ...cachedSha, cached: true } : null,
+    cachedFolderSize: null,
+  };
+}
+
+export function searchMockSubfolders(
+  rootPath: string,
+  filter: ExplorerSearchFilter,
+  nowMs: number = MOCK_NOW_MS,
+): ExplorerSearchMatch[] {
+  const rootKey = normalizeLocationKey(rootPath);
+  const terms = filter.query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((low) => {
+      const sw = swapLayout(low);
+      return { low, sw: sw !== low ? sw : null };
+    });
+  const cat = filter.category && filter.category !== 'all' ? filter.category : null;
+  const size = filter.sizePreset && filter.sizePreset !== 'any' ? filter.sizePreset : null;
+  const date = filter.datePreset && filter.datePreset !== 'any' ? filter.datePreset : null;
+  const minMod =
+    date === 'today'
+      ? nowMs - 86_400_000
+      : date === 'week'
+        ? nowMs - 7 * 86_400_000
+        : date === 'month'
+          ? nowMs - 30 * 86_400_000
+          : date === 'year'
+            ? nowMs - 365 * 86_400_000
+            : 0;
+
+  const out: ExplorerSearchMatch[] = [];
+  const stack: Array<{ dirKey: string; relDir: string }> = [{ dirKey: rootKey, relDir: '' }];
+  const visited = new Set<string>();
+
+  while (stack.length > 0 && out.length < 5_000) {
+    const { dirKey, relDir } = stack.pop()!;
+    if (visited.has(dirKey)) continue;
+    visited.add(dirKey);
+    const list =
+      dirKey === normalizeLocationKey(MOCK_STRESS_10K_PATH)
+        ? getMockStress10kEntries()
+        : (MOCK_FOLDERS[dirKey] ?? []);
+
+    for (const entry of list) {
+      if (!filter.showHidden && entry.isHidden) continue;
+      if (entry.isDir) {
+        const nextRel = relDir ? `${relDir}\\${entry.name}` : entry.name;
+        stack.push({ dirKey: normalizeLocationKey(entry.path), relDir: nextRel });
+      }
+      if (cat) {
+        if (cat === 'folder' && !entry.isDir) continue;
+        if (cat !== 'folder' && (entry.isDir || entry.category !== cat)) continue;
+      }
+      if (size) {
+        if (entry.isDir) continue;
+        const sz = entry.sizeBytes;
+        if (size === 'tiny' && sz >= 100 * 1024) continue;
+        if (size === 'small' && (sz < 100 * 1024 || sz >= 1024 * 1024)) continue;
+        if (size === 'medium' && (sz < 1024 * 1024 || sz >= 50 * 1024 * 1024)) continue;
+        if (size === 'large' && sz < 50 * 1024 * 1024) continue;
+      }
+      if (minMod > 0 && entry.modifiedMs < minMod) continue;
+      if (terms.length > 0) {
+        const nameLow = entry.name.toLowerCase();
+        const ok = terms.every(
+          (t) =>
+            nameLow.includes(t.low) ||
+            entry.extension.includes(t.low) ||
+            (t.sw !== null && (nameLow.includes(t.sw) || entry.extension.includes(t.sw))),
+        );
+        if (!ok) continue;
+      }
+      out.push({ entry, relativeDir: relDir });
+    }
+  }
+  return out;
 }
