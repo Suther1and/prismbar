@@ -2233,9 +2233,30 @@ async fn launch_combo(app: AppHandle, targets: Vec<String>) -> Result<(), String
 }
 
 #[tauri::command]
-async fn open_location(app: AppHandle, path: String) -> Result<(), String> {
+async fn open_location(
+    app: AppHandle,
+    path: String,
+    select_file: Option<String>,
+) -> Result<(), String> {
+    let target = match select_file
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(sel) => {
+            let sel_path = std::path::Path::new(&sel);
+            if sel_path.is_absolute() || sel.starts_with('~') {
+                sel
+            } else {
+                std::path::Path::new(path.trim())
+                    .join(sel_path)
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        }
+        None => path,
+    };
     hide_start_and_wait(&app, false).await;
-    tauri::async_runtime::spawn_blocking(move || launcher::open_location(&path))
+    tauri::async_runtime::spawn_blocking(move || launcher::open_location(&target))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -2433,6 +2454,37 @@ async fn fs_open_in_explorer(app: AppHandle, path: String) -> Result<(), String>
     tauri::async_runtime::spawn_blocking(move || file_explorer::fs_open_in_explorer(&path))
         .await
         .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn list_subfolders(
+    path: String,
+    show_hidden: Option<bool>,
+) -> Result<Vec<file_explorer::BreadcrumbPart>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::list_subfolders(&path, show_hidden.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn eject_drive(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || file_explorer::eject_drive(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn save_explorer_session(
+    app: AppHandle,
+    state: State<MacAppState>,
+    patch: config::ExplorerSessionPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_explorer_session(cfg, patch.clone())
+    })?;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -2716,6 +2768,9 @@ pub fn run() {
             fs_copy_files_to_clipboard,
             fs_trash_items,
             fs_open_in_explorer,
+            list_subfolders,
+            eject_drive,
+            save_explorer_session,
             get_weather,
             search_weather_cities,
             get_network_snapshot,

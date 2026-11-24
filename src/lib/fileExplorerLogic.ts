@@ -26,6 +26,8 @@ export interface DriveEntry {
   label: string;
   totalBytes: number;
   freeBytes: number;
+  driveType?: 'fixed' | 'removable' | 'network' | 'optical' | 'ramdisk' | 'unknown' | string;
+  isRemovable?: boolean;
 }
 
 export interface QuickRoot {
@@ -414,4 +416,44 @@ export function formatFileDate(modifiedMs: number, nowMs: number = Date.now()): 
 
 export function defaultSortDirForField(field: ExplorerSortBy): ExplorerSortDir {
   return field === 'date' || field === 'size' ? 'desc' : 'asc';
+}
+
+/**
+ * Computes the minimal target `scrollTop` that brings a virtualized list item at `index`
+ * cleanly into view (or returns `currentScrollTop` unchanged when already visible).
+ */
+export function computeScrollTopForListIndex(
+  index: number,
+  currentScrollTop: number,
+  viewportHeight: number,
+  rowHeight: number,
+): number {
+  const safeIdx = sanitizeNonNegInt(index, 0);
+  const safeRow = sanitizePositive(rowHeight, 1);
+  const safeView = sanitizeNonNeg(viewportHeight, 0);
+  const safeScroll = sanitizeNonNeg(currentScrollTop, 0);
+  const itemTop = safeIdx * safeRow;
+  const itemBottom = itemTop + safeRow;
+  if (safeView <= 0) return itemTop;
+  if (itemTop < safeScroll) return itemTop;
+  if (itemBottom > safeScroll + safeView) {
+    return Math.max(0, itemBottom - safeView);
+  }
+  return safeScroll;
+}
+
+/**
+ * Computes the minimal target `scrollTop` that brings a virtualized grid item at `index`
+ * cleanly into view for a given `columns` count and `rowHeight`.
+ */
+export function computeScrollTopForGridIndex(
+  index: number,
+  columns: number,
+  currentScrollTop: number,
+  viewportHeight: number,
+  rowHeight: number,
+): number {
+  const safeCols = Math.max(1, sanitizeNonNegInt(columns, 1));
+  const rowIndex = Math.floor(sanitizeNonNegInt(index, 0) / safeCols);
+  return computeScrollTopForListIndex(rowIndex, currentScrollTop, viewportHeight, rowHeight);
 }

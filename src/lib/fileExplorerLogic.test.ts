@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   canGoBack,
   canGoForward,
+  computeScrollTopForGridIndex,
+  computeScrollTopForListIndex,
   computeVirtualGridRange,
   computeVirtualListRange,
   createHistoryState,
@@ -298,5 +300,19 @@ describe('POSIX history normalization and navigation', () => {
     expect(defaultSortDirForField('size')).toBe('desc');
     expect(defaultSortDirForField('name')).toBe('asc');
     expect(defaultSortDirForField('type')).toBe('asc');
+  });
+
+  it('computes scroll-into-view targets for virtualized list and grid indices', () => {
+    // Already visible item keeps scrollTop unchanged: (index, currentScrollTop, viewportHeight, rowHeight)
+    expect(computeScrollTopForListIndex(5, 100, 360, 36)).toBe(100);
+    // Item above viewport scrolls up to item top
+    expect(computeScrollTopForListIndex(2, 200, 360, 36)).toBe(72);
+    // Item below viewport scrolls minimally so item bottom aligns with viewport bottom
+    expect(computeScrollTopForListIndex(50, 0, 360, 36)).toBe(51 * 36 - 360);
+
+    // Grid index 25 with 5 columns -> row 5 (itemBottom = 6 * 140 = 840)
+    expect(computeScrollTopForGridIndex(25, 5, 0, 420, 140)).toBe(840 - 420);
+    // Already visible grid row stays unchanged
+    expect(computeScrollTopForGridIndex(5, 5, 100, 420, 140)).toBe(100);
   });
 });

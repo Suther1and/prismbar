@@ -113,7 +113,8 @@ pub const HOTKEY_MASK_ANY_WIN_CHORD: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
     | HOTKEY_MASK_CLIPBOARD_WIN_V;
-pub const HOTKEY_MASK_DEFAULT: u32 = HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X;
+pub const HOTKEY_MASK_DEFAULT: u32 =
+    HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X | HOTKEY_MASK_EXPLORER_WIN_E;
 pub const HOTKEY_MASK_ALL: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
@@ -6325,13 +6326,21 @@ mod tests {
         let lwin = VK_LWIN.0;
         let rwin = VK_RWIN.0;
 
-        // Standard Win+<key> shortcuts: Win+E/D/R/V/Tab forward chord, Win+L emits LockWorkstation
-        for vk in [0x45u16, 0x44, 0x52, 0x56, 0x09] {
+        // Standard forwarded Win+<key> shortcuts: Win+D/R/V/Tab forward chord, Win+E emits OpenExplorer, Win+L emits LockWorkstation
+        for vk in [0x44u16, 0x52, 0x56, 0x09] {
             assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
             assert_eq!(sm.on_key_event(vk, KeyTransition::Down, 0), WinKeyAction::None);
             assert_eq!(sm.on_key_event(vk, KeyTransition::Up, 0), WinKeyAction::None);
             assert_eq!(sm.on_key_event(lwin, KeyTransition::Up, 0), WinKeyAction::None);
         }
+        // Story 2.1: Win+E is enabled in HOTKEY_MASK_DEFAULT and emits OpenExplorer
+        assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
+        assert_eq!(
+            sm.on_key_event(0x45u16, KeyTransition::Down, 0),
+            WinKeyAction::OpenExplorer
+        );
+        assert_eq!(sm.on_key_event(0x45u16, KeyTransition::Up, 0), WinKeyAction::None);
+        assert_eq!(sm.on_key_event(lwin, KeyTransition::Up, 0), WinKeyAction::None);
         // Pure Win+L emits LockWorkstation and clears held state immediately
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
         assert_eq!(
@@ -6352,19 +6361,19 @@ mod tests {
         assert_eq!(sm.on_key_event(shift, KeyTransition::Up, 0), WinKeyAction::None);
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Up, 0), WinKeyAction::None);
 
-        // LWin released before E Up
-        let key_e = 0x45u16;
+        // LWin released before R Up
+        let key_r = 0x52u16;
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
-        assert_eq!(sm.on_key_event(key_e, KeyTransition::Down, 0), WinKeyAction::None);
+        assert_eq!(sm.on_key_event(key_r, KeyTransition::Down, 0), WinKeyAction::None);
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Up, 0), WinKeyAction::None);
-        assert_eq!(sm.on_key_event(key_e, KeyTransition::Up, 0), WinKeyAction::None);
+        assert_eq!(sm.on_key_event(key_r, KeyTransition::Up, 0), WinKeyAction::None);
 
-        // LWin auto-repeat AFTER E Down must NEVER clear combo_used
+        // LWin auto-repeat AFTER R Down must NEVER clear combo_used
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
-        assert_eq!(sm.on_key_event(key_e, KeyTransition::Down, 0), WinKeyAction::None);
+        assert_eq!(sm.on_key_event(key_r, KeyTransition::Down, 0), WinKeyAction::None);
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
-        assert_eq!(sm.on_key_event(key_e, KeyTransition::Up, 0), WinKeyAction::None);
+        assert_eq!(sm.on_key_event(key_r, KeyTransition::Up, 0), WinKeyAction::None);
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Up, 0), WinKeyAction::None);
 
         // Next lone Win tap after chords succeeds cleanly
@@ -6696,6 +6705,7 @@ mod tests {
         let rwin = VK_RWIN.0 as u32;
         let key_d = 0x44u32;
         let key_e = 0x45u32;
+        let key_r = 0x52u32;
         let key_l = 0x4Cu32;
         let key_s = 0x53u32;
         let key_tab = 0x09u32;
@@ -6768,12 +6778,30 @@ mod tests {
         ));
         assert_eq!(rx.try_recv().unwrap(), ShellHookEvent::ToggleStart);
 
-        // 3. Win+D, Win+E, Win+Tab, Win+Right -> Win+Up (extended arrows!), Win+Shift+S (Win-first):
+        // 2b. Story 2.1: Win+E is enabled by default — swallows LWin DOWN + 'E' DOWN,
+        //     enqueues OpenExplorer without forwarding native Win+E to Windows Explorer!
+        forwarded.borrow_mut().clear();
+        assert!(dispatch_ll_keyboard_event_ex(
+            WM_KEYDOWN, lwin, 0x5B, ext, 0, false, idle_phys, ok_forward
+        ));
+        assert!(dispatch_ll_keyboard_event_ex(
+            WM_KEYDOWN, key_e, 0x12, 0, 0, false, idle_phys, ok_forward
+        ));
+        assert_eq!(rx.try_recv().unwrap(), ShellHookEvent::OpenExplorer);
+        assert!(forwarded.borrow().is_empty());
+        assert!(dispatch_ll_keyboard_event_ex(
+            WM_KEYUP, key_e, 0x12, up, 0, false, idle_phys, ok_forward
+        ));
+        assert!(dispatch_ll_keyboard_event_ex(
+            WM_KEYUP, lwin, 0x5B, ext | up, 0, false, idle_phys, ok_forward
+        ));
+
+        // 3. Win+D, Win+R, Win+Tab, Win+Right -> Win+Up (extended arrows!), Win+Shift+S (Win-first):
         //    First non-Win key atomically forwards [LWin DOWN, key DOWN] and swallows physical key DOWN;
         //    re-entrant TESTBAR_INJECTED_EXTRA_INFO events pass untouched; subsequent keys & physical Win UP pass through!
         for (vk, scan, flg) in [
             (key_d, 0x20u16, 0u32),
-            (key_e, 0x12u16, 0u32),
+            (key_r, 0x13u16, 0u32),
             (key_tab, 0x0Fu16, 0u32),
             (key_right, 0x4Du16, ext),
         ] {
@@ -7578,11 +7606,12 @@ mod tests {
         let idle = PhysicalKeySnapshot::default();
         let no_mods = RouterModifiers::default();
 
-        // 1. Disabled Win+E / Win+V forward cleanly to Windows (just like Win+R / Win+D / Win+Shift+S)
-        for ch in [b'E', b'V', b'R', b'D'] {
-            let mut sm = WinKeyStateMachine::new();
+        // 1. Default mask consumes Win+E while forwarding Win+V / Win+R / Win+D cleanly to Windows;
+        //    disabling Win+E (`HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X`) restores native Win+E passthrough.
+        {
+            let mut sm_default_e = WinKeyStateMachine::new();
             assert_eq!(
-                sm.on_ll_key_event_routed(
+                sm_default_e.on_ll_key_event_routed(
                     VK_LWIN.0,
                     KeyTransition::Down,
                     LLKHF_EXTENDED_FLAG,
@@ -7594,6 +7623,41 @@ mod tests {
                 ),
                 WinHookDecision::SWALLOW
             );
+            let dec_e = sm_default_e.on_ll_key_event_routed(
+                b'E' as u16,
+                KeyTransition::Down,
+                0,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_DEFAULT,
+            );
+            assert!(dec_e.swallow);
+            assert_eq!(dec_e.forward_win_chord_vk, None);
+            assert_eq!(dec_e.action, WinKeyAction::OpenExplorer);
+        }
+        let win_e_disabled_mask = HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X;
+        for (ch, mask) in [
+            (b'E', win_e_disabled_mask),
+            (b'V', HOTKEY_MASK_DEFAULT),
+            (b'R', HOTKEY_MASK_DEFAULT),
+            (b'D', HOTKEY_MASK_DEFAULT),
+        ] {
+            let mut sm = WinKeyStateMachine::new();
+            assert_eq!(
+                sm.on_ll_key_event_routed(
+                    VK_LWIN.0,
+                    KeyTransition::Down,
+                    LLKHF_EXTENDED_FLAG,
+                    0,
+                    idle,
+                    no_mods,
+                    false,
+                    mask,
+                ),
+                WinHookDecision::SWALLOW
+            );
             let dec = sm.on_ll_key_event_routed(
                 ch as u16,
                 KeyTransition::Down,
@@ -7602,7 +7666,7 @@ mod tests {
                 idle,
                 no_mods,
                 false,
-                HOTKEY_MASK_DEFAULT,
+                mask,
             );
             assert!(dec.swallow);
             assert_eq!(dec.forward_win_chord_vk, Some(VK_LWIN.0));

@@ -30,6 +30,8 @@ pub struct DriveEntry {
     pub label: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    pub drive_type: String,
+    pub is_removable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -468,6 +470,8 @@ pub fn list_drives() -> Vec<DriveEntry> {
                     label: "Macintosh HD".to_string(),
                     total_bytes: disk.total_space(),
                     free_bytes: disk.available_space(),
+                    drive_type: "fixed".to_string(),
+                    is_removable: false,
                 });
             }
             continue;
@@ -483,12 +487,19 @@ pub fn list_drives() -> Vec<DriveEntry> {
                 } else {
                     raw_name
                 };
+                let removable = disk.is_removable();
                 out.push(DriveEntry {
                     letter: vol_name.to_string(),
                     path: mount,
                     label,
                     total_bytes: disk.total_space(),
                     free_bytes: disk.available_space(),
+                    drive_type: if removable {
+                        "removable".to_string()
+                    } else {
+                        "fixed".to_string()
+                    },
+                    is_removable: removable,
                 });
             }
         }
@@ -896,6 +907,64 @@ pub fn fs_open_in_explorer(path: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Не удалось открыть Finder: {e}"))
+}
+
+pub fn list_subfolders(path: &str, show_hidden: bool) -> Result<Vec<BreadcrumbPart>, String> {
+    if path.trim().to_ascii_lowercase().starts_with("explorer://") {
+        return Ok(Vec::new());
+    }
+    let current_path = normalize_posix_path(path)?;
+    let dir_path = Path::new(&current_path);
+    if !dir_path.is_dir() {
+        return Err(format!("Папка не найдена: {current_path}"));
+    }
+    let read_iter = fs::read_dir(dir_path)
+        .map_err(|e| format!("Не удалось открыть папку «{current_path}»: {e}"))?;
+    let mut folders = Vec::new();
+    for item in read_iter.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        if !show_hidden && (is_hidden_posix_name(&name) || name == ".DS_Store") {
+            continue;
+        }
+        let child_path = if current_path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{current_path}/{name}")
+        };
+        let is_dir = fs::metadata(&child_path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+            && !is_app_bundle_name(&name);
+        if is_dir {
+            folders.push(BreadcrumbPart {
+                name,
+                path: child_path,
+            });
+        }
+    }
+    folders.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    folders.truncate(256);
+    Ok(folders)
+}
+
+pub fn eject_drive(path: &str) -> Result<(), String> {
+    let norm = normalize_posix_path(path)?;
+    if !norm.starts_with("/Volumes/") {
+        return Err("Безопасное извлечение доступно только для съёмных дисков".to_string());
+    }
+    let status = Command::new("diskutil")
+        .arg("eject")
+        .arg(&norm)
+        .status()
+        .map_err(|e| format!("Не удалось извлечь диск: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Не удалось безопасно извлечь диск — закройте открытые файлы".to_string())
+    }
 }
 
 #[cfg(test)]

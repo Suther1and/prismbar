@@ -763,7 +763,7 @@ pub struct HotkeySettings {
     pub win_start: bool,
     #[serde(default = "default_hotkey_enabled_true")]
     pub win_x: bool,
-    #[serde(default)]
+    #[serde(default = "default_hotkey_enabled_true")]
     pub win_e: bool,
     #[serde(default)]
     pub ctrl_shift_esc: bool,
@@ -778,12 +778,266 @@ impl Default for HotkeySettings {
         Self {
             win_start: true,
             win_x: true,
-            win_e: false,
+            win_e: true,
             ctrl_shift_esc: false,
             alt_tab: false,
             win_v: false,
         }
     }
+}
+
+pub const EXPLORER_GRID_TILE_MIN_PX: u32 = 92;
+pub const EXPLORER_GRID_TILE_MAX_PX: u32 = 156;
+pub const EXPLORER_GRID_TILE_DEFAULT_PX: u32 = 124;
+pub const MAX_EXPLORER_TABS_PER_PANE: usize = 64;
+pub const MAX_EXPLORER_FAVORITES: usize = 64;
+
+fn default_explorer_view_mode() -> String {
+    "list".to_string()
+}
+
+fn default_explorer_sort_by() -> String {
+    "name".to_string()
+}
+
+fn default_explorer_sort_dir() -> String {
+    "asc".to_string()
+}
+
+fn default_explorer_active_pane() -> String {
+    "left".to_string()
+}
+
+fn default_explorer_grid_tile_size() -> u32 {
+    EXPLORER_GRID_TILE_DEFAULT_PX
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerFavorite {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerTabSession {
+    pub id: String,
+    pub path: String,
+    #[serde(default = "default_explorer_view_mode")]
+    pub view_mode: String,
+    #[serde(default = "default_explorer_sort_by")]
+    pub sort_by: String,
+    #[serde(default = "default_explorer_sort_dir")]
+    pub sort_dir: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerPaneSession {
+    #[serde(default)]
+    pub tabs: Vec<ExplorerTabSession>,
+    #[serde(default)]
+    pub active_tab_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerSessionConfig {
+    #[serde(default)]
+    pub left_pane: ExplorerPaneSession,
+    #[serde(default)]
+    pub right_pane: ExplorerPaneSession,
+    #[serde(default)]
+    pub dual_pane: bool,
+    #[serde(default = "default_explorer_active_pane")]
+    pub active_pane: String,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub show_hidden: bool,
+    #[serde(default = "default_explorer_grid_tile_size")]
+    pub grid_tile_size: u32,
+    #[serde(default)]
+    pub favorites: Vec<ExplorerFavorite>,
+}
+
+impl Default for ExplorerSessionConfig {
+    fn default() -> Self {
+        Self {
+            left_pane: ExplorerPaneSession::default(),
+            right_pane: ExplorerPaneSession::default(),
+            dual_pane: false,
+            active_pane: default_explorer_active_pane(),
+            sidebar_collapsed: false,
+            show_hidden: false,
+            grid_tile_size: default_explorer_grid_tile_size(),
+            favorites: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerSessionPatch {
+    pub left_pane: Option<ExplorerPaneSession>,
+    pub right_pane: Option<ExplorerPaneSession>,
+    pub dual_pane: Option<bool>,
+    pub active_pane: Option<String>,
+    pub sidebar_collapsed: Option<bool>,
+    pub show_hidden: Option<bool>,
+    pub grid_tile_size: Option<u32>,
+    pub favorites: Option<Vec<ExplorerFavorite>>,
+}
+
+fn normalize_explorer_pane(pane: &mut ExplorerPaneSession) -> bool {
+    let before = pane.clone();
+    let mut seen_ids = HashSet::new();
+    let mut cleaned = Vec::with_capacity(pane.tabs.len().min(MAX_EXPLORER_TABS_PER_PANE));
+    for (idx, mut tab) in std::mem::take(&mut pane.tabs).into_iter().enumerate() {
+        tab.path = tab.path.trim().to_string();
+        if tab.path.is_empty() || tab.path.contains('\0') {
+            continue;
+        }
+        tab.id = tab.id.trim().to_string();
+        if tab.id.is_empty() || !seen_ids.insert(tab.id.clone()) {
+            let mut seq = idx + 1;
+            let mut candidate = format!("tab-{seq}");
+            while !seen_ids.insert(candidate.clone()) {
+                seq += 1;
+                candidate = format!("tab-{seq}");
+            }
+            tab.id = candidate;
+        }
+        tab.view_mode = match tab.view_mode.trim().to_ascii_lowercase().as_str() {
+            "grid" => "grid".to_string(),
+            _ => "list".to_string(),
+        };
+        tab.sort_by = match tab.sort_by.trim().to_ascii_lowercase().as_str() {
+            "date" => "date".to_string(),
+            "size" => "size".to_string(),
+            "type" => "type".to_string(),
+            _ => "name".to_string(),
+        };
+        tab.sort_dir = match tab.sort_dir.trim().to_ascii_lowercase().as_str() {
+            "desc" => "desc".to_string(),
+            _ => "asc".to_string(),
+        };
+        cleaned.push(tab);
+        if cleaned.len() >= MAX_EXPLORER_TABS_PER_PANE {
+            break;
+        }
+    }
+    pane.tabs = cleaned;
+    pane.active_tab_id = pane.active_tab_id.trim().to_string();
+    if pane.tabs.is_empty() {
+        pane.active_tab_id.clear();
+    } else if !pane.tabs.iter().any(|t| t.id == pane.active_tab_id) {
+        pane.active_tab_id = pane.tabs[0].id.clone();
+    }
+    *pane != before
+}
+
+pub fn normalize_explorer_session(session: &mut ExplorerSessionConfig) -> bool {
+    let mut changed = false;
+    if normalize_explorer_pane(&mut session.left_pane) {
+        changed = true;
+    }
+    if normalize_explorer_pane(&mut session.right_pane) {
+        changed = true;
+    }
+    let desired_pane = if session.active_pane.trim().eq_ignore_ascii_case("right") && session.dual_pane {
+        "right"
+    } else {
+        "left"
+    };
+    if session.active_pane != desired_pane {
+        session.active_pane = desired_pane.to_string();
+        changed = true;
+    }
+    let clamped_tile = session
+        .grid_tile_size
+        .clamp(EXPLORER_GRID_TILE_MIN_PX, EXPLORER_GRID_TILE_MAX_PX);
+    if session.grid_tile_size != clamped_tile {
+        session.grid_tile_size = clamped_tile;
+        changed = true;
+    }
+
+    let prev_favs = session.favorites.clone();
+    let mut seen_paths = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut cleaned_favs = Vec::with_capacity(session.favorites.len().min(MAX_EXPLORER_FAVORITES));
+    for (idx, mut fav) in std::mem::take(&mut session.favorites).into_iter().enumerate() {
+        fav.path = fav.path.trim().to_string();
+        if fav.path.is_empty() || fav.path.contains('\0') {
+            continue;
+        }
+        let path_key = fav.path.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        if !seen_paths.insert(path_key) {
+            continue;
+        }
+        fav.label = fav.label.trim().to_string();
+        if fav.label.is_empty() {
+            fav.label = fav
+                .path
+                .trim_end_matches(['\\', '/'])
+                .rsplit(['\\', '/'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fav.path)
+                .to_string();
+        }
+        fav.id = fav.id.trim().to_string();
+        if fav.id.is_empty() || !seen_ids.insert(fav.id.clone()) {
+            let mut seq = idx + 1;
+            let mut candidate = format!("fav-{seq}");
+            while !seen_ids.insert(candidate.clone()) {
+                seq += 1;
+                candidate = format!("fav-{seq}");
+            }
+            fav.id = candidate;
+        }
+        cleaned_favs.push(fav);
+        if cleaned_favs.len() >= MAX_EXPLORER_FAVORITES {
+            break;
+        }
+    }
+    if cleaned_favs != prev_favs {
+        changed = true;
+    }
+    session.favorites = cleaned_favs;
+    changed
+}
+
+pub fn set_explorer_session(cfg: &mut TestBarConfig, patch: ExplorerSessionPatch) -> bool {
+    let before = cfg.explorer.clone();
+    if let Some(left) = patch.left_pane {
+        cfg.explorer.left_pane = left;
+    }
+    if let Some(right) = patch.right_pane {
+        cfg.explorer.right_pane = right;
+    }
+    if let Some(dual) = patch.dual_pane {
+        cfg.explorer.dual_pane = dual;
+    }
+    if let Some(active) = patch.active_pane {
+        cfg.explorer.active_pane = active;
+    }
+    if let Some(collapsed) = patch.sidebar_collapsed {
+        cfg.explorer.sidebar_collapsed = collapsed;
+    }
+    if let Some(show_hidden) = patch.show_hidden {
+        cfg.explorer.show_hidden = show_hidden;
+    }
+    if let Some(tile_size) = patch.grid_tile_size {
+        cfg.explorer.grid_tile_size = tile_size;
+    }
+    if let Some(favorites) = patch.favorites {
+        cfg.explorer.favorites = favorites;
+    }
+    normalize_explorer_session(&mut cfg.explorer);
+    cfg.explorer != before
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -938,6 +1192,8 @@ pub struct TestBarConfig {
     pub shell_windows: HashMap<String, SavedWindowBounds>,
     #[serde(default)]
     pub hotkeys: HotkeySettings,
+    #[serde(default)]
+    pub explorer: ExplorerSessionConfig,
 }
 
 fn find_first_existing(candidates: &[PathBuf]) -> Option<String> {
@@ -2343,6 +2599,10 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
         changed = true;
     }
 
+    if normalize_explorer_session(&mut cfg.explorer) {
+        changed = true;
+    }
+
     for list in [
         &mut cfg.taskbar_pins,
         &mut cfg.personal_pins,
@@ -3210,6 +3470,7 @@ impl Default for TestBarConfig {
             mac_terminal_app: default_mac_terminal_app(),
             shell_windows: HashMap::new(),
             hotkeys: HotkeySettings::default(),
+            explorer: ExplorerSessionConfig::default(),
         }
     }
 }
@@ -5645,7 +5906,7 @@ mod tests {
         let mut cfg = TestBarConfig::default();
         assert!(cfg.hotkeys.win_start);
         assert!(cfg.hotkeys.win_x);
-        assert!(!cfg.hotkeys.win_e);
+        assert!(cfg.hotkeys.win_e);
         assert!(!cfg.hotkeys.ctrl_shift_esc);
         assert!(!cfg.hotkeys.alt_tab);
         assert!(!cfg.hotkeys.win_v);
@@ -5690,16 +5951,16 @@ mod tests {
         assert_eq!(saved.width_logical, 780.0);
         assert_eq!(saved.height_logical, 520.0);
 
-        // Hotkey patch updates only specified fields
+        // Hotkey patch updates only specified fields (including disabling Win+E cleanly)
         assert!(set_hotkey_settings(
             &mut cfg,
             HotkeySettingsPatch {
-                win_e: Some(true),
+                win_e: Some(false),
                 alt_tab: Some(true),
                 ..Default::default()
             }
         ));
-        assert!(cfg.hotkeys.win_e);
+        assert!(!cfg.hotkeys.win_e);
         assert!(cfg.hotkeys.alt_tab);
         assert!(!cfg.hotkeys.ctrl_shift_esc);
         assert!(!cfg.hotkeys.win_v);
@@ -5709,6 +5970,93 @@ mod tests {
         let parsed: TestBarConfig = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.shell_windows, cfg.shell_windows);
         assert_eq!(parsed.hotkeys, cfg.hotkeys);
+    }
+
+    #[test]
+    fn explorer_session_config_persists_normalizes_and_clamps() {
+        let mut cfg = TestBarConfig::default();
+        assert_eq!(cfg.explorer.active_pane, "left");
+        assert!(!cfg.explorer.dual_pane);
+        assert_eq!(cfg.explorer.grid_tile_size, EXPLORER_GRID_TILE_DEFAULT_PX);
+
+        let changed = set_explorer_session(
+            &mut cfg,
+            ExplorerSessionPatch {
+                left_pane: Some(ExplorerPaneSession {
+                    tabs: vec![
+                        ExplorerTabSession {
+                            id: "t1".into(),
+                            path: r"C:\Users\Test".into(),
+                            view_mode: "GRID".into(),
+                            sort_by: "SIZE".into(),
+                            sort_dir: "DESC".into(),
+                        },
+                        ExplorerTabSession {
+                            id: "t1".into(), // duplicate id repaired
+                            path: r"D:\Work".into(),
+                            view_mode: "invalid".into(),
+                            sort_by: "unknown".into(),
+                            sort_dir: "weird".into(),
+                        },
+                    ],
+                    active_tab_id: "missing-id".into(),
+                }),
+                right_pane: Some(ExplorerPaneSession {
+                    tabs: vec![ExplorerTabSession {
+                        id: "r1".into(),
+                        path: r"D:\Downloads".into(),
+                        view_mode: "list".into(),
+                        sort_by: "date".into(),
+                        sort_dir: "desc".into(),
+                    }],
+                    active_tab_id: "r1".into(),
+                }),
+                dual_pane: Some(true),
+                active_pane: Some("right".into()),
+                sidebar_collapsed: Some(true),
+                show_hidden: Some(true),
+                grid_tile_size: Some(300), // clamps to 156
+                favorites: Some(vec![
+                    ExplorerFavorite {
+                        id: "f1".into(),
+                        label: "Work".into(),
+                        path: r"D:\Work".into(),
+                    },
+                    ExplorerFavorite {
+                        id: "f2".into(),
+                        label: "Duplicate".into(),
+                        path: r"d:/work/".into(), // deduplicated
+                    },
+                ]),
+            },
+        );
+        assert!(changed);
+        assert_eq!(cfg.explorer.left_pane.tabs.len(), 2);
+        assert_eq!(cfg.explorer.left_pane.tabs[0].view_mode, "grid");
+        assert_eq!(cfg.explorer.left_pane.tabs[0].sort_by, "size");
+        assert_eq!(cfg.explorer.left_pane.tabs[0].sort_dir, "desc");
+        assert_ne!(cfg.explorer.left_pane.tabs[1].id, "t1");
+        assert_eq!(cfg.explorer.left_pane.tabs[1].view_mode, "list");
+        assert_eq!(cfg.explorer.left_pane.active_tab_id, "t1");
+        assert_eq!(cfg.explorer.active_pane, "right");
+        assert_eq!(cfg.explorer.grid_tile_size, EXPLORER_GRID_TILE_MAX_PX);
+        assert_eq!(cfg.explorer.favorites.len(), 1);
+
+        // Exiting dual-pane resets active_pane back to "left"
+        assert!(set_explorer_session(
+            &mut cfg,
+            ExplorerSessionPatch {
+                dual_pane: Some(false),
+                grid_tile_size: Some(12), // clamps to 92
+                ..Default::default()
+            }
+        ));
+        assert_eq!(cfg.explorer.active_pane, "left");
+        assert_eq!(cfg.explorer.grid_tile_size, EXPLORER_GRID_TILE_MIN_PX);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let roundtrip: TestBarConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.explorer, cfg.explorer);
     }
 
     fn make_temp_dir(tag: &str) -> PathBuf {

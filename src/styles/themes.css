@@ -365,6 +365,9 @@
 
 /* --- Automatic <70% WCAG AA Contrast Scrim Guard (AD-8 §2, DESIGN.md) --- */
 :root[data-scrim-active="true"] .obs-scrim-surface,
+:root[data-scrim-active="true"] .exp-pane-viewport,
+:root[data-scrim-active="true"] .exp-list-surface,
+:root[data-scrim-active="true"] .exp-grid-surface,
 :root[data-scrim-active="true"] .fx-viewport,
 :root[data-scrim-active="true"] .fx-list,
 :root[data-scrim-active="true"] .fx-grid,

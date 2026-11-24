@@ -4917,10 +4917,45 @@ async fn launch_combo(app: AppHandle, targets: Vec<String>) -> Result<(), String
 }
 
 #[tauri::command]
-async fn open_location(path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || windows_tracker::open_file_location(&path))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+async fn open_location(
+    app: AppHandle,
+    path: String,
+    select_file: Option<String>,
+) -> Result<(), String> {
+    let (resolved_dir, resolved_select) = tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::resolve_open_location_target(&path, select_file.as_deref())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))??;
+
+    let handoff = PendingHandoff::OpenLocation {
+        path: resolved_dir,
+        select_file: resolved_select,
+    };
+    {
+        let st = app.state::<AppState>();
+        lock_unpoisoned(&st.coordinator).queue_pending_handoff("explorer", handoff.clone());
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let h = app.clone();
+    let handoff_emit = handoff.clone();
+    app.run_on_main_thread(move || {
+        close_start_and_flyout(&h, true, true);
+        let res = show_shell_window_internal(&h, "explorer").map(|_| ());
+        if res.is_ok() {
+            let _ = h.emit_to("explorer", "explorer-open-location", &handoff_emit);
+        }
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось переключиться в главный поток: {e}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| "Не удалось открыть Obsidian Explorer".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -6556,6 +6591,37 @@ async fn fs_open_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn list_subfolders(
+    path: String,
+    show_hidden: Option<bool>,
+) -> Result<Vec<file_explorer::BreadcrumbPart>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::list_subfolders(&path, show_hidden.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn eject_drive(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || file_explorer::eject_drive(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn save_explorer_session(
+    app: AppHandle,
+    state: State<AppState>,
+    patch: config::ExplorerSessionPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_explorer_session(cfg, patch.clone())
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
 async fn get_weather(
     app: AppHandle,
     city: Option<String>,
@@ -6744,6 +6810,26 @@ fn power_action(action: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn run_winx_action(app: AppHandle, action: String) -> Result<(), String> {
+    let route_to_obsidian_explorer = action.trim().eq_ignore_ascii_case("explorer")
+        && lock_unpoisoned(&app.state::<AppState>().config).hotkeys.win_e;
+
+    if route_to_obsidian_explorer {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let h = app.clone();
+        app.run_on_main_thread(move || {
+            close_start_and_flyout(&h, true, true);
+            let res = show_shell_window_internal(&h, "explorer").map(|_| ());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Не удалось открыть Obsidian Explorer: {e}"))?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|_| "Не удалось открыть Obsidian Explorer".to_string())?
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?;
+    }
+
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
         close_start_and_flyout(&h, true, true);
@@ -7058,6 +7144,9 @@ pub fn run(hide_native: bool) {
             fs_copy_files_to_clipboard,
             fs_trash_items,
             fs_open_in_explorer,
+            list_subfolders,
+            eject_drive,
+            save_explorer_session,
             get_weather,
             search_weather_cities,
             get_tray_apps,
@@ -9553,10 +9642,22 @@ mod integration_tests {
             assert!(rect.width() >= 160 && rect.height() >= 64);
         }
 
-        // HotkeySettings -> router mask mapping matches defaults & per-chord toggles
+        // HotkeySettings -> router mask mapping matches defaults (including Win+E) & per-chord toggles
         let defaults = config::HotkeySettings::default();
+        assert!(defaults.win_e);
         let def_mask = win_shell::hotkey_mask_from_settings(&defaults);
         assert_eq!(def_mask, win_shell::HOTKEY_MASK_DEFAULT);
+        assert_ne!(def_mask & win_shell::HOTKEY_MASK_EXPLORER_WIN_E, 0);
+
+        // Story 2.1 Obsidian Explorer commands & handoff wiring
+        for cmd in ["list_subfolders", "eject_drive", "save_explorer_session"] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 2.1 command `{cmd}`"
+            );
+        }
+        assert!(src.contains("explorer-open-location"));
+        assert!(src.contains("PendingHandoff::OpenLocation"));
 
         let all_on = config::HotkeySettings {
             win_start: true,

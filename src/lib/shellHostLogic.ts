@@ -28,7 +28,7 @@ export const RESIZE_HANDLES: ReadonlyArray<{
 export const DEFAULT_HOTKEY_SETTINGS: HotkeySettings = {
   winStart: true,
   winX: true,
-  winE: false,
+  winE: true,
   ctrlShiftEsc: false,
   altTab: false,
   winV: false,

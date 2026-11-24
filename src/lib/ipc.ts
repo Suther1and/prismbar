@@ -224,6 +224,47 @@ export interface WindowVisibilityEvent {
   visible: boolean;
 }
 
+export interface ExplorerFavorite {
+  id: string;
+  label: string;
+  path: string;
+}
+
+export interface ExplorerTabSession {
+  id: string;
+  path: string;
+  viewMode: 'list' | 'grid';
+  sortBy: 'name' | 'date' | 'size' | 'type';
+  sortDir: 'asc' | 'desc';
+}
+
+export interface ExplorerPaneSession {
+  tabs: ExplorerTabSession[];
+  activeTabId: string;
+}
+
+export interface ExplorerSessionConfig {
+  leftPane: ExplorerPaneSession;
+  rightPane: ExplorerPaneSession;
+  dualPane: boolean;
+  activePane: 'left' | 'right';
+  sidebarCollapsed: boolean;
+  showHidden: boolean;
+  gridTileSize: number;
+  favorites: ExplorerFavorite[];
+}
+
+export interface ExplorerSessionPatch {
+  leftPane?: ExplorerPaneSession;
+  rightPane?: ExplorerPaneSession;
+  dualPane?: boolean;
+  activePane?: 'left' | 'right';
+  sidebarCollapsed?: boolean;
+  showHidden?: boolean;
+  gridTileSize?: number;
+  favorites?: ExplorerFavorite[];
+}
+
 export interface TestBarConfig {
   schemaVersion: number;
   revision: number;
@@ -252,6 +293,7 @@ export interface TestBarConfig {
   frecency?: Record<string, FrecencyEntry>;
   shellWindows?: Record<string, SavedWindowBounds>;
   hotkeys?: HotkeySettings;
+  explorer?: ExplorerSessionConfig;
   taskbarPins: PinItem[];
   spaces: SpaceConfig[];
   taskbarWidgets?: TaskbarWidgetSettings;
@@ -471,6 +513,8 @@ export interface DriveEntry {
   label: string;
   totalBytes: number;
   freeBytes: number;
+  driveType?: 'fixed' | 'removable' | 'network' | 'optical' | 'ramdisk' | 'unknown' | string;
+  isRemovable?: boolean;
 }
 
 export interface QuickRoot {
@@ -1623,6 +1667,28 @@ export function fsTrashItems(paths: string[]): Promise<number> {
 
 export function fsOpenInExplorer(path: string): Promise<void> {
   return ipc<void>('fs_open_in_explorer', { path });
+}
+
+export function openLocation(path: string, selectFile?: string | null): Promise<void> {
+  return ipc<void>('open_location', {
+    path,
+    selectFile: selectFile ?? null,
+  });
+}
+
+export function listSubfolders(path: string, showHidden?: boolean): Promise<BreadcrumbPart[]> {
+  return ipc<BreadcrumbPart[]>('list_subfolders', {
+    path,
+    showHidden: showHidden ?? false,
+  });
+}
+
+export function ejectDrive(path: string): Promise<void> {
+  return ipc<void>('eject_drive', { path });
+}
+
+export function saveExplorerSession(patch: ExplorerSessionPatch): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('save_explorer_session', { patch });
 }
 
 export function getWeather(params?: {

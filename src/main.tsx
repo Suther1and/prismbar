@@ -8,6 +8,7 @@ import { TaskbarView } from './components/TaskbarView';
 import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';
 import { DesktopHostView, OverlayHostView } from './components/ShellHostFrame';
+import { ExplorerView } from './components/explorer/ExplorerView';
 import {
   applyThemeProfileToDocument,
   DEFAULT_THEME_PROFILE,
@@ -114,7 +115,7 @@ const Root: React.FC = () => {
     case 'flyout':
       return <FlyoutView />;
     case 'explorer':
-      return <DesktopHostView label="explorer" />;
+      return <ExplorerView />;
     case 'task_manager':
       return <DesktopHostView label="task_manager" />;
     case 'alttab':

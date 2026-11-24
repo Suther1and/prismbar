@@ -10,29 +10,45 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
-use windows::core::{HRESULT, PCWSTR};
+use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, BOOL, HANDLE, HWND, POINT, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK,
+    CloseHandle, GlobalFree, BOOL, BOOLEAN, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
+    INVALID_HANDLE_VALUE, POINT, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK,
 };
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
-    FILE_ATTRIBUTE_HIDDEN,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::{
+    FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_STORAGE_EJECT_MEDIA,
+    IOCTL_STORAGE_MEDIA_REMOVAL, PREVENT_MEDIA_REMOVAL,
+};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
+use windows::Win32::System::SystemServices::SFGAO_FOLDER;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHFileOperationW, ShellExecuteW,
-    DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-    SHFILEOPSTRUCTW, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    BHID_EnumItems, FOLDERID_RecycleBinFolder, IEnumShellItems, IShellItem,
+    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHFileOperationW,
+    SHGetKnownFolderItem, ShellExecuteW, ShellLink, DROPFILES, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
@@ -46,10 +62,19 @@ const DRIVE_REMOTE_TYPE: u32 = 4;
 const DRIVE_CDROM_TYPE: u32 = 5;
 const DRIVE_RAMDISK_TYPE: u32 = 6;
 
+pub const VIRTUAL_RECENT_URI: &str = "explorer://recent";
+pub const VIRTUAL_TRASH_URI: &str = "explorer://trash";
+pub const VIRTUAL_NETWORK_URI: &str = "explorer://network";
+
 pub const THUMBNAIL_CACHE_CAPACITY: usize = 256;
 pub const MAX_THUMBNAIL_BATCH: usize = 48;
 pub const MIN_THUMBNAIL_SIZE: u32 = 16;
 pub const MAX_THUMBNAIL_SIZE: u32 = 128;
+const MAX_SUBFOLDER_DROPDOWN_ITEMS: usize = 256;
+const MAX_RECENT_ITEMS: usize = 120;
+const MAX_TRASH_ITEMS: usize = 512;
+const EJECT_LOCK_RETRIES: usize = 3;
+const EJECT_LOCK_RETRY_MS: u64 = 100;
 
 const CLIPBOARD_OPEN_RETRIES: usize = 5;
 const CLIPBOARD_RETRY_DELAY_MS: u64 = 10;
@@ -84,6 +109,8 @@ pub struct DriveEntry {
     pub label: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    pub drive_type: String,
+    pub is_removable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -188,6 +215,65 @@ impl Drop for WindowDcGuard {
                 ReleaseDC(self.hwnd, self.hdc);
             }
         }
+    }
+}
+
+/// RAII Win32 `HANDLE` guard ensuring kernel handles close deterministically on every return path (`AD-5`).
+struct WinHandleGuard(HANDLE);
+
+impl WinHandleGuard {
+    fn new(handle: HANDLE) -> Option<Self> {
+        if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WinHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn pwstr_to_string_and_free(ptr: PWSTR) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let s = ptr.to_string().ok();
+        CoTaskMemFree(Some(ptr.0 as *const std::ffi::c_void));
+        s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+}
+
+pub fn normalize_virtual_location(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().trim_end_matches('/') {
+        "explorer://recent" => Some(VIRTUAL_RECENT_URI),
+        "explorer://trash" => Some(VIRTUAL_TRASH_URI),
+        "explorer://network" => Some(VIRTUAL_NETWORK_URI),
+        _ => None,
     }
 }
 
@@ -600,6 +686,17 @@ fn sort_entries(entries: &mut [FileEntry], sort_by: Option<&str>, sort_dir: Opti
     });
 }
 
+fn drive_type_info(drive_type: u32) -> (&'static str, bool) {
+    match drive_type {
+        DRIVE_REMOVABLE_TYPE => ("removable", true),
+        DRIVE_FIXED_TYPE => ("fixed", false),
+        DRIVE_REMOTE_TYPE => ("network", false),
+        DRIVE_CDROM_TYPE => ("optical", true),
+        DRIVE_RAMDISK_TYPE => ("ramdisk", false),
+        _ => ("unknown", false),
+    }
+}
+
 fn default_drive_label(drive_type: u32) -> &'static str {
     match drive_type {
         DRIVE_REMOVABLE_TYPE => "Съёмный диск",
@@ -611,7 +708,7 @@ fn default_drive_label(drive_type: u32) -> &'static str {
     }
 }
 
-/// Enumerates mounted Windows logical drives with capacity and volume labels.
+/// Enumerates mounted Windows logical drives with capacity, volume labels, and removability.
 pub fn list_drives() -> Vec<DriveEntry> {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
@@ -667,6 +764,7 @@ pub fn list_drives() -> Vec<DriveEntry> {
         if label.is_empty() {
             label = default_drive_label(drive_type).to_string();
         }
+        let (drive_type_str, is_removable) = drive_type_info(drive_type);
 
         out.push(DriveEntry {
             letter,
@@ -674,19 +772,22 @@ pub fn list_drives() -> Vec<DriveEntry> {
             label,
             total_bytes,
             free_bytes: free_avail,
+            drive_type: drive_type_str.to_string(),
+            is_removable,
         });
     }
 
     out
 }
 
-/// Returns standard existing Windows user shell folders (Desktop, Downloads, Documents, Pictures, Home).
+/// Returns standard existing Windows user shell folders (Desktop, Downloads, Documents, Pictures, Videos, Home).
 pub fn list_quick_roots() -> Vec<QuickRoot> {
     let candidates = [
         ("desktop", "Рабочий стол", "desktop", dirs::desktop_dir()),
         ("downloads", "Загрузки", "downloads", dirs::download_dir()),
         ("documents", "Документы", "documents", dirs::document_dir()),
         ("pictures", "Изображения", "pictures", dirs::picture_dir()),
+        ("videos", "Видео", "videos", dirs::video_dir()),
         ("home", "Домашняя папка", "home", dirs::home_dir()),
     ];
 
@@ -716,13 +817,326 @@ pub fn list_quick_roots() -> Vec<QuickRoot> {
     out
 }
 
-/// Lists a directory in a single `read_dir` pass using `WIN32_FIND_DATAW`-cached metadata.
+fn resolve_recent_lnk_target(
+    link: &IShellLinkW,
+    pf: &IPersistFile,
+    lnk_path: &Path,
+) -> Option<String> {
+    unsafe {
+        let w = wide(&lnk_path.to_string_lossy());
+        pf.Load(PCWSTR(w.as_ptr()), STGM(0)).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut fd = std::mem::zeroed();
+        link.GetPath(&mut buf, &mut fd, 0).ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let resolved = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        if resolved.is_empty() {
+            None
+        } else {
+            Some(resolved)
+        }
+    }
+}
+
+fn list_recent_entries() -> Vec<FileEntry> {
+    let Some(recent_dir) = dirs::config_dir().map(|d| d.join(r"Microsoft\Windows\Recent")) else {
+        return Vec::new();
+    };
+    let Ok(read_iter) = fs::read_dir(&recent_dir) else {
+        return Vec::new();
+    };
+
+    let mut lnk_files: Vec<(u64, PathBuf)> = read_iter
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let is_lnk = path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false);
+            if !is_lnk {
+                return None;
+            }
+            let modified_ms = entry
+                .metadata()
+                .ok()
+                .map(|m| metadata_modified_ms(&m))
+                .unwrap_or(0);
+            Some((modified_ms, path))
+        })
+        .collect();
+
+    lnk_files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let com = ExplorerComGuard::init_sta();
+    if !com.is_usable() {
+        return Vec::new();
+    }
+
+    let (link, pf) = unsafe {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return Vec::new();
+        };
+        let Ok(pf) = link.cast::<IPersistFile>() else {
+            return Vec::new();
+        };
+        (link, pf)
+    };
+
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for (lnk_modified_ms, lnk_path) in lnk_files.into_iter().take(MAX_RECENT_ITEMS * 2) {
+        if entries.len() >= MAX_RECENT_ITEMS {
+            break;
+        }
+        let Some(raw_target) = resolve_recent_lnk_target(&link, &pf, &lnk_path) else {
+            continue;
+        };
+        let Ok(norm_target) = normalize_windows_path(&raw_target) else {
+            continue;
+        };
+        if !seen.insert(norm_target.to_lowercase()) {
+            continue;
+        }
+        let target_path = Path::new(&norm_target);
+        let Ok(meta) = fs::metadata(target_path) else {
+            continue;
+        };
+        let name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| norm_target.clone());
+        let mut built = build_file_entry(name, norm_target, Some(&meta), meta.is_dir());
+        if lnk_modified_ms > built.modified_ms {
+            built.modified_ms = lnk_modified_ms;
+        }
+        entries.push(built);
+    }
+    entries
+}
+
+fn list_recycle_bin_entries() -> Vec<FileEntry> {
+    let com = ExplorerComGuard::init_sta();
+    if !com.is_usable() {
+        return Vec::new();
+    }
+
+    let folder: IShellItem = match unsafe {
+        SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+    } {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+
+    let enumerator: IEnumShellItems = match unsafe { folder.BindToHandler(None, &BHID_EnumItems) } {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    let mut batch: [Option<IShellItem>; 32] = Default::default();
+    loop {
+        if out.len() >= MAX_TRASH_ITEMS {
+            break;
+        }
+        let mut fetched = 0u32;
+        let res = unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) };
+        let count = (fetched as usize).min(batch.len());
+        if count == 0 {
+            break;
+        }
+        for slot in batch.iter_mut().take(count) {
+            if out.len() >= MAX_TRASH_ITEMS {
+                break;
+            }
+            let Some(item) = slot.take() else {
+                continue;
+            };
+            let Some(name) = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY).ok() }
+                .and_then(pwstr_to_string_and_free)
+            else {
+                continue;
+            };
+            let fs_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok() }
+                .and_then(pwstr_to_string_and_free)
+                .or_else(|| {
+                    unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok() }
+                        .and_then(pwstr_to_string_and_free)
+                })
+                .unwrap_or_else(|| format!("{VIRTUAL_TRASH_URI}/{name}"));
+            let is_folder_attr = unsafe { item.GetAttributes(SFGAO_FOLDER) }
+                .map(|attrs| (attrs.0 & SFGAO_FOLDER.0) != 0)
+                .unwrap_or(false);
+            let meta_opt = fs::metadata(&fs_path)
+                .ok()
+                .or_else(|| fs::symlink_metadata(&fs_path).ok());
+            out.push(build_file_entry(
+                name,
+                fs_path,
+                meta_opt.as_ref(),
+                is_folder_attr,
+            ));
+        }
+        if res.is_err() {
+            break;
+        }
+    }
+    out
+}
+
+fn read_hkcu_network_mappings() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let subkey_w = wide("Network");
+    let mut root_key = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()), 0, KEY_READ, &mut root_key) }
+        .is_err()
+    {
+        return out;
+    }
+    let _root_guard = RegKeyGuard(root_key);
+    let mut idx = 0u32;
+    let value_w = wide("RemotePath");
+    loop {
+        let mut name_buf = [0u16; 64];
+        let mut name_len = name_buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                root_key,
+                idx,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        if status.is_err() {
+            break;
+        }
+        idx += 1;
+        let drive_name = String::from_utf16_lossy(&name_buf[..name_len as usize]).trim().to_string();
+        if drive_name.is_empty() {
+            continue;
+        }
+        let child_path = format!("Network\\{drive_name}");
+        let child_w = wide(&child_path);
+        let mut buf = [0u16; 520];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(child_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(&mut byte_len),
+            )
+        };
+        if ok.is_ok() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let remote = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if !remote.is_empty() {
+                out.push((drive_name.to_ascii_uppercase(), remote));
+            }
+        }
+    }
+    out
+}
+
+fn list_network_entries(drives: &[DriveEntry]) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+
+    for drive in drives.iter().filter(|d| d.drive_type == "network") {
+        if seen.insert(drive.path.to_lowercase()) {
+            entries.push(FileEntry {
+                name: format!("{} ({})", drive.label, drive.letter),
+                path: drive.path.clone(),
+                is_dir: true,
+                is_hidden: false,
+                size_bytes: 0,
+                modified_ms: 0,
+                extension: String::new(),
+                category: "folder".to_string(),
+                has_preview: false,
+            });
+        }
+    }
+
+    for (drive_letter, remote_unc) in read_hkcu_network_mappings() {
+        let Ok(norm_unc) = normalize_windows_path(&remote_unc) else {
+            continue;
+        };
+        let drive_root = format!("{drive_letter}:\\");
+        if seen.contains(&drive_root.to_lowercase()) || !seen.insert(norm_unc.to_lowercase()) {
+            continue;
+        }
+        entries.push(FileEntry {
+            name: format!("{norm_unc} ({drive_letter}:)"),
+            path: norm_unc,
+            is_dir: true,
+            is_hidden: false,
+            size_bytes: 0,
+            modified_ms: 0,
+            extension: String::new(),
+            category: "folder".to_string(),
+            has_preview: false,
+        });
+    }
+
+    entries
+}
+
+fn list_virtual_directory(
+    virtual_uri: &'static str,
+    sort_by: Option<&str>,
+    sort_dir: Option<&str>,
+) -> DirectoryListing {
+    let drives = list_drives();
+    let quick_roots = list_quick_roots();
+    let (title, mut entries) = match virtual_uri {
+        VIRTUAL_RECENT_URI => ("Недавние", list_recent_entries()),
+        VIRTUAL_TRASH_URI => ("Корзина", list_recycle_bin_entries()),
+        VIRTUAL_NETWORK_URI => ("Сеть", list_network_entries(&drives)),
+        _ => ("Проводник", Vec::new()),
+    };
+
+    if sort_by.is_some() || virtual_uri != VIRTUAL_RECENT_URI {
+        sort_entries(&mut entries, sort_by, sort_dir);
+    }
+
+    let total_count = entries.len();
+    DirectoryListing {
+        current_path: virtual_uri.to_string(),
+        parent_path: None,
+        breadcrumbs: vec![BreadcrumbPart {
+            name: title.to_string(),
+            path: virtual_uri.to_string(),
+        }],
+        entries,
+        total_count,
+        drives,
+        quick_roots,
+    }
+}
+
+/// Lists a directory in a single `read_dir` pass using `WIN32_FIND_DATAW`-cached metadata,
+/// or resolves virtual Explorer locations (`explorer://recent`, `explorer://trash`, `explorer://network`).
 pub fn list_directory(
     path: &str,
     sort_by: Option<&str>,
     sort_dir: Option<&str>,
     show_hidden: bool,
 ) -> Result<DirectoryListing, String> {
+    if let Some(virtual_uri) = normalize_virtual_location(path) {
+        return Ok(list_virtual_directory(virtual_uri, sort_by, sort_dir));
+    }
+
     let raw = if path.trim().is_empty() {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from(r"C:\"))
@@ -789,6 +1203,262 @@ pub fn list_directory(
         drives,
         quick_roots,
     })
+}
+
+/// Lists immediate child directories for breadcrumb segment dropdown navigation.
+/// Virtual locations (`explorer://...`) return an empty list immediately.
+pub fn list_subfolders(path: &str, show_hidden: bool) -> Result<Vec<BreadcrumbPart>, String> {
+    if normalize_virtual_location(path).is_some() {
+        return Ok(Vec::new());
+    }
+    let current_path = normalize_windows_path(path)?;
+    let dir_path = Path::new(&current_path);
+    if !dir_path.is_dir() {
+        return Err(format!("Папка не найдена: {current_path}"));
+    }
+    let read_iter = fs::read_dir(dir_path)
+        .map_err(|e| format!("Не удалось открыть папку «{current_path}»: {e}"))?;
+
+    let mut folders = Vec::new();
+    for item in read_iter {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let meta_opt = entry
+            .metadata()
+            .ok()
+            .or_else(|| fs::symlink_metadata(entry.path()).ok());
+        let is_dir = meta_opt
+            .as_ref()
+            .map(|m| m.is_dir())
+            .or_else(|| entry.file_type().ok().map(|ft| ft.is_dir()))
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let attrs = meta_opt.as_ref().map(|m| m.file_attributes()).unwrap_or(0);
+        let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+        if !show_hidden && is_hidden {
+            continue;
+        }
+        let child_path = if current_path.ends_with('\\') {
+            format!("{current_path}{name}")
+        } else {
+            format!("{current_path}\\{name}")
+        };
+        folders.push(BreadcrumbPart {
+            name,
+            path: child_path,
+        });
+    }
+
+    folders.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    folders.truncate(MAX_SUBFOLDER_DROPDOWN_ITEMS);
+    Ok(folders)
+}
+
+/// Resolves an `open_location(path, select_file)` handoff target into `(directory_path, select_file_path)`.
+pub fn resolve_open_location_target(
+    path: &str,
+    select_file: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Пустой путь".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("Путь содержит недопустимые управляющие символы".to_string());
+    }
+    if let Some(virtual_uri) = normalize_virtual_location(trimmed) {
+        return Ok((virtual_uri.to_string(), None));
+    }
+
+    let norm = normalize_windows_path(trimmed)?;
+    let target = Path::new(&norm);
+    if !target.exists() && fs::symlink_metadata(target).is_err() {
+        return Err(format!("Путь не найден: {norm}"));
+    }
+
+    if target.is_dir() {
+        let resolved_select = match select_file.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sel) => {
+                if sel.contains('\0') || sel.contains('\r') || sel.contains('\n') {
+                    return Err("Имя файла содержит недопустимые управляющие символы".to_string());
+                }
+                let joined = if sel.contains('\\') || sel.contains('/') || sel.contains(':') {
+                    normalize_windows_path(sel)?
+                } else if norm.ends_with('\\') {
+                    format!("{norm}{sel}")
+                } else {
+                    format!("{norm}\\{sel}")
+                };
+                Some(joined)
+            }
+            None => None,
+        };
+        Ok((norm, resolved_select))
+    } else {
+        let parent = compute_parent_path(&norm)
+            .ok_or_else(|| format!("Не удалось определить родительскую папку: {norm}"))?;
+        Ok((parent, Some(norm)))
+    }
+}
+
+/// Parses an ASCII Windows drive letter (`"E"`, `"E:"`, `"E:\\"`, `"e:/sub"`) for safe ejection.
+pub fn parse_ejectable_drive_letter(raw: &str) -> Result<char, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Не указан диск для извлечения".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("Путь диска содержит недопустимые символы".to_string());
+    }
+    if normalize_virtual_location(trimmed).is_some() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("Извлечение доступно только для локальных съёмных дисков".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[0].is_ascii_alphabetic() {
+        let valid_tail = bytes.len() == 1
+            || (bytes[1] == b':' && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/'));
+        if valid_tail {
+            return Ok((bytes[0] as char).to_ascii_uppercase());
+        }
+    }
+    Err(format!("Некорректная буква диска: {trimmed}"))
+}
+
+fn system_drive_letter() -> Option<char> {
+    std::env::var("SystemDrive")
+        .ok()
+        .and_then(|s| s.trim().chars().next())
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+}
+
+/// Safely locks, dismounts, and ejects a removable or optical Windows drive using `DeviceIoControl`
+/// and an RAII Win32 `HANDLE` guard (`AD-5`). Rejects fixed and system drives.
+pub fn eject_drive(path: &str) -> Result<(), String> {
+    let letter = parse_ejectable_drive_letter(path)?;
+    if system_drive_letter() == Some(letter) {
+        return Err(format!("Нельзя извлечь системный диск {letter}:"));
+    }
+
+    let root = format!("{letter}:\\");
+    let root_w = wide(&root);
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) };
+    if drive_type != DRIVE_REMOVABLE_TYPE && drive_type != DRIVE_CDROM_TYPE {
+        return Err(format!(
+            "Безопасное извлечение доступно только для съёмных и оптических дисков ({letter}: не является съёмным)"
+        ));
+    }
+
+    let volume_path = format!(r"\\.\{letter}:");
+    let volume_w = wide(&volume_path);
+    let raw_handle = unsafe {
+        CreateFileW(
+            PCWSTR(volume_w.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .map_err(|_| {
+        format!("Не удалось получить доступ к диску {letter}: — закройте открытые файлы и повторите")
+    })?;
+
+    let handle_guard = WinHandleGuard::new(raw_handle).ok_or_else(|| {
+        format!("Не удалось открыть том {letter}: для безопасного извлечения")
+    })?;
+
+    let mut bytes_returned = 0u32;
+    let mut locked = false;
+    for attempt in 0..EJECT_LOCK_RETRIES {
+        let lock_res = unsafe {
+            DeviceIoControl(
+                handle_guard.raw(),
+                FSCTL_LOCK_VOLUME,
+                None,
+                0,
+                None,
+                0,
+                Some(&mut bytes_returned),
+                None,
+            )
+        };
+        if lock_res.is_ok() {
+            locked = true;
+            break;
+        }
+        if attempt + 1 < EJECT_LOCK_RETRIES {
+            std::thread::sleep(Duration::from_millis(EJECT_LOCK_RETRY_MS));
+        }
+    }
+    if !locked {
+        return Err(format!(
+            "Диск {letter}: занят другим приложением — закройте открытые файлы и повторите"
+        ));
+    }
+
+    let dismount_res = unsafe {
+        DeviceIoControl(
+            handle_guard.raw(),
+            FSCTL_DISMOUNT_VOLUME,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+    if dismount_res.is_err() {
+        return Err(format!(
+            "Не удалось безопасно размонтировать диск {letter}: — проверьте активные операции"
+        ));
+    }
+
+    let allow_removal = PREVENT_MEDIA_REMOVAL {
+        PreventMediaRemoval: BOOLEAN(0),
+    };
+    let _ = unsafe {
+        DeviceIoControl(
+            handle_guard.raw(),
+            IOCTL_STORAGE_MEDIA_REMOVAL,
+            Some(&allow_removal as *const PREVENT_MEDIA_REMOVAL as *const std::ffi::c_void),
+            std::mem::size_of::<PREVENT_MEDIA_REMOVAL>() as u32,
+            None,
+            0,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+
+    let eject_res = unsafe {
+        DeviceIoControl(
+            handle_guard.raw(),
+            IOCTL_STORAGE_EJECT_MEDIA,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+    if eject_res.is_err() {
+        return Err(format!(
+            "Не удалось завершить извлечение диска {letter}: — возможно, устройство ещё используется"
+        ));
+    }
+
+    Ok(())
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
@@ -1374,6 +2044,19 @@ pub fn format_explorer_open_raw_arg(path: &str, is_dir: bool) -> Result<String, 
 
 /// Reveals a file or opens a folder in native Windows Explorer using `CommandExt::raw_arg` (AD-7).
 pub fn fs_open_in_explorer(path: &str) -> Result<(), String> {
+    if let Some(virtual_uri) = normalize_virtual_location(path) {
+        let shell_arg = match virtual_uri {
+            VIRTUAL_TRASH_URI => "shell:RecycleBinFolder",
+            VIRTUAL_RECENT_URI => "shell:Recent",
+            VIRTUAL_NETWORK_URI => "shell:NetworkPlacesFolder",
+            _ => "shell:MyComputerFolder",
+        };
+        return std::process::Command::new("explorer.exe")
+            .raw_arg(shell_arg)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось запустить Проводник: {e}"));
+    }
     let norm = normalize_windows_path(path)?;
     let p = Path::new(&norm);
     if !p.exists() && fs::symlink_metadata(p).is_err() {
@@ -1757,5 +2440,123 @@ mod tests {
         sort_entries(&mut entries, Some("name"), Some("asc"));
         assert!(entries[0].is_dir && entries[1].is_dir);
         assert!(!entries[2].is_dir && !entries[3].is_dir);
+    }
+
+    #[test]
+    fn list_subfolders_resolves_sorted_dirs_and_skips_virtual_locations() {
+        let root = unique_test_dir("subfolders");
+        let dir10 = root.join("Folder 10");
+        let dir2 = root.join("Folder 2");
+        let hidden_dir = root.join("HiddenDir");
+        let plain_file = root.join("readme.txt");
+        fs::create_dir(&dir10).unwrap();
+        fs::create_dir(&dir2).unwrap();
+        fs::create_dir(&hidden_dir).unwrap();
+        fs::write(&plain_file, b"hello").unwrap();
+
+        let hidden_w = wide(&hidden_dir.to_string_lossy());
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(hidden_w.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN.0),
+            )
+            .expect("hide dir");
+        }
+
+        let visible_subs = list_subfolders(&root.to_string_lossy(), false).unwrap();
+        let names: Vec<&str> = visible_subs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Folder 2", "Folder 10"]);
+
+        let all_subs = list_subfolders(&root.to_string_lossy(), true).unwrap();
+        assert_eq!(all_subs.len(), 3);
+        assert!(all_subs.iter().any(|p| p.name == "HiddenDir"));
+
+        // Virtual roots return empty subfolders instantaneously
+        assert!(list_subfolders(VIRTUAL_RECENT_URI, false).unwrap().is_empty());
+        assert!(list_subfolders(VIRTUAL_TRASH_URI, false).unwrap().is_empty());
+        assert!(list_subfolders(VIRTUAL_NETWORK_URI, false).unwrap().is_empty());
+
+        unsafe {
+            let _ = SetFileAttributesW(PCWSTR(hidden_w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0));
+        }
+        let _ = fs::remove_file(&plain_file);
+        let _ = fs::remove_dir(&hidden_dir);
+        let _ = fs::remove_dir(&dir2);
+        let _ = fs::remove_dir(&dir10);
+        let _ = fs::remove_dir(&root);
+    }
+
+    #[test]
+    fn resolve_open_location_target_handles_folders_files_virtual_and_errors() {
+        let root = unique_test_dir("open_loc");
+        let sample = root.join("notes.md");
+        fs::write(&sample, b"# test").unwrap();
+        let root_norm = normalize_windows_path(&root.to_string_lossy()).unwrap();
+        let sample_norm = normalize_windows_path(&sample.to_string_lossy()).unwrap();
+
+        // Folder without select_file
+        assert_eq!(
+            resolve_open_location_target(&root_norm, None).unwrap(),
+            (root_norm.clone(), None)
+        );
+        // Folder with relative select_file
+        assert_eq!(
+            resolve_open_location_target(&root_norm, Some("notes.md")).unwrap(),
+            (root_norm.clone(), Some(sample_norm.clone()))
+        );
+        // File path automatically resolves to (parent_dir, Some(file_path))
+        assert_eq!(
+            resolve_open_location_target(&sample_norm, None).unwrap(),
+            (root_norm.clone(), Some(sample_norm.clone()))
+        );
+        // Virtual location resolves cleanly
+        assert_eq!(
+            resolve_open_location_target("explorer://recent", None).unwrap(),
+            (VIRTUAL_RECENT_URI.to_string(), None)
+        );
+        // Invalid / missing / control-char paths fail with Russian error
+        assert!(resolve_open_location_target("", None).is_err());
+        assert!(resolve_open_location_target("C:\\bad\0path", None).is_err());
+        assert!(resolve_open_location_target(&format!("{root_norm}\\missing_item.txt"), None).is_err());
+
+        let _ = fs::remove_file(&sample);
+        let _ = fs::remove_dir(&root);
+    }
+
+    #[test]
+    fn eject_drive_letter_parser_and_fixed_drive_guard() {
+        assert_eq!(parse_ejectable_drive_letter("e").unwrap(), 'E');
+        assert_eq!(parse_ejectable_drive_letter("F:").unwrap(), 'F');
+        assert_eq!(parse_ejectable_drive_letter(r"g:\").unwrap(), 'G');
+        assert_eq!(parse_ejectable_drive_letter("h:/folder").unwrap(), 'H');
+        assert!(parse_ejectable_drive_letter("").is_err());
+        assert!(parse_ejectable_drive_letter(r"\\server\share").is_err());
+        assert!(parse_ejectable_drive_letter("explorer://trash").is_err());
+        assert!(parse_ejectable_drive_letter("123:").is_err());
+
+        // Fixed/system drive C:\ must always be rejected safely
+        let err = eject_drive(r"C:\").unwrap_err();
+        assert!(
+            err.contains("системный") || err.contains("съёмных"),
+            "unexpected eject error for C:\\: {err}"
+        );
+
+        assert_eq!(drive_type_info(DRIVE_REMOVABLE_TYPE), ("removable", true));
+        assert_eq!(drive_type_info(DRIVE_CDROM_TYPE), ("optical", true));
+        assert_eq!(drive_type_info(DRIVE_FIXED_TYPE), ("fixed", false));
+        assert_eq!(drive_type_info(DRIVE_REMOTE_TYPE), ("network", false));
+    }
+
+    #[test]
+    fn virtual_roots_list_directory_non_blocking() {
+        for uri in [VIRTUAL_RECENT_URI, VIRTUAL_TRASH_URI, VIRTUAL_NETWORK_URI] {
+            let listing = list_directory(uri, None, None, false).expect("virtual listing succeeds");
+            assert_eq!(listing.current_path, uri);
+            assert_eq!(listing.parent_path, None);
+            assert_eq!(listing.breadcrumbs.len(), 1);
+            assert_eq!(listing.breadcrumbs[0].path, uri);
+            assert!(!listing.drives.is_empty());
+            assert!(listing.drives.iter().all(|d| !d.drive_type.is_empty()));
+        }
     }
 }
