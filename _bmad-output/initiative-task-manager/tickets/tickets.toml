@@ -1,0 +1,42 @@
+# Initiative breakdown for PrismBar 2.0 — Unified Visual Theme, Obsidian Explorer, Task Manager & Alt+Tab/OSD
+# Table order is build order.
+
+[[epic]]
+id = 1
+slug = "epic-theme-studio-foundation"
+title = "Профиль темы экосистемы, Студия стиля и фундамент PrismBar 2.0"
+description = "PrismBar upgrades to Kapsula's Architectural Obsidian design system backed by one atomic Ecosystem Theme Profile (theme.json) with bundled typography, opt-in glass/Mica/Acrylic backdrop, live <=150ms sync across all 4 existing PrismBar windows, progressive-disclosure Style Studio with custom Style Presets, and the centralized non-blocking hotkey router and frameless multi-window shell host."
+covers = ["R1", "R2", "R3", "R11"]
+
+[[epic]]
+id = 2
+slug = "epic-obsidian-explorer"
+title = "Obsidian Explorer — Быстрый многовкладочный Проводник (Win+E)"
+description = "Win+E opens a pre-warmed Architectural Obsidian file manager in <=80ms with unlimited tabs, F3 dual-pane (independent tabs per pane), virtualized List/Grid/Miller Columns, collapsible File Inspector, live <=300ms folder watching, streaming subfolder search, Windows-interoperable file operations + Drag-and-Drop + Batch Rename + Properties, <=30ms 1-level sliding-track context menu + Shift+RMB native fallback, <=60ms 3D spring QuickLook across all 5 v1 categories, and an open-location handoff contract sharing the file engine with Start."
+covers = ["R4", "R5", "R6", "R11"]
+after = [
+  { epic = 1, needs = "Ecosystem Theme Profile (theme.json), Architectural Obsidian tokens/fonts, Style Studio entry, upgraded backdrop, frameless multi-window shell host, centralized Win+E hotkey arm, and clean Epic 1 sweep" }
+]
+
+[[epic]]
+id = 3
+slug = "epic-obsidian-task-manager"
+title = "Obsidian Task Manager, Привилегированный помощник, Датчики и Автозагрузка (Ctrl+Shift+Esc)"
+description = "Ctrl+Shift+Esc opens Obsidian Task Manager in <=80ms (including over admin fullscreen games via one-time UAC Elevated Helper and User-SID Named Pipe without elevating launched user apps) with grouped virtualized Processes, Space Freeze, Kill Tree, 0px-reflow Details drawer, Lock & Port Inspector wired to Explorer's Who Holds File?, 60s Performance charts + anti-cheat-safe 3-tier Sensor Layer (zero WinRing0), and 4-source Startup Manager."
+covers = ["R7", "R8", "R9", "R11"]
+after = [
+  { epic = 1, needs = "Ecosystem Theme Profile live sync, Architectural Obsidian tokens, Style Studio entry, frameless window host, centralized Ctrl+Shift+Esc hotkey router, and clean Epic 1 sweep" },
+  { epic = 2, needs = "Obsidian Explorer open-location/select-file handoff, Explorer context-menu/File-Inspector lock slot, and clean Epic 2 sweep" }
+]
+
+[[epic]]
+id = 4
+slug = "epic-system-overlays-release"
+title = "Переключатель окон (Alt+Tab), Системные плашки (OSD), Буфер обмена (Win+V) и релиз PrismBar 2.0"
+description = "Lightweight Architectural Obsidian system overlays subscribed to live theme.json deliver <=40ms Alt+Tab with live DWM thumbnails and elevated-window support, dedicated non-focus-stealing System OSD capsules across 5 OS triggers, and <=50ms Win+V Clipboard HUD with PNG screenshot history and Shift+Enter plain-text paste, culminating in cross-suite NFR/anti-slop verification and standalone PrismBar 2.0 .exe delivery."
+covers = ["R10", "R11"]
+after = [
+  { epic = 1, needs = "Ecosystem Theme Profile live sync, Architectural Obsidian tokens, centralized Alt+Tab/Win+V hotkey router, and clean Epic 1 sweep" },
+  { epic = 2, needs = "completed Obsidian Explorer sweep for final PrismBar 2.0 release verification" },
+  { epic = 3, needs = "Elevated Helper Alt+Tab hook relay over admin windows and completed Epic 3 sweep" }
+]

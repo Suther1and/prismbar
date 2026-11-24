@@ -1,0 +1,68 @@
+# Stories for Epic 2: Obsidian Explorer — Быстрый многовкладочный Проводник (Win+E)
+# Table order is build order.
+
+[[entry]]
+id = 1
+type = "story"
+title = "Win+E Obsidian Explorer window, tabs, F3 dual-pane, sidebar rail, unified 46px bar & open-location handoff"
+description = "Stands up the pre-warmed frameless Obsidian Explorer window activated by Win+E (<=80ms, live theme.json sync <=150ms, sharing the file engine and thumbnail LRU cache with PrismBar Start) and exports the programmatic open-location (open folder + select file) handoff consumed by Epic 3; builds the collapsible sidebar rail (Favorites with + pin & drag reorder, Recent, standard user roots, Trash, Network, drives with capacity bar & safe eject), persistent tab strip (Ctrl+T/W/Shift+T/Tab, reorder, middle-click folder-in-new-tab), F3 dual-pane with independent tabs and paths per pane, single 46-48px header (Back/Forward/Refresh, clickable breadcrumbs with per-segment subfolder dropdowns + Ctrl+L/Alt+D edit, overflow menu with Stock Explorer fallback, hidden-files toggle, and Style Studio), and virtualized List & Grid (Ctrl+Wheel zoom) views for 10,000+ files."
+verify = "Pressing Win+E opens Obsidian Explorer in <=80ms (without launching stock Explorer) with persistent tabs, F3 dual-pane holding independent tabs on each side, breadcrumb subfolder dropdowns, drive capacity bars, smooth 10,000-file scrolling (<1% dropped frames), clean <1040px narrow folding and <70% scrim, and an open-location call opens a target folder with the requested file selected."
+covers = ["R1", "R6"]
+after = ["1.5"]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Miller Columns (Колонки), collapsible 292px File Inspector, shared SHA-256, live folder watcher & streaming search"
+description = "Adds Miller Columns view (horizontal folder drill-down with rightmost inline preview + metadata) and the collapsible 292px File Inspector (preview, metadata KV, owning the shared on-demand SHA-256 hash service reused by 2.3 and 2.5, plus a slot for QuickLook in 2.5 and lock inspection in 3.4); adds live directory watching strictly for visible tab/pane paths (<=300ms updates preserving selection and scroll, torn down on hide for <0.5% idle CPU); builds <=16ms in-folder search filtering (Ctrl+F), the header filter funnel popover (Type/Size/Date), cancelable streaming subfolder search, and optional cancelable cached folder-size calculation."
+verify = "Switching to Miller Columns drills through nested folders with live right-column preview; opening File Inspector computes SHA-256 on demand; creating, renaming, or deleting a file externally updates the open folder within <=300ms without resetting scroll or selection; typing in search filters in <=16ms and subfolder search with Type/Size/Date filters streams and cancels cleanly."
+covers = ["R2", "R6"]
+after = [1]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Complete file operations, inbound/outbound OLE Drag-and-Drop, progress/conflict card, Batch Rename & Properties"
+description = "Delivers complete Windows-interoperable file operations: Cut/Copy/Paste (with 0.48 cut dimming compatible with external apps), header + Create (New Folder Ctrl+Shift+N & New File), Del Recycle Bin, confirmed Shift+Del permanent delete modal, Ctrl+Z undo stack (move/rename/trash), multi-select, intra-window and inbound/outbound external OLE Drag-and-Drop (Move vs Ctrl-Copy cues across folders, tabs, panes, sidebar, and desktop/external apps), compact >400ms transfer progress card (MB/s, ETA, Pause/Cancel, Replace/Skip/Keep Both/Apply to All conflicts), F2 inline rename (stem pre-selected) & multi-file Batch Rename modal with live preview, and Alt+Enter Properties modal reusing 2.2's SHA-256 service plus Windows Properties link."
+verify = "Copying, cutting, pasting, dragging files between panes/tabs and external Windows apps, undoing with Ctrl+Z, permanently deleting only after confirming Shift+Del, resolving a name conflict on a >400ms copy card, batch-renaming multiple selected files with live preview, and checking SHA-256 in Alt+Enter Properties all complete cleanly without data loss."
+covers = ["R3", "R6"]
+after = [2]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 4
+type = "story"
+title = "1-level sliding-track Context Menu, Windows verbs, ZIP actions & Shift+RMB native Shell fallback"
+description = "Builds the <=30ms viewport-clamped 1-level Architectural Obsidian context menu with a single integer-snapped sliding highlight track for files, folders, and empty canvas: all daily actions (Open, live OS Open With, Cut/Copy/Paste, Rename, Compress to ZIP / Extract here, Copy Path, Open Terminal Here, Pin to Favorites / Copy to Second Pane, Properties, Delete to Recycle Bin; empty canvas actions; clean extension slots for QuickLook in 2.5 and Who Holds File? in 3.4), contextual Windows verbs (Run as Admin on executables/scripts, editor verbs), non-blocking async per-extension Shell handler hydration, and Shift+RMB / More Windows Extensions invoking native Windows Shell menus."
+verify = "Right-clicking any file, folder, or empty folder space opens a 1-level menu in <=30ms with a smooth gliding highlight track and zero clipped edges; compressing to ZIP, extracting an archive, opening With/Terminal/Admin, seeing hydrated extension verbs, and invoking Shift+RMB native Windows extensions all work reliably."
+covers = ["R4", "R6"]
+after = [3]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 5
+type = "story"
+title = "QuickLook (Space) 3D spring viewer & secure local Range-capable media streaming protocol"
+description = "Adds a secure local Range-capable streaming protocol with scoped CSP updates (avoiding full-file RAM buffering for multi-GB media) and builds the floating <=60ms QuickLook panel (680x480px) with 3D perspective spring entrance, outer circular Prev/Next chevron controls, and arrow-key neighbor cycling without closing across all 5 v1 categories (Images with zoom/pan, streaming Video/Audio with scrub/volume/pause, scrollable/zoomable PDF, <=2MB syntax-highlighted Text/Code/Config with truncation badge & Copy, and Folder/Binary summary reusing 2.2's SHA-256), wiring live QuickLook triggers into the Explorer header, File Inspector (2.2), and Context Menu (2.4)."
+verify = "Pressing Space (or clicking QuickLook in the header, Inspector, or context menu) opens QuickLook in <=60ms with 3D spring motion; arrow keys and outer chevrons cycle smoothly across images, multi-GB streaming video/audio without memory spikes, PDFs, code files (truncating cleanly at 2MB), and folders/binaries without closing."
+covers = ["R5", "R6"]
+after = [4]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 6
+type = "story"
+title = "Refactor sweep — Epic 2 Obsidian Explorer cleanup"
+description = "Resolves deferred review findings and compiler/lint warnings accumulated across Epic 2 Obsidian Explorer stories without adding new feature scope."
+verify = "Full build, frontend and Rust test suites, and standalone PrismBar executable packaging pass cleanly with zero errors and zero new warnings."
+covers = []
+after = [5]
+hitl = false
+risk = "low"

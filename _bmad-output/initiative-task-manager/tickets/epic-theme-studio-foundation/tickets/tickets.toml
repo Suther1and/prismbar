@@ -1,0 +1,57 @@
+# Stories for Epic 1: Профиль темы экосистемы, Студия стиля и фундамент PrismBar 2.0
+# Table order is build order.
+
+[[entry]]
+id = 1
+type = "story"
+title = "Ecosystem Theme Profile (theme.json) core, migration, live watcher & bundled Architectural Obsidian typography"
+description = "Stands up the atomic versioned Ecosystem Theme Profile service (%APPDATA%\\ObsidianShell\\theme.json with schemaVersion, monotonic revision, 5-group clamping, resolvedTokens including <70% WCAG AA scrim flag, unknown-key preservation, corrupt backup + single-toast recovery, debounced disk watcher, and automatic first-run migration aliasing legacy carbon->oled and emerald->pine), bundles offline Cyrillic+Latin Unbounded/Manrope/JetBrains Mono fonts under local CSP, and connects live theme broadcasts to the Architectural Obsidian CSS token layer."
+verify = "Launching PrismBar automatically creates a valid theme.json migrating prior appearance settings, displays crisp bundled Unbounded/Manrope/JetBrains Mono fonts offline, recovers cleanly with a backup and single toast if theme.json is corrupted, and live-updates open shell styling within <=150ms when theme.json is edited externally."
+covers = ["R1", "R2", "R4", "R6"]
+after = []
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "Upgraded Backdrop engine (Matte default, opt-in Glass/Mica/Acrylic) & Architectural Obsidian restyle of all 4 PrismBar windows"
+description = "Upgrades the backdrop engine to default opaque Matte (100% Architectural Obsidian) with opt-in glass presets (Light/Frosted/Liquid), continuous 55%-100% opacity, native Windows 11 Mica/Acrylic, and dynamic radiusProfile corners (removing dead SWCA rules); restyles all 4 existing PrismBar windows (taskbar, taskbar-secondary, start, flyout) with <=150ms live theme.json sync across monitors, locked 52px taskbar capsule height, <70% dark scrim on dense lists, 6px dark scrollbars, and prefers-reduced-motion."
+verify = "All 4 PrismBar windows (including second-monitor bar, Start, and flyouts) render in matte Architectural Obsidian at a locked 52px taskbar height with zero neon halos, hover jumps, or white scrollbars; toggling glass opacity below 70% enables readable dark scrims and updates every open window synchronously in <=150ms across 100%-225% scaling."
+covers = ["R1", "R2", "R4", "R6"]
+after = [1]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Style Studio (Студия стиля) progressive-disclosure UI, live ecosystem preview & Style Presets"
+description = "Builds the focused 2-column Style Studio replacing legacy Appearance settings in PrismBar Settings and reusable from Explorer/Task Manager: <=6 top-level controls (Preset switcher, 8 split-swatch dark bases, Opt-in Glass & Opacity slider with double-click reset, 6 curated Kapsula accent swatches + rainbow Hue slider + #HEX + per-space / Windows OS sync, Radius/Density, Motion profile), collapsible Base Fine-Tuning (Hue/Tint/Lightness) and Fine-Tuning (contrast, borders, gradients, bevel, accent glow, 3 semantic palettes, fontScale 90-115%, speedScale, tactile toggle), instant live multi-module preview (52px dock, Explorer, Task strip, OSD) with contrast-guard badge, custom Style Presets CRUD, JSON export/import, and undoable 1-click reset."
+verify = "Opening Style Studio from PrismBar Settings shows at most 6 top-level controls beside a live multi-module preview that responds smoothly while dragging any slider without clicking Apply; saving/switching/renaming/deleting custom presets, importing/exporting a theme JSON file, and clicking Reset with Undo all work end-to-end and sync to theme.json in <=150ms."
+covers = ["R2", "R3", "R6"]
+after = [2]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Frameless multi-window shell host & centralized non-blocking global hotkey router"
+description = "Establishes the reusable PrismBar 2.0 multi-window shell host (custom borderless resize hit-testing without WS_THICKFRAME artifacts, multi-monitor + dpi*TextScaleFactor persistence with primary-monitor disconnect fallback, hidden-window idle suspension pausing polling/animations, per-window drag-and-drop capability while preserving AD-1 invariants on the 4 existing windows) and centralizes non-blocking global hotkey routing for Win, Win+E, Ctrl+Shift+Esc, Alt+Tab, and Win+V with guaranteed Ctrl+Alt+Shift+Esc and process-exit restoration."
+verify = "Lone Win toggles PrismBar Start while Win+R/Win+D/Win+Shift+S continue reaching Windows cleanly, emergency Ctrl+Alt+Shift+Esc or closing PrismBar immediately restores all native Windows shortcuts without stuck modifier keys, and automated tests verify multi-monitor disconnect fallback, DPI*TextScaleFactor bounds, and zero hook-thread blocking."
+covers = ["R5", "R6"]
+after = [3]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 5
+type = "story"
+title = "Refactor sweep — Epic 1 theme profile, Style Studio & shell foundation cleanup"
+description = "Resolves deferred review findings and compiler/lint warnings accumulated across Epic 1 stories without adding new feature scope."
+verify = "Full build, frontend and Rust test suites, and standalone PrismBar executable packaging succeed with zero errors and zero new warnings."
+covers = []
+after = [4]
+hitl = false
+risk = "low"

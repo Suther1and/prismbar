@@ -1,0 +1,57 @@
+# Stories for Epic 4: Переключатель окон (Alt+Tab), Системные плашки (OSD), Буфер обмена (Win+V) и релиз PrismBar 2.0
+# Table order is build order.
+
+[[entry]]
+id = 1
+type = "story"
+title = "Window Switcher (Alt+Tab / Alt+Shift+Tab) with live DWM thumbnails, MRU order & elevated-window support"
+description = "Stands up the pre-warmed frameless Window Switcher overlay wired to Epic 1's centralized hotkey router, live theme.json sync (<=150ms), 100%-225% DPI + TextScaleFactor scaling, and Epic 3's Elevated Helper hook relay for admin windows (<=40ms open; instant native Alt+Tab restoration on exit or Ctrl+Alt+Shift+Esc); adds MRU window Z-order tracking and live DWM thumbnail previews (graceful minimized fallback) in a matte Architectural Obsidian grid (zero vertical hover lift), keyboard/mouse/wheel navigation, activation on Alt release, Esc cancel, middle-click and hover/focus x window close, plus Settings toggles for Current vs All Monitors and compact list mode."
+verify = "Holding Alt and pressing Tab (or Alt+Shift+Tab) opens the Architectural Obsidian switcher in <=40ms with live window previews in MRU order (including over admin windows with Helper active); releasing Alt switches focus cleanly, Esc cancels without stuck Alt, middle-click or x closes a window in place, and monitor-filter / compact-list toggles work."
+covers = ["R1"]
+after = ["1.5", "3.6"]
+hitl = false
+risk = "high"
+
+[[entry]]
+id = 2
+type = "story"
+title = "System OSD Overlays — dedicated non-activating overlay for Volume, Brightness, Layout, Caps/NumLock & Media"
+description = "Stands up the dedicated non-activating click-through System OSD overlay (248x48px Architectural Obsidian capsule, live theme.json sync <=150ms, 100%-225% DPI + TextScaleFactor positioning, migrating Volume OSD off the shared flyout while preserving in-place Sound flyout wheel updates); wires OS triggers for Volume/Mute (WASAPI push, hardware keys, taskbar wheel), Hardware Brightness (where supported), RU/EN Layout, CapsLock/NumLock, and SMTC Media track changes; adds per-category toggles and screen-position controls in Settings with smooth scaleX fill and 1.2-1.8s auto-hide respecting motion profiles."
+verify = "Changing volume, brightness (on supported displays), RU/EN layout, CapsLock/NumLock, or media track shows a crisp Architectural Obsidian capsule that auto-hides in 1.2-1.8s without stealing focus from a fullscreen game or text editor, respects per-category toggles and screen position, and never duplicates over an open Sound flyout."
+covers = ["R2"]
+after = [1]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 3
+type = "story"
+title = "Clipboard HUD (Win+V) with PNG screenshot history, search, pinning & Shift+Enter plain-text paste"
+description = "Extends the continuous clipboard listener with PNG-compressed image/screenshot capture (configurable cap, default 50 entries / 80 MB RAM, pinned binary screenshots stored outside main config), preserves private password-manager exclusion, adds Shift+Enter plain-text paste alongside Enter paste, and stands up the pre-warmed 364x488px Clipboard HUD on Epic 1's Win+V router (<=50ms, live theme.json sync <=150ms, cursor/center anchoring across 100%-225% DPI + TextScaleFactor, native fallback on exit or Ctrl+Alt+Shift+Esc) with instant search, All/Pinned/Images filter, rich URL/code/#HEX/screenshot previews, keyboard navigation, inner-SVG-pop pinning, 1-click Clear Unpinned, and Start clipboard sync."
+verify = "Pressing Win+V opens the 364x488px Clipboard HUD near the cursor in <=50ms showing copied texts (with URL/code/#HEX previews) and screenshots up to 50 items / 80 MB; searching filters instantly, Enter pastes normally, Shift+Enter pastes unformatted text, pinned items survive Clear Unpinned, and password-manager copies are never stored."
+covers = ["R3"]
+after = [2]
+hitl = false
+risk = "medium"
+
+[[entry]]
+id = 4
+type = "story"
+title = "Refactor sweep — Epic 4 system overlays cleanup"
+description = "Resolves deferred review findings and compiler/lint warnings accumulated across Epic 4 overlay stories without adding new feature scope."
+verify = "Full build, frontend and Rust test suites pass cleanly with zero errors and zero new warnings across all overlay modules."
+covers = []
+after = [3]
+hitl = false
+risk = "low"
+
+[[entry]]
+id = 5
+type = "story"
+title = "PrismBar 2.0 end-to-end release verification, cross-module anti-slop audit & standalone .exe delivery"
+description = "Runs whole-suite PrismBar 2.0 release verification across all 4 epics and produces the final standalone Windows 11 PrismBar .exe: confirms SM-1..SM-3 & SM-C1..SM-C3 runtime/resource/DPI/recovery gates (Alt+Tab <=40ms, Win+V <=50ms, QuickLook <=60ms, Win+E & Ctrl+Shift+Esc <=80ms, live theme.json sync <=150ms, <0.5% hidden CPU, <=140MB delta RAM, <=3% open Task Manager CPU, <=15MB/24h RSS soak, <1% dropped frames on 10,000+ files & 300+ processes, 100%-225% DPI + TextScaleFactor, forced-kill watchdog and Ctrl+Alt+Shift+Esc recovery, un-elevated child app launches under Helper, zero WinRing0), executes cross-module impeccable rendered UI audit across every surface, and includes live Windows 11 human acceptance on one-time UAC registration, fullscreen DirectX/Vulkan game focus, and Defender/anti-cheat safety."
+verify = "All automated builds, unit tests, soak/FPS/latency benchmarks, and cross-module Architectural Obsidian UI audits pass, pnpm tauri build produces a working standalone PrismBar executable, and live Windows 11 acceptance confirms one-time UAC Helper operation, fullscreen game OSD/Alt+Tab/Task-Manager safety, watchdog/emergency recovery, and zero Defender or anti-cheat triggers."
+covers = ["R4"]
+after = [4, "1.5", "2.6", "3.6"]
+hitl = true
+risk = "high"
