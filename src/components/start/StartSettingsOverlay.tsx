@@ -1648,16 +1648,14 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
         ];
 
         return (
-          <div className="set-card" key="system-hotkeys">
-            <div className="set-card-head">
-              <div>
-                <div className="set-card-title">Горячие клавиши PrismBar 2.0</div>
-                <div className="set-card-sub">
-                  Глобальный маршрутизатор клавиатуры. Аварийный выход Ctrl+Alt+Shift+Esc всегда активен.
-                </div>
+          <div className="set-group" key="system-hotkeys">
+            <div>
+              <div className="set-group-title">Горячие клавиши PrismBar 2.0</div>
+              <div className="set-row-desc">
+                Глобальный маршрутизатор клавиатуры. Аварийный выход Ctrl+Alt+Shift+Esc всегда активен.
               </div>
             </div>
-            <div className="set-rows">
+            <div className="set-toggle-list">
               {items.map((item) => {
                 const enabled = hk[item.key];
                 const busyId = `hotkey:${item.key}`;

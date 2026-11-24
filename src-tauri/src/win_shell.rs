@@ -2179,7 +2179,7 @@ fn apply_appbar_on_hwnd(
     let dpi = dpi_override
         .filter(|&d| d > 0)
         .unwrap_or_else(|| ctx.shell_ops.primary_monitor_dpi());
-    // Taskbars neutralize Windows TextScaleFactor: reserve 67px Dock / 58px Edge scaled strictly by dpi / 96.0.
+    // Taskbars neutralize Windows TextScaleFactor: reserve 64px Dock / 52px Edge scaled strictly by dpi / 96.0.
     let target = compute_appbar_rect(mon_px, dpi, ctx.bar_mode.get());
     let reserve_h = target.height();
 
@@ -5289,7 +5289,7 @@ where
     decision.swallow
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn dispatch_ll_keyboard_event_ex<FQuery, FForwardChord>(
     msg: u32,
     vk_code: u32,

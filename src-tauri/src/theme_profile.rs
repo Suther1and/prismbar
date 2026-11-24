@@ -898,43 +898,36 @@ impl ThemeService {
         self.pending_recovery.take()
     }
 
-    pub fn apply_patch(&mut self, patch: ThemePatch) -> Result<ThemeProfile, String> {
-        let mut next = self.profile.clone();
-        apply_patch_to_profile(&mut next, patch);
-        next.normalize_and_resolve();
+    fn commit_profile(
+        &mut self,
+        mut next: ThemeProfile,
+        updated_at: Option<String>,
+    ) -> Result<ThemeProfile, String> {
         next.revision = self.profile.revision.saturating_add(1).max(1);
-        next.updated_at = default_updated_at();
+        next.updated_at = updated_at.unwrap_or_else(default_updated_at);
+        next.normalize_and_resolve();
         let hash = save_theme_to(&self.path, &next)?;
         self.profile = next.clone();
         self.last_written_hash = hash;
         self.last_written_revision = next.revision;
         Ok(next)
+    }
+
+    pub fn apply_patch(&mut self, patch: ThemePatch) -> Result<ThemeProfile, String> {
+        let mut next = self.profile.clone();
+        apply_patch_to_profile(&mut next, patch);
+        self.commit_profile(next, None)
     }
 
     pub fn reset_to_defaults(&mut self) -> Result<ThemeProfile, String> {
         let mut next = ThemeProfile::default();
         next.presets = self.profile.presets.clone();
         next.extra = self.profile.extra.clone();
-        next.revision = self.profile.revision.saturating_add(1).max(1);
-        next.updated_at = default_updated_at();
-        next.normalize_and_resolve();
-        let hash = save_theme_to(&self.path, &next)?;
-        self.profile = next.clone();
-        self.last_written_hash = hash;
-        self.last_written_revision = next.revision;
-        Ok(next)
+        self.commit_profile(next, None)
     }
 
     pub fn sync_ecosystem_snapshot(&mut self) -> Result<ThemeProfile, String> {
-        let mut next = self.profile.clone();
-        next.normalize_and_resolve();
-        next.revision = self.profile.revision.saturating_add(1).max(1);
-        next.updated_at = default_updated_at();
-        let hash = save_theme_to(&self.path, &next)?;
-        self.profile = next.clone();
-        self.last_written_hash = hash;
-        self.last_written_revision = next.revision;
-        Ok(next)
+        self.commit_profile(self.profile.clone(), None)
     }
 
     pub fn save_preset(
@@ -1006,14 +999,7 @@ impl ThemeService {
             next.active_preset_id = Some(new_id);
         }
 
-        next.normalize_and_resolve();
-        next.revision = self.profile.revision.saturating_add(1).max(1);
-        next.updated_at = now_str;
-        let hash = save_theme_to(&self.path, &next)?;
-        self.profile = next.clone();
-        self.last_written_hash = hash;
-        self.last_written_revision = next.revision;
-        Ok(next)
+        self.commit_profile(next, Some(now_str))
     }
 
     pub fn apply_preset(&mut self, preset_id: String) -> Result<ThemeProfile, String> {
@@ -1069,14 +1055,7 @@ impl ThemeService {
             return Err("Пресет не найден".to_string());
         }
 
-        next.normalize_and_resolve();
-        next.revision = self.profile.revision.saturating_add(1).max(1);
-        next.updated_at = default_updated_at();
-        let hash = save_theme_to(&self.path, &next)?;
-        self.profile = next.clone();
-        self.last_written_hash = hash;
-        self.last_written_revision = next.revision;
-        Ok(next)
+        self.commit_profile(next, None)
     }
 
     pub fn rename_preset(
@@ -1100,14 +1079,7 @@ impl ThemeService {
         preset.name = trimmed_name.chars().take(MAX_PRESET_NAME_CHARS).collect();
         preset.updated_at = now_str.clone();
 
-        next.normalize_and_resolve();
-        next.revision = self.profile.revision.saturating_add(1).max(1);
-        next.updated_at = now_str;
-        let hash = save_theme_to(&self.path, &next)?;
-        self.profile = next.clone();
-        self.last_written_hash = hash;
-        self.last_written_revision = next.revision;
-        Ok(next)
+        self.commit_profile(next, Some(now_str))
     }
 
     pub fn delete_preset(&mut self, preset_id: String) -> Result<ThemeProfile, String> {
@@ -1124,26 +1096,12 @@ impl ThemeService {
             next.active_preset_id = None;
         }
 
-        next.normalize_and_resolve();
-        next.revision = self.profile.revision.saturating_add(1).max(1);
-        next.updated_at = default_updated_at();
-        let hash = save_theme_to(&self.path, &next)?;
-        self.profile = next.clone();
-        self.last_written_hash = hash;
-        self.last_written_revision = next.revision;
-        Ok(next)
+        self.commit_profile(next, None)
     }
 
     pub fn import_json_str(&mut self, raw: &str) -> Result<ThemeProfile, String> {
-        let mut imported = import_theme_json(raw).map_err(format_russian_theme_import_error)?;
-        imported.revision = self.profile.revision.saturating_add(1).max(1);
-        imported.updated_at = default_updated_at();
-        imported.normalize_and_resolve();
-        let hash = save_theme_to(&self.path, &imported)?;
-        self.profile = imported.clone();
-        self.last_written_hash = hash;
-        self.last_written_revision = imported.revision;
-        Ok(imported)
+        let imported = import_theme_json(raw).map_err(format_russian_theme_import_error)?;
+        self.commit_profile(imported, None)
     }
 
     /// Applies a legacy Settings overlay appearance update without writing to `config.json`.
@@ -1811,9 +1769,6 @@ fn format_alpha_3(alpha: f64) -> String {
     let trimmed = s.trim_end_matches('0');
     if trimmed.ends_with('.') {
         format!("{trimmed}0")
-    } else if trimmed.len() == 3 {
-        // e.g. "0.1" -> keep clean "0.10" or "0.1"
-        trimmed.to_string()
     } else {
         trimmed.to_string()
     }
@@ -3074,6 +3029,56 @@ mod tests {
             sanitized.presets.iter().all(|p| !p.id.is_empty() && !is_builtin_preset_id(&p.id)),
             "imported custom preset IDs must never be empty or collide with built-in IDs"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_profile_preserves_in_memory_state_on_write_failure() {
+        let dir = temp_dir_for("commit_write_failure");
+        let theme_path = dir.join("ObsidianShell").join("theme.json");
+        let mut svc = ThemeService::load_or_init_with_paths(
+            theme_path.clone(),
+            dir.join("none.json"),
+            dir.join("none2.json"),
+        );
+
+        let initial = svc
+            .apply_patch(ThemePatch {
+                palette: Some(ThemePalettePatch {
+                    base_preset: Some("midnight".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .expect("initial patch succeeds");
+        assert_eq!(initial.revision, 2);
+        assert_eq!(initial.palette.base_preset, "midnight");
+        let prior_hash = svc.last_written_hash;
+        let prior_rev = svc.last_written_revision;
+
+        // Replace theme.json with a directory so save_theme_to deterministically fails fast
+        fs::remove_file(&theme_path).unwrap();
+        fs::create_dir(&theme_path).unwrap();
+
+        let err = svc
+            .apply_patch(ThemePatch {
+                palette: Some(ThemePalettePatch {
+                    base_preset: Some("espresso".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .expect_err("write to directory target must fail");
+        assert!(err.contains("rename theme tmp"), "unexpected error: {err}");
+        assert_eq!(svc.snapshot().revision, 2);
+        assert_eq!(svc.snapshot().palette.base_preset, "midnight");
+        assert_eq!(svc.last_written_hash, prior_hash);
+        assert_eq!(svc.last_written_revision, prior_rev);
+        assert!(svc.reset_to_defaults().is_err());
+        assert_eq!(svc.snapshot().palette.base_preset, "midnight");
+        assert!(svc.sync_ecosystem_snapshot().is_err());
+        assert_eq!(svc.snapshot().revision, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

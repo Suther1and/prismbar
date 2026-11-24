@@ -1,8 +1,8 @@
 /* ==========================================================================
-   TestBar — Deep Obsidian Layered Glass Design System
-   Dark-only flagship polish: near-opaque jet-obsidian surfaces (zero desktop
-   text bleed-through, zero dirty grain), luminous Space Accents, silky spring
-   and elastic motion, bounded 52px Taskbar capsule, overflow-safe Flyouts.
+   PrismBar 2.0 — Architectural Obsidian Design System
+   Dark-only flagship polish: matte neutral-dark obsidian surfaces with opt-in
+   glass layers, warm Terracotta accents, silky GPU-only motion, locked 52px
+   Taskbar capsule, overflow-safe Flyouts, and custom 6px dark scrollbars.
    ========================================================================== */
 
 :root {
@@ -1531,36 +1531,6 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
 }
 .set-row-title { font-size: 12.5px; font-weight: 600; color: var(--t1); }
 .set-row-desc { font-size: 11px; color: var(--t3); margin-top: 1px; line-height: 1.35; }
-
-.set-glass-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
-.set-glass-card {
-  position: relative; padding: 9px; border-radius: 12px; border: 1px solid var(--stroke-subtle);
-  background: rgba(0, 0, 0, 0.30); color: var(--t2); font-family: inherit; text-align: left;
-  cursor: pointer; display: flex; flex-direction: column; gap: 6px;
-  transition: background-color 130ms ease, border-color 140ms ease, color 130ms ease;
-}
-.set-glass-card:hover { border-color: var(--stroke-hi); color: var(--t1); }
-.set-glass-card.active { background: rgba(var(--accent-rgb), 0.14); border-color: rgba(var(--accent-rgb), 0.54); color: #fff; }
-.set-glass-swatch {
-  height: 36px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.12);
-  display: flex; align-items: flex-end; justify-content: center; padding: 6px; overflow: hidden;
-}
-.set-glass-swatch.sw-crystal {
-  background: radial-gradient(circle at 30% 25%, rgba(129, 140, 248, 0.45), rgba(56, 189, 248, 0.28) 55%, rgba(14, 17, 26, 0.55));
-}
-.set-glass-swatch.sw-obsidian {
-  background: radial-gradient(circle at 30% 25%, rgba(129, 140, 248, 0.28), rgba(20, 24, 38, 0.78) 65%, rgba(10, 12, 18, 0.90));
-}
-.set-glass-swatch.sw-matte {
-  background: linear-gradient(180deg, rgba(20, 23, 33, 0.96) 0%, rgba(11, 13, 20, 0.98) 100%);
-}
-.set-glass-bar {
-  width: 68%; height: 7px; border-radius: 99px; background: rgba(255, 255, 255, 0.22);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-}
-.set-glass-name { font-size: 12px; font-weight: 600; color: inherit; }
-.set-glass-hint { font-size: 10px; color: var(--t3); margin-top: -3px; }
-.set-glass-card.active .set-glass-hint { color: rgba(243, 245, 250, 0.74); }
 
 .layout-preview-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .layout-preview-card {

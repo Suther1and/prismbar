@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import mainSrc from '../main.tsx?raw';
 import spotCardSrc from '../components/start/SpotCard.tsx?raw';
 import startSettingsSrc from '../components/start/StartSettingsOverlay.tsx?raw';
@@ -12,247 +12,29 @@ async function readTextAsset(relPath: string): Promise<string> {
   const fsMod = await import('node:fs');
   return fsMod.readFileSync(new URL(relPath, import.meta.url), 'utf8');
 }
-import {
-  applyAppearanceToDocument,
-  DEFAULT_GLOBAL_ACCENT_HEX,
-  DEFAULT_GLOBAL_ACCENT_RGB,
-  GLASS_DEPTH_OPTIONS,
-  GLOBAL_ACCENT_PALETTE,
-  normalizeAccentMode,
-  normalizeGlassDepth,
-  normalizeThemePreset,
-  resolveAppearanceState,
-  resolveGlobalAccent,
-  THEME_PRESETS,
-  type AppearanceRootTarget,
-} from './appearance';
 
-function createMockRoot(): {
-  root: AppearanceRootTarget;
-  cssVars: Record<string, string>;
-} {
-  const cssVars: Record<string, string> = {};
-  const dataset: Record<string, string | undefined> = {};
-  const root: AppearanceRootTarget = {
-    dataset,
-    style: {
-      setProperty: (name: string, value: string | null) => {
-        if (value === null) {
-          delete cssVars[name];
-        } else {
-          cssVars[name] = value;
-        }
-      },
-    },
-  };
-  return { root, cssVars };
+async function assetExists(relPath: string): Promise<boolean> {
+  // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
+  const fsMod = await import('node:fs');
+  return fsMod.existsSync(new URL(relPath, import.meta.url));
 }
 
-describe('appearance engine & presets', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it('defines all 6 dark theme presets with Russian labels, hints, and surface hexes', () => {
-    expect(THEME_PRESETS.map((t) => t.id)).toEqual([
-      'obsidian',
-      'carbon',
-      'midnight',
-      'emerald',
-      'amethyst',
-      'graphite',
-    ]);
-    for (const preset of THEME_PRESETS) {
-      expect(preset.label.trim().length).toBeGreaterThan(0);
-      expect(preset.hint.trim().length).toBeGreaterThan(0);
-      expect(preset.baseHex).toMatch(/^#[0-9A-F]{6}$/i);
-      expect(preset.elevatedHex).toMatch(/^#[0-9A-F]{6}$/i);
-      expect(preset.borderHex).toMatch(/^#[0-9A-F]{6}$/i);
-    }
-    const carbon = THEME_PRESETS.find((t) => t.id === 'carbon');
-    expect(carbon?.baseHex).toBe('#0A0A0C');
-    expect(carbon?.elevatedHex).toBe('#121214');
-  });
-
-  it('defines all 4 glass depth options including solid («Сплошной»)', () => {
-    expect(GLASS_DEPTH_OPTIONS.map((g) => g.id)).toEqual([
-      'crystal',
-      'obsidian',
-      'matte',
-      'solid',
-    ]);
-    const solid = GLASS_DEPTH_OPTIONS.find((g) => g.id === 'solid');
-    expect(solid?.label).toBe('Сплошной');
-  });
-
-  it('defines all 10 global accent swatches including #E2E8F0 Сталь', () => {
-    expect(GLOBAL_ACCENT_PALETTE.map((s) => s.hex)).toEqual([
-      '#818CF8',
-      '#38BDF8',
-      '#2DD4BF',
-      '#34D399',
-      '#FBBF24',
-      '#FB923C',
-      '#FB7185',
-      '#F472B6',
-      '#A78BFA',
-      '#E2E8F0',
-    ]);
-    const steel = GLOBAL_ACCENT_PALETTE.find((s) => s.hex === '#E2E8F0');
-    expect(steel?.label).toBe('Сталь');
-    expect(steel?.rgb).toBe('226, 232, 240');
-  });
-
-  it('normalizes valid and invalid theme, glass depth, accent mode, and color fallbacks', () => {
-    expect(normalizeThemePreset(' CARBON ')).toBe('carbon');
-    expect(normalizeThemePreset('midnight')).toBe('midnight');
-    expect(normalizeThemePreset('emerald')).toBe('emerald');
-    expect(normalizeThemePreset('amethyst')).toBe('amethyst');
-    expect(normalizeThemePreset('graphite')).toBe('graphite');
-    expect(normalizeThemePreset('light-white')).toBe('obsidian');
-    expect(normalizeThemePreset(null)).toBe('obsidian');
-    expect(normalizeThemePreset(undefined)).toBe('obsidian');
-
-    expect(normalizeGlassDepth('crystal')).toBe('crystal');
-    expect(normalizeGlassDepth('OBSIDIAN')).toBe('obsidian');
-    expect(normalizeGlassDepth('matte')).toBe('matte');
-    expect(normalizeGlassDepth(' solid ')).toBe('solid');
-    expect(normalizeGlassDepth('frosted')).toBe('obsidian');
-    expect(normalizeGlassDepth(undefined)).toBe('obsidian');
-
-    expect(normalizeAccentMode('custom')).toBe('custom');
-    expect(normalizeAccentMode(' CUSTOM ')).toBe('custom');
-    expect(normalizeAccentMode('per_space')).toBe('per_space');
-    expect(normalizeAccentMode('bogus')).toBe('per_space');
-    expect(normalizeAccentMode(null)).toBe('per_space');
-
-    expect(resolveGlobalAccent('#34d399')).toEqual({ hex: '#34D399', rgb: '52, 211, 153' });
-    expect(resolveGlobalAccent('#38b')).toEqual({ hex: '#3388BB', rgb: '51, 136, 187' });
-    expect(resolveGlobalAccent(null, '226, 232, 240')).toEqual({
-      hex: '#E2E8F0',
-      rgb: '226, 232, 240',
-    });
-    expect(resolveGlobalAccent('invalid', '999, 0, 0')).toEqual({
-      hex: DEFAULT_GLOBAL_ACCENT_HEX,
-      rgb: DEFAULT_GLOBAL_ACCENT_RGB,
-    });
-  });
-
-  it('resolves defaults cleanly when config is null or omits fields', () => {
-    expect(resolveAppearanceState(null)).toEqual({
-      themePreset: 'obsidian',
-      glassDepth: 'obsidian',
-      accentMode: 'per_space',
-      accentHex: '#818CF8',
-      accentRgb: '129, 140, 248',
-      surfaceGradients: true,
-      hoverGlow: true,
-    });
-  });
-
-  it('applies dataset attributes and CSS custom properties to documentElement on valid and fallback configs', () => {
-    const { root, cssVars } = createMockRoot();
-
-    // 1. Default / null config
-    applyAppearanceToDocument(null, root);
-    expect(root.dataset).toEqual({
-      theme: 'obsidian',
-      glass: 'obsidian',
-      gradients: 'on',
-      hoverGlow: 'on',
-      accentMode: 'per_space',
-    });
-    expect(cssVars).toEqual({
-      '--global-accent': '#818CF8',
-      '--global-accent-rgb': '129, 140, 248',
-    });
-
-    // 2. Full custom configuration (OLED carbon + solid + no gradients + no hover glow + custom accent)
-    applyAppearanceToDocument(
-      {
-        themePreset: 'carbon',
-        glassDepth: 'solid',
-        accentMode: 'custom',
-        accentHex: '#2dd4bf',
-        accentRgb: '45,212,191',
-        surfaceGradients: false,
-        hoverGlow: false,
-      },
-      root,
-    );
-    expect(root.dataset).toEqual({
-      theme: 'carbon',
-      glass: 'solid',
-      gradients: 'off',
-      hoverGlow: 'off',
-      accentMode: 'custom',
-    });
-    expect(cssVars).toEqual({
-      '--global-accent': '#2DD4BF',
-      '--global-accent-rgb': '45, 212, 191',
-    });
-
-    // 3. Invalid values fall back safely while preserving explicit booleans
-    applyAppearanceToDocument(
-      {
-        themePreset: 'unknown' as never,
-        glassDepth: 'broken' as never,
-        accentMode: 'bogus' as never,
-        accentHex: 'not-a-hex',
-        accentRgb: 'bad',
-        surfaceGradients: false,
-        hoverGlow: true,
-      },
-      root,
-    );
-    expect(root.dataset).toEqual({
-      theme: 'obsidian',
-      glass: 'obsidian',
-      gradients: 'off',
-      hoverGlow: 'on',
-      accentMode: 'per_space',
-    });
-    expect(cssVars).toEqual({
-      '--global-accent': '#818CF8',
-      '--global-accent-rgb': '129, 140, 248',
-    });
-  });
-
-  it('targets global document.documentElement by default and is SSR-safe when document is missing', () => {
-    const { root, cssVars } = createMockRoot();
-    vi.stubGlobal('document', { documentElement: root });
-
-    applyAppearanceToDocument({
-      themePreset: 'emerald',
-      glassDepth: 'crystal',
-      accentMode: 'custom',
-      accentHex: '#E2E8F0',
-      surfaceGradients: true,
-      hoverGlow: false,
-    });
-
-    expect(root.dataset).toEqual({
-      theme: 'emerald',
-      glass: 'crystal',
-      gradients: 'on',
-      hoverGlow: 'off',
-      accentMode: 'custom',
-    });
-    expect(cssVars).toEqual({
-      '--global-accent': '#E2E8F0',
-      '--global-accent-rgb': '226, 232, 240',
-    });
-
-    vi.unstubAllGlobals();
-    expect(() => applyAppearanceToDocument(null, null)).not.toThrow();
-    expect(applyAppearanceToDocument({ themePreset: 'amethyst' }).themePreset).toBe('amethyst');
-  });
-
-  it('wires themes.css, no-gradient/no-glow rules, SpotCard guard, and Settings Studio cleanly', async () => {
+describe('Architectural Obsidian Settings Studio & theme styling contracts', () => {
+  it('retires legacy src/lib/appearance.ts and wires main.tsx, SpotCard, themes.css, and tokens.css cleanly', async () => {
     const themesCssSrc = await readTextAsset('../styles/themes.css');
-    const settingsStudioCssSrc = await readTextAsset('../styles/settings-studio.css');
+    const tokensCssSrc = await readTextAsset('../styles/tokens.css');
 
-    // 1. main.tsx imports fonts.css -> tokens.css -> themes.css and hydrates from theme.json
+    // 1. Retired v3 Appearance module is removed and never referenced by main.tsx
+    expect(await assetExists('./appearance.ts')).toBe(false);
+    expect(mainSrc).not.toContain('./lib/appearance');
+
+    // 1b. vite.config.ts splits JS chunks cleanly without inverting CSS cascade order
+    const viteConfigSrc = await readTextAsset('../../vite.config.ts');
+    expect(viteConfigSrc).toContain('cssCodeSplit: false');
+    expect(viteConfigSrc).toContain('manualChunks');
+    expect(viteConfigSrc).toContain("normalized.endsWith('.css')");
+
+    // 2. main.tsx imports fonts.css -> tokens.css -> themes.css and hydrates from theme.json
     const fontsIdx = mainSrc.indexOf("import './styles/fonts.css'");
     const tokensIdx = mainSrc.indexOf("import './styles/tokens.css'");
     const themesIdx = mainSrc.indexOf("import './styles/themes.css'");
@@ -262,10 +44,16 @@ describe('appearance engine & presets', () => {
     expect(mainSrc).toContain('applyThemeProfileToDocument');
     expect(mainSrc).toContain('theme-updated');
 
-    // 2. SpotCard guards pointer sheen transforms when hoverGlow === 'off'
+    // 3. tokens.css reflects PrismBar 2.0 Architectural Obsidian identity and removes orphaned pre-Story-1.3 .set-glass-* rules
+    expect(tokensCssSrc).toContain('PrismBar 2.0 — Architectural Obsidian Design System');
+    expect(tokensCssSrc).not.toContain('TestBar — Deep Obsidian Layered Glass Design System');
+    expect(tokensCssSrc).not.toContain('.set-glass-grid');
+    expect(tokensCssSrc).not.toContain('.set-glass-swatch');
+
+    // 4. SpotCard guards pointer sheen transforms when hoverGlow === 'off'
     expect(spotCardSrc).toContain("dataset.hoverGlow === 'off'");
 
-    // 3. themes.css covers all 8 dark bases (+ legacy carbon/emerald aliases), glass presets, scrim & anti-slop rules
+    // 5. themes.css covers all 8 dark bases (+ legacy carbon/emerald aliases), glass presets, scrim & anti-slop rules
     for (const theme of [
       'obsidian',
       'midnight',
@@ -292,13 +80,70 @@ describe('appearance engine & presets', () => {
     expect(themesCssSrc).toContain('.tb-sheen');
     expect(themesCssSrc).toContain('.spot-sheen');
     expect(themesCssSrc).toContain('.media-ambient');
+  });
 
-    // 4. settings-studio.css sets Studio dimensions & custom scrollbars
+  it('cleans dead legacy Appearance rules from settings-studio.css and enforces Architectural Obsidian tokens & >=11px typography floor', async () => {
+    const settingsStudioCssSrc = await readTextAsset('../styles/settings-studio.css');
+    const widgetsCssSrc = await readTextAsset('../styles/widgets.css');
+
+    // 1. Studio dimensions, custom scrollbars, Architectural Obsidian rail sidebar & AA sidebar footer contrast
+    expect(settingsStudioCssSrc).toContain('PrismBar 2.0');
     expect(settingsStudioCssSrc).toContain('min(940px, calc(100% - 36px))');
     expect(settingsStudioCssSrc).toContain('min(604px, calc(100% - 32px))');
     expect(settingsStudioCssSrc).toContain('::-webkit-scrollbar');
+    expect(settingsStudioCssSrc).toContain('var(--bg-rail, #121216)');
+    expect(settingsStudioCssSrc).toContain('var(--border-hairline, rgba(244, 244, 246, 0.075))');
+    const sidebarFootBlock = settingsStudioCssSrc.match(/\.studio-sidebar-foot\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sidebarFootBlock).toContain('color: var(--t3)');
+    expect(sidebarFootBlock).not.toContain('var(--t4)');
 
-    // 5. StartSettingsOverlay renders Studio tabs and Architectural Obsidian Style Studio cleanly
+    // 2. Preserves all active Settings Studio layout & utility selectors
+    for (const activeSelector of [
+      '.studio-seg-2',
+      '.studio-seg-3',
+      '.studio-seg-4',
+      '.studio-seg-5',
+      '.studio-accent-name',
+      '.studio-widget-grid',
+      '.studio-space-row',
+      '.studio-update-card',
+      '.mac-ax-banner',
+    ]) {
+      expect(settingsStudioCssSrc).toContain(activeSelector);
+    }
+
+    // 3. Dead pre-Story-1.3 Appearance CSS & legacy Indigo defaults stay permanently removed
+    for (const deadToken of [
+      '.studio-live-preview',
+      '.studio-pv-stage',
+      '.studio-pv-aura',
+      '.studio-theme-grid',
+      '.studio-theme-card',
+      '.studio-glass-grid',
+      '.set-glass-swatch',
+      '.studio-swatch-row',
+      '.studio-swatches',
+      '.studio-accent-swatch',
+      '.studio-accent-fill',
+      '.studio-reset-btn',
+    ]) {
+      expect(settingsStudioCssSrc).not.toContain(deadToken);
+    }
+    expect(settingsStudioCssSrc.toLowerCase()).not.toContain('#818cf8');
+
+    // 4. DESIGN.md typography floor: every px font-size in settings-studio.css and weather city subtitle in widgets.css is >= 11px
+    const fontSizes = [...settingsStudioCssSrc.matchAll(/font-size:\s*([0-9.]+)px/g)].map((m) =>
+      Number.parseFloat(m[1]),
+    );
+    expect(fontSizes.length).toBeGreaterThan(0);
+    for (const size of fontSizes) {
+      expect(size, `settings-studio.css contains sub-11px font-size: ${size}px`).toBeGreaterThanOrEqual(11);
+    }
+    const weatherCitySubBlock = widgetsCssSrc.match(/\.weather-city-opt-sub\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(weatherCitySubBlock).toContain('font-size: 11px');
+  });
+
+  it('renders StartSettingsOverlay with Architectural Obsidian Style Studio and active behavioral sections', () => {
     const html = renderToStaticMarkup(
       createElement(StartSettingsOverlay, {
         open: true,
@@ -330,13 +175,16 @@ describe('appearance engine & presets', () => {
     expect(html).toContain('Сбросить');
     expect(html).not.toContain('Градиенты и фоновая аура');
     expect(html).not.toContain('Подсветка при наведении и от курсора');
+    expect(html).not.toMatch(/\p{Extended_Pictographic}/u);
 
-    // 6. Source contracts on StartSettingsOverlay (Style Studio + search + bar + start sections)
+    // Source contracts on StartSettingsOverlay (Style Studio + canonical Settings group classes + bar/start sections)
     expect(startSettingsSrc).toContain('StyleStudio');
     expect(startSettingsSrc).toContain('onOpenSpaceWidgets');
     expect(startSettingsSrc).toContain('widgetsPosition');
     expect(startSettingsSrc).toContain('clockDateFormat');
     expect(startSettingsSrc).toContain('clockLayout');
     expect(startSettingsSrc).toContain('defaultTileSize');
+    expect(startSettingsSrc).not.toContain('set-card');
+    expect(startSettingsSrc).not.toContain('set-rows');
   });
 });

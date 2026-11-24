@@ -231,13 +231,27 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
     expect(altTabHtml).toContain('Переключатель окон');
     expect(altTabHtml).toContain('Alt+Tab');
     expect(altTabHtml).not.toMatch(emojiRe);
-    // AD-12: Alt+Tab surface stays solid matte with zero blur; canonical Architectural Obsidian tokens used everywhere
+    // AD-12: Alt+Tab surface stays solid matte with zero blur; canonical Architectural Obsidian tokens & fallbacks used everywhere
     expect(shellHostCss).toContain('.shell-alttab-card');
     expect(shellHostCss).toContain('backdrop-filter: none !important');
     expect(shellHostCss).toContain('var(--font-ui)');
     expect(shellHostCss).toContain('var(--border-hairline');
+    expect(shellHostCss).toContain('var(--ink-primary, #f4f4f6)');
+    expect(shellHostCss).toContain('var(--ink-secondary, #a6a6b2)');
+    expect(shellHostCss).toContain('var(--radius-sm, 8px)');
+    expect(shellHostCss).toContain('var(--radius-lg, 12px)');
+    expect(shellHostCss).toContain('var(--radius-chassis, 20px)');
+    expect(shellHostCss).toContain('rgba(var(--danger-rgb, 217, 85, 85), 0.18)');
+    expect(shellHostCss).toContain('var(--danger-ink, #fca5a5)');
     expect(shellHostCss).not.toContain('var(--font-sans)');
     expect(shellHostCss).not.toContain('var(--border-subtle');
+    expect(shellHostCss).not.toContain('#f4f4f8');
+    expect(shellHostCss).not.toContain('#c2c2cf');
+    expect(shellHostCss).not.toContain('var(--radius-sm, 6px)');
+    expect(shellHostCss).not.toContain('var(--radius-lg, 14px)');
+    expect(shellHostCss).not.toContain('var(--radius-chassis, 14px)');
+    expect(shellHostCss).not.toContain('229, 72, 77');
+    expect(shellHostCss).not.toContain('#ff8c91');
 
     const osdHtml = renderToStaticMarkup(React.createElement(OverlayHostView, { label: 'osd' }));
     expect(osdHtml).toContain('shell-osd-root');

@@ -460,7 +460,7 @@
   text-overflow: ellipsis;
 }
 .weather-city-opt-sub {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--t3);
   white-space: nowrap;
   overflow: hidden;

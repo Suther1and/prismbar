@@ -910,7 +910,7 @@ fn scale_factor(app: &AppHandle) -> f64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WindowItemDigest {
+pub(crate) struct WindowItemDigest {
     hwnd: isize,
     title: String,
     is_active: bool,
@@ -920,7 +920,7 @@ struct WindowItemDigest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WindowGroupDigest {
+pub(crate) struct WindowGroupDigest {
     key: String,
     name: String,
     aumid: Option<String>,
@@ -929,7 +929,7 @@ struct WindowGroupDigest {
     windows: Vec<WindowItemDigest>,
 }
 
-type WindowsFingerprint = Vec<WindowGroupDigest>;
+pub(crate) type WindowsFingerprint = Vec<WindowGroupDigest>;
 
 fn compute_windows_fingerprint(groups: &[AppWindowGroup]) -> WindowsFingerprint {
     groups
