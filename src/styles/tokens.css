@@ -8,10 +8,52 @@
 :root {
   color-scheme: dark;
 
-  /* Typography */
-  --font-ui: "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
+  /* Typography — Bundled Architectural Obsidian Offline Subsets (AD-10, DESIGN.md) */
+  --font-display: 'Unbounded', 'Manrope', 'Segoe UI Variable Text', system-ui, sans-serif;
+  --font-ui: 'Manrope', 'Segoe UI Variable Text', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', ui-monospace, Consolas, monospace;
+  --k-font-display: var(--font-display);
+  --k-font-sans: var(--font-ui);
+  --k-font-mono: var(--font-mono);
+
+  /* Architectural Obsidian Surface Hierarchy (DESIGN.md / AD-8 Defaults) */
+  --bg-canvas: #0e0e11;
+  --bg-rail: #121216;
+  --bg-surface-1: #17171c;
+  --bg-surface-2: #1f1f26;
+  --bg-surface-3: #282831;
+  --bg-elevated: rgba(24, 24, 30, 0.97);
+  --surface-scrim: #09090c;
+  --scrim-alpha: 0.76;
+  --surface-rgb-hi: 23, 23, 28;
+  --surface-rgb-lo: 14, 14, 17;
+  --border-hairline: rgba(244, 244, 246, 0.075);
+  --border-strong: rgba(244, 244, 246, 0.155);
+  --ink-primary: #f4f4f6;
+  --ink-secondary: #a6a6b2;
+  --ink-muted: #9494a3;
+  --ink-disabled: #646473;
+  --accent-btn: #bd461a;
+  --accent-btn-hover: #a63a13;
+  --accent-hover: #e56c3c;
+  --accent-soft: rgba(217, 88, 38, 0.14);
+  --accent-border: rgba(217, 88, 38, 0.36);
+  --accent-focus: rgba(217, 88, 38, 0.64);
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
+  --radius-modal: 16px;
+  --radius-chassis: 20px;
+  --row-height: 36px;
+  --density-scale: 1;
+  --font-scale: 1;
+  --motion-duration-scale: 1;
+  --taskbar-height: 52px;
+  --k-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --k-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --k-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* Root padding tokens matching DComp Path 1 underlay (collapsed to 0px under SWCA) */
   --pad-start: 24px;
@@ -20,55 +62,61 @@
   --pad-dock-top: 16px;
   --pad-dock-bottom: 9px;
 
-  /* Obsidian Layered Glass over native Win11 DComp Gaussian Blur + Saturation underlay */
-  --bg-solid: #090B11;
-  --surface-shell: linear-gradient(180deg, rgba(16, 19, 28, 0.74) 0%, rgba(11, 13, 19, 0.69) 100%);
-  --surface-dock: linear-gradient(180deg, rgba(18, 21, 31, 0.74) 0%, rgba(12, 14, 21, 0.68) 100%);
-  --surface-flyout: linear-gradient(180deg, rgba(16, 19, 28, 0.75) 0%, rgba(11, 13, 20, 0.70) 100%);
+  /* Default Architectural Obsidian Matte Surfaces (Opt-In Glass overrides via themes.css) */
+  --bg-solid: #0e0e11;
+  --surface-shell: #0e0e11;
+  --surface-dock: #0e0e11;
+  --surface-flyout: #0e0e11;
   /* Nested overlays/drawers stacked over Start/Tray stay high-opacity to prevent double-bleed */
-  --surface-pop: linear-gradient(180deg, rgba(15, 18, 26, 0.96) 0%, rgba(10, 12, 18, 0.97) 100%);
+  --surface-pop: rgba(24, 24, 30, 0.97);
 
   /* Internal elevation layers */
-  --surface-1: rgba(255, 255, 255, 0.032);
-  --surface-2: rgba(255, 255, 255, 0.044);
-  --surface-2-hov: rgba(255, 255, 255, 0.082);
-  --surface-well: rgba(0, 0, 0, 0.34);
+  --surface-1: #17171c;
+  --surface-2: #1f1f26;
+  --surface-2-hov: #282831;
+  --surface-well: rgba(9, 9, 12, 0.56);
 
-  /* Machined specular edges + contained shadows inside DComp padding (zero rectangular edge clip) */
-  --stroke-subtle: rgba(255, 255, 255, 0.075);
-  --stroke-hair: rgba(255, 255, 255, 0.11);
-  --stroke-hi: rgba(255, 255, 255, 0.18);
-  --bevel-top: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --bevel-card: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  /* Crisp hairline edges + contained shadows */
+  --stroke-subtle: rgba(244, 244, 246, 0.075);
+  --stroke-hair: rgba(244, 244, 246, 0.075);
+  --stroke-hi: rgba(244, 244, 246, 0.155);
+  --bevel-top: inset 0 1px 0 rgba(244, 244, 246, 0.06);
+  --bevel-card: inset 0 1px 0 rgba(244, 244, 246, 0.04);
 
-  --shadow-start: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 10px 22px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --shadow-dock: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 2px 7px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.15);
-  --shadow-flyout: 0 0 0 1px rgba(0, 0, 0, 0.58), 0 6px 14px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --shadow-pop: 0 0 0 1px rgba(0, 0, 0, 0.72), 0 18px 46px rgba(0, 0, 0, 0.74), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+  --shadow-start: 0 0 0 1px rgba(0, 0, 0, 0.62), 0 10px 22px rgba(0, 0, 0, 0.48);
+  --shadow-dock: 0 0 0 1px rgba(0, 0, 0, 0.62), 0 2px 7px rgba(0, 0, 0, 0.42);
+  --shadow-flyout: 0 0 0 1px rgba(0, 0, 0, 0.64), 0 6px 14px rgba(0, 0, 0, 0.48);
+  --shadow-pop: 0 0 0 1px rgba(0, 0, 0, 0.72), 0 18px 46px rgba(0, 0, 0, 0.62);
 
-  /* WCAG AA+ Text Contrast */
-  --t1: #F3F5FA;
-  --t2: #A0AABF;
-  --t3: #7A869E;
-  --t4: #5C677E;
+  /* WCAG AA 4-Tier Text Contrast (ink-muted >= 4.5:1 on #1f1f26 and #282831) */
+  --t1: #f4f4f6;
+  --t2: #a6a6b2;
+  --t3: #9494a3;
+  --t4: #646473;
 
-  /* Accents & Semantics */
-  --accent: #818CF8;
-  --accent-rgb: 129, 140, 248;
-  --ok: #34D399;
-  --ok-rgb: 52, 211, 153;
-  --warn: #FBBF24;
-  --warn-rgb: 251, 191, 36;
-  --danger: #FB7185;
-  --danger-rgb: 251, 113, 133;
+  /* Signature Terracotta Default & Semantics */
+  --accent: #d95826;
+  --accent-rgb: 217, 88, 38;
+  --ok: #2ea06b;
+  --ok-rgb: 46, 160, 107;
+  --ok-ink: #5cd49b;
+  --warn: #d9912b;
+  --warn-rgb: 217, 145, 43;
+  --warn-ink: #f3b558;
+  --danger: #d95555;
+  --danger-rgb: 217, 85, 85;
+  --danger-ink: #fca5a5;
+  --info: #38bdf8;
+  --info-rgb: 56, 189, 248;
+  --info-ink: #7dd3fc;
 
-  /* Silky Original Spring & Elastic Motion */
+  /* Motion Grammar */
   --spring: cubic-bezier(0.16, 1, 0.3, 1);
   --elastic: cubic-bezier(0.32, 1.28, 0.56, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 
-  --focus-ring: 0 0 0 2px rgba(var(--accent-rgb), 0.72), 0 0 0 4px rgba(var(--accent-rgb), 0.18);
+  --focus-ring: 0 0 0 2px rgba(var(--accent-rgb), 0.64), 0 0 0 4px rgba(var(--accent-rgb), 0.16);
 }
 
 /* Glass depth presets (applied to :root[data-glass] over live native DComp blur) */
@@ -119,10 +167,10 @@ body.is-reordering-pins * {
   -webkit-user-select: none !important;
 }
 
-::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); border-radius: 99px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+::-webkit-scrollbar-thumb { background: rgba(244, 244, 246, 0.14); border-radius: 9999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(244, 244, 246, 0.24); }
 ::-webkit-scrollbar-corner { background: transparent; }
 
 html, body, #root {

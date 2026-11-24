@@ -1,205 +1,236 @@
 /* ==========================================================================
-   TestBar v3.2 — Global Theme Presets, Glass Depths, Custom Accent,
-   No-Gradient & No-Hover-Glow Engine
+   PrismBar 2.0 — Architectural Obsidian Theme Engine (`theme.json` v1)
+   8 Curated Dark Bases, Opt-In Glassmorphism, Automatic <70% WCAG AA Scrim,
+   Custom Accent Override, Motion / Reduced-Motion, Zero Aura/Spotlight Slop.
    ========================================================================== */
 
 :root {
-  --theme-solid-hex: #0D1017;
-  --theme-elevated-hex: #151A26;
-  --theme-rgb-hi: 16, 19, 28;
-  --theme-rgb-lo: 11, 13, 19;
-  --theme-dock-rgb-hi: 18, 21, 31;
-  --theme-dock-rgb-lo: 12, 14, 21;
+  --theme-solid-hex: var(--bg-canvas, #0e0e11);
+  --theme-elevated-hex: var(--bg-surface-1, #17171c);
+  --theme-rgb-hi: var(--surface-rgb-hi, 23, 23, 28);
+  --theme-rgb-lo: var(--surface-rgb-lo, 14, 14, 17);
+  --theme-dock-rgb-hi: var(--surface-rgb-hi, 23, 23, 28);
+  --theme-dock-rgb-lo: var(--surface-rgb-lo, 14, 14, 17);
 
-  --glass-alpha-hi: 0.74;
-  --glass-alpha-lo: 0.69;
-  --glass-fly-hi: 0.75;
-  --glass-fly-lo: 0.70;
-  --glass-pop-hi: 0.96;
-  --glass-pop-lo: 0.97;
-  --glass-preview-hi: 0.87;
-  --glass-preview-lo: 0.85;
-  --glass-ctx-hi: 0.84;
-  --glass-ctx-lo: 0.82;
+  --glass-opacity: 1;
+  --glass-alpha-hi: 1;
+  --glass-alpha-lo: 1;
+  --glass-fly-hi: 1;
+  --glass-fly-lo: 1;
+  --glass-pop-hi: 0.97;
+  --glass-pop-lo: 0.98;
+  --glass-preview-hi: 0.96;
+  --glass-preview-lo: 0.96;
+  --glass-ctx-hi: 0.97;
+  --glass-ctx-lo: 0.97;
 
-  --global-accent: #818CF8;
-  --global-accent-rgb: 129, 140, 248;
+  --global-accent: #d95826;
+  --global-accent-rgb: 217, 88, 38;
 }
 
-/* --- 6 Dark Theme Presets --- */
+/* --- 8 Curated Dark Bases (+ legacy carbon/emerald aliases) --- */
 :root[data-theme="obsidian"] {
-  --bg-solid: #0D1017;
-  --theme-solid-hex: #0D1017;
-  --theme-elevated-hex: #151A26;
-  --theme-rgb-hi: 16, 19, 28;
-  --theme-rgb-lo: 11, 13, 19;
-  --theme-dock-rgb-hi: 18, 21, 31;
-  --theme-dock-rgb-lo: 12, 14, 21;
-  --surface-1: rgba(255, 255, 255, 0.032);
-  --surface-2: rgba(255, 255, 255, 0.044);
-  --surface-2-hov: rgba(255, 255, 255, 0.082);
-  --surface-well: rgba(0, 0, 0, 0.34);
-  --stroke-subtle: rgba(255, 255, 255, 0.075);
-  --stroke-hair: rgba(255, 255, 255, 0.11);
-  --stroke-hi: rgba(255, 255, 255, 0.18);
-}
-
-:root[data-theme="carbon"] {
-  --bg-solid: #0A0A0C;
-  --theme-solid-hex: #0A0A0C;
-  --theme-elevated-hex: #121214;
-  --theme-rgb-hi: 18, 18, 20;
-  --theme-rgb-lo: 10, 10, 12;
-  --theme-dock-rgb-hi: 18, 18, 20;
-  --theme-dock-rgb-lo: 10, 10, 12;
-  --surface-1: rgba(255, 255, 255, 0.026);
-  --surface-2: rgba(255, 255, 255, 0.04);
-  --surface-2-hov: rgba(255, 255, 255, 0.078);
-  --surface-well: rgba(0, 0, 0, 0.48);
-  --stroke-subtle: rgba(255, 255, 255, 0.072);
-  --stroke-hair: rgba(255, 255, 255, 0.11);
-  --stroke-hi: rgba(255, 255, 255, 0.17);
+  --bg-canvas: #0e0e11;
+  --bg-rail: #121216;
+  --bg-surface-1: #17171c;
+  --bg-surface-2: #1f1f26;
+  --bg-surface-3: #282831;
+  --surface-scrim: #09090c;
+  --bg-solid: #0e0e11;
+  --theme-solid-hex: #0e0e11;
+  --theme-elevated-hex: #17171c;
+  --theme-rgb-hi: 23, 23, 28;
+  --theme-rgb-lo: 14, 14, 17;
+  --theme-dock-rgb-hi: 23, 23, 28;
+  --theme-dock-rgb-lo: 14, 14, 17;
 }
 
 :root[data-theme="midnight"] {
-  --bg-solid: #080E1E;
-  --theme-solid-hex: #080E1E;
-  --theme-elevated-hex: #101932;
-  --theme-rgb-hi: 16, 25, 50;
-  --theme-rgb-lo: 8, 14, 30;
-  --theme-dock-rgb-hi: 18, 28, 56;
-  --theme-dock-rgb-lo: 10, 16, 34;
-  --surface-1: rgba(165, 198, 255, 0.036);
-  --surface-2: rgba(165, 198, 255, 0.05);
-  --surface-2-hov: rgba(165, 198, 255, 0.095);
-  --surface-well: rgba(4, 8, 20, 0.42);
-  --stroke-subtle: rgba(148, 184, 255, 0.09);
-  --stroke-hair: rgba(148, 184, 255, 0.14);
-  --stroke-hi: rgba(165, 198, 255, 0.22);
+  --bg-canvas: #0b101b;
+  --bg-rail: #0e1422;
+  --bg-surface-1: #131a29;
+  --bg-surface-2: #1b2438;
+  --bg-surface-3: #24304a;
+  --surface-scrim: #070b13;
+  --bg-solid: #0b101b;
+  --theme-solid-hex: #0b101b;
+  --theme-elevated-hex: #131a29;
+  --theme-rgb-hi: 19, 26, 41;
+  --theme-rgb-lo: 11, 16, 27;
+  --theme-dock-rgb-hi: 19, 26, 41;
+  --theme-dock-rgb-lo: 11, 16, 27;
 }
 
+:root[data-theme="espresso"] {
+  --bg-canvas: #130f0d;
+  --bg-rail: #171210;
+  --bg-surface-1: #1d1714;
+  --bg-surface-2: #271f1b;
+  --bg-surface-3: #332924;
+  --surface-scrim: #0c0908;
+  --bg-solid: #130f0d;
+  --theme-solid-hex: #130f0d;
+  --theme-elevated-hex: #1d1714;
+  --theme-rgb-hi: 29, 23, 20;
+  --theme-rgb-lo: 19, 15, 13;
+  --theme-dock-rgb-hi: 29, 23, 20;
+  --theme-dock-rgb-lo: 19, 15, 13;
+}
+
+:root[data-theme="pine"],
 :root[data-theme="emerald"] {
-  --bg-solid: #081310;
-  --theme-solid-hex: #081310;
-  --theme-elevated-hex: #10211C;
-  --theme-rgb-hi: 16, 33, 28;
-  --theme-rgb-lo: 8, 19, 16;
-  --theme-dock-rgb-hi: 18, 38, 32;
-  --theme-dock-rgb-lo: 9, 22, 18;
-  --surface-1: rgba(167, 243, 208, 0.034);
-  --surface-2: rgba(167, 243, 208, 0.048);
-  --surface-2-hov: rgba(167, 243, 208, 0.09);
-  --surface-well: rgba(4, 12, 10, 0.40);
-  --stroke-subtle: rgba(140, 230, 195, 0.09);
-  --stroke-hair: rgba(140, 230, 195, 0.135);
-  --stroke-hi: rgba(167, 243, 208, 0.21);
-}
-
-:root[data-theme="amethyst"] {
-  --bg-solid: #100B19;
-  --theme-solid-hex: #100B19;
-  --theme-elevated-hex: #1A1328;
-  --theme-rgb-hi: 26, 19, 40;
-  --theme-rgb-lo: 16, 11, 25;
-  --theme-dock-rgb-hi: 30, 22, 46;
-  --theme-dock-rgb-lo: 18, 12, 28;
-  --surface-1: rgba(216, 194, 255, 0.036);
-  --surface-2: rgba(216, 194, 255, 0.05);
-  --surface-2-hov: rgba(216, 194, 255, 0.092);
-  --surface-well: rgba(10, 6, 18, 0.42);
-  --stroke-subtle: rgba(202, 178, 255, 0.09);
-  --stroke-hair: rgba(202, 178, 255, 0.135);
-  --stroke-hi: rgba(216, 194, 255, 0.21);
+  --bg-canvas: #0b1310;
+  --bg-rail: #0e1714;
+  --bg-surface-1: #131e19;
+  --bg-surface-2: #1a2822;
+  --bg-surface-3: #23342c;
+  --surface-scrim: #070d0b;
+  --bg-solid: #0b1310;
+  --theme-solid-hex: #0b1310;
+  --theme-elevated-hex: #131e19;
+  --theme-rgb-hi: 19, 30, 25;
+  --theme-rgb-lo: 11, 19, 16;
+  --theme-dock-rgb-hi: 19, 30, 25;
+  --theme-dock-rgb-lo: 11, 19, 16;
 }
 
 :root[data-theme="graphite"] {
-  --bg-solid: #121417;
-  --theme-solid-hex: #121417;
-  --theme-elevated-hex: #1B1E24;
-  --theme-rgb-hi: 27, 30, 36;
-  --theme-rgb-lo: 18, 20, 23;
-  --theme-dock-rgb-hi: 30, 34, 40;
-  --theme-dock-rgb-lo: 20, 22, 26;
-  --surface-1: rgba(226, 232, 240, 0.036);
-  --surface-2: rgba(226, 232, 240, 0.052);
-  --surface-2-hov: rgba(226, 232, 240, 0.092);
-  --surface-well: rgba(10, 11, 14, 0.38);
-  --stroke-subtle: rgba(226, 232, 240, 0.085);
-  --stroke-hair: rgba(226, 232, 240, 0.125);
-  --stroke-hi: rgba(226, 232, 240, 0.20);
+  --bg-canvas: #16161a;
+  --bg-rail: #1a1a20;
+  --bg-surface-1: #202026;
+  --bg-surface-2: #292932;
+  --bg-surface-3: #33333e;
+  --surface-scrim: #0d0d10;
+  --bg-solid: #16161a;
+  --theme-solid-hex: #16161a;
+  --theme-elevated-hex: #202026;
+  --theme-rgb-hi: 32, 32, 38;
+  --theme-rgb-lo: 22, 22, 26;
+  --theme-dock-rgb-hi: 32, 32, 38;
+  --theme-dock-rgb-lo: 22, 22, 26;
 }
 
-/* --- 4 Glass Depth Levels (Crystal / Obsidian / Matte / Solid) --- */
-:root[data-glass="crystal"] {
-  --glass-alpha-hi: 0.58;
-  --glass-alpha-lo: 0.52;
-  --glass-fly-hi: 0.59;
-  --glass-fly-lo: 0.54;
-  --glass-pop-hi: 0.94;
-  --glass-pop-lo: 0.95;
-  --glass-preview-hi: 0.76;
-  --glass-preview-lo: 0.72;
-  --glass-ctx-hi: 0.72;
-  --glass-ctx-lo: 0.68;
+:root[data-theme="oled"],
+:root[data-theme="carbon"] {
+  --bg-canvas: #050507;
+  --bg-rail: #0a0a0d;
+  --bg-surface-1: #101014;
+  --bg-surface-2: #18181f;
+  --bg-surface-3: #21212b;
+  --surface-scrim: #030305;
+  --bg-solid: #050507;
+  --theme-solid-hex: #050507;
+  --theme-elevated-hex: #101014;
+  --theme-rgb-hi: 16, 16, 20;
+  --theme-rgb-lo: 5, 5, 7;
+  --theme-dock-rgb-hi: 16, 16, 20;
+  --theme-dock-rgb-lo: 5, 5, 7;
 }
 
-:root[data-glass="obsidian"] {
-  --glass-alpha-hi: 0.74;
-  --glass-alpha-lo: 0.69;
-  --glass-fly-hi: 0.75;
-  --glass-fly-lo: 0.70;
-  --glass-pop-hi: 0.96;
-  --glass-pop-lo: 0.97;
-  --glass-preview-hi: 0.87;
-  --glass-preview-lo: 0.85;
-  --glass-ctx-hi: 0.84;
-  --glass-ctx-lo: 0.82;
+:root[data-theme="basalt"] {
+  --bg-canvas: #111318;
+  --bg-rail: #14171d;
+  --bg-surface-1: #1a1d24;
+  --bg-surface-2: #222630;
+  --bg-surface-3: #2c313d;
+  --surface-scrim: #0a0c10;
+  --bg-solid: #111318;
+  --theme-solid-hex: #111318;
+  --theme-elevated-hex: #1a1d24;
+  --theme-rgb-hi: 26, 29, 36;
+  --theme-rgb-lo: 17, 19, 24;
+  --theme-dock-rgb-hi: 26, 29, 36;
+  --theme-dock-rgb-lo: 17, 19, 24;
 }
 
-:root[data-glass="matte"] {
-  --glass-alpha-hi: 0.88;
-  --glass-alpha-lo: 0.84;
-  --glass-fly-hi: 0.88;
-  --glass-fly-lo: 0.85;
-  --glass-pop-hi: 0.97;
-  --glass-pop-lo: 0.98;
-  --glass-preview-hi: 0.94;
-  --glass-preview-lo: 0.92;
-  --glass-ctx-hi: 0.94;
-  --glass-ctx-lo: 0.92;
+:root[data-theme="amethyst"] {
+  --bg-canvas: #13101a;
+  --bg-rail: #16131f;
+  --bg-surface-1: #1d1827;
+  --bg-surface-2: #272034;
+  --bg-surface-3: #322942;
+  --surface-scrim: #0b0910;
+  --bg-solid: #13101a;
+  --theme-solid-hex: #13101a;
+  --theme-elevated-hex: #1d1827;
+  --theme-rgb-hi: 29, 24, 39;
+  --theme-rgb-lo: 19, 16, 26;
+  --theme-dock-rgb-hi: 29, 24, 39;
+  --theme-dock-rgb-lo: 19, 16, 26;
 }
 
+/* --- Opt-In Glass Depth Presets (Matte opaque 100% default) --- */
+:root[data-glass="matte"],
 :root[data-glass="solid"] {
   --glass-alpha-hi: 1;
   --glass-alpha-lo: 1;
   --glass-fly-hi: 1;
   --glass-fly-lo: 1;
-  --glass-pop-hi: 1;
-  --glass-pop-lo: 1;
-  --glass-preview-hi: 1;
-  --glass-preview-lo: 1;
-  --glass-ctx-hi: 1;
-  --glass-ctx-lo: 1;
+  --glass-pop-hi: 0.97;
+  --glass-pop-lo: 0.98;
+  --glass-preview-hi: 0.97;
+  --glass-preview-lo: 0.97;
+  --glass-ctx-hi: 0.97;
+  --glass-ctx-lo: 0.97;
 }
 
-:root[data-backdrop="none"]:not([data-glass="solid"]) {
-  --glass-alpha-hi: 0.95;
-  --glass-alpha-lo: 0.94;
-  --glass-fly-hi: 0.95;
-  --glass-fly-lo: 0.94;
-  --glass-pop-hi: 0.98;
-  --glass-pop-lo: 0.99;
-  --glass-preview-hi: 0.95;
-  --glass-preview-lo: 0.94;
-  --glass-ctx-hi: 0.95;
-  --glass-ctx-lo: 0.94;
+:root[data-glass="light"],
+:root[data-glass="crystal"] {
+  --glass-alpha-hi: var(--glass-opacity, 0.88);
+  --glass-alpha-lo: var(--glass-opacity, 0.84);
+  --glass-fly-hi: var(--glass-opacity, 0.88);
+  --glass-fly-lo: var(--glass-opacity, 0.84);
+  --glass-pop-hi: 0.97;
+  --glass-pop-lo: 0.98;
+  --glass-preview-hi: 0.92;
+  --glass-preview-lo: 0.90;
+  --glass-ctx-hi: 0.96;
+  --glass-ctx-lo: 0.97;
 }
 
-/* Compose surfaces from active theme RGB × active glass depth alpha */
+:root[data-glass="frosted"],
+:root[data-glass="obsidian"] {
+  --glass-alpha-hi: var(--glass-opacity, 0.74);
+  --glass-alpha-lo: var(--glass-opacity, 0.70);
+  --glass-fly-hi: var(--glass-opacity, 0.75);
+  --glass-fly-lo: var(--glass-opacity, 0.71);
+  --glass-pop-hi: 0.97;
+  --glass-pop-lo: 0.98;
+  --glass-preview-hi: 0.88;
+  --glass-preview-lo: 0.85;
+  --glass-ctx-hi: 0.96;
+  --glass-ctx-lo: 0.97;
+}
+
+:root[data-glass="liquid"] {
+  --glass-alpha-hi: var(--glass-opacity, 0.62);
+  --glass-alpha-lo: var(--glass-opacity, 0.58);
+  --glass-fly-hi: var(--glass-opacity, 0.64);
+  --glass-fly-lo: var(--glass-opacity, 0.60);
+  --glass-pop-hi: 0.97;
+  --glass-pop-lo: 0.98;
+  --glass-preview-hi: 0.84;
+  --glass-preview-lo: 0.80;
+  --glass-ctx-hi: 0.96;
+  --glass-ctx-lo: 0.97;
+}
+
+/* Compose primary surfaces from active theme RGB x continuous opacity */
 :root,
 :root[data-theme],
-:root[data-glass],
-:root[data-backdrop="none"] {
+:root[data-glass] {
+  --surface-shell: rgba(var(--theme-rgb-lo), var(--glass-alpha-hi));
+  --surface-dock: rgba(var(--theme-dock-rgb-lo), var(--glass-alpha-hi));
+  --surface-flyout: rgba(var(--theme-rgb-lo), var(--glass-fly-hi));
+  --surface-pop: var(--bg-elevated, rgba(24, 24, 30, 0.97));
+  --surface-1: var(--bg-surface-1, #17171c);
+  --surface-2: var(--bg-surface-2, #1f1f26);
+  --surface-2-hov: var(--bg-surface-3, #282831);
+}
+
+:root[data-gradients="on"],
+:root[data-gradients="on"][data-theme],
+:root[data-gradients="on"][data-glass] {
   --surface-shell: linear-gradient(
     180deg,
     rgba(var(--theme-rgb-hi), var(--glass-alpha-hi)) 0%,
@@ -215,108 +246,87 @@
     rgba(var(--theme-rgb-hi), var(--glass-fly-hi)) 0%,
     rgba(var(--theme-rgb-lo), var(--glass-fly-lo)) 100%
   );
-  --surface-pop: linear-gradient(
-    180deg,
-    rgba(var(--theme-rgb-hi), var(--glass-pop-hi)) 0%,
-    rgba(var(--theme-rgb-lo), var(--glass-pop-lo)) 100%
-  );
 }
 
+:root[data-glass="matte"],
 :root[data-glass="solid"],
-:root[data-theme][data-glass="solid"],
-:root[data-glass="solid"][data-backdrop="none"] {
+:root[data-glass-opaque="true"] {
+  --surface-shell: var(--bg-canvas, #0e0e11);
+  --surface-dock: var(--bg-canvas, #0e0e11);
+  --surface-flyout: var(--bg-canvas, #0e0e11);
+  --surface-pop: var(--bg-elevated, rgba(24, 24, 30, 0.97));
+}
+
+:root[data-gradients="on"][data-glass="matte"],
+:root[data-gradients="on"][data-glass="solid"],
+:root[data-gradients="on"][data-glass-opaque="true"] {
   --surface-shell: linear-gradient(
     180deg,
-    rgb(var(--theme-rgb-hi)) 0%,
-    var(--theme-solid-hex) 100%
+    var(--bg-surface-1, #17171c) 0%,
+    var(--bg-canvas, #0e0e11) 100%
   );
   --surface-dock: linear-gradient(
     180deg,
-    rgb(var(--theme-dock-rgb-hi)) 0%,
-    var(--theme-solid-hex) 100%
+    var(--bg-surface-1, #17171c) 0%,
+    var(--bg-canvas, #0e0e11) 100%
   );
   --surface-flyout: linear-gradient(
     180deg,
-    rgb(var(--theme-rgb-hi)) 0%,
-    var(--theme-solid-hex) 100%
-  );
-  --surface-pop: linear-gradient(
-    180deg,
-    rgb(var(--theme-rgb-hi)) 0%,
-    var(--theme-solid-hex) 100%
+    var(--bg-surface-1, #17171c) 0%,
+    var(--bg-canvas, #0e0e11) 100%
   );
 }
 
-/* Secondary surfaces follow active theme & glass depth */
+/* Secondary overlays & floating panels stay high-opacity (0.97) */
 .all-apps-drawer,
 .cmd-palette,
 .power-strip,
 .start-toast,
 .tray-ctx-overlay {
-  background: rgba(var(--theme-rgb-hi), 0.99);
+  background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
 }
 
 .start-chassis > .fx-root {
-  background: rgba(var(--theme-rgb-lo), 0.985);
+  background: var(--bg-canvas, #0e0e11);
 }
 
 .settings-modal,
 .tile-edit-modal {
-  background: var(--theme-solid-hex, #0D1017);
+  background: var(--bg-canvas, #0e0e11);
 }
 
 .tile-edit-foot {
-  background: rgba(var(--theme-rgb-lo), 0.88);
+  background: var(--bg-rail, #121216);
 }
 
 .flyout-card.preview-card,
 :root[data-glass] .flyout-card.preview-card {
-  background: linear-gradient(
-    180deg,
-    rgba(var(--theme-rgb-hi), var(--glass-preview-hi)) 0%,
-    rgba(var(--theme-rgb-lo), var(--glass-preview-lo)) 100%
-  );
+  background: rgba(var(--theme-rgb-hi), var(--glass-preview-hi));
 }
 
-:root[data-glass="solid"] .flyout-card.preview-card {
-  background: linear-gradient(
-    180deg,
-    rgb(var(--theme-rgb-hi)) 0%,
-    var(--theme-solid-hex) 100%
-  );
-}
-
-.ctx-card:not(.tile-ctx-menu),
-:root[data-glass] .ctx-card:not(.tile-ctx-menu) {
-  background:
-    radial-gradient(240px 110px at 50% 0%, rgba(var(--accent-rgb), 0.085), transparent 72%),
-    linear-gradient(
-      180deg,
-      rgba(var(--theme-rgb-hi), var(--glass-ctx-hi)) 0%,
-      rgba(var(--theme-rgb-lo), var(--glass-ctx-lo)) 100%
-    );
-}
-
-:root[data-glass="solid"] .ctx-card:not(.tile-ctx-menu) {
-  background:
-    radial-gradient(240px 110px at 50% 0%, rgba(var(--accent-rgb), 0.085), transparent 72%),
-    linear-gradient(180deg, rgb(var(--theme-rgb-hi)) 0%, var(--theme-solid-hex) 100%);
-}
-
+.ctx-card,
 .tile-ctx-menu,
 .flyout-card.ctx-card.tile-ctx-menu,
 .tile-edit-pop,
 .fx-ctx-menu {
-  background:
-    radial-gradient(240px 120px at 50% 0%, rgba(var(--accent-rgb), 0.11), transparent 72%),
-    linear-gradient(
-      180deg,
-      rgba(var(--theme-rgb-hi), 0.96) 0%,
-      rgba(var(--theme-rgb-lo), 0.98) 100%
-    );
+  background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
 }
 
-/* --- Custom Global Accent Mode Override (overrides per-space inline/attr vars) --- */
+/* --- Automatic <70% WCAG AA Contrast Scrim Guard (AD-8 §2, DESIGN.md) --- */
+:root[data-scrim-active="true"] .obs-scrim-surface,
+:root[data-scrim-active="true"] .fx-list,
+:root[data-scrim-active="true"] .fx-grid,
+:root[data-scrim-active="true"] .all-apps-list,
+:root[data-scrim-active="true"] .cmd-list,
+:root[data-scrim-active="true"] .clip-list {
+  background-color: color-mix(
+    in srgb,
+    var(--surface-scrim, #09090c) calc(var(--scrim-alpha, 0.76) * 100%),
+    transparent
+  );
+}
+
+/* --- Custom Global Accent Mode Override --- */
 :root[data-accent-mode="custom"],
 :root[data-accent-mode="custom"] .start-root,
 :root[data-accent-mode="custom"] .tb-root,
@@ -326,158 +336,56 @@
   --accent-rgb: var(--global-accent-rgb) !important;
 }
 
-:root[data-accent-mode="custom"] .chassis-aura,
-:root[data-accent-mode="custom"] .chassis-aura-layer {
-  --aura-rgb: var(--global-accent-rgb) !important;
-}
-
-/* --- No-Gradient Engine (flattens all gradients + hides chassis ambient aura) --- */
-:root[data-gradients="off"],
-:root[data-gradients="off"][data-theme],
-:root[data-gradients="off"][data-glass],
-:root[data-gradients="off"][data-backdrop="none"] {
-  --surface-shell: rgba(var(--theme-rgb-hi), var(--glass-alpha-hi));
-  --surface-dock: rgba(var(--theme-dock-rgb-hi), var(--glass-alpha-hi));
-  --surface-flyout: rgba(var(--theme-rgb-hi), var(--glass-fly-hi));
-  --surface-pop: rgba(var(--theme-rgb-hi), var(--glass-pop-hi));
-}
-
-:root[data-gradients="off"][data-glass="solid"],
-:root[data-gradients="off"][data-theme][data-glass="solid"],
-:root[data-gradients="off"][data-glass="solid"][data-backdrop="none"] {
-  --surface-shell: var(--theme-solid-hex);
-  --surface-dock: var(--theme-solid-hex);
-  --surface-flyout: var(--theme-solid-hex);
-  --surface-pop: var(--theme-solid-hex);
-}
-
+/* --- Strict Anti-Slop Discipline (AD-8 §2, DESIGN.md): Zero Ambient Aura Blobs & Cursor Spotlights --- */
+.chassis-aura,
+.chassis-aura-layer,
+.tb-sheen,
+.taskbar::before,
+.spot-card::before,
+.spot-sheen,
+.app-tile::after,
+.game-card::before,
+.game-card::after,
+.game-sheen,
+.media-ambient,
 :root[data-gradients="off"] .chassis-aura,
-:root[data-gradients="off"] .chassis-aura-layer {
+:root[data-gradients="off"] .chassis-aura-layer,
+:root[data-hover-glow="off"] .tb-sheen,
+:root[data-hover-glow="off"] .spot-sheen,
+:root[data-hover-glow="off"] .media-ambient {
   display: none !important;
   opacity: 0 !important;
 }
 
-:root[data-gradients="off"] .flyout-card.preview-card,
-:root[data-gradients="off"][data-glass] .flyout-card.preview-card {
-  background: rgba(var(--theme-rgb-hi), var(--glass-preview-hi));
-}
-
-:root[data-gradients="off"][data-glass="solid"] .flyout-card.preview-card {
-  background: var(--theme-solid-hex);
-}
-
-:root[data-gradients="off"] .ctx-card:not(.tile-ctx-menu),
-:root[data-gradients="off"][data-glass] .ctx-card:not(.tile-ctx-menu) {
-  background: rgba(var(--theme-rgb-hi), var(--glass-ctx-hi));
-}
-
-:root[data-gradients="off"][data-glass="solid"] .ctx-card:not(.tile-ctx-menu) {
-  background: var(--theme-solid-hex);
-}
-
-:root[data-gradients="off"] .tile-ctx-menu,
-:root[data-gradients="off"] .flyout-card.ctx-card.tile-ctx-menu,
-:root[data-gradients="off"] .tile-edit-pop,
-:root[data-gradients="off"] .fx-ctx-menu,
-:root[data-gradients="off"] .pin-drag-ghost {
-  background: rgba(var(--theme-rgb-hi), 0.97);
-}
-
+/* --- No-Gradient Flat Matte Helpers --- */
 :root[data-gradients="off"] .app-tile.hero {
   background: rgba(var(--tile-rgb, var(--accent-rgb)), 0.11);
 }
 :root[data-gradients="off"] .app-tile.hero:hover {
   background: rgba(var(--tile-rgb, var(--accent-rgb)), 0.16);
 }
-:root[data-gradients="off"] .app-tile.has-custom-color {
-  background: rgba(var(--tile-custom-rgb), 0.11);
-}
-:root[data-gradients="off"] .app-tile.hero.has-custom-color {
-  background: rgba(var(--tile-custom-rgb), 0.15);
-}
-:root[data-gradients="off"] .app-tile.has-custom-color:hover {
-  background: rgba(var(--tile-custom-rgb), 0.18);
-}
-:root[data-gradients="off"] .qlink.has-custom-color {
-  background: rgba(var(--tile-custom-rgb), 0.11);
-}
-:root[data-gradients="off"] .qlink.has-custom-color:hover {
-  background: rgba(var(--tile-custom-rgb), 0.18);
-}
-:root[data-gradients="off"] .tile-edit-preview.has-custom-color {
-  background: rgba(var(--tile-custom-rgb), 0.13);
-}
-
-:root[data-gradients="off"] .media-card.playing {
-  background: var(--surface-1);
-}
-:root[data-gradients="off"] .qs-now-playing,
-:root[data-gradients="off"] .weather-hero {
-  background: var(--surface-well);
-}
-:root[data-gradients="off"] .media-card.playing .album-box {
-  background: rgba(var(--media-ambient-rgb, var(--accent-rgb)), 0.24);
-}
-:root[data-gradients="off"] .m-btn.play,
-:root[data-gradients="off"] .m-btn.primary,
-:root[data-gradients="off"] .m-btn.qs-play-btn {
-  background: rgba(var(--accent-rgb), 0.28);
-}
-:root[data-gradients="off"] .m-btn.play:hover,
-:root[data-gradients="off"] .m-btn.primary:hover,
-:root[data-gradients="off"] .m-btn.qs-play-btn:hover {
-  background: rgba(var(--accent-rgb), 0.40);
-}
-
 :root[data-gradients="off"] .obs-slider-fill,
 :root[data-gradients="off"] .scrub-fill,
 :root[data-gradients="off"] .whp-range-fill,
 :root[data-gradients="off"] .weather-range-fill {
   background: var(--accent);
 }
-:root[data-gradients="off"] .obs-slider-peak {
-  background: rgba(255, 255, 255, 0.34);
+
+/* --- Motion Profiles & Reduced Motion Discipline (EXPERIENCE.md) --- */
+:root[data-motion="none"] *,
+:root[data-motion="none"] *::before,
+:root[data-motion="none"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
 }
 
-:root[data-gradients="off"] .folder-acts,
-:root[data-gradients="off"] .wp-actions {
-  background: rgba(var(--theme-rgb-lo), 0.96);
-}
-:root[data-gradients="off"] .wp-thumb {
-  background: rgba(7, 9, 14, 0.92);
-}
-:root[data-gradients="off"] .lp-screen {
-  background: var(--theme-solid-hex, #0D1017);
-}
-
-/* --- No-Hover-Glow Engine (zero pointer spotlights or hover light bloom) --- */
-:root[data-hover-glow="off"] .tb-sheen,
-:root[data-hover-glow="off"] .taskbar::before,
-:root[data-hover-glow="off"] .spot-card::before,
-:root[data-hover-glow="off"] .spot-sheen,
-:root[data-hover-glow="off"] .app-tile::after,
-:root[data-hover-glow="off"] .game-card::before,
-:root[data-hover-glow="off"] .game-card::after,
-:root[data-hover-glow="off"] .game-sheen,
-:root[data-hover-glow="off"] .media-ambient {
-  display: none !important;
-  opacity: 0 !important;
-}
-
-:root[data-hover-glow="off"] .tb-btn:hover .start-logo-svg,
-:root[data-hover-glow="off"] .tb-btn.start-on .start-logo-svg {
-  filter: none;
-}
-
-:root[data-hover-glow="off"] .tb-btn:hover .start-logo-svg .start-logo-accent {
-  opacity: 0;
-}
-
-:root[data-hover-glow="off"] .app-tile:hover,
-:root[data-hover-glow="off"] .game-card:hover {
-  box-shadow: none;
-}
-
-:root[data-hover-glow="off"] .game-card:hover .game-bg {
-  filter: brightness(0.84) saturate(1.04);
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 80ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 80ms !important;
+  }
 }

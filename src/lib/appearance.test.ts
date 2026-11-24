@@ -252,23 +252,38 @@ describe('appearance engine & presets', () => {
     const themesCssSrc = await readTextAsset('../styles/themes.css');
     const settingsStudioCssSrc = await readTextAsset('../styles/settings-studio.css');
 
-    // 1. main.tsx imports themes.css right after tokens.css and calls applyAppearanceToDocument
+    // 1. main.tsx imports fonts.css -> tokens.css -> themes.css and hydrates from theme.json
+    const fontsIdx = mainSrc.indexOf("import './styles/fonts.css'");
     const tokensIdx = mainSrc.indexOf("import './styles/tokens.css'");
     const themesIdx = mainSrc.indexOf("import './styles/themes.css'");
-    expect(tokensIdx).toBeGreaterThanOrEqual(0);
+    expect(fontsIdx).toBeGreaterThanOrEqual(0);
+    expect(tokensIdx).toBeGreaterThan(fontsIdx);
     expect(themesIdx).toBeGreaterThan(tokensIdx);
-    expect(mainSrc).toContain('applyAppearanceToDocument');
+    expect(mainSrc).toContain('applyThemeProfileToDocument');
+    expect(mainSrc).toContain('theme-updated');
 
     // 2. SpotCard guards pointer sheen transforms when hoverGlow === 'off'
     expect(spotCardSrc).toContain("dataset.hoverGlow === 'off'");
 
-    // 3. themes.css covers all 6 themes, 4 glass levels, custom accent override, no-gradients, no-hover-glow
-    for (const theme of ['obsidian', 'carbon', 'midnight', 'emerald', 'amethyst', 'graphite']) {
+    // 3. themes.css covers all 8 dark bases (+ legacy carbon/emerald aliases), glass presets, scrim & anti-slop rules
+    for (const theme of [
+      'obsidian',
+      'midnight',
+      'espresso',
+      'pine',
+      'graphite',
+      'oled',
+      'basalt',
+      'amethyst',
+      'carbon',
+      'emerald',
+    ]) {
       expect(themesCssSrc).toContain(`:root[data-theme="${theme}"]`);
     }
-    for (const glass of ['crystal', 'obsidian', 'matte', 'solid']) {
+    for (const glass of ['matte', 'light', 'frosted', 'liquid', 'crystal', 'obsidian', 'solid']) {
       expect(themesCssSrc).toContain(`:root[data-glass="${glass}"]`);
     }
+    expect(themesCssSrc).toContain(':root[data-scrim-active="true"]');
     expect(themesCssSrc).toContain(':root[data-accent-mode="custom"]');
     expect(themesCssSrc).toContain('--global-accent');
     expect(themesCssSrc).toContain(':root[data-gradients="off"]');

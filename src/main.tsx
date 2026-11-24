@@ -1,18 +1,23 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import './styles/fonts.css';
 import './styles/tokens.css';
 import './styles/themes.css';
 import { TaskbarView } from './components/TaskbarView';
 import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';
-import { applyAppearanceToDocument } from './lib/appearance';
+import {
+  applyThemeProfileToDocument,
+  DEFAULT_THEME_PROFILE,
+  shouldApplyThemeUpdate,
+  type ThemeProfile,
+} from './lib/theme';
 import {
   getBackdropMode,
-  ipc,
+  getThemeProfile,
   isTauri,
   onEvent,
   type BackdropMode,
-  type TestBarConfig,
 } from './lib/ipc';
 
 const view = new URLSearchParams(window.location.search).get('view') || 'taskbar';
@@ -25,7 +30,15 @@ function applyBackdropMode(mode: unknown) {
 
 if (typeof document !== 'undefined') {
   document.documentElement.dataset.backdrop = 'dcomp';
-  applyAppearanceToDocument(null);
+  let appliedTheme: ThemeProfile | null = null;
+  applyThemeProfileToDocument(DEFAULT_THEME_PROFILE);
+
+  const commitTheme = (next: ThemeProfile | null | undefined) => {
+    if (!next || !shouldApplyThemeUpdate(appliedTheme, next)) {
+      return;
+    }
+    appliedTheme = applyThemeProfileToDocument(next);
+  };
 
   if (isTauri()) {
     void getBackdropMode()
@@ -37,11 +50,11 @@ if (typeof document !== 'undefined') {
       const mode = typeof payload === 'string' ? payload : payload?.mode;
       applyBackdropMode(mode);
     });
-    void ipc<TestBarConfig>('get_config')
-      .then((cfg) => applyAppearanceToDocument(cfg))
+    void getThemeProfile()
+      .then((profile) => commitTheme(profile))
       .catch(() => {});
-    void onEvent<TestBarConfig>('config-updated', (cfg) => {
-      applyAppearanceToDocument(cfg);
+    void onEvent<ThemeProfile>('theme-updated', (profile) => {
+      commitTheme(profile);
     });
   }
 }

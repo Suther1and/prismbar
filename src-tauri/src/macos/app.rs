@@ -7,6 +7,10 @@ use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::config::{self, CustomSpace, PinItem, SpaceHeaderWidget, TestBarConfig};
+use crate::theme_profile::{
+    self, ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
+    ThemeWatcherHandle,
+};
 
 use super::apps_indexer::{self, IndexedApp, IndexedFile};
 use super::battery::{self, PeripheralBattery};
@@ -170,6 +174,8 @@ impl<'de, T: serde::de::DeserializeOwned, R: tauri::Runtime> tauri::ipc::Command
 
 pub struct MacAppState {
     pub config: Mutex<TestBarConfig>,
+    pub theme: Arc<Mutex<ThemeService>>,
+    pub theme_watcher: Mutex<Option<ThemeWatcherHandle>>,
     pub icon_cache: Mutex<IconCache>,
     pub icon_sources: Mutex<HashMap<String, String>>,
     pub installed_apps: Mutex<Vec<IndexedApp>>,
@@ -187,6 +193,10 @@ pub struct MacAppState {
 }
 
 impl MacAppState {
+    fn current_backdrop_depth(&self) -> String {
+        lock_unpoisoned(&self.theme).backdrop_depth_key().to_string()
+    }
+
     fn register_icon_sources(&self, sources: Vec<(String, String)>) {
         if sources.is_empty() {
             return;
@@ -394,7 +404,7 @@ fn show_start(app: &AppHandle) {
             cfg.hidden_battery_ids.clone(),
         )
     };
-    let blur_enabled = !cfg_snapshot.glass_depth.trim().eq_ignore_ascii_case("solid");
+    let blur_enabled = !st.current_backdrop_depth().eq_ignore_ascii_case("solid");
     position_start_window(app, &position_mode);
 
     let _ = app.emit(
@@ -544,10 +554,7 @@ fn apply_toggle_start(app: &AppHandle, force: Option<bool>) {
     let want_open = force.unwrap_or(!currently_open);
     if want_open == currently_open {
         if want_open {
-            let blur_enabled = !lock_unpoisoned(&st.config)
-                .glass_depth
-                .trim()
-                .eq_ignore_ascii_case("solid");
+            let blur_enabled = !st.current_backdrop_depth().eq_ignore_ascii_case("solid");
             if let Some(win) = app.get_webview_window("start") {
                 if let Ok(ns_win) = win.ns_window() {
                     bridge_ffi::show_and_focus_window(ns_win, blur_enabled);
@@ -810,6 +817,47 @@ fn set_autostart(
 }
 
 #[tauri::command]
+fn get_theme_profile(state: State<MacAppState>) -> ThemeProfile {
+    lock_unpoisoned(&state.theme).snapshot()
+}
+
+#[tauri::command]
+fn update_theme_profile(
+    app: AppHandle,
+    state: State<MacAppState>,
+    patch: ThemePatch,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).apply_patch(patch)?;
+    let h = app.clone();
+    let depth = updated.backdrop_depth_key().to_string();
+    let _ = app.run_on_main_thread(move || {
+        sync_window_blur(&h, &depth);
+    });
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn reset_theme_profile(
+    app: AppHandle,
+    state: State<MacAppState>,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).reset_to_defaults()?;
+    let h = app.clone();
+    let depth = updated.backdrop_depth_key().to_string();
+    let _ = app.run_on_main_thread(move || {
+        sync_window_blur(&h, &depth);
+    });
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn consume_theme_recovery_notice(state: State<MacAppState>) -> Option<ThemeRecoveryNotice> {
+    lock_unpoisoned(&state.theme).consume_recovery_notice()
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn set_appearance_settings(
     app: AppHandle,
@@ -820,7 +868,7 @@ fn set_appearance_settings(
     accent_hex: Option<String>,
     accent_rgb: Option<String>,
     surface_gradients: Option<bool>,
-    hover_glow: Option<bool>,
+    _hover_glow: Option<bool>,
     clock_show_seconds: Option<bool>,
     clock_show_weekday: Option<bool>,
     clock_date_format: Option<String>,
@@ -829,23 +877,42 @@ fn set_appearance_settings(
     default_tile_size: Option<String>,
     reset_visuals: Option<bool>,
 ) -> Result<TestBarConfig, String> {
+    let reset_vis = reset_visuals.unwrap_or(false);
+    let has_visual_update = reset_vis
+        || glass_depth.is_some()
+        || theme_preset.is_some()
+        || accent_mode.is_some()
+        || accent_hex.is_some()
+        || accent_rgb.is_some()
+        || surface_gradients.is_some();
+
+    if has_visual_update {
+        let updated_theme = lock_unpoisoned(&state.theme).apply_legacy_bridge_patch(
+            glass_depth,
+            theme_preset,
+            accent_mode,
+            accent_hex,
+            accent_rgb,
+            surface_gradients,
+            reset_vis,
+        )?;
+        let h = app.clone();
+        let depth = updated_theme.backdrop_depth_key().to_string();
+        let _ = app.run_on_main_thread(move || {
+            sync_window_blur(&h, &depth);
+        });
+        let _ = app.emit("theme-updated", &updated_theme);
+    }
+
     let mut inner_err: Option<String> = None;
     let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
         let patch = config::AppearancePatch {
-            glass_depth: glass_depth.clone(),
-            theme_preset: theme_preset.clone(),
-            accent_mode: accent_mode.clone(),
-            accent_hex: accent_hex.clone(),
-            accent_rgb: accent_rgb.clone(),
-            surface_gradients,
-            hover_glow,
             clock_show_seconds,
             clock_show_weekday,
             clock_date_format: clock_date_format.clone(),
             clock_layout: clock_layout.clone(),
             start_remember_space,
             default_tile_size: default_tile_size.clone(),
-            reset_visuals: reset_visuals.unwrap_or(false),
         };
         match config::set_appearance_settings_ext(cfg, patch) {
             Ok(ch) => ch,
@@ -858,11 +925,6 @@ fn set_appearance_settings(
     if let Some(err) = inner_err {
         return Err(err);
     }
-    let h = app.clone();
-    let depth = updated.glass_depth.clone();
-    let _ = app.run_on_main_thread(move || {
-        sync_window_blur(&h, &depth);
-    });
     Ok(updated)
 }
 
@@ -1822,7 +1884,7 @@ async fn import_config_dialog(app: AppHandle) -> Result<Option<TestBarConfig>, S
         }
         let h_pos = h_app.clone();
         let pos = updated.mac_window_position.clone();
-        let depth = updated.glass_depth.clone();
+        let depth = st.current_backdrop_depth();
         let _ = h_app.run_on_main_thread(move || {
             position_start_window(&h_pos, &pos);
             sync_window_blur(&h_pos, &depth);
@@ -2233,11 +2295,15 @@ async fn refresh_peripheral_batteries(app: AppHandle) -> Result<Vec<PeripheralBa
 }
 
 pub fn run() {
+    let initial_theme_service = ThemeService::load_or_init();
+    let initial_glass_depth = initial_theme_service.backdrop_depth_key().to_string();
+    let theme_service = Arc::new(Mutex::new(initial_theme_service));
+    let theme_for_watcher = Arc::clone(&theme_service);
+
     let initial_cfg = config::load_config();
     let initial_pinned_clipboard = initial_cfg.pinned_clipboard.clone();
     let initial_tap_mode = CommandTapMode::from_config_str(&initial_cfg.mac_command_key);
     let initial_pos_mode = initial_cfg.mac_window_position.clone();
-    let initial_glass_depth = initial_cfg.glass_depth.clone();
 
     let start_open = Arc::new(AtomicBool::new(false));
     let start_gen = Arc::new(AtomicU64::new(0));
@@ -2251,6 +2317,8 @@ pub fn run() {
 
     let app_state = MacAppState {
         config: Mutex::new(initial_cfg),
+        theme: theme_service,
+        theme_watcher: Mutex::new(None),
         icon_cache: Mutex::new(IconCache::default()),
         icon_sources: Mutex::new(HashMap::new()),
         installed_apps: Mutex::new(Vec::new()),
@@ -2277,6 +2345,10 @@ pub fn run() {
             set_mac_settings,
             quit_app,
             get_config,
+            get_theme_profile,
+            update_theme_profile,
+            reset_theme_profile,
+            consume_theme_recovery_notice,
             set_autostart,
             set_appearance_settings,
             toggle_start,
@@ -2453,6 +2525,31 @@ pub fn run() {
                     );
                 }
                 sync_window_blur(&handle, &initial_glass_depth);
+                let h_theme = handle.clone();
+                if let Ok(watcher) = theme_profile::start_theme_watcher(
+                    Arc::clone(&theme_for_watcher),
+                    move |ev| match ev {
+                        ThemeWatchEvent::Updated(profile) => {
+                            let h = h_theme.clone();
+                            let depth = profile.backdrop_depth_key().to_string();
+                            let _ = h_theme.run_on_main_thread(move || {
+                                sync_window_blur(&h, &depth);
+                            });
+                            let _ = h_theme.emit("theme-updated", &profile);
+                        }
+                        ThemeWatchEvent::Recovered { profile, notice } => {
+                            let h = h_theme.clone();
+                            let depth = profile.backdrop_depth_key().to_string();
+                            let _ = h_theme.run_on_main_thread(move || {
+                                sync_window_blur(&h, &depth);
+                            });
+                            let _ = h_theme.emit("theme-updated", &profile);
+                            let _ = h_theme.emit_to("start", "theme-recovery-notice", &notice);
+                        }
+                    },
+                ) {
+                    *lock_unpoisoned(&app.state::<MacAppState>().theme_watcher) = Some(watcher);
+                }
                 let h_blur = handle.clone();
                 start_win.on_window_event(move |ev| match ev {
                     tauri::WindowEvent::CloseRequested { api, .. } => {

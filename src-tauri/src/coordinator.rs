@@ -1634,7 +1634,7 @@ mod tests {
 
         assert_eq!(
             conf["app"]["security"]["csp"].as_str(),
-            Some("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
+            Some("default-src 'self'; font-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
         );
     }
 

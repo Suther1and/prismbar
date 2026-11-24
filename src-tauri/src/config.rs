@@ -32,30 +32,6 @@ pub const SECONDARY_TASKBAR_MODE_TESTBAR: &str = "testbar";
 pub const SECONDARY_TASKBAR_MODE_NATIVE: &str = "native";
 pub const SECONDARY_TASKBAR_MODE_HIDDEN: &str = "hidden";
 
-pub const GLASS_DEPTH_CRYSTAL: &str = "crystal";
-pub const GLASS_DEPTH_OBSIDIAN: &str = "obsidian";
-pub const GLASS_DEPTH_MATTE: &str = "matte";
-pub const GLASS_DEPTH_SOLID: &str = "solid";
-
-pub const THEME_PRESET_OBSIDIAN: &str = "obsidian";
-pub const THEME_PRESET_CARBON: &str = "carbon";
-pub const THEME_PRESET_MIDNIGHT: &str = "midnight";
-pub const THEME_PRESET_EMERALD: &str = "emerald";
-pub const THEME_PRESET_AMETHYST: &str = "amethyst";
-pub const THEME_PRESET_GRAPHITE: &str = "graphite";
-
-pub const THEME_PRESETS: &[&str] = &[
-    THEME_PRESET_OBSIDIAN,
-    THEME_PRESET_CARBON,
-    THEME_PRESET_MIDNIGHT,
-    THEME_PRESET_EMERALD,
-    THEME_PRESET_AMETHYST,
-    THEME_PRESET_GRAPHITE,
-];
-
-pub const ACCENT_MODE_PER_SPACE: &str = "per_space";
-pub const ACCENT_MODE_CUSTOM: &str = "custom";
-
 pub const CLOCK_DATE_SHORT: &str = "short";
 pub const CLOCK_DATE_NUMERIC: &str = "numeric";
 pub const CLOCK_DATE_NONE: &str = "none";
@@ -330,66 +306,6 @@ pub fn validate_taskbar_widgets_position(pos: &str) -> Result<&'static str, Stri
     }
 }
 
-pub fn default_theme_preset() -> String {
-    THEME_PRESET_OBSIDIAN.to_string()
-}
-
-pub fn normalize_theme_preset(theme: &str) -> &'static str {
-    let norm = theme.trim().to_ascii_lowercase();
-    for &valid in THEME_PRESETS {
-        if norm == valid {
-            return valid;
-        }
-    }
-    THEME_PRESET_OBSIDIAN
-}
-
-pub fn validate_theme_preset(theme: &str) -> Result<&'static str, String> {
-    let norm = theme.trim().to_ascii_lowercase();
-    for &valid in THEME_PRESETS {
-        if norm == valid {
-            return Ok(valid);
-        }
-    }
-    Err(format!(
-        "Недопустимая тема оформления: '{theme}' (допустимы: {})",
-        THEME_PRESETS.join(", ")
-    ))
-}
-
-pub fn default_accent_mode() -> String {
-    ACCENT_MODE_PER_SPACE.to_string()
-}
-
-pub fn normalize_accent_mode(mode: &str) -> &'static str {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "custom" => ACCENT_MODE_CUSTOM,
-        _ => ACCENT_MODE_PER_SPACE,
-    }
-}
-
-pub fn validate_accent_mode(mode: &str) -> Result<&'static str, String> {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "per_space" => Ok(ACCENT_MODE_PER_SPACE),
-        "custom" => Ok(ACCENT_MODE_CUSTOM),
-        other => Err(format!(
-            "Недопустимый режим акцента: '{other}' (допустимы: per_space, custom)"
-        )),
-    }
-}
-
-pub fn default_global_accent_hex() -> String {
-    "#818CF8".to_string()
-}
-
-pub fn default_global_accent_rgb() -> String {
-    "129,140,248".to_string()
-}
-
-pub fn default_true() -> bool {
-    true
-}
-
 pub fn normalize_tile_section(section: &str) -> Option<&'static str> {
     match section.trim().to_ascii_lowercase().as_str() {
         "main" => Some(TILE_SECTION_MAIN),
@@ -463,31 +379,6 @@ pub fn validate_secondary_taskbar_mode(mode: &str) -> Result<&'static str, Strin
         "hidden" => Ok(SECONDARY_TASKBAR_MODE_HIDDEN),
         other => Err(format!(
             "Недопустимый режим второго монитора: '{other}' (допустимы: testbar, native, hidden)"
-        )),
-    }
-}
-
-pub fn default_glass_depth() -> String {
-    GLASS_DEPTH_OBSIDIAN.to_string()
-}
-
-pub fn normalize_glass_depth(depth: &str) -> &'static str {
-    match depth.trim().to_ascii_lowercase().as_str() {
-        "crystal" => GLASS_DEPTH_CRYSTAL,
-        "matte" => GLASS_DEPTH_MATTE,
-        "solid" => GLASS_DEPTH_SOLID,
-        _ => GLASS_DEPTH_OBSIDIAN,
-    }
-}
-
-pub fn validate_glass_depth(depth: &str) -> Result<&'static str, String> {
-    match depth.trim().to_ascii_lowercase().as_str() {
-        "crystal" => Ok(GLASS_DEPTH_CRYSTAL),
-        "obsidian" => Ok(GLASS_DEPTH_OBSIDIAN),
-        "matte" => Ok(GLASS_DEPTH_MATTE),
-        "solid" => Ok(GLASS_DEPTH_SOLID),
-        other => Err(format!(
-            "Недопустимая глубина стекла: '{other}' (допустимы: crystal, obsidian, matte, solid)"
         )),
     }
 }
@@ -855,20 +746,6 @@ pub struct TestBarConfig {
     pub secondary_taskbar_mode: String, // "testbar" | "native" | "hidden"
     #[serde(default)]
     pub autostart: bool,
-    #[serde(default = "default_glass_depth")]
-    pub glass_depth: String, // "crystal" | "obsidian" | "matte" | "solid"
-    #[serde(default = "default_theme_preset")]
-    pub theme_preset: String, // "obsidian" | "carbon" | "midnight" | "emerald" | "amethyst" | "graphite"
-    #[serde(default = "default_accent_mode")]
-    pub accent_mode: String, // "per_space" | "custom"
-    #[serde(default = "default_global_accent_hex")]
-    pub accent_hex: String,
-    #[serde(default = "default_global_accent_rgb")]
-    pub accent_rgb: String,
-    #[serde(default = "default_true")]
-    pub surface_gradients: bool,
-    #[serde(default = "default_true")]
-    pub hover_glow: bool,
     #[serde(default)]
     pub clock_show_seconds: bool,
     #[serde(default)]
@@ -2304,35 +2181,6 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
         changed = true;
     }
 
-    let desired_glass = normalize_glass_depth(&cfg.glass_depth);
-    if cfg.glass_depth != desired_glass {
-        cfg.glass_depth = desired_glass.to_string();
-        changed = true;
-    }
-
-    let desired_theme = normalize_theme_preset(&cfg.theme_preset);
-    if cfg.theme_preset != desired_theme {
-        cfg.theme_preset = desired_theme.to_string();
-        changed = true;
-    }
-
-    let desired_accent_mode = normalize_accent_mode(&cfg.accent_mode);
-    if cfg.accent_mode != desired_accent_mode {
-        cfg.accent_mode = desired_accent_mode.to_string();
-        changed = true;
-    }
-
-    let (clean_acc_hex, clean_acc_rgb) =
-        sanitize_accent_hex_rgb(Some(&cfg.accent_hex), Some(&cfg.accent_rgb));
-    if cfg.accent_hex != clean_acc_hex {
-        cfg.accent_hex = clean_acc_hex;
-        changed = true;
-    }
-    if cfg.accent_rgb != clean_acc_rgb {
-        cfg.accent_rgb = clean_acc_rgb;
-        changed = true;
-    }
-
     let desired_date_fmt = normalize_clock_date_format(&cfg.clock_date_format);
     if cfg.clock_date_format != desired_date_fmt {
         cfg.clock_date_format = desired_date_fmt.to_string();
@@ -3194,13 +3042,6 @@ impl Default for TestBarConfig {
             bar_mode: "dock".to_string(),
             secondary_taskbar_mode: default_secondary_taskbar_mode(),
             autostart: false,
-            glass_depth: default_glass_depth(),
-            theme_preset: default_theme_preset(),
-            accent_mode: default_accent_mode(),
-            accent_hex: default_global_accent_hex(),
-            accent_rgb: default_global_accent_rgb(),
-            surface_gradients: true,
-            hover_glow: true,
             clock_show_seconds: false,
             clock_show_weekday: false,
             clock_date_format: default_clock_date_format(),
@@ -4505,20 +4346,12 @@ pub fn delete_game_combo(cfg: &mut TestBarConfig, id: &str) -> bool {
 
 #[derive(Debug, Default, Clone)]
 pub struct AppearancePatch {
-    pub glass_depth: Option<String>,
-    pub theme_preset: Option<String>,
-    pub accent_mode: Option<String>,
-    pub accent_hex: Option<String>,
-    pub accent_rgb: Option<String>,
-    pub surface_gradients: Option<bool>,
-    pub hover_glow: Option<bool>,
     pub clock_show_seconds: Option<bool>,
     pub clock_show_weekday: Option<bool>,
     pub clock_date_format: Option<String>,
     pub clock_layout: Option<String>,
     pub start_remember_space: Option<bool>,
     pub default_tile_size: Option<String>,
-    pub reset_visuals: bool,
 }
 
 pub fn set_appearance_settings_ext(
@@ -4527,86 +4360,6 @@ pub fn set_appearance_settings_ext(
 ) -> Result<bool, String> {
     let mut changed = false;
 
-    if patch.reset_visuals {
-        if cfg.glass_depth != GLASS_DEPTH_OBSIDIAN {
-            cfg.glass_depth = GLASS_DEPTH_OBSIDIAN.to_string();
-            changed = true;
-        }
-        if cfg.theme_preset != THEME_PRESET_OBSIDIAN {
-            cfg.theme_preset = THEME_PRESET_OBSIDIAN.to_string();
-            changed = true;
-        }
-        if cfg.accent_mode != ACCENT_MODE_PER_SPACE {
-            cfg.accent_mode = ACCENT_MODE_PER_SPACE.to_string();
-            changed = true;
-        }
-        let def_hex = default_global_accent_hex();
-        let def_rgb = default_global_accent_rgb();
-        if cfg.accent_hex != def_hex {
-            cfg.accent_hex = def_hex;
-            changed = true;
-        }
-        if cfg.accent_rgb != def_rgb {
-            cfg.accent_rgb = def_rgb;
-            changed = true;
-        }
-        if !cfg.surface_gradients {
-            cfg.surface_gradients = true;
-            changed = true;
-        }
-        if !cfg.hover_glow {
-            cfg.hover_glow = true;
-            changed = true;
-        }
-    }
-
-    if let Some(depth) = patch.glass_depth {
-        let valid = validate_glass_depth(&depth)?;
-        if cfg.glass_depth != valid {
-            cfg.glass_depth = valid.to_string();
-            changed = true;
-        }
-    }
-    if let Some(theme) = patch.theme_preset {
-        let valid = validate_theme_preset(&theme)?;
-        if cfg.theme_preset != valid {
-            cfg.theme_preset = valid.to_string();
-            changed = true;
-        }
-    }
-    if let Some(mode) = patch.accent_mode {
-        let valid = validate_accent_mode(&mode)?;
-        if cfg.accent_mode != valid {
-            cfg.accent_mode = valid.to_string();
-            changed = true;
-        }
-    }
-    if patch.accent_hex.is_some() || patch.accent_rgb.is_some() {
-        let (hex, rgb) = sanitize_accent_hex_rgb(
-            patch.accent_hex.as_deref().or(Some(&cfg.accent_hex)),
-            patch.accent_rgb.as_deref(),
-        );
-        if cfg.accent_hex != hex {
-            cfg.accent_hex = hex;
-            changed = true;
-        }
-        if cfg.accent_rgb != rgb {
-            cfg.accent_rgb = rgb;
-            changed = true;
-        }
-    }
-    if let Some(grad) = patch.surface_gradients {
-        if cfg.surface_gradients != grad {
-            cfg.surface_gradients = grad;
-            changed = true;
-        }
-    }
-    if let Some(glow) = patch.hover_glow {
-        if cfg.hover_glow != glow {
-            cfg.hover_glow = glow;
-            changed = true;
-        }
-    }
     if let Some(sec) = patch.clock_show_seconds {
         if cfg.clock_show_seconds != sec {
             cfg.clock_show_seconds = sec;
@@ -4651,7 +4404,6 @@ pub fn set_appearance_settings_ext(
 
 pub fn set_appearance_settings(
     cfg: &mut TestBarConfig,
-    glass_depth: Option<String>,
     clock_show_seconds: Option<bool>,
     clock_show_weekday: Option<bool>,
     start_remember_space: Option<bool>,
@@ -4659,7 +4411,6 @@ pub fn set_appearance_settings(
     set_appearance_settings_ext(
         cfg,
         AppearancePatch {
-            glass_depth,
             clock_show_seconds,
             clock_show_weekday,
             start_remember_space,
@@ -6734,7 +6485,6 @@ mod tests {
                 p.alt_action
             );
         }
-        assert_eq!(cfg.glass_depth, GLASS_DEPTH_OBSIDIAN);
         assert!(!cfg.clock_show_seconds);
         assert!(!cfg.clock_show_weekday);
         assert!(!cfg.start_remember_space);
@@ -6831,11 +6581,17 @@ mod tests {
         assert!(delete_game_combo(&mut cfg, "combo-test"));
         assert!(!cfg.game_combos.iter().any(|c| c.id == "combo-test"));
 
-        // 5. Appearance settings
-        assert!(set_appearance_settings(&mut cfg, Some("crystal".into()), Some(true), Some(true), Some(true)).unwrap());
-        assert_eq!(cfg.glass_depth, GLASS_DEPTH_CRYSTAL);
+        // 5. Behavioral settings (visual theme state retired to ObsidianShell/theme.json per AD-8)
+        assert!(set_appearance_settings(&mut cfg, Some(true), Some(true), Some(true)).unwrap());
         assert!(cfg.clock_show_seconds && cfg.clock_show_weekday && cfg.start_remember_space);
-        assert!(set_appearance_settings(&mut cfg, Some("light".into()), None, None, None).is_err());
+        assert!(set_appearance_settings_ext(
+            &mut cfg,
+            AppearancePatch {
+                clock_date_format: Some("bogus".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
 
         // 6. Hidden tray keys
         assert!(hide_tray_key(&mut cfg, "Steam.EXE"));
@@ -6855,11 +6611,39 @@ mod tests {
         assert!(cfg.frecency.contains_key("item-239"));
         assert!(!cfg.frecency.contains_key("item-0"));
 
-        // 8. Export & import roundtrip + invalid rejection
+        // 8. Export & import roundtrip + invalid rejection + retired visual keys omitted (AD-8)
         let exported = export_config_json(&cfg).expect("export json");
+        for retired_key in [
+            "\"glassDepth\"",
+            "\"themePreset\"",
+            "\"accentMode\"",
+            "\"accentHex\"",
+            "\"accentRgb\"",
+            "\"surfaceGradients\"",
+            "\"hoverGlow\"",
+        ] {
+            // Note: space definitions still have accentHex/accentRgb inside spaces[], so check top-level JSON object
+            let val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+            let key_clean = retired_key.trim_matches('"');
+            assert!(
+                val.get(key_clean).is_none(),
+                "config.json must not serialize retired visual key '{key_clean}' (AD-8)"
+            );
+        }
         let imported = import_config_json(&exported).expect("import json");
-        assert_eq!(imported.glass_depth, GLASS_DEPTH_CRYSTAL);
+        assert!(imported.clock_show_seconds);
         assert_eq!(imported.frecency.len(), MAX_FRECENCY_ENTRIES);
+        // Importing legacy config containing visual keys drops them cleanly on re-export
+        let legacy_with_visuals = r##"{"barMode":"edge","themePreset":"carbon","glassDepth":"crystal","accentMode":"custom","accentHex":"#34d399","surfaceGradients":false,"hoverGlow":false,"clockShowSeconds":true}"##;
+        let imported_legacy = import_config_json(legacy_with_visuals).expect("import legacy json");
+        assert_eq!(imported_legacy.bar_mode, "edge");
+        assert!(imported_legacy.clock_show_seconds);
+        let reexported: serde_json::Value =
+            serde_json::from_str(&export_config_json(&imported_legacy).unwrap()).unwrap();
+        assert!(reexported.get("themePreset").is_none());
+        assert!(reexported.get("glassDepth").is_none());
+        assert!(reexported.get("surfaceGradients").is_none());
+        assert!(reexported.get("hoverGlow").is_none());
         assert!(import_config_json("").is_err());
         assert!(import_config_json("[]").is_err());
         assert!(import_config_json("{broken").is_err());
@@ -8288,16 +8072,10 @@ mod tests {
             ]
         );
 
-        // Theme, solid background, no-gradient, no-glow, clock formats, reset_visuals
+        // Clock formats & default tile size stay in config.json (visual theme retired to theme.json)
         assert!(set_appearance_settings_ext(
             &mut cfg,
             AppearancePatch {
-                glass_depth: Some("solid".into()),
-                theme_preset: Some("carbon".into()),
-                accent_mode: Some("custom".into()),
-                accent_hex: Some("#34D399".into()),
-                surface_gradients: Some(false),
-                hover_glow: Some(false),
                 clock_date_format: Some("none".into()),
                 clock_layout: Some("single".into()),
                 default_tile_size: Some("small".into()),
@@ -8305,28 +8083,9 @@ mod tests {
             }
         )
         .unwrap());
-        assert_eq!(cfg.glass_depth, "solid");
-        assert_eq!(cfg.theme_preset, "carbon");
-        assert_eq!(cfg.accent_mode, "custom");
-        assert!(!cfg.surface_gradients);
-        assert!(!cfg.hover_glow);
         assert_eq!(cfg.clock_date_format, "none");
         assert_eq!(cfg.clock_layout, "single");
         assert_eq!(cfg.default_tile_size, "small");
-
-        assert!(set_appearance_settings_ext(
-            &mut cfg,
-            AppearancePatch {
-                reset_visuals: true,
-                ..Default::default()
-            }
-        )
-        .unwrap());
-        assert_eq!(cfg.glass_depth, "obsidian");
-        assert_eq!(cfg.theme_preset, "obsidian");
-        assert_eq!(cfg.accent_mode, "per_space");
-        assert!(cfg.surface_gradients);
-        assert!(cfg.hover_glow);
 
         // Quick notes & todos CRUD
         assert!(set_quick_notes_text(&mut cfg, "Купить кофе"));
@@ -8407,14 +8166,16 @@ mod tests {
         let primary = root.join("PrismBar").join("config.json");
 
         let mut old_cfg = TestBarConfig::default();
-        old_cfg.theme_preset = "emerald".to_string();
-        old_cfg.glass_depth = "crystal".to_string();
+        old_cfg.bar_mode = "edge".to_string();
+        old_cfg.clock_layout = "single".to_string();
+        old_cfg.start_remember_space = true;
         save_config_to(&legacy, &old_cfg).expect("write legacy config");
         assert!(!primary.exists());
 
         let migrated = load_config_with_migration(&primary, &legacy);
-        assert_eq!(migrated.theme_preset, "emerald");
-        assert_eq!(migrated.glass_depth, "crystal");
+        assert_eq!(migrated.bar_mode, "edge");
+        assert_eq!(migrated.clock_layout, "single");
+        assert!(migrated.start_remember_space);
         assert!(primary.exists(), "migrated PrismBar config must be persisted");
 
         let _ = fs::remove_dir_all(&root);

@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import type { ThemePatch, ThemeProfile, ThemeRecoveryNotice } from './theme';
 
 export type TileSize = 'small' | 'hero' | 'compact';
 export type TileSection = 'main' | 'bottom';
@@ -1105,6 +1106,22 @@ export function animateSurfaceOut(
 
 export function getBackdropMode(): Promise<BackdropMode> {
   return ipc<BackdropMode>('get_backdrop_mode');
+}
+
+export function getThemeProfile(): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('get_theme_profile');
+}
+
+export function updateThemeProfile(patch: ThemePatch): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('update_theme_profile', { patch });
+}
+
+export function resetThemeProfile(): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('reset_theme_profile');
+}
+
+export function consumeThemeRecoveryNotice(): Promise<ThemeRecoveryNotice | null> {
+  return ipc<ThemeRecoveryNotice | null>('consume_theme_recovery_notice');
 }
 
 export function getOpenWindows(

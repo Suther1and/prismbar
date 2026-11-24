@@ -23,6 +23,7 @@ pub mod quick_toggles;
 pub mod system_widgets;
 #[cfg(target_os = "windows")]
 pub mod telemetry;
+pub mod theme_profile;
 pub mod updater;
 #[cfg(target_os = "windows")]
 pub mod weather;
@@ -70,6 +71,10 @@ use network_monitor::NetworkSnapshot;
 use quick_toggles::QuickTogglesState;
 use system_widgets::{ClipboardEntry, NetworkInfo, PeripheralBattery, SessionAlert, TrayAppItem};
 use telemetry::TelemetryState;
+use theme_profile::{
+    ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
+    ThemeWatcherHandle,
+};
 use win_shell::{ShellAppBarEvent, ShellHookEvent, WatchdogArgs};
 use windows_tracker::{AppWindowGroup, JumpListItem};
 
@@ -161,6 +166,8 @@ pub struct StartSentSnapshot {
 
 pub struct AppState {
     pub config: Mutex<TestBarConfig>,
+    pub theme: Arc<Mutex<ThemeService>>,
+    pub theme_watcher: Mutex<Option<ThemeWatcherHandle>>,
     pub icon_cache: Mutex<IconCache>,
     pub icon_sources: Mutex<HashMap<String, String>>,
     pub last_window_groups: Mutex<Vec<AppWindowGroup>>,
@@ -206,6 +213,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn current_backdrop_depth(&self) -> String {
+        lock_unpoisoned(&self.theme).backdrop_depth_key().to_string()
+    }
+
     fn sync_overlay_flag(&self, coord: &WindowCoordinator) {
         let overlay_open = coord.has_open_overlay();
         self.overlay_open.store(overlay_open, Ordering::Release);
@@ -1171,10 +1182,8 @@ fn read_taskbar_layout_if_allowed(state: &AppState) -> Option<TaskbarLayoutInput
     if !lock_unpoisoned(&state.coordinator).should_apply_taskbar_bounds() {
         return None;
     }
-    let (bar_mode, glass_depth) = {
-        let cfg = lock_unpoisoned(&state.config);
-        (cfg.bar_mode.clone(), cfg.glass_depth.clone())
-    };
+    let bar_mode = lock_unpoisoned(&state.config).bar_mode.clone();
+    let glass_depth = state.current_backdrop_depth();
     let logical_content_w = *lock_unpoisoned(&state.taskbar_content_width);
     Some(TaskbarLayoutInput {
         bar_mode,
@@ -1240,14 +1249,11 @@ fn position_secondary_taskbar_window(app: &AppHandle) {
     if !lock_unpoisoned(&st.coordinator).should_apply_secondary_taskbar_bounds() {
         return;
     }
-    let (bar_mode, sec_mode, glass_depth) = {
+    let (bar_mode, sec_mode) = {
         let cfg = lock_unpoisoned(&st.config);
-        (
-            cfg.bar_mode.clone(),
-            cfg.secondary_taskbar_mode.clone(),
-            cfg.glass_depth.clone(),
-        )
+        (cfg.bar_mode.clone(), cfg.secondary_taskbar_mode.clone())
     };
+    let glass_depth = st.current_backdrop_depth();
     if sec_mode != config::SECONDARY_TASKBAR_MODE_TESTBAR {
         return;
     }
@@ -1278,15 +1284,15 @@ fn position_secondary_taskbar_window(app: &AppHandle) {
 
 fn sync_secondary_taskbar(app: &AppHandle) {
     let st = app.state::<AppState>();
-    let (cfg_snapshot, bar_mode, sec_mode, glass_depth) = {
+    let (cfg_snapshot, bar_mode, sec_mode) = {
         let cfg = lock_unpoisoned(&st.config);
         (
             cfg.clone(),
             cfg.bar_mode.clone(),
             cfg.secondary_taskbar_mode.clone(),
-            cfg.glass_depth.clone(),
         )
     };
+    let glass_depth = st.current_backdrop_depth();
     win_shell::apply_secondary_taskbar_mode_to_native(&sec_mode, st.hide_native);
 
     let Some(tb2) = app.get_webview_window("taskbar-secondary") else {
@@ -1536,7 +1542,7 @@ fn apply_surface_measured_height(
     let Some(mh) = measured_height.filter(|h| h.is_finite()) else {
         return;
     };
-    let glass_depth = lock_unpoisoned(&st.config).glass_depth.clone();
+    let glass_depth = st.current_backdrop_depth();
     match surface {
         "start" => {
             if mh < 240.0 || st.start_anim_gen.load(Ordering::SeqCst) != gen {
@@ -2051,7 +2057,7 @@ fn apply_coordinator_actions(
         let target_mon_req = actions.start_target_monitor.as_deref();
         let (mon, sf, resolved_monitor) = resolve_start_monitor_and_scale(app, target_mon_req);
         let rect = compute_start_bounds(mon, sf);
-        let glass_depth = lock_unpoisoned(&st.config).glass_depth.clone();
+        let glass_depth = st.current_backdrop_depth();
         let (start_insets, start_radius) = start_backdrop_insets_and_radius(sf);
 
         *lock_unpoisoned(&st.active_start_metrics) = Some(ActiveSurfaceMetrics {
@@ -2281,7 +2287,7 @@ fn apply_coordinator_actions(
             enriched.anchor_origin_x = Some(layout.anchor_origin_x);
             *lock_unpoisoned(&st.last_flyout_req) = Some(enriched.clone());
 
-            let glass_depth = lock_unpoisoned(&st.config).glass_depth.clone();
+            let glass_depth = st.current_backdrop_depth();
             let (fly_insets, fly_radius) =
                 flyout_backdrop_insets_and_radius(req.kind, layout.scale_factor);
 
@@ -2972,7 +2978,7 @@ fn resize_flyout(app: AppHandle, state: State<AppState>, width: Option<i32>, hei
         req.height = height.clamp(48, 620);
         req.clone()
     };
-    let glass_depth = lock_unpoisoned(&state.config).glass_depth.clone();
+    let glass_depth = state.current_backdrop_depth();
     if let Some(fly) = app.get_webview_window("flyout") {
         if let Some(hwnd) = win_hwnd(&fly) {
             let layout = position_flyout_window(&app, &fly, hwnd, &updated_req);
@@ -4392,6 +4398,39 @@ fn delete_game_combo(
 }
 
 #[tauri::command]
+fn get_theme_profile(state: State<AppState>) -> ThemeProfile {
+    lock_unpoisoned(&state.theme).snapshot()
+}
+
+#[tauri::command]
+fn update_theme_profile(
+    app: AppHandle,
+    state: State<AppState>,
+    patch: ThemePatch,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).apply_patch(patch)?;
+    backdrop::set_glass_depth(updated.backdrop_depth_key());
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn reset_theme_profile(
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).reset_to_defaults()?;
+    backdrop::set_glass_depth(updated.backdrop_depth_key());
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn consume_theme_recovery_notice(state: State<AppState>) -> Option<ThemeRecoveryNotice> {
+    lock_unpoisoned(&state.theme).consume_recovery_notice()
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn set_appearance_settings(
     app: AppHandle,
@@ -4402,7 +4441,7 @@ fn set_appearance_settings(
     accent_hex: Option<String>,
     accent_rgb: Option<String>,
     surface_gradients: Option<bool>,
-    hover_glow: Option<bool>,
+    _hover_glow: Option<bool>,
     clock_show_seconds: Option<bool>,
     clock_show_weekday: Option<bool>,
     clock_date_format: Option<String>,
@@ -4411,24 +4450,38 @@ fn set_appearance_settings(
     default_tile_size: Option<String>,
     reset_visuals: Option<bool>,
 ) -> Result<TestBarConfig, String> {
+    let reset_vis = reset_visuals.unwrap_or(false);
+    let has_visual_update = reset_vis
+        || glass_depth.is_some()
+        || theme_preset.is_some()
+        || accent_mode.is_some()
+        || accent_hex.is_some()
+        || accent_rgb.is_some()
+        || surface_gradients.is_some();
+
+    if has_visual_update {
+        let updated_theme = lock_unpoisoned(&state.theme).apply_legacy_bridge_patch(
+            glass_depth,
+            theme_preset,
+            accent_mode,
+            accent_hex,
+            accent_rgb,
+            surface_gradients,
+            reset_vis,
+        )?;
+        backdrop::set_glass_depth(updated_theme.backdrop_depth_key());
+        let _ = app.emit("theme-updated", &updated_theme);
+    }
+
     let mut inner_err: Option<String> = None;
-    let glass_changed_hint = glass_depth.is_some() || reset_visuals.unwrap_or(false);
     let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
         let patch = config::AppearancePatch {
-            glass_depth: glass_depth.clone(),
-            theme_preset: theme_preset.clone(),
-            accent_mode: accent_mode.clone(),
-            accent_hex: accent_hex.clone(),
-            accent_rgb: accent_rgb.clone(),
-            surface_gradients,
-            hover_glow,
             clock_show_seconds,
             clock_show_weekday,
             clock_date_format: clock_date_format.clone(),
             clock_layout: clock_layout.clone(),
             start_remember_space,
             default_tile_size: default_tile_size.clone(),
-            reset_visuals: reset_visuals.unwrap_or(false),
         };
         match config::set_appearance_settings_ext(cfg, patch) {
             Ok(changed) => changed,
@@ -4440,9 +4493,6 @@ fn set_appearance_settings(
     })?;
     if let Some(err) = inner_err {
         return Err(err);
-    }
-    if glass_changed_hint {
-        backdrop::set_glass_depth(&updated.glass_depth);
     }
     Ok(updated)
 }
@@ -4763,7 +4813,7 @@ async fn import_config_dialog(app: AppHandle) -> Result<Option<TestBarConfig>, S
         }
         let h_sync = app.clone();
         let bar_mode = updated.bar_mode.clone();
-        let glass_depth = updated.glass_depth.clone();
+        let glass_depth = state.current_backdrop_depth();
         let hide_native = state.hide_native;
         let _ = app.run_on_main_thread(move || {
             backdrop::set_glass_depth(&glass_depth);
@@ -5478,6 +5528,19 @@ pub fn run(hide_native: bool) {
         win_shell::spawn_watchdog(captured_wa);
     }
 
+    // Load or migrate Ecosystem Theme Profile (`%APPDATA%\ObsidianShell\theme.json`) BEFORE
+    // `config::load_config()` so first-run migration reads legacy visual fields prior to rewrite (AD-8).
+    let initial_theme_service = ThemeService::load_or_init();
+    if let Some(notice) = initial_theme_service.peek_recovery_notice() {
+        let _ = system_widgets::push_session_alert(
+            "warn",
+            "Профиль темы восстановлен",
+            Some(notice.message.clone()),
+        );
+    }
+    let initial_glass_depth = initial_theme_service.backdrop_depth_key().to_string();
+    let theme_service = Arc::new(Mutex::new(initial_theme_service));
+
     let initial_cfg = config::load_config();
     let initial_autostart = initial_cfg.autostart;
     let initial_pinned_clipboard = initial_cfg.pinned_clipboard.clone();
@@ -5502,10 +5565,12 @@ pub fn run(hide_native: bool) {
         Arc::new(AtomicU64::new(monotonic_ms().saturating_add(2000)));
     let index_refresh_running = Arc::new(AtomicBool::new(false));
     let start_hydration_running = Arc::new(AtomicBool::new(false));
-    let initial_glass_depth = initial_cfg.glass_depth.clone();
     win_shell::set_overlay_open_hint(false);
+    let theme_for_watcher = Arc::clone(&theme_service);
     let app_state = AppState {
         config: Mutex::new(initial_cfg),
+        theme: theme_service,
+        theme_watcher: Mutex::new(None),
         icon_cache: Mutex::new(IconCache::default()),
         icon_sources: Mutex::new(HashMap::new()),
         last_window_groups: Mutex::new(Vec::new()),
@@ -5564,6 +5629,10 @@ pub fn run(hide_native: bool) {
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_theme_profile,
+            update_theme_profile,
+            reset_theme_profile,
+            consume_theme_recovery_notice,
             set_bar_mode,
             set_secondary_taskbar_mode,
             set_autostart,
@@ -5702,6 +5771,31 @@ pub fn run(hide_native: bool) {
         .setup(move |app| {
             let handle = app.handle().clone();
             backdrop::set_glass_depth(&initial_glass_depth);
+
+            // Live 40ms-debounced watcher on %APPDATA%\ObsidianShell\theme.json (AD-8)
+            let h_theme = handle.clone();
+            if let Ok(watcher) = theme_profile::start_theme_watcher(
+                Arc::clone(&theme_for_watcher),
+                move |ev| match ev {
+                    ThemeWatchEvent::Updated(profile) => {
+                        backdrop::set_glass_depth(profile.backdrop_depth_key());
+                        let _ = h_theme.emit("theme-updated", &profile);
+                    }
+                    ThemeWatchEvent::Recovered { profile, notice } => {
+                        backdrop::set_glass_depth(profile.backdrop_depth_key());
+                        let _ = h_theme.emit("theme-updated", &profile);
+                        let _ = system_widgets::push_session_alert(
+                            "warn",
+                            "Профиль темы восстановлен",
+                            Some(notice.message.clone()),
+                        );
+                        emit_session_alerts_if_calendar_open(&h_theme);
+                        let _ = h_theme.emit_to("start", "theme-recovery-notice", &notice);
+                    }
+                },
+            ) {
+                *lock_unpoisoned(&app.state::<AppState>().theme_watcher) = Some(watcher);
+            }
 
             // Style & subclass all 4 pre-warmed transparent borderless shell windows
             if let Some(tb) = app.get_webview_window("taskbar") {
@@ -6312,6 +6406,8 @@ mod integration_tests {
         cfg.bar_mode = bar_mode.to_string();
         AppState {
             config: Mutex::new(cfg),
+            theme: Arc::new(Mutex::new(ThemeService::in_memory_default_for_tests())),
+            theme_watcher: Mutex::new(None),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
             last_window_groups: Mutex::new(Vec::new()),

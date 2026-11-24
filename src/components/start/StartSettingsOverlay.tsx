@@ -2,12 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/widgets.css';
 import '../../styles/settings-studio.css';
 import {
-  applyAppearanceToDocument,
   GLASS_DEPTH_OPTIONS,
   GLOBAL_ACCENT_PALETTE,
   resolveAppearanceState,
   THEME_PRESETS,
 } from '../../lib/appearance';
+import type { ThemeProfile } from '../../lib/theme';
 import { formatCityOptionSubtitle, formatIpcError } from '../../lib/flyoutLogic';
 import {
   openAccessibilitySettings,
@@ -66,6 +66,7 @@ import {
 export interface StartSettingsOverlayProps {
   open: boolean;
   config: TestBarConfig | null;
+  themeProfile?: ThemeProfile | null;
   onClose: () => void;
   onSetBarMode: (mode: 'dock' | 'edge') => Promise<void>;
   onSetSecondaryMode: (mode: SecondaryTaskbarMode) => Promise<void>;
@@ -384,6 +385,7 @@ interface StudioBlock {
 export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   open,
   config,
+  themeProfile,
   onClose,
   onSetBarMode,
   onSetSecondaryMode,
@@ -448,12 +450,6 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   const citySearchSeqRef = useRef(0);
 
   useEffect(() => {
-    if (config) {
-      applyAppearanceToDocument(config);
-    }
-  }, [config]);
-
-  useEffect(() => {
     if (open) {
       setSettingsError(null);
     } else {
@@ -500,7 +496,31 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
     return () => window.clearTimeout(timer);
   }, [open, activeTab, searchQuery, cityQuery, isMac]);
 
-  const appearance = resolveAppearanceState(config);
+  const appearance = themeProfile
+    ? resolveAppearanceState({
+        themePreset:
+          themeProfile.palette.basePreset === 'oled'
+            ? 'carbon'
+            : themeProfile.palette.basePreset === 'pine'
+              ? 'emerald'
+              : themeProfile.palette.basePreset === 'midnight' ||
+                  themeProfile.palette.basePreset === 'amethyst' ||
+                  themeProfile.palette.basePreset === 'graphite'
+                ? themeProfile.palette.basePreset
+                : 'obsidian',
+        glassDepth:
+          themeProfile.glass.depthPreset === 'light' || themeProfile.glass.depthPreset === 'liquid'
+            ? 'crystal'
+            : themeProfile.glass.depthPreset === 'frosted'
+              ? 'obsidian'
+              : 'solid',
+        accentMode: themeProfile.accent.mode,
+        accentHex: themeProfile.resolvedTokens.accentHex,
+        accentRgb: themeProfile.resolvedTokens.accentRgb,
+        surfaceGradients: themeProfile.palette.surfaceGradients,
+        hoverGlow: false,
+      })
+    : resolveAppearanceState(config);
   const barMode = config?.barMode === 'edge' ? 'edge' : 'dock';
   const secondaryMode: SecondaryTaskbarMode = config?.secondaryTaskbarMode ?? 'testbar';
   const autostart = config?.autostart ?? false;

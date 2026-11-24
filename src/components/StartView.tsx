@@ -1,11 +1,17 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { applyAppearanceToDocument } from '../lib/appearance';
 import { canOpenFileLocation, canRunAsAdmin, formatIpcError } from '../lib/flyoutLogic';
+import {
+  DEFAULT_THEME_PROFILE,
+  shouldApplyThemeUpdate,
+  type ThemeProfile,
+  type ThemeRecoveryNotice,
+} from '../lib/theme';
 import {
   animateSurfaceIn,
   animateSurfaceOut,
   applyConfigUpdate,
   checkForUpdates,
+  consumeThemeRecoveryNotice,
   createSpace,
   deleteSpace,
   emptyRecycleBin,
@@ -19,6 +25,7 @@ import {
   getPeripheralBatteries,
   getPlatformInfo,
   getQuickTogglesState,
+  getThemeProfile,
   getWeather,
   hideBatteryDevice,
   iconCache,
@@ -297,6 +304,12 @@ export const StartView: React.FC = () => {
   const [widgetBuilderOpen, setWidgetBuilderOpen] = useState(false);
   const [activeExplorerPath, setActiveExplorerPath] = useState<string | null>(null);
 
+  // Live Ecosystem Theme Profile (`%APPDATA%\ObsidianShell\theme.json`)
+  const [themeProfile, setThemeProfile] = useState<ThemeProfile>(DEFAULT_THEME_PROFILE);
+  const hydratedThemeRef = useRef<ThemeProfile | null>(null);
+  const shownRecoveryBackupsRef = useRef<Set<string>>(new Set());
+  const queuedRecoveryNoticeRef = useRef<ThemeRecoveryNotice | null>(null);
+
   // Toast with smooth enter/exit presence
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const lastToastRef = useRef<string>('');
@@ -487,12 +500,6 @@ export const StartView: React.FC = () => {
   configRef.current = config;
   spaceRef.current = space;
 
-  useEffect(() => {
-    if (config && typeof document !== 'undefined') {
-      applyAppearanceToDocument(config);
-    }
-  }, [config]);
-
   const resolvedSpaces = useMemo(
     () => resolveConfiguredSpaces(config, platform),
     [config, platform],
@@ -505,7 +512,9 @@ export const StartView: React.FC = () => {
   // 2-layer ambient aura crossfade state
   const spaceTheme = ['personal', 'work', 'studio', 'games'].includes(space) ? space : 'custom';
   const customAuraRgb =
-    config?.accentMode === 'custom' ? normalizeRgbTriplet(config?.accentRgb) : null;
+    themeProfile.accent.mode === 'custom'
+      ? normalizeRgbTriplet(themeProfile.resolvedTokens.accentRgb)
+      : null;
   const targetAuraRgb =
     customAuraRgb ??
     normalizeRgbTriplet(activeSpace?.accentRgb) ??
@@ -540,10 +549,75 @@ export const StartView: React.FC = () => {
 
   const handleApplyConfig = useCallback((next: TestBarConfig) => {
     setConfig((prev) => applyConfigUpdate(prev, next));
-    if (typeof document !== 'undefined') {
-      applyAppearanceToDocument(next);
-    }
   }, []);
+
+  const applyIncomingTheme = useCallback((next: ThemeProfile | null | undefined) => {
+    if (!next || !shouldApplyThemeUpdate(hydratedThemeRef.current, next)) return;
+    hydratedThemeRef.current = next;
+    setThemeProfile(next);
+  }, []);
+
+  const surfaceThemeRecoveryOnce = useCallback(
+    (notice: ThemeRecoveryNotice | null | undefined) => {
+      if (!notice || !notice.message) return;
+      const key = notice.backupFileName || notice.backupPath || notice.message;
+      if (shownRecoveryBackupsRef.current.has(key)) return;
+      if (!startActiveRef.current) {
+        queuedRecoveryNoticeRef.current = notice;
+        return;
+      }
+      shownRecoveryBackupsRef.current.add(key);
+      queuedRecoveryNoticeRef.current = null;
+      showToast(notice.message);
+    },
+    [showToast],
+  );
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    void getThemeProfile()
+      .then((profile) => {
+        if (active) applyIncomingTheme(profile);
+      })
+      .catch(() => {});
+    const unlistenTheme = onEvent<ThemeProfile>('theme-updated', (next) => {
+      if (active) applyIncomingTheme(next);
+    });
+    const unlistenRecovery = onEvent<ThemeRecoveryNotice>('theme-recovery-notice', (notice) => {
+      if (!active) return;
+      surfaceThemeRecoveryOnce(notice);
+      if (startActiveRef.current) {
+        void consumeThemeRecoveryNotice().catch(() => {});
+      }
+    });
+    return () => {
+      active = false;
+      void unlistenTheme.then((u) => u());
+      void unlistenRecovery.then((u) => u());
+    };
+  }, [applyIncomingTheme, surfaceThemeRecoveryOnce]);
+
+  useEffect(() => {
+    if (!isTauri() || anim.phase !== 'open') return;
+    let active = true;
+    const queued = queuedRecoveryNoticeRef.current;
+    if (queued) {
+      surfaceThemeRecoveryOnce(queued);
+      void consumeThemeRecoveryNotice().catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
+    void consumeThemeRecoveryNotice()
+      .then((notice) => {
+        if (active) surfaceThemeRecoveryOnce(notice);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [anim.phase, surfaceThemeRecoveryOnce]);
 
   const handleOptimisticReorder = useCallback(
     (spaceKey: string, fromIdx: number, toIdx: number) => {
@@ -3382,6 +3456,7 @@ export const StartView: React.FC = () => {
           }}
           open={settingsOpen}
           config={config}
+          themeProfile={themeProfile}
           onClose={() => setSettingsOpen(false)}
           onSetBarMode={async (mode) => {
             const next = await ipc<TestBarConfig>('set_bar_mode', { mode });
