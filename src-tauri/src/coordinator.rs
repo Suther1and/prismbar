@@ -27,6 +27,322 @@ pub const WS_THICKFRAME_FLAG: u32 = 0x0004_0000;
 pub const DOCK_APPBAR_LOGICAL_HEIGHT: i32 = 64;
 pub const EDGE_APPBAR_LOGICAL_HEIGHT: i32 = 52;
 
+/// Minimum logical dimensions for resizable frameless desktop windows (`explorer`, `task_manager`, `AD-9` §3).
+pub const DESKTOP_WINDOW_MIN_WIDTH_LOGICAL: f64 = 780.0;
+pub const DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL: f64 = 520.0;
+/// Borderless hit-test geometry constants (`AD-9` §3).
+pub const BORDERLESS_RESIZE_EDGE_PX: i32 = 6;
+pub const BORDERLESS_RESIZE_CORNER_PX: i32 = 10;
+
+/// Canonical 9 pre-warmed WebView2 window labels (`AD-9` §1).
+pub const SHELL_WINDOW_LABELS: &[&str] = &[
+    "taskbar",
+    "taskbar-secondary",
+    "start",
+    "flyout",
+    "explorer",
+    "task_manager",
+    "alttab",
+    "osd",
+    "clipboard",
+];
+pub const DESKTOP_WINDOW_LABELS: &[&str] = &["explorer", "task_manager"];
+pub const OVERLAY_WINDOW_LABELS: &[&str] = &["alttab", "osd", "clipboard"];
+
+pub fn is_desktop_window_label(label: &str) -> bool {
+    DESKTOP_WINDOW_LABELS.contains(&label.trim())
+}
+
+pub fn is_overlay_window_label(label: &str) -> bool {
+    OVERLAY_WINDOW_LABELS.contains(&label.trim())
+}
+
+pub fn is_managed_shell_window_label(label: &str) -> bool {
+    is_desktop_window_label(label) || is_overlay_window_label(label)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResizeEdge {
+    N,
+    S,
+    E,
+    W,
+    #[serde(alias = "nw")]
+    Nw,
+    #[serde(alias = "ne")]
+    Ne,
+    #[serde(alias = "sw")]
+    Sw,
+    #[serde(alias = "se")]
+    Se,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorWorkArea {
+    pub id: String,
+    pub is_primary: bool,
+    pub monitor_rect: PixelRect,
+    pub work_area: PixelRect,
+    pub dpi: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedWindowBounds {
+    pub monitor_id: String,
+    pub rect_px: PixelRect,
+    pub effective_scale: f64,
+    pub maximized: bool,
+    pub fell_back_to_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellWindowState {
+    pub label: String,
+    pub visible: bool,
+    pub maximized: bool,
+    pub always_on_top: bool,
+    pub idle_suspended: bool,
+}
+
+/// Computes the next physical pixel rectangle during custom borderless frameless resizing
+/// (`AD-9` §3) without `WS_THICKFRAME`, enforcing minimum logical size `(780, 520) * effective_scale`
+/// and anchoring opposite edges cleanly when hitting minimum dimensions.
+pub fn compute_frameless_resize_rect(
+    start_rect: PixelRect,
+    start_cursor: (i32, i32),
+    cur_cursor: (i32, i32),
+    edge: ResizeEdge,
+    effective_scale: f64,
+    work_area_clamp: Option<PixelRect>,
+) -> PixelRect {
+    let sf = if effective_scale.is_finite() && effective_scale > 0.0 {
+        effective_scale.clamp(0.5, 4.5)
+    } else {
+        1.0
+    };
+    let mut min_w = (DESKTOP_WINDOW_MIN_WIDTH_LOGICAL * sf).round() as i32;
+    let mut min_h = (DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL * sf).round() as i32;
+    if let Some(wa) = work_area_clamp {
+        if wa.width() > 0 {
+            min_w = min_w.min(wa.width());
+        }
+        if wa.height() > 0 {
+            min_h = min_h.min(wa.height());
+        }
+    }
+    min_w = min_w.max(320);
+    min_h = min_h.max(240);
+
+    let dx = cur_cursor.0.saturating_sub(start_cursor.0);
+    let dy = cur_cursor.1.saturating_sub(start_cursor.1);
+
+    let mut left = start_rect.left;
+    let mut top = start_rect.top;
+    let mut right = start_rect.right;
+    let mut bottom = start_rect.bottom;
+
+    let moves_west = matches!(edge, ResizeEdge::W | ResizeEdge::Nw | ResizeEdge::Sw);
+    let moves_east = matches!(edge, ResizeEdge::E | ResizeEdge::Ne | ResizeEdge::Se);
+    let moves_north = matches!(edge, ResizeEdge::N | ResizeEdge::Nw | ResizeEdge::Ne);
+    let moves_south = matches!(edge, ResizeEdge::S | ResizeEdge::Sw | ResizeEdge::Se);
+
+    if moves_west {
+        let max_left = right.saturating_sub(min_w);
+        left = start_rect.left.saturating_add(dx).min(max_left);
+        if let Some(wa) = work_area_clamp {
+            left = left.max(wa.left);
+        }
+    }
+    if moves_east {
+        let min_right = left.saturating_add(min_w);
+        right = start_rect.right.saturating_add(dx).max(min_right);
+        if let Some(wa) = work_area_clamp {
+            right = right.min(wa.right);
+        }
+    }
+    if moves_north {
+        let max_top = bottom.saturating_sub(min_h);
+        top = start_rect.top.saturating_add(dy).min(max_top);
+        if let Some(wa) = work_area_clamp {
+            top = top.max(wa.top);
+        }
+    }
+    if moves_south {
+        let min_bottom = top.saturating_add(min_h);
+        bottom = start_rect.bottom.saturating_add(dy).max(min_bottom);
+        if let Some(wa) = work_area_clamp {
+            bottom = bottom.min(wa.bottom);
+        }
+    }
+
+    // Final invariant guarantee in case start_rect itself was smaller than min_w/min_h
+    if right - left < min_w {
+        if moves_west {
+            left = right.saturating_sub(min_w);
+        } else {
+            right = left.saturating_add(min_w);
+        }
+    }
+    if bottom - top < min_h {
+        if moves_north {
+            top = bottom.saturating_sub(min_h);
+        } else {
+            bottom = top.saturating_add(min_h);
+        }
+    }
+
+    PixelRect::new(left, top, right, bottom)
+}
+
+/// Resolves physical pixel bounds for a frameless desktop window (`explorer` / `task_manager`)
+/// across multi-monitor setups and `effective_scale = (dpi / 96.0) * text_scale_factor` (`AD-9` §5),
+/// falling back safely centered inside the primary monitor work area if the saved monitor was
+/// disconnected or if scaled dimensions exceed the active display.
+pub fn resolve_desktop_window_bounds(
+    saved: Option<&crate::config::SavedWindowBounds>,
+    default_logical_size: (f64, f64),
+    monitors: &[MonitorWorkArea],
+    text_scale_factor: f64,
+) -> ResolvedWindowBounds {
+    let fallback_mon = MonitorWorkArea {
+        id: "primary".to_string(),
+        is_primary: true,
+        monitor_rect: PixelRect::new(0, 0, 1920, 1080),
+        work_area: PixelRect::new(0, 0, 1920, 1016),
+        dpi: 96,
+    };
+
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .unwrap_or(&fallback_mon);
+
+    let (target_mon, fell_back_to_primary) = match saved {
+        Some(sb) if !sb.monitor_id.trim().is_empty() => {
+            if let Some(found) = monitors
+                .iter()
+                .find(|m| m.id.eq_ignore_ascii_case(sb.monitor_id.trim()))
+            {
+                (found, false)
+            } else {
+                (primary, true)
+            }
+        }
+        _ => (primary, false),
+    };
+
+    let wa = if target_mon.work_area.width() > 0 && target_mon.work_area.height() > 0 {
+        target_mon.work_area
+    } else if target_mon.monitor_rect.width() > 0 && target_mon.monitor_rect.height() > 0 {
+        target_mon.monitor_rect
+    } else {
+        fallback_mon.work_area
+    };
+
+    let sf = compute_effective_scale(target_mon.dpi, text_scale_factor);
+    let max_w_px = wa.width().max(320);
+    let max_h_px = wa.height().max(240);
+
+    if let Some(sb) = saved {
+        if sb.maximized {
+            return ResolvedWindowBounds {
+                monitor_id: target_mon.id.clone(),
+                rect_px: wa,
+                effective_scale: sf,
+                maximized: true,
+                fell_back_to_primary,
+            };
+        }
+    }
+
+    let raw_w_log = saved
+        .map(|s| s.width_logical)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_logical_size.0)
+        .max(DESKTOP_WINDOW_MIN_WIDTH_LOGICAL);
+    let raw_h_log = saved
+        .map(|s| s.height_logical)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_logical_size.1)
+        .max(DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL);
+
+    let min_w_px = ((DESKTOP_WINDOW_MIN_WIDTH_LOGICAL * sf).round() as i32).min(max_w_px);
+    let min_h_px = ((DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL * sf).round() as i32).min(max_h_px);
+
+    let width_px = ((raw_w_log * sf).round() as i32).clamp(min_w_px, max_w_px);
+    let height_px = ((raw_h_log * sf).round() as i32).clamp(min_h_px, max_h_px);
+
+    let (left, top) = match saved {
+        Some(sb) if !fell_back_to_primary => {
+            let off_x = if sb.offset_x_logical.is_finite() {
+                (sb.offset_x_logical * sf).round() as i32
+            } else {
+                (wa.width() - width_px) / 2
+            };
+            let off_y = if sb.offset_y_logical.is_finite() {
+                (sb.offset_y_logical * sf).round() as i32
+            } else {
+                (wa.height() - height_px) / 2
+            };
+            let raw_left = wa.left.saturating_add(off_x);
+            let raw_top = wa.top.saturating_add(off_y);
+            let clamped_left = raw_left.clamp(wa.left, wa.right.saturating_sub(width_px));
+            let clamped_top = raw_top.clamp(wa.top, wa.bottom.saturating_sub(height_px));
+            (clamped_left, clamped_top)
+        }
+        _ => (
+            wa.left + (wa.width() - width_px) / 2,
+            wa.top + (wa.height() - height_px) / 2,
+        ),
+    };
+
+    ResolvedWindowBounds {
+        monitor_id: target_mon.id.clone(),
+        rect_px: PixelRect::new(left, top, left + width_px, top + height_px),
+        effective_scale: sf,
+        maximized: false,
+        fell_back_to_primary,
+    }
+}
+
+/// Converts a physical desktop window rect on `monitor` into monitor-relative logical
+/// `SavedWindowBounds` suitable for atomic `config.json` persistence (`AD-9` §5).
+pub fn capture_saved_window_bounds(
+    rect_px: PixelRect,
+    monitor: &MonitorWorkArea,
+    text_scale_factor: f64,
+    maximized: bool,
+    always_on_top: bool,
+) -> crate::config::SavedWindowBounds {
+    let sf = compute_effective_scale(monitor.dpi, text_scale_factor).max(0.5);
+    let wa = if monitor.work_area.width() > 0 && monitor.work_area.height() > 0 {
+        monitor.work_area
+    } else {
+        monitor.monitor_rect
+    };
+    let offset_x_logical = ((rect_px.left - wa.left) as f64 / sf).round();
+    let offset_y_logical = ((rect_px.top - wa.top) as f64 / sf).round();
+    let width_logical = ((rect_px.width() as f64) / sf)
+        .round()
+        .max(DESKTOP_WINDOW_MIN_WIDTH_LOGICAL);
+    let height_logical = ((rect_px.height() as f64) / sf)
+        .round()
+        .max(DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL);
+    crate::config::SavedWindowBounds {
+        monitor_id: monitor.id.clone(),
+        offset_x_logical,
+        offset_y_logical,
+        width_logical,
+        height_logical,
+        maximized,
+        always_on_top,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlyoutKind {
@@ -473,18 +789,58 @@ pub struct CoordinatorActions {
     pub start_target_monitor: Option<String>,
 }
 
-/// Pure, Win32-independent state machine owning lifecycle, focus, preemption,
-/// anti-double-toggle debounce, modal picker guard, per-monitor fullscreen suppression,
+/// Target selector for `PendingHandoff::InspectLock` (`AD-15` §1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "targetKind", content = "value", rename_all = "snake_case")]
+pub enum LockTarget {
+    Path(String),
+    Port(u16),
+}
+
 /// Typed cross-module handoff stored before showing a target window (`AD-15` §1).
 /// Views call `consume_pending_handoff(label)` on mount/show hydration so handoffs never drop.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingHandoff {
-    OpenStyleStudio { origin: String },
+    OpenStyleStudio {
+        origin: String,
+    },
+    OpenLocation {
+        path: String,
+        #[serde(rename = "selectFile", default, skip_serializing_if = "Option::is_none")]
+        select_file: Option<String>,
+    },
+    FocusProcess {
+        pid: u32,
+    },
+    InspectLock {
+        target: LockTarget,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagedWindowRecord {
+    visible: bool,
+    maximized: bool,
+    always_on_top: bool,
+    idle_suspended: bool,
+    restore_rect: Option<PixelRect>,
+}
+
+impl Default for ManagedWindowRecord {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            maximized: false,
+            always_on_top: false,
+            idle_suspended: true,
+            restore_rect: None,
+        }
+    }
 }
 
 /// Pure, Win32-independent state machine managing visibility, focus-loss debounce, fullscreen suppression,
-/// and monotonic animation generations for the pre-warmed TestBar windows.
+/// managed multi-window lifecycle/idle-suspension, and monotonic animation generations.
 #[derive(Debug, Default)]
 pub struct WindowCoordinator {
     start_open: bool,
@@ -502,11 +858,201 @@ pub struct WindowCoordinator {
     flyout_anim_gen: u64,
     start_target_monitor: Option<String>,
     pending_handoffs: HashMap<String, PendingHandoff>,
+    managed_windows: HashMap<String, ManagedWindowRecord>,
 }
 
 impl WindowCoordinator {
     pub fn new() -> Self {
-        Self::default()
+        let mut coord = Self::default();
+        for &label in DESKTOP_WINDOW_LABELS {
+            coord.managed_windows.insert(
+                label.to_string(),
+                ManagedWindowRecord {
+                    visible: false,
+                    maximized: false,
+                    always_on_top: false,
+                    idle_suspended: true,
+                    restore_rect: None,
+                },
+            );
+        }
+        for &label in OVERLAY_WINDOW_LABELS {
+            coord.managed_windows.insert(
+                label.to_string(),
+                ManagedWindowRecord {
+                    visible: false,
+                    maximized: false,
+                    always_on_top: true,
+                    idle_suspended: true,
+                    restore_rect: None,
+                },
+            );
+        }
+        coord
+    }
+
+    pub fn show_shell_window(&mut self, label: &str) -> Result<ShellWindowState, String> {
+        let norm = label.trim();
+        if !is_managed_shell_window_label(norm) {
+            return Err(format!("Неизвестное управляемое окно оболочки: '{label}'"));
+        }
+        let default_topmost = is_overlay_window_label(norm);
+        let entry = self
+            .managed_windows
+            .entry(norm.to_string())
+            .or_insert_with(|| ManagedWindowRecord {
+                always_on_top: default_topmost,
+                ..ManagedWindowRecord::default()
+            });
+        entry.visible = true;
+        entry.idle_suspended = false;
+        Ok(ShellWindowState {
+            label: norm.to_string(),
+            visible: entry.visible,
+            maximized: entry.maximized,
+            always_on_top: entry.always_on_top,
+            idle_suspended: entry.idle_suspended,
+        })
+    }
+
+    pub fn hide_shell_window(&mut self, label: &str) -> Result<ShellWindowState, String> {
+        let norm = label.trim();
+        if !is_managed_shell_window_label(norm) {
+            return Err(format!("Неизвестное управляемое окно оболочки: '{label}'"));
+        }
+        let default_topmost = is_overlay_window_label(norm);
+        let entry = self
+            .managed_windows
+            .entry(norm.to_string())
+            .or_insert_with(|| ManagedWindowRecord {
+                always_on_top: default_topmost,
+                ..ManagedWindowRecord::default()
+            });
+        entry.visible = false;
+        entry.idle_suspended = true;
+        Ok(ShellWindowState {
+            label: norm.to_string(),
+            visible: entry.visible,
+            maximized: entry.maximized,
+            always_on_top: entry.always_on_top,
+            idle_suspended: entry.idle_suspended,
+        })
+    }
+
+    pub fn set_shell_window_maximized(
+        &mut self,
+        label: &str,
+        maximized: bool,
+        restore_rect: Option<PixelRect>,
+    ) -> Result<ShellWindowState, String> {
+        let norm = label.trim();
+        if !is_desktop_window_label(norm) {
+            return Err(format!(
+                "Разворачивание поддерживается только для explorer и task_manager (получено: '{label}')"
+            ));
+        }
+        let entry = self
+            .managed_windows
+            .entry(norm.to_string())
+            .or_default();
+        if restore_rect.is_some() {
+            entry.restore_rect = restore_rect;
+        }
+        entry.maximized = maximized;
+        Ok(ShellWindowState {
+            label: norm.to_string(),
+            visible: entry.visible,
+            maximized: entry.maximized,
+            always_on_top: entry.always_on_top,
+            idle_suspended: entry.idle_suspended,
+        })
+    }
+
+    pub fn set_shell_window_always_on_top(
+        &mut self,
+        label: &str,
+        always_on_top: bool,
+    ) -> Result<ShellWindowState, String> {
+        let norm = label.trim();
+        if !is_desktop_window_label(norm) {
+            return Err(format!(
+                "Режим «Поверх всех окон» поддерживается только для explorer и task_manager (получено: '{label}')"
+            ));
+        }
+        let entry = self
+            .managed_windows
+            .entry(norm.to_string())
+            .or_default();
+        entry.always_on_top = always_on_top;
+        Ok(ShellWindowState {
+            label: norm.to_string(),
+            visible: entry.visible,
+            maximized: entry.maximized,
+            always_on_top: entry.always_on_top,
+            idle_suspended: entry.idle_suspended,
+        })
+    }
+
+    pub fn shell_window_state(&self, label: &str) -> Option<ShellWindowState> {
+        let norm = label.trim();
+        if norm == "start" {
+            return Some(ShellWindowState {
+                label: "start".to_string(),
+                visible: self.start_open,
+                maximized: false,
+                always_on_top: true,
+                idle_suspended: !self.start_open,
+            });
+        }
+        if norm == "flyout" {
+            let vis = self.active_flyout.is_some();
+            return Some(ShellWindowState {
+                label: "flyout".to_string(),
+                visible: vis,
+                maximized: false,
+                always_on_top: true,
+                idle_suspended: !vis,
+            });
+        }
+        self.managed_windows.get(norm).map(|r| ShellWindowState {
+            label: norm.to_string(),
+            visible: r.visible,
+            maximized: r.maximized,
+            always_on_top: r.always_on_top,
+            idle_suspended: r.idle_suspended,
+        })
+    }
+
+    pub fn shell_window_restore_rect(&self, label: &str) -> Option<PixelRect> {
+        self.managed_windows
+            .get(label.trim())
+            .and_then(|r| r.restore_rect)
+    }
+
+    pub fn is_window_visible(&self, label: &str) -> bool {
+        match label.trim() {
+            "taskbar" => self.should_show_taskbar(),
+            "taskbar-secondary" => self.should_show_secondary_taskbar(),
+            "start" => self.start_open,
+            "flyout" => self.active_flyout.is_some(),
+            other => self
+                .managed_windows
+                .get(other)
+                .map(|r| r.visible)
+                .unwrap_or(false),
+        }
+    }
+
+    pub fn is_window_idle_suspended(&self, label: &str) -> bool {
+        !self.is_window_visible(label)
+    }
+
+    pub fn visible_desktop_window_labels(&self) -> Vec<&'static str> {
+        DESKTOP_WINDOW_LABELS
+            .iter()
+            .copied()
+            .filter(|lbl| self.is_window_visible(lbl))
+            .collect()
     }
 
     pub fn queue_pending_handoff(&mut self, label: impl Into<String>, handoff: PendingHandoff) {
@@ -1639,26 +2185,37 @@ mod tests {
         let windows = conf["app"]["windows"]
             .as_array()
             .expect("app.windows must be an array");
-        assert_eq!(windows.len(), 4, "expected exactly 4 pre-warmed windows");
+        assert_eq!(windows.len(), 9, "expected exactly 9 pre-warmed PrismBar 2.0 windows (AD-9 §1)");
 
-        for expected_label in ["taskbar", "taskbar-secondary", "start", "flyout"] {
+        for expected_label in SHELL_WINDOW_LABELS {
             let win = windows
                 .iter()
-                .find(|w| w["label"].as_str() == Some(expected_label))
+                .find(|w| w["label"].as_str() == Some(*expected_label))
                 .unwrap_or_else(|| panic!("missing window '{expected_label}'"));
             assert_eq!(win["resizable"].as_bool(), Some(false), "{expected_label} must have resizable: false");
             assert_eq!(win["decorations"].as_bool(), Some(false), "{expected_label} must have decorations: false");
             assert_eq!(win["transparent"].as_bool(), Some(true), "{expected_label} must have transparent: true");
             assert_eq!(win["shadow"].as_bool(), Some(false), "{expected_label} must have shadow: false");
-            assert_eq!(win["skipTaskbar"].as_bool(), Some(true), "{expected_label} must have skipTaskbar: true");
-            if expected_label == "taskbar" || expected_label == "taskbar-secondary" {
+            assert_eq!(win["visible"].as_bool(), Some(false), "{expected_label} must start pre-warmed visible: false");
+
+            if is_desktop_window_label(expected_label) {
+                assert_eq!(win["dragDropEnabled"].as_bool(), Some(true), "{expected_label} desktop window must enable dragDropEnabled");
+                assert_eq!(win["alwaysOnTop"].as_bool(), Some(false), "{expected_label} desktop window must default alwaysOnTop: false");
+                assert_eq!(win["skipTaskbar"].as_bool(), Some(false), "{expected_label} desktop window must have skipTaskbar: false");
+            } else {
+                assert_eq!(win["dragDropEnabled"].as_bool(), Some(false), "{expected_label} shell/overlay window must keep dragDropEnabled: false (AD-1/AD-9)");
+                assert_eq!(win["alwaysOnTop"].as_bool(), Some(true), "{expected_label} shell/overlay window must have alwaysOnTop: true");
+                assert_eq!(win["skipTaskbar"].as_bool(), Some(true), "{expected_label} shell/overlay window must have skipTaskbar: true");
+            }
+
+            if *expected_label == "taskbar" || *expected_label == "taskbar-secondary" {
                 assert_eq!(
                     win["height"].as_i64(),
                     Some(80),
                     "{expected_label} must reserve 80px logical height (16 top + 52 locked bar + 12 bottom)"
                 );
             }
-            if expected_label == "taskbar-secondary" {
+            if *expected_label == "taskbar-secondary" {
                 assert_eq!(
                     win["url"].as_str(),
                     Some("index.html?view=taskbar&monitor=secondary")
@@ -1670,6 +2227,43 @@ mod tests {
             conf["app"]["security"]["csp"].as_str(),
             Some("default-src 'self'; font-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
         );
+
+        // Verify capabilities/default.json grants all 7 required permissions across all 9 labels (AD-9 §1)
+        let cap_raw = include_str!("../capabilities/default.json");
+        let cap: serde_json::Value =
+            serde_json::from_str(cap_raw).expect("capabilities/default.json must be valid JSON");
+        let cap_windows: Vec<&str> = cap["windows"]
+            .as_array()
+            .expect("capabilities windows array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for expected_label in SHELL_WINDOW_LABELS {
+            assert!(
+                cap_windows.contains(expected_label),
+                "capabilities/default.json missing window label '{expected_label}'"
+            );
+        }
+        let cap_perms: Vec<&str> = cap["permissions"]
+            .as_array()
+            .expect("capabilities permissions array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for perm in [
+            "core:default",
+            "core:event:default",
+            "core:window:default",
+            "core:window:allow-start-dragging",
+            "core:window:allow-set-always-on-top",
+            "core:webview:default",
+            "updater:default",
+        ] {
+            assert!(
+                cap_perms.contains(&perm),
+                "capabilities/default.json missing permission '{perm}'"
+            );
+        }
     }
 
     #[test]
@@ -2898,5 +3492,216 @@ mod tests {
         );
         // Consumed atomically (never replays twice)
         assert_eq!(coord.consume_pending_handoff("start"), None);
+
+        // AD-15 typed handoffs round-trip cleanly
+        let lock_handoff = PendingHandoff::InspectLock {
+            target: LockTarget::Port(3000),
+        };
+        coord.queue_pending_handoff("task_manager", lock_handoff.clone());
+        assert_eq!(coord.consume_pending_handoff("task_manager"), Some(lock_handoff));
+    }
+
+    #[test]
+    fn frameless_resize_clamps_minimum_bounds_across_all_8_edges_and_dpi_text_scale() {
+        let wa = PixelRect::new(0, 0, 2560, 1376);
+        let start = PixelRect::new(300, 200, 1500, 950);
+
+        // 150% DPI (144) * 120% TextScaleFactor = 1.8x -> min physical 1404x936
+        let sf = compute_effective_scale(144, 1.2);
+        assert!((sf - 1.8).abs() < 1e-6);
+
+        // Shrinking from West edge beyond min width anchors right edge at 1500
+        let west_shrunk = compute_frameless_resize_rect(
+            start,
+            (300, 500),
+            (1200, 500),
+            ResizeEdge::W,
+            sf,
+            Some(wa),
+        );
+        assert_eq!(west_shrunk.right, 1500);
+        assert_eq!(west_shrunk.width(), (780.0 * sf).round() as i32);
+
+        // Shrinking from North-West corner anchors bottom-right cleanly
+        let nw_shrunk = compute_frameless_resize_rect(
+            start,
+            (300, 200),
+            (1300, 900),
+            ResizeEdge::Nw,
+            1.0,
+            Some(wa),
+        );
+        assert_eq!(nw_shrunk.right, 1500);
+        assert_eq!(nw_shrunk.bottom, 950);
+        assert_eq!(nw_shrunk.width(), 780);
+        assert_eq!(nw_shrunk.height(), 520);
+
+        // Expanding South-East clamps strictly inside monitor work area
+        let se_clamped = compute_frameless_resize_rect(
+            start,
+            (1500, 950),
+            (3200, 2000),
+            ResizeEdge::Se,
+            1.0,
+            Some(wa),
+        );
+        assert_eq!(se_clamped.left, 300);
+        assert_eq!(se_clamped.top, 200);
+        assert_eq!(se_clamped.right, wa.right);
+        assert_eq!(se_clamped.bottom, wa.bottom);
+
+        // Non-finite scale safely falls back to 1.0x
+        let nan_edge = compute_frameless_resize_rect(
+            start,
+            (1500, 500),
+            (400, 500),
+            ResizeEdge::E,
+            f64::NAN,
+            Some(wa),
+        );
+        assert_eq!(nan_edge.width(), 780);
+    }
+
+    #[test]
+    fn desktop_window_bounds_persist_multi_monitor_scale_and_fallback_on_disconnect() {
+        let primary = MonitorWorkArea {
+            id: r"\\.\DISPLAY1".to_string(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 2560, 1440),
+            work_area: PixelRect::new(0, 0, 2560, 1376),
+            dpi: 144, // 150%
+        };
+        let secondary = MonitorWorkArea {
+            id: r"\\.\DISPLAY2".to_string(),
+            is_primary: false,
+            monitor_rect: PixelRect::new(2560, 0, 4480, 1080),
+            work_area: PixelRect::new(2560, 0, 4480, 1080),
+            dpi: 96, // 100%
+        };
+
+        // 1. Capture on secondary monitor at 100% DPI * 125% TextScaleFactor -> restores exact bounds
+        let saved = capture_saved_window_bounds(
+            PixelRect::new(2660, 100, 3910, 850),
+            &secondary,
+            1.25,
+            false,
+            true,
+        );
+        assert_eq!(saved.monitor_id, r"\\.\DISPLAY2");
+        assert!(saved.always_on_top);
+        let restored = resolve_desktop_window_bounds(
+            Some(&saved),
+            (1120.0, 720.0),
+            &[primary.clone(), secondary.clone()],
+            1.25,
+        );
+        assert!(!restored.fell_back_to_primary);
+        assert_eq!(restored.monitor_id, r"\\.\DISPLAY2");
+        assert_eq!(restored.rect_px.left, 2660);
+        assert_eq!(restored.rect_px.top, 100);
+        assert_eq!(restored.rect_px.width(), 1250);
+        assert_eq!(restored.rect_px.height(), 750);
+
+        // 2. Disconnect DISPLAY2 -> safely relocates centered inside primary monitor work area!
+        let fallback = resolve_desktop_window_bounds(
+            Some(&saved),
+            (1120.0, 720.0),
+            &[primary.clone()],
+            1.25,
+        );
+        assert!(fallback.fell_back_to_primary);
+        assert_eq!(fallback.monitor_id, r"\\.\DISPLAY1");
+        assert!(primary.work_area.covers(fallback.rect_px));
+
+        // 3. Extreme DPI * TextScaleFactor (150% * 225% = 3.375x) clamps cleanly inside work area without clipping
+        let clamped_225 = resolve_desktop_window_bounds(
+            Some(&saved),
+            (1180.0, 760.0),
+            &[primary.clone()],
+            2.25,
+        );
+        assert!(primary.work_area.covers(clamped_225.rect_px));
+        assert!(clamped_225.rect_px.width() <= primary.work_area.width());
+        assert!(clamped_225.rect_px.height() <= primary.work_area.height());
+
+        // 4. Empty monitor list never panics and yields valid centered rect
+        let empty = resolve_desktop_window_bounds(None, (1180.0, 760.0), &[], 1.0);
+        assert_eq!(empty.monitor_id, "primary");
+        assert!(empty.rect_px.width() >= 780);
+        assert!(empty.rect_px.height() >= 520);
+    }
+
+    #[test]
+    fn managed_shell_window_lifecycle_toggles_idle_suspension_and_rejects_unknown() {
+        let mut coord = WindowCoordinator::new();
+        assert!(!coord.is_window_visible("explorer"));
+        assert!(coord.is_window_idle_suspended("explorer"));
+        assert!(!coord.is_window_visible("task_manager"));
+        assert!(coord.is_window_idle_suspended("task_manager"));
+        assert!(coord.is_window_idle_suspended("alttab"));
+
+        let shown = coord.show_shell_window("explorer").unwrap();
+        assert!(shown.visible);
+        assert!(!shown.idle_suspended);
+        assert!(coord.is_window_visible("explorer"));
+        assert_eq!(coord.visible_desktop_window_labels(), vec!["explorer"]);
+
+        let max_st = coord
+            .set_shell_window_maximized("explorer", true, Some(PixelRect::new(100, 100, 1280, 860)))
+            .unwrap();
+        assert!(max_st.maximized);
+        assert_eq!(
+            coord.shell_window_restore_rect("explorer"),
+            Some(PixelRect::new(100, 100, 1280, 860))
+        );
+
+        let aot = coord.set_shell_window_always_on_top("task_manager", true).unwrap();
+        assert!(aot.always_on_top);
+
+        let hidden = coord.hide_shell_window("explorer").unwrap();
+        assert!(!hidden.visible);
+        assert!(hidden.idle_suspended);
+        assert!(coord.is_window_idle_suspended("explorer"));
+        assert!(coord.visible_desktop_window_labels().is_empty());
+
+        assert!(coord.show_shell_window("unknown_window").is_err());
+        assert!(coord.set_shell_window_always_on_top("osd", true).is_err());
+
+        // AD-15 §1 PendingHandoff & LockTarget canonical JSON contract round-trip
+        let open_loc = PendingHandoff::OpenLocation {
+            path: r"C:\Work".to_string(),
+            select_file: Some("report.pdf".to_string()),
+        };
+        let open_loc_json = serde_json::to_value(&open_loc).unwrap();
+        assert_eq!(open_loc_json["kind"], "open_location");
+        assert_eq!(open_loc_json["path"], r"C:\Work");
+        assert_eq!(open_loc_json["selectFile"], "report.pdf");
+        assert_eq!(
+            serde_json::from_value::<PendingHandoff>(open_loc_json).unwrap(),
+            open_loc
+        );
+
+        let lock_port = PendingHandoff::InspectLock {
+            target: LockTarget::Port(8080),
+        };
+        let lock_port_json = serde_json::to_value(&lock_port).unwrap();
+        assert_eq!(lock_port_json["kind"], "inspect_lock");
+        assert_eq!(lock_port_json["target"]["targetKind"], "port");
+        assert_eq!(lock_port_json["target"]["value"], 8080);
+        assert_eq!(
+            serde_json::from_value::<PendingHandoff>(lock_port_json).unwrap(),
+            lock_port
+        );
+
+        let lock_path = PendingHandoff::InspectLock {
+            target: LockTarget::Path(r"C:\Temp\app.log".to_string()),
+        };
+        let lock_path_json = serde_json::to_value(&lock_path).unwrap();
+        assert_eq!(lock_path_json["target"]["targetKind"], "path");
+        assert_eq!(lock_path_json["target"]["value"], r"C:\Temp\app.log");
+        assert_eq!(
+            serde_json::from_value::<PendingHandoff>(lock_path_json).unwrap(),
+            lock_path
+        );
     }
 }

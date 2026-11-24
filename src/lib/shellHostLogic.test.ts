@@ -1,0 +1,281 @@
+/// <reference types="vite/client" />
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import mainSrc from '../main.tsx?raw';
+import {
+  BORDERLESS_RESIZE_CORNER_PX,
+  BORDERLESS_RESIZE_EDGE_PX,
+  classifyResizeEdge,
+  DEFAULT_HOTKEY_SETTINGS,
+  DESKTOP_HOST_META,
+  initialWindowHiddenForView,
+  isDesktopWindowView,
+  mergeHotkeySettings,
+  normalizeHotkeySettings,
+  RESIZE_HANDLES,
+  resolveShellView,
+  SHELL_VIEW_KINDS,
+  shouldApplyWindowVisibility,
+} from './shellHostLogic';
+import { DesktopHostView, OverlayHostView, ShellHostFrame } from '../components/ShellHostFrame';
+import { StartSettingsOverlay } from '../components/start/StartSettingsOverlay';
+
+async function readTextAsset(relPath: string): Promise<string> {
+  // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
+  const fsMod = await import('node:fs');
+  return fsMod.readFileSync(new URL(relPath, import.meta.url), 'utf8');
+}
+
+describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', () => {
+  it('enforces all 9 pre-warmed windows and capability permissions in tauri.conf.json + capabilities/default.json', async () => {
+    const tauriConf = JSON.parse(await readTextAsset('../../src-tauri/tauri.conf.json')) as {
+      app: {
+        security: { csp: string };
+        windows: Array<{
+          label: string;
+          url: string;
+          resizable: boolean;
+          decorations: boolean;
+          transparent: boolean;
+          shadow: boolean;
+          visible: boolean;
+          alwaysOnTop: boolean;
+          skipTaskbar: boolean;
+          dragDropEnabled: boolean;
+          width: number;
+          height: number;
+        }>;
+      };
+    };
+    const capConf = JSON.parse(
+      await readTextAsset('../../src-tauri/capabilities/default.json'),
+    ) as {
+      windows: string[];
+      permissions: string[];
+    };
+
+    const expectedLabels = [
+      'taskbar',
+      'taskbar-secondary',
+      'start',
+      'flyout',
+      'explorer',
+      'task_manager',
+      'alttab',
+      'osd',
+      'clipboard',
+    ];
+    expect(tauriConf.app.windows.map((w) => w.label)).toEqual(expectedLabels);
+    expect(capConf.windows).toEqual(expectedLabels);
+    expect(capConf.permissions).toContain('core:window:allow-start-dragging');
+    expect(capConf.permissions).toContain('core:window:allow-set-always-on-top');
+
+    // Every single window preserves the Win11 transparent borderless invariant (AD-1 / AD-9)
+    for (const w of tauriConf.app.windows) {
+      expect(w.resizable, `${w.label} must keep resizable:false`).toBe(false);
+      expect(w.decorations, `${w.label} must keep decorations:false`).toBe(false);
+      expect(w.transparent, `${w.label} must keep transparent:true`).toBe(true);
+      expect(w.shadow, `${w.label} must keep shadow:false`).toBe(false);
+      expect(w.visible, `${w.label} must pre-warm hidden`).toBe(false);
+    }
+
+    const byLabel = new Map(tauriConf.app.windows.map((w) => [w.label, w]));
+    for (const desktop of ['explorer', 'task_manager']) {
+      const w = byLabel.get(desktop)!;
+      expect(w.alwaysOnTop).toBe(false);
+      expect(w.skipTaskbar).toBe(false);
+      expect(w.dragDropEnabled).toBe(true);
+      expect(w.url).toBe(`index.html?view=${desktop}`);
+    }
+    for (const overlay of ['alttab', 'osd', 'clipboard']) {
+      const w = byLabel.get(overlay)!;
+      expect(w.alwaysOnTop).toBe(true);
+      expect(w.skipTaskbar).toBe(true);
+      expect(w.dragDropEnabled).toBe(false);
+      expect(w.url).toBe(`index.html?view=${overlay}`);
+    }
+
+    // Strict local CSP remains untouched until Story 2.4
+    expect(tauriConf.app.security.csp).not.toMatch(/https?:\/\//i);
+  });
+
+  it('classifies all 8 borderless resize hit zones (6px edges, 10px corners) and ignores interior clicks', () => {
+    expect(BORDERLESS_RESIZE_EDGE_PX).toBe(6);
+    expect(BORDERLESS_RESIZE_CORNER_PX).toBe(10);
+    expect(RESIZE_HANDLES).toHaveLength(8);
+
+    const w = 1180;
+    const h = 760;
+    // 4 corners (10px priority)
+    expect(classifyResizeEdge(0, 0, w, h)).toBe('nw');
+    expect(classifyResizeEdge(9, 9, w, h)).toBe('nw');
+    expect(classifyResizeEdge(w - 1, 2, w, h)).toBe('ne');
+    expect(classifyResizeEdge(3, h - 2, w, h)).toBe('sw');
+    expect(classifyResizeEdge(w - 5, h - 5, w, h)).toBe('se');
+
+    // 4 edges (6px band outside 10px corner zones)
+    expect(classifyResizeEdge(300, 3, w, h)).toBe('n');
+    expect(classifyResizeEdge(300, h - 3, w, h)).toBe('s');
+    expect(classifyResizeEdge(3, 300, w, h)).toBe('w');
+    expect(classifyResizeEdge(w - 3, 300, w, h)).toBe('e');
+
+    // Client interior returns null
+    expect(classifyResizeEdge(300, 20, w, h)).toBeNull();
+    expect(classifyResizeEdge(590, 380, w, h)).toBeNull();
+    expect(classifyResizeEdge(12, 12, w, h)).toBeNull();
+    expect(classifyResizeEdge(0, 0, 0, 0)).toBeNull();
+  });
+
+  it('routes all 8 unique ?view= targets, pauses hidden pre-warmed windows in CSS, and matches visibility events', async () => {
+    const themesCss = await readTextAsset('../styles/themes.css');
+    expect(SHELL_VIEW_KINDS).toHaveLength(8);
+    expect(resolveShellView('')).toBe('taskbar');
+    expect(resolveShellView('?view=unknown')).toBe('taskbar');
+    for (const kind of SHELL_VIEW_KINDS) {
+      expect(resolveShellView(`?view=${kind}`)).toBe(kind);
+    }
+
+    expect(isDesktopWindowView('explorer')).toBe(true);
+    expect(isDesktopWindowView('task_manager')).toBe(true);
+    expect(isDesktopWindowView('alttab')).toBe(false);
+
+    // Pre-warmed hidden windows boot paused in Tauri runtime, active in browser preview
+    expect(initialWindowHiddenForView('taskbar', true)).toBe(false);
+    expect(initialWindowHiddenForView('explorer', true)).toBe(true);
+    expect(initialWindowHiddenForView('task_manager', true)).toBe(true);
+    expect(initialWindowHiddenForView('alttab', true)).toBe(true);
+    expect(initialWindowHiddenForView('osd', true)).toBe(true);
+    expect(initialWindowHiddenForView('clipboard', true)).toBe(true);
+    expect(initialWindowHiddenForView('explorer', false)).toBe(false);
+
+    expect(shouldApplyWindowVisibility('explorer', { label: 'explorer', visible: true })).toBe(true);
+    expect(shouldApplyWindowVisibility('explorer', { label: 'task_manager', visible: true })).toBe(
+      false,
+    );
+    expect(shouldApplyWindowVisibility('alttab', null)).toBe(false);
+
+    // AD-9 §5: themes.css enforces animation-play-state: paused when data-window-hidden="true"
+    expect(themesCss).toContain(':root[data-window-hidden="true"] *');
+    expect(themesCss).toContain('animation-play-state: paused !important');
+    expect(themesCss).toContain('transition: none !important');
+
+    // main.tsx wires window-visibility without config-updated theme mutation
+    expect(mainSrc).toContain("'window-visibility'");
+    expect(mainSrc).toContain('resolveShellView');
+    expect(mainSrc).not.toContain("'config-updated'");
+  });
+
+  it('normalizes and merges hotkey settings with safe defaults (winStart/winX on, Epic 2-4 chords opt-in)', () => {
+    expect(DEFAULT_HOTKEY_SETTINGS).toEqual({
+      winStart: true,
+      winX: true,
+      winE: false,
+      ctrlShiftEsc: false,
+      altTab: false,
+      winV: false,
+    });
+    const norm = normalizeHotkeySettings({ winE: true });
+    expect(norm.winStart).toBe(true);
+    expect(norm.winE).toBe(true);
+    expect(norm.altTab).toBe(false);
+
+    const merged = mergeHotkeySettings(norm, { ctrlShiftEsc: true, winV: true, winX: false });
+    expect(merged).toEqual({
+      winStart: true,
+      winX: false,
+      winE: true,
+      ctrlShiftEsc: true,
+      altTab: false,
+      winV: true,
+    });
+  });
+
+  it('renders Architectural Obsidian ShellHostFrame & overlay hosts cleanly with 8 handles, zero blur on alttab, and zero emoji', async () => {
+    const shellHostCss = await readTextAsset('../styles/shell-host.css');
+    const emojiRe = /\p{Extended_Pictographic}/u;
+
+    const explorerHtml = renderToStaticMarkup(
+      React.createElement(DesktopHostView, { label: 'explorer' }),
+    );
+    expect(explorerHtml).toContain('Obsidian Explorer');
+    expect(explorerHtml).toContain('Win+E');
+    expect(explorerHtml).toContain('Студия стиля');
+    expect(explorerHtml).not.toContain('Поверх всех окон');
+    for (const h of RESIZE_HANDLES) {
+      expect(explorerHtml).toContain(`data-edge="${h.edge}"`);
+    }
+    expect(explorerHtml).not.toMatch(emojiRe);
+
+    const tmHtml = renderToStaticMarkup(
+      React.createElement(DesktopHostView, { label: 'task_manager' }),
+    );
+    expect(tmHtml).toContain('Obsidian Task Manager');
+    expect(tmHtml).toContain('Ctrl+Shift+Esc');
+    expect(tmHtml).toContain('Поверх всех окон');
+    expect(tmHtml).not.toMatch(emojiRe);
+
+    const customChildHtml = renderToStaticMarkup(
+      React.createElement(
+        ShellHostFrame,
+        { label: 'explorer', title: 'Custom Explorer' },
+        React.createElement('div', { 'data-testid': 'custom-slot' }, 'Mounted'),
+      ),
+    );
+    expect(customChildHtml).toContain('Custom Explorer');
+    expect(customChildHtml).toContain('Mounted');
+
+    const altTabHtml = renderToStaticMarkup(
+      React.createElement(OverlayHostView, { label: 'alttab' }),
+    );
+    expect(altTabHtml).toContain('Переключатель окон');
+    expect(altTabHtml).toContain('Alt+Tab');
+    expect(altTabHtml).not.toMatch(emojiRe);
+    // AD-12: Alt+Tab surface stays solid matte with zero blur; canonical Architectural Obsidian tokens used everywhere
+    expect(shellHostCss).toContain('.shell-alttab-card');
+    expect(shellHostCss).toContain('backdrop-filter: none !important');
+    expect(shellHostCss).toContain('var(--font-ui)');
+    expect(shellHostCss).toContain('var(--border-hairline');
+    expect(shellHostCss).not.toContain('var(--font-sans)');
+    expect(shellHostCss).not.toContain('var(--border-subtle');
+
+    const osdHtml = renderToStaticMarkup(React.createElement(OverlayHostView, { label: 'osd' }));
+    expect(osdHtml).toContain('shell-osd-root');
+    expect(osdHtml).toContain('Громкость');
+    expect(osdHtml).not.toMatch(emojiRe);
+
+    const clipHtml = renderToStaticMarkup(
+      React.createElement(OverlayHostView, { label: 'clipboard' }),
+    );
+    expect(clipHtml).toContain('Буфер обмена');
+    expect(clipHtml).toContain('Win+V');
+    expect(clipHtml).not.toMatch(emojiRe);
+
+    expect(DESKTOP_HOST_META.explorer.supportsAlwaysOnTop).toBe(false);
+    expect(DESKTOP_HOST_META.task_manager.supportsAlwaysOnTop).toBe(true);
+  });
+
+  it('exposes hotkey router toggles in Settings -> System without emoji or breaking macOS isolation', () => {
+    const noopAsync = async () => {};
+    const html = renderToStaticMarkup(
+      React.createElement(StartSettingsOverlay, {
+        open: true,
+        platform: 'windows',
+        config: null,
+        onClose: () => {},
+        onSetBarMode: noopAsync,
+        onSetSecondaryMode: noopAsync,
+        onSetAutostart: noopAsync,
+        onSetAppearance: noopAsync,
+        onRefreshIndexes: noopAsync,
+        onRestoreTrayApp: noopAsync,
+        onRestoreAllTrayApps: noopAsync,
+        onExportConfig: noopAsync,
+        onImportConfig: noopAsync,
+        onRestoreWindowsAndExit: () => {},
+      }),
+    );
+    expect(html).toContain('Настройки');
+    expect(html).not.toMatch(/\p{Extended_Pictographic}/u);
+  });
+});

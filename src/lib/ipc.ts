@@ -158,6 +158,72 @@ export interface FrecencyEntry {
   lastUsedMs: number;
 }
 
+export type ShellWindowLabel =
+  | 'taskbar'
+  | 'taskbar-secondary'
+  | 'start'
+  | 'flyout'
+  | 'explorer'
+  | 'task_manager'
+  | 'alttab'
+  | 'osd'
+  | 'clipboard';
+
+export type DesktopWindowLabel = 'explorer' | 'task_manager';
+export type OverlayWindowLabel = 'alttab' | 'osd' | 'clipboard';
+export type ShellViewKind =
+  | 'taskbar'
+  | 'start'
+  | 'flyout'
+  | 'explorer'
+  | 'task_manager'
+  | 'alttab'
+  | 'osd'
+  | 'clipboard';
+
+export type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+export interface SavedWindowBounds {
+  monitorId: string;
+  offsetXLogical: number;
+  offsetYLogical: number;
+  widthLogical: number;
+  heightLogical: number;
+  maximized: boolean;
+  alwaysOnTop: boolean;
+}
+
+export interface HotkeySettings {
+  winStart: boolean;
+  winX: boolean;
+  winE: boolean;
+  ctrlShiftEsc: boolean;
+  altTab: boolean;
+  winV: boolean;
+}
+
+export interface HotkeySettingsPatch {
+  winStart?: boolean;
+  winX?: boolean;
+  winE?: boolean;
+  ctrlShiftEsc?: boolean;
+  altTab?: boolean;
+  winV?: boolean;
+}
+
+export interface ShellWindowState {
+  label: string;
+  visible: boolean;
+  maximized: boolean;
+  alwaysOnTop: boolean;
+  idleSuspended: boolean;
+}
+
+export interface WindowVisibilityEvent {
+  label: string;
+  visible: boolean;
+}
+
 export interface TestBarConfig {
   schemaVersion: number;
   revision: number;
@@ -184,6 +250,8 @@ export interface TestBarConfig {
   hiddenTrayKeys?: string[];
   hiddenBatteryIds?: string[];
   frecency?: Record<string, FrecencyEntry>;
+  shellWindows?: Record<string, SavedWindowBounds>;
+  hotkeys?: HotkeySettings;
   taskbarPins: PinItem[];
   spaces: SpaceConfig[];
   taskbarWidgets?: TaskbarWidgetSettings;
@@ -1163,7 +1231,31 @@ export interface OpenStyleStudioHandoff {
   origin: string;
 }
 
-export type PendingHandoff = OpenStyleStudioHandoff;
+export interface OpenLocationHandoff {
+  kind: 'open_location';
+  path: string;
+  selectFile?: string | null;
+}
+
+export interface FocusProcessHandoff {
+  kind: 'focus_process';
+  pid: number;
+}
+
+export type LockTarget =
+  | { targetKind: 'path'; value: string }
+  | { targetKind: 'port'; value: number };
+
+export interface InspectLockHandoff {
+  kind: 'inspect_lock';
+  target: LockTarget;
+}
+
+export type PendingHandoff =
+  | OpenStyleStudioHandoff
+  | OpenLocationHandoff
+  | FocusProcessHandoff
+  | InspectLockHandoff;
 
 export function openStyleStudio(origin?: string): Promise<void> {
   return ipc<void>('open_style_studio', { origin: origin ?? null });
@@ -1171,6 +1263,41 @@ export function openStyleStudio(origin?: string): Promise<void> {
 
 export function consumePendingHandoff(label: string): Promise<PendingHandoff | null> {
   return ipc<PendingHandoff | null>('consume_pending_handoff', { label });
+}
+
+export function startFramelessResize(label: DesktopWindowLabel, edge: ResizeEdge): Promise<void> {
+  return ipc<void>('start_frameless_resize', { label, edge });
+}
+
+export function showShellWindow(label: ShellWindowLabel): Promise<ShellWindowState> {
+  return ipc<ShellWindowState>('show_shell_window', { label });
+}
+
+export function hideShellWindow(label: ShellWindowLabel): Promise<ShellWindowState> {
+  return ipc<ShellWindowState>('hide_shell_window', { label });
+}
+
+export function minimizeShellWindow(label: DesktopWindowLabel): Promise<void> {
+  return ipc<void>('minimize_shell_window', { label });
+}
+
+export function toggleMaximizeShellWindow(label: DesktopWindowLabel): Promise<ShellWindowState> {
+  return ipc<ShellWindowState>('toggle_maximize_shell_window', { label });
+}
+
+export function setShellWindowAlwaysOnTop(
+  label: DesktopWindowLabel,
+  enabled: boolean,
+): Promise<ShellWindowState> {
+  return ipc<ShellWindowState>('set_shell_window_always_on_top', { label, enabled });
+}
+
+export function getShellWindowState(label: ShellWindowLabel): Promise<ShellWindowState> {
+  return ipc<ShellWindowState>('get_shell_window_state', { label });
+}
+
+export function setHotkeySettings(patch: HotkeySettingsPatch): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('set_hotkey_settings', { patch });
 }
 
 export function consumeThemeRecoveryNotice(): Promise<ThemeRecoveryNotice | null> {

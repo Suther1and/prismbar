@@ -59,11 +59,11 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use apps_indexer::{IndexedApp, IndexedFile, SteamGame};
 use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
 use backdrop::{BackdropInsets, BackdropStyle};
-use config::{CustomSpace, PinItem, SpaceHeaderWidget, TestBarConfig};
+use config::{CustomSpace, HotkeySettingsPatch, PinItem, SpaceHeaderWidget, TestBarConfig};
 use coordinator::{
     BarMode, CoordinatorActions, FlyoutKind, ModalPickerGuard, PendingHandoff, PixelRect,
-    WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT, EDGE_APPBAR_LOGICAL_HEIGHT,
-    FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL,
+    ResizeEdge, ShellWindowState, WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT,
+    EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL,
 };
 use icon_cache::IconCache;
 use media::MediaState;
@@ -75,7 +75,7 @@ use theme_profile::{
     ResolvedTokens, ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
     ThemeWatcherHandle,
 };
-use win_shell::{ShellAppBarEvent, ShellHookEvent, WatchdogArgs};
+use win_shell::{AltTabDirection, ShellAppBarEvent, ShellHookEvent, WatchdogArgs};
 use windows_tracker::{AppWindowGroup, JumpListItem};
 
 const DOCK_BAR_LOGICAL_HEIGHT: f64 = 52.0;
@@ -259,11 +259,31 @@ pub struct AppState {
     pub start_backdrop_shown_gen: Arc<AtomicU64>,
     pub flyout_backdrop_shown_gen: Arc<AtomicU64>,
     pub flyout_glide_gen: Arc<AtomicU64>,
+    pub frameless_resize_gen: Arc<AtomicU64>,
     pub dpi_override: AtomicU32,
     pub last_external_fg: Arc<AtomicIsize>,
     pub suppress_native_start_auto_open_until_ms: Arc<AtomicU64>,
     pub index_refresh_running: Arc<AtomicBool>,
     pub start_hydration_running: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowVisibilityEvent {
+    pub label: String,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AltTabShowEvent {
+    pub reverse: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AltTabNavigateEvent {
+    pub direction: AltTabDirection,
 }
 
 impl AppState {
@@ -500,6 +520,39 @@ fn sync_backdrop_for_theme(app: &AppHandle, profile: &ThemeProfile) {
         .unwrap_or(FlyoutKind::Tray);
     let (_, fly_radius) = flyout_backdrop_insets_and_radius(fly_kind, fly_sf, tokens);
     backdrop::update_surface_radius("flyout", fly_radius);
+
+    let text_scale = win_shell::windows_text_scale_factor();
+    for label in coordinator::DESKTOP_WINDOW_LABELS {
+        let is_max = lock_unpoisoned(&st.coordinator)
+            .shell_window_state(label)
+            .is_some_and(|ws| ws.maximized);
+        let sf = app
+            .get_webview_window(label)
+            .and_then(|w| win_hwnd(&w))
+            .and_then(win_shell::monitor_work_area_for_hwnd)
+            .map(|m| (m.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25))
+            .unwrap_or_else(|| scale_factor(app));
+        let radius = if is_max {
+            0.0
+        } else {
+            (tokens.radius_chassis_px as f64 * sf) as f32
+        };
+        backdrop::update_surface_radius(label, radius);
+    }
+
+    for label in coordinator::OVERLAY_WINDOW_LABELS {
+        if backdrop::is_backdrop_excluded_label(label) {
+            continue;
+        }
+        let sf = app
+            .get_webview_window(label)
+            .and_then(|w| win_hwnd(&w))
+            .and_then(win_shell::monitor_work_area_for_hwnd)
+            .map(|m| (m.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25))
+            .unwrap_or_else(|| scale_factor(app));
+        let radius = (tokens.radius_lg_px as f64 * sf) as f32;
+        backdrop::update_surface_radius(label, radius);
+    }
 }
 
 /// Neutralizes Windows Accessibility `TextScaleFactor` on a WebView2 window by disabling
@@ -1792,7 +1845,16 @@ fn commit_pending_surface_exit(app: &AppHandle, surface: &str, gen: u64) {
                     win_shell::set_window_visible(hwnd, false, true);
                     win_shell::set_window_hit_transparent(hwnd, false);
                 }
+                set_webview_memory_low(&win, true);
             }
+            let _ = app.emit_to(
+                "start",
+                "window-visibility",
+                WindowVisibilityEvent {
+                    label: "start".to_string(),
+                    visible: false,
+                },
+            );
             schedule_post_close_fullscreen_check(app);
         }
         "flyout" => {
@@ -1817,7 +1879,16 @@ fn commit_pending_surface_exit(app: &AppHandle, surface: &str, gen: u64) {
                     win_shell::set_window_visible(hwnd, false, true);
                     win_shell::set_window_hit_transparent(hwnd, false);
                 }
+                set_webview_memory_low(&fly, true);
             }
+            let _ = app.emit_to(
+                "flyout",
+                "window-visibility",
+                WindowVisibilityEvent {
+                    label: "flyout".to_string(),
+                    visible: false,
+                },
+            );
             schedule_post_close_fullscreen_check(app);
         }
         _ => {}
@@ -1926,7 +1997,16 @@ fn apply_coordinator_actions(
                 win_shell::set_window_visible(hwnd, false, true);
                 win_shell::set_window_hit_transparent(hwnd, false);
             }
+            set_webview_memory_low(&fly, true);
         }
+        let _ = app.emit_to(
+            "flyout",
+            "window-visibility",
+            WindowVisibilityEvent {
+                label: "flyout".to_string(),
+                visible: false,
+            },
+        );
         schedule_post_close_fullscreen_check(app);
     } else if actions.flyout_visible == Some(false) {
         *lock_unpoisoned(&st.last_flyout_req) = None;
@@ -1994,7 +2074,16 @@ fn apply_coordinator_actions(
                 win_shell::set_window_visible(hwnd, false, true);
                 win_shell::set_window_hit_transparent(hwnd, false);
             }
+            set_webview_memory_low(&win, true);
         }
+        let _ = app.emit_to(
+            "start",
+            "window-visibility",
+            WindowVisibilityEvent {
+                label: "start".to_string(),
+                visible: false,
+            },
+        );
         schedule_post_close_fullscreen_check(app);
     } else if actions.start_visible == Some(false) {
         st.suppress_native_start_auto_open_until_ms
@@ -2227,6 +2316,17 @@ fn apply_coordinator_actions(
 
         let start_win = app.get_webview_window("start");
         let start_hwnd = start_win.as_ref().and_then(win_hwnd);
+        if let Some(win) = &start_win {
+            set_webview_memory_low(win, false);
+        }
+        let _ = app.emit_to(
+            "start",
+            "window-visibility",
+            WindowVisibilityEvent {
+                label: "start".to_string(),
+                visible: true,
+            },
+        );
         if let (Some(win), Some(hwnd)) = (&start_win, start_hwnd) {
             win_shell::set_window_hit_transparent(hwnd, false);
             let bounds_changed = {
@@ -2449,6 +2549,17 @@ fn apply_coordinator_actions(
 
             let fly_win = app.get_webview_window("flyout");
             let fly_hwnd = fly_win.as_ref().and_then(win_hwnd);
+            if let Some(fly) = &fly_win {
+                set_webview_memory_low(fly, false);
+            }
+            let _ = app.emit_to(
+                "flyout",
+                "window-visibility",
+                WindowVisibilityEvent {
+                    label: "flyout".to_string(),
+                    visible: true,
+                },
+            );
             let was_visible =
                 fly_hwnd.is_some_and(|hwnd| win_shell::get_window_pixel_rect(hwnd).is_some());
             let prev_bounds = *lock_unpoisoned(&st.last_flyout_bounds);
@@ -3016,6 +3127,758 @@ fn open_style_studio(app: AppHandle, state: State<AppState>, origin: Option<Stri
 #[tauri::command]
 fn consume_pending_handoff(state: State<AppState>, label: String) -> Option<PendingHandoff> {
     lock_unpoisoned(&state.coordinator).consume_pending_handoff(label.trim())
+}
+
+fn desktop_window_display_name(label: &str) -> &'static str {
+    match label {
+        "explorer" => "Obsidian Explorer",
+        "task_manager" => "Obsidian Task Manager",
+        _ => "PrismBar",
+    }
+}
+
+fn desktop_window_group_key(label: &str) -> &'static str {
+    match label {
+        "explorer" => "prismbar:explorer",
+        "task_manager" => "prismbar:task_manager",
+        _ => "prismbar:window",
+    }
+}
+
+fn desktop_window_default_size(label: &str) -> (f64, f64) {
+    match label {
+        "explorer" => (1180.0, 760.0),
+        "task_manager" => (1120.0, 720.0),
+        _ => (980.0, 680.0),
+    }
+}
+
+fn current_monitors_for_host() -> Vec<coordinator::MonitorWorkArea> {
+    let list = win_shell::enumerate_monitors_with_work_area();
+    if !list.is_empty() {
+        return list;
+    }
+    let primary = win_shell::primary_monitor_rect();
+    vec![coordinator::MonitorWorkArea {
+        id: "PRIMARY".to_string(),
+        work_area: PixelRect::new(primary.left, primary.top, primary.right, primary.bottom),
+        monitor_rect: PixelRect::new(primary.left, primary.top, primary.right, primary.bottom),
+        dpi: primary.dpi.max(96),
+        is_primary: true,
+    }]
+}
+
+fn active_monitor_for_overlay(monitors: &[coordinator::MonitorWorkArea]) -> coordinator::MonitorWorkArea {
+    if let Some((cx, cy)) = win_shell::current_cursor_pos() {
+        if let Some(found) = monitors.iter().find(|m| m.monitor_rect.contains(cx, cy)) {
+            return found.clone();
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .unwrap_or_else(|| coordinator::MonitorWorkArea {
+            id: "PRIMARY".to_string(),
+            work_area: PixelRect::new(0, 0, 1920, 1080),
+            monitor_rect: PixelRect::new(0, 0, 1920, 1080),
+            dpi: 96,
+            is_primary: true,
+        })
+}
+
+fn compute_overlay_window_rect(
+    label: &str,
+    mon: &coordinator::MonitorWorkArea,
+    text_scale: f64,
+) -> (PixelRect, f64) {
+    let ts = if text_scale.is_finite() && text_scale > 0.0 {
+        text_scale.clamp(1.0, 2.25)
+    } else {
+        1.0
+    };
+    let sf = (mon.dpi.max(96) as f64 / 96.0) * ts;
+    let wa = mon.work_area;
+    let wa_w = wa.width().max(320);
+    let wa_h = wa.height().max(240);
+    let (logical_w, logical_h) = match label {
+        "alttab" => (920.0, 380.0),
+        "osd" => (280.0, 80.0),
+        "clipboard" => (396.0, 520.0),
+        _ => (420.0, 320.0),
+    };
+    let w = ((logical_w * sf).round() as i32).clamp(160, (wa_w - 16).max(160));
+    let h = ((logical_h * sf).round() as i32).clamp(64, (wa_h - 16).max(64));
+
+    let (x, y) = match label {
+        "osd" => {
+            let x = wa.left + (wa_w - w) / 2;
+            let gap = (28.0 * sf).round() as i32;
+            let y = (wa.bottom - h - gap).max(wa.top + 8);
+            (x, y)
+        }
+        "clipboard" => {
+            let margin = (18.0 * sf).round() as i32;
+            let x = (wa.right - w - margin).max(wa.left + 8);
+            let y = (wa.bottom - h - margin).max(wa.top + 8);
+            (x, y)
+        }
+        _ => {
+            let x = wa.left + (wa_w - w) / 2;
+            let y = wa.top + (wa_h - h) / 2;
+            (x, y)
+        }
+    };
+    (PixelRect::new(x, y, x + w, y + h), sf)
+}
+
+fn sync_shell_window_backdrop(
+    app: &AppHandle,
+    label: &str,
+    hwnd: isize,
+    rect: PixelRect,
+    sf: f64,
+    visible: bool,
+    maximized: bool,
+) {
+    if backdrop::is_backdrop_excluded_label(label) {
+        return;
+    }
+    let st = app.state::<AppState>();
+    let (style, tokens) = st.current_backdrop_style_and_tokens();
+    let is_desktop = coordinator::is_desktop_window_label(label);
+    let insets = if is_desktop {
+        BackdropInsets::ZERO
+    } else {
+        // `.shell-osd-pill` and `.shell-clipboard-card` inset 6px per side (`calc(100% - 12px)`).
+        BackdropInsets::uniform((6.0 * sf).round() as i32)
+    };
+    let radius = if maximized {
+        0.0
+    } else if is_desktop {
+        (tokens.radius_chassis_px as f64 * sf) as f32
+    } else {
+        (tokens.radius_lg_px as f64 * sf) as f32
+    };
+    backdrop::attach_or_sync(label, hwnd, rect, insets, radius, style, visible);
+}
+
+fn rect_intersects_any_monitor(
+    rect: PixelRect,
+    monitors: &[coordinator::MonitorWorkArea],
+) -> bool {
+    monitors.iter().any(|m| {
+        let overlap_w = rect.right.min(m.work_area.right) - rect.left.max(m.work_area.left);
+        let overlap_h = rect.bottom.min(m.work_area.bottom) - rect.top.max(m.work_area.top);
+        overlap_w >= 100 && overlap_h >= 100
+    })
+}
+
+fn emit_shell_window_state(app: &AppHandle, state: &AppState, label: &str) -> ShellWindowState {
+    let ws = lock_unpoisoned(&state.coordinator)
+        .shell_window_state(label)
+        .unwrap_or_else(|| ShellWindowState {
+            label: label.to_string(),
+            visible: false,
+            maximized: false,
+            always_on_top: coordinator::is_overlay_window_label(label),
+            idle_suspended: true,
+        });
+    let _ = app.emit_to(label, "shell-window-state", &ws);
+    ws
+}
+
+fn persist_desktop_window_bounds(app: &AppHandle, label: &str) {
+    if !coordinator::is_desktop_window_label(label) {
+        return;
+    }
+    let Some(win) = app.get_webview_window(label) else {
+        return;
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return;
+    };
+    let Some(current_rect) = win_shell::get_window_pixel_rect(hwnd) else {
+        return;
+    };
+    let st = app.state::<AppState>();
+    let (maximized, always_on_top, restore_rect) = {
+        let coord = lock_unpoisoned(&st.coordinator);
+        let ws = coord.shell_window_state(label);
+        (
+            ws.as_ref().is_some_and(|s| s.maximized),
+            ws.as_ref().is_some_and(|s| s.always_on_top),
+            coord.shell_window_restore_rect(label),
+        )
+    };
+    let rect_to_save = if maximized {
+        restore_rect.unwrap_or(current_rect)
+    } else {
+        current_rect
+    };
+    let monitors = current_monitors_for_host();
+    let mon = win_shell::monitor_work_area_for_hwnd(hwnd)
+        .or_else(|| {
+            let cx = rect_to_save.left + rect_to_save.width() / 2;
+            let cy = rect_to_save.top + rect_to_save.height() / 2;
+            monitors
+                .iter()
+                .find(|m| m.monitor_rect.contains(cx, cy))
+                .cloned()
+        })
+        .unwrap_or_else(|| active_monitor_for_overlay(&monitors));
+    let text_scale = win_shell::windows_text_scale_factor();
+    let saved = coordinator::capture_saved_window_bounds(
+        rect_to_save,
+        &mon,
+        text_scale,
+        maximized,
+        always_on_top,
+    );
+    let label_owned = label.to_string();
+    let _ = mutate_config_and_emit(app, &st, move |cfg| {
+        config::set_shell_window_bounds(cfg, &label_owned, saved.clone()).unwrap_or(false)
+    });
+}
+
+fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindowState, String> {
+    if !coordinator::is_desktop_window_label(label) && !coordinator::is_overlay_window_label(label) {
+        return Err(format!("Unsupported managed shell window label: {label}"));
+    }
+    let Some(win) = app.get_webview_window(label) else {
+        return Err(format!("Shell window `{label}` is not registered"));
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return Err(format!("Shell window `{label}` has no Win32 HWND"));
+    };
+
+    let st = app.state::<AppState>();
+    let text_scale = win_shell::windows_text_scale_factor();
+    let monitors = current_monitors_for_host();
+    let latest_theme = st.current_theme_snapshot();
+
+    if coordinator::is_desktop_window_label(label) {
+        let saved = lock_unpoisoned(&st.config).shell_windows.get(label).cloned();
+        let saved_aot = saved.as_ref().is_some_and(|s| s.always_on_top);
+        let default_size = desktop_window_default_size(label);
+        let resolved = coordinator::resolve_desktop_window_bounds(
+            saved.as_ref(),
+            default_size,
+            &monitors,
+            text_scale,
+        );
+        let restore_rect = if resolved.maximized {
+            let mut unmax_saved = saved.clone();
+            if let Some(ref mut sb) = unmax_saved {
+                sb.maximized = false;
+            }
+            coordinator::resolve_desktop_window_bounds(
+                unmax_saved.as_ref(),
+                default_size,
+                &monitors,
+                text_scale,
+            )
+            .rect_px
+        } else {
+            resolved.rect_px
+        };
+        {
+            let mut coord = lock_unpoisoned(&st.coordinator);
+            let _ = coord.show_shell_window(label);
+            let _ = coord.set_shell_window_always_on_top(label, saved_aot);
+            let _ = coord.set_shell_window_maximized(
+                label,
+                resolved.maximized,
+                Some(restore_rect),
+            );
+        }
+        win_shell::set_window_bounds_atomic(
+            hwnd,
+            resolved.rect_px.left,
+            resolved.rect_px.top,
+            resolved.rect_px.width(),
+            resolved.rect_px.height(),
+            saved_aot,
+        );
+        win_shell::set_desktop_window_topmost(hwnd, saved_aot);
+        sync_shell_window_backdrop(
+            app,
+            label,
+            hwnd,
+            resolved.rect_px,
+            resolved.effective_scale,
+            false,
+            resolved.maximized,
+        );
+        backdrop::set_topmost(label, hwnd, saved_aot);
+        set_webview_memory_low(&win, false);
+        let _ = app.emit_to(label, "theme-updated", &latest_theme);
+        let _ = app.emit_to(
+            label,
+            "window-visibility",
+            WindowVisibilityEvent {
+                label: label.to_string(),
+                visible: true,
+            },
+        );
+        let ws = emit_shell_window_state(app, &st, label);
+        win_shell::set_desktop_window_visible(hwnd, true, saved_aot);
+        backdrop::set_visible(label, true);
+        backdrop::sync_z_order(label, hwnd);
+        let _ = win.set_focus();
+        if resolved.fell_back_to_primary {
+            persist_desktop_window_bounds(app, label);
+        }
+        Ok(ws)
+    } else {
+        let mon = active_monitor_for_overlay(&monitors);
+        let (rect, sf) = compute_overlay_window_rect(label, &mon, text_scale);
+        {
+            let mut coord = lock_unpoisoned(&st.coordinator);
+            let _ = coord.show_shell_window(label);
+        }
+        win_shell::set_window_bounds_atomic(
+            hwnd,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            true,
+        );
+        sync_shell_window_backdrop(app, label, hwnd, rect, sf, false, false);
+        set_webview_memory_low(&win, false);
+        let _ = app.emit_to(label, "theme-updated", &latest_theme);
+        let _ = app.emit_to(
+            label,
+            "window-visibility",
+            WindowVisibilityEvent {
+                label: label.to_string(),
+                visible: true,
+            },
+        );
+        let ws = emit_shell_window_state(app, &st, label);
+        let no_activate = label == "osd";
+        win_shell::set_window_visible(hwnd, true, no_activate);
+        if !backdrop::is_backdrop_excluded_label(label) {
+            backdrop::set_visible(label, true);
+            backdrop::sync_z_order(label, hwnd);
+        }
+        if !no_activate {
+            let _ = win.set_focus();
+        }
+        Ok(ws)
+    }
+}
+
+fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindowState, String> {
+    if !coordinator::is_desktop_window_label(label) && !coordinator::is_overlay_window_label(label) {
+        return Err(format!("Unsupported managed shell window label: {label}"));
+    }
+    let st = app.state::<AppState>();
+    if coordinator::is_desktop_window_label(label) {
+        st.frameless_resize_gen.fetch_add(1, Ordering::AcqRel);
+    }
+    if label == "alttab" {
+        win_shell::clear_alttab_session_active();
+    }
+    {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        let _ = coord.hide_shell_window(label);
+    }
+    let _ = app.emit_to(
+        label,
+        "window-visibility",
+        WindowVisibilityEvent {
+            label: label.to_string(),
+            visible: false,
+        },
+    );
+    let ws = emit_shell_window_state(app, &st, label);
+    if !backdrop::is_backdrop_excluded_label(label) {
+        backdrop::set_visible(label, false);
+    }
+    if let Some(win) = app.get_webview_window(label) {
+        if let Some(hwnd) = win_hwnd(&win) {
+            if coordinator::is_desktop_window_label(label) {
+                win_shell::set_desktop_window_visible(hwnd, false, true);
+            } else {
+                win_shell::set_window_visible(hwnd, false, true);
+            }
+        }
+        set_webview_memory_low(&win, true);
+    }
+    Ok(ws)
+}
+
+fn relocate_visible_desktop_windows_on_display_change(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let visible_labels = lock_unpoisoned(&st.coordinator).visible_desktop_window_labels();
+    if visible_labels.is_empty() {
+        return;
+    }
+    let monitors = current_monitors_for_host();
+    let text_scale = win_shell::windows_text_scale_factor();
+    for label in visible_labels {
+        let Some(win) = app.get_webview_window(label) else {
+            continue;
+        };
+        let Some(hwnd) = win_hwnd(&win) else {
+            continue;
+        };
+        let saved = lock_unpoisoned(&st.config).shell_windows.get(label).cloned();
+        let saved_aot = saved.as_ref().is_some_and(|s| s.always_on_top);
+        let default_size = desktop_window_default_size(label);
+        let resolved = coordinator::resolve_desktop_window_bounds(
+            saved.as_ref(),
+            default_size,
+            &monitors,
+            text_scale,
+        );
+        if resolved.maximized || resolved.fell_back_to_primary {
+            let mut unmax_saved = saved.clone();
+            if let Some(ref mut sb) = unmax_saved {
+                sb.maximized = false;
+            }
+            let safe_restore = coordinator::resolve_desktop_window_bounds(
+                unmax_saved.as_ref(),
+                default_size,
+                &monitors,
+                text_scale,
+            )
+            .rect_px;
+            let mut coord = lock_unpoisoned(&st.coordinator);
+            let _ = coord.set_shell_window_maximized(label, resolved.maximized, Some(safe_restore));
+        }
+        win_shell::set_window_bounds_atomic(
+            hwnd,
+            resolved.rect_px.left,
+            resolved.rect_px.top,
+            resolved.rect_px.width(),
+            resolved.rect_px.height(),
+            saved_aot,
+        );
+        sync_shell_window_backdrop(
+            app,
+            label,
+            hwnd,
+            resolved.rect_px,
+            resolved.effective_scale,
+            true,
+            resolved.maximized,
+        );
+        backdrop::sync_z_order(label, hwnd);
+        if resolved.fell_back_to_primary {
+            persist_desktop_window_bounds(app, label);
+        }
+    }
+}
+
+#[tauri::command]
+fn start_frameless_resize(
+    app: AppHandle,
+    state: State<AppState>,
+    label: String,
+    edge: ResizeEdge,
+) -> Result<(), String> {
+    if !coordinator::is_desktop_window_label(&label) {
+        return Err(format!(
+            "Frameless resize is only supported on desktop windows, got `{label}`"
+        ));
+    }
+    let Some(win) = app.get_webview_window(&label) else {
+        return Err(format!("Window `{label}` not found"));
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return Err(format!("Window `{label}` has no HWND"));
+    };
+    let Some(start_rect) = win_shell::get_window_pixel_rect(hwnd) else {
+        return Err("Unable to read window bounds".to_string());
+    };
+    let Some((start_cx, start_cy)) = win_shell::current_cursor_pos() else {
+        return Err("Unable to read cursor position".to_string());
+    };
+
+    let (is_aot, was_max) = {
+        let mut coord = lock_unpoisoned(&state.coordinator);
+        let ws = coord.shell_window_state(&label);
+        let was_max = ws.as_ref().is_some_and(|s| s.maximized);
+        let is_aot = ws.as_ref().is_some_and(|s| s.always_on_top);
+        if was_max {
+            let _ = coord.set_shell_window_maximized(&label, false, None);
+        }
+        (is_aot, was_max)
+    };
+    if was_max {
+        let _ = emit_shell_window_state(&app, &state, &label);
+    }
+
+    let monitors = current_monitors_for_host();
+    let mon = win_shell::monitor_work_area_for_hwnd(hwnd)
+        .unwrap_or_else(|| active_monitor_for_overlay(&monitors));
+    let text_scale = win_shell::windows_text_scale_factor();
+    let effective_scale = (mon.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25);
+
+    let my_gen = state
+        .frameless_resize_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let resize_gen = Arc::clone(&state.frameless_resize_gen);
+    let h = app.clone();
+    let label_owned = label.clone();
+
+    std::thread::Builder::new()
+        .name(format!("prismbar-resize-{label}"))
+        .spawn(move || {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Dwm::DwmFlush;
+            use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+            let mut last_rect = start_rect;
+            while resize_gen.load(Ordering::Acquire) == my_gen
+                && win_shell::is_primary_mouse_button_down()
+            {
+                let alive = unsafe { IsWindow(HWND(hwnd as *mut core::ffi::c_void)).as_bool() };
+                if !alive {
+                    break;
+                }
+                if let Some((cx, cy)) = win_shell::current_cursor_pos() {
+                    let next_rect = coordinator::compute_frameless_resize_rect(
+                        start_rect,
+                        (start_cx, start_cy),
+                        (cx, cy),
+                        edge,
+                        effective_scale,
+                        Some(mon.work_area),
+                    );
+                    if next_rect != last_rect {
+                        win_shell::set_window_bounds_atomic(
+                            hwnd,
+                            next_rect.left,
+                            next_rect.top,
+                            next_rect.width(),
+                            next_rect.height(),
+                            is_aot,
+                        );
+                        backdrop::sync_bounds(&label_owned, hwnd, next_rect);
+                        last_rect = next_rect;
+                    }
+                }
+                let flushed = unsafe { DwmFlush().is_ok() };
+                if !flushed {
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+            }
+
+            if last_rect != start_rect {
+                let h_commit = h.clone();
+                let lbl = label_owned.clone();
+                let _ = h.run_on_main_thread(move || {
+                    persist_desktop_window_bounds(&h_commit, &lbl);
+                });
+            }
+        })
+        .map_err(|e| format!("Failed to spawn resize thread: {e}"))?;
+
+    Ok(())
+}
+
+#[tauri::command]
+fn show_shell_window(app: AppHandle, label: String) -> Result<ShellWindowState, String> {
+    show_shell_window_internal(&app, label.trim())
+}
+
+#[tauri::command]
+fn hide_shell_window(app: AppHandle, label: String) -> Result<ShellWindowState, String> {
+    hide_shell_window_internal(&app, label.trim())
+}
+
+#[tauri::command]
+fn minimize_shell_window(app: AppHandle, label: String) -> Result<(), String> {
+    let lbl = label.trim();
+    if !coordinator::is_desktop_window_label(lbl) {
+        return Err(format!("Cannot minimize non-desktop window `{lbl}`"));
+    }
+    let Some(win) = app.get_webview_window(lbl) else {
+        return Err(format!("Window `{lbl}` not found"));
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return Err(format!("Window `{lbl}` has no HWND"));
+    };
+    backdrop::set_visible(lbl, false);
+    win_shell::minimize_window(hwnd);
+    Ok(())
+}
+
+fn apply_desktop_maximize_state(
+    app: &AppHandle,
+    lbl: &str,
+    want_maximized: bool,
+) -> Result<ShellWindowState, String> {
+    if !coordinator::is_desktop_window_label(lbl) {
+        return Err(format!("Cannot maximize non-desktop window `{lbl}`"));
+    }
+    let Some(win) = app.get_webview_window(lbl) else {
+        return Err(format!("Window `{lbl}` not found"));
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return Err(format!("Window `{lbl}` has no HWND"));
+    };
+
+    let state = app.state::<AppState>();
+    state.frameless_resize_gen.fetch_add(1, Ordering::AcqRel);
+    let monitors = current_monitors_for_host();
+    let mon = win_shell::monitor_work_area_for_hwnd(hwnd)
+        .unwrap_or_else(|| active_monitor_for_overlay(&monitors));
+    let text_scale = win_shell::windows_text_scale_factor();
+    let sf = (mon.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25);
+
+    let (was_max, is_aot, saved_restore) = {
+        let coord = lock_unpoisoned(&state.coordinator);
+        let ws = coord.shell_window_state(lbl);
+        (
+            ws.as_ref().is_some_and(|s| s.maximized),
+            ws.as_ref().is_some_and(|s| s.always_on_top),
+            coord.shell_window_restore_rect(lbl),
+        )
+    };
+
+    if want_maximized && !was_max {
+        let current_rect = win_shell::get_window_pixel_rect(hwnd);
+        {
+            let mut coord = lock_unpoisoned(&state.coordinator);
+            let _ = coord.set_shell_window_maximized(lbl, true, current_rect);
+        }
+        let target = mon.work_area;
+        win_shell::set_window_bounds_atomic(
+            hwnd,
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            is_aot,
+        );
+        sync_shell_window_backdrop(app, lbl, hwnd, target, sf, true, true);
+        backdrop::sync_z_order(lbl, hwnd);
+    } else if !want_maximized && was_max {
+        let mut fallback_saved = lock_unpoisoned(&state.config).shell_windows.get(lbl).cloned();
+        if let Some(ref mut sb) = fallback_saved {
+            sb.maximized = false;
+        }
+        let target = saved_restore
+            .filter(|r| rect_intersects_any_monitor(*r, &monitors))
+            .unwrap_or_else(|| {
+                coordinator::resolve_desktop_window_bounds(
+                    fallback_saved.as_ref(),
+                    desktop_window_default_size(lbl),
+                    &monitors,
+                    text_scale,
+                )
+                .rect_px
+            });
+        {
+            let mut coord = lock_unpoisoned(&state.coordinator);
+            let _ = coord.set_shell_window_maximized(lbl, false, Some(target));
+        }
+        win_shell::set_window_bounds_atomic(
+            hwnd,
+            target.left,
+            target.top,
+            target.width(),
+            target.height(),
+            is_aot,
+        );
+        sync_shell_window_backdrop(app, lbl, hwnd, target, sf, true, false);
+        backdrop::sync_z_order(lbl, hwnd);
+    }
+
+    persist_desktop_window_bounds(app, lbl);
+    Ok(emit_shell_window_state(app, &state, lbl))
+}
+
+#[tauri::command]
+fn toggle_maximize_shell_window(
+    app: AppHandle,
+    state: State<AppState>,
+    label: String,
+) -> Result<ShellWindowState, String> {
+    let lbl = label.trim();
+    let was_max = lock_unpoisoned(&state.coordinator)
+        .shell_window_state(lbl)
+        .is_some_and(|s| s.maximized);
+    apply_desktop_maximize_state(&app, lbl, !was_max)
+}
+
+fn apply_desktop_always_on_top(
+    app: &AppHandle,
+    lbl: &str,
+    enabled: bool,
+) -> Result<ShellWindowState, String> {
+    if !coordinator::is_desktop_window_label(lbl) {
+        return Err(format!(
+            "Always-on-top toggle is only supported on desktop windows, got `{lbl}`"
+        ));
+    }
+    let Some(win) = app.get_webview_window(lbl) else {
+        return Err(format!("Window `{lbl}` not found"));
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return Err(format!("Window `{lbl}` has no HWND"));
+    };
+
+    let state = app.state::<AppState>();
+    {
+        let mut coord = lock_unpoisoned(&state.coordinator);
+        let _ = coord.set_shell_window_always_on_top(lbl, enabled);
+    }
+    win_shell::set_desktop_window_topmost(hwnd, enabled);
+    backdrop::set_topmost(lbl, hwnd, enabled);
+    persist_desktop_window_bounds(app, lbl);
+    Ok(emit_shell_window_state(app, &state, lbl))
+}
+
+#[tauri::command]
+fn set_shell_window_always_on_top(
+    app: AppHandle,
+    _state: State<AppState>,
+    label: String,
+    enabled: bool,
+) -> Result<ShellWindowState, String> {
+    apply_desktop_always_on_top(&app, label.trim(), enabled)
+}
+
+#[tauri::command]
+fn get_shell_window_state(
+    state: State<AppState>,
+    label: String,
+) -> Result<ShellWindowState, String> {
+    let lbl = label.trim();
+    if !coordinator::SHELL_WINDOW_LABELS.contains(&lbl) {
+        return Err(format!("Unknown shell window label: `{lbl}`"));
+    }
+    let coord = lock_unpoisoned(&state.coordinator);
+    Ok(coord
+        .shell_window_state(lbl)
+        .unwrap_or_else(|| ShellWindowState {
+            label: lbl.to_string(),
+            visible: lbl == "taskbar",
+            maximized: false,
+            always_on_top: true,
+            idle_suspended: lbl != "taskbar",
+        }))
+}
+
+#[tauri::command]
+fn set_hotkey_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    patch: HotkeySettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_hotkey_settings(cfg, patch.clone())
+    })?;
+    win_shell::set_hotkey_router_mask(win_shell::hotkey_mask_from_settings(&updated.hotkeys));
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -3824,6 +4687,7 @@ async fn get_window_thumbnail(hwnd: isize) -> Result<Option<String>, String> {
 
 #[tauri::command]
 async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Result<(), String> {
+    let own_desktop = windows_tracker::lookup_own_desktop_window(hwnd);
     tauri::async_runtime::spawn_blocking(move || {
         windows_tracker::focus_or_toggle_window(hwnd, toggle_minimize);
     })
@@ -3831,6 +4695,18 @@ async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Res
     .map_err(|e| format!("task join error: {e}"))?;
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if let Some(own) = own_desktop {
+            let iconic = win_shell::is_window_iconic(hwnd);
+            if iconic {
+                backdrop::set_visible(&own.label, false);
+            } else {
+                if let Some(rect) = win_shell::get_window_pixel_rect(hwnd) {
+                    backdrop::sync_bounds(&own.label, hwnd, rect);
+                }
+                backdrop::set_visible(&own.label, true);
+                backdrop::sync_z_order(&own.label, hwnd);
+            }
+        }
         let _ = reevaluate_fullscreen(&h, None);
         close_start_and_flyout(&h, true, true);
     });
@@ -3838,19 +4714,88 @@ async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Res
 }
 
 #[tauri::command]
-fn close_window_hwnd(hwnd: isize) {
+fn close_window_hwnd(app: AppHandle, hwnd: isize) {
+    // Own-window lifecycle protection (AD-9 §2): closing a PrismBar desktop window from
+    // taskbar preview/context menu hides it via WindowCoordinator instead of sending WM_CLOSE.
+    if let Some(own) = windows_tracker::lookup_own_desktop_window(hwnd) {
+        let h = app.clone();
+        let label = own.label;
+        let _ = app.run_on_main_thread(move || {
+            let _ = hide_shell_window_internal(&h, &label);
+        });
+        return;
+    }
+    if windows_tracker::is_own_process_hwnd(hwnd) {
+        return;
+    }
     windows_tracker::close_window(hwnd);
 }
 
 #[tauri::command]
-async fn snap_window(hwnd: isize, zone: String) -> Result<(), String> {
+async fn snap_window(app: AppHandle, hwnd: isize, zone: String) -> Result<(), String> {
+    if let Some(own) = windows_tracker::lookup_own_desktop_window(hwnd) {
+        let zone_low = zone.trim().to_ascii_lowercase();
+        if zone_low == "maximize" || zone_low == "restore" {
+            let want_max = zone_low == "maximize";
+            let h = app.clone();
+            let label = own.label;
+            let _ = app.run_on_main_thread(move || {
+                let _ = apply_desktop_maximize_state(&h, &label, want_max);
+            });
+            return Ok(());
+        }
+        let label_for_snap = own.label.clone();
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            windows_tracker::snap_window(hwnd, &zone)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?;
+        if res.is_ok() {
+            let h = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let st = h.state::<AppState>();
+                {
+                    let mut coord = lock_unpoisoned(&st.coordinator);
+                    let _ = coord.set_shell_window_maximized(&label_for_snap, false, None);
+                }
+                if let Some(rect) = win_shell::get_window_pixel_rect(hwnd) {
+                    let sf = win_shell::monitor_work_area_for_hwnd(hwnd)
+                        .map(|m| {
+                            (m.dpi.max(96) as f64 / 96.0)
+                                * win_shell::windows_text_scale_factor().clamp(1.0, 2.25)
+                        })
+                        .unwrap_or_else(|| scale_factor(&h));
+                    sync_shell_window_backdrop(&h, &label_for_snap, hwnd, rect, sf, true, false);
+                    backdrop::sync_z_order(&label_for_snap, hwnd);
+                }
+                persist_desktop_window_bounds(&h, &label_for_snap);
+                let _ = emit_shell_window_state(&h, &st, &label_for_snap);
+            });
+        }
+        return res;
+    }
     tauri::async_runtime::spawn_blocking(move || windows_tracker::snap_window(hwnd, &zone))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-async fn toggle_window_topmost(hwnd: isize) -> Result<bool, String> {
+async fn toggle_window_topmost(app: AppHandle, hwnd: isize) -> Result<bool, String> {
+    if let Some(own) = windows_tracker::lookup_own_desktop_window(hwnd) {
+        let next_aot = {
+            let st = app.state::<AppState>();
+            let cur = lock_unpoisoned(&st.coordinator)
+                .shell_window_state(&own.label)
+                .is_some_and(|s| s.always_on_top);
+            !cur
+        };
+        let h = app.clone();
+        let label = own.label;
+        let _ = app.run_on_main_thread(move || {
+            let _ = apply_desktop_always_on_top(&h, &label, next_aot);
+        });
+        return Ok(next_aot);
+    }
     tauri::async_runtime::spawn_blocking(move || windows_tracker::toggle_window_topmost(hwnd))
         .await
         .map_err(|e| format!("task join error: {e}"))?
@@ -3865,16 +4810,48 @@ async fn minimize_other_windows(keep_hwnd: isize) -> Result<u32, String> {
     .map_err(|e| format!("task join error: {e}"))?
 }
 
+fn hide_visible_own_desktop_windows(app: &AppHandle) {
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let labels = lock_unpoisoned(&h.state::<AppState>().coordinator)
+            .visible_desktop_window_labels();
+        for lbl in labels {
+            let _ = hide_shell_window_internal(&h, &lbl);
+        }
+    });
+}
+
 #[tauri::command]
-async fn kill_process_pid(pid: u32) -> Result<(), String> {
+async fn kill_process_pid(app: AppHandle, pid: u32) -> Result<(), String> {
+    let own_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    if pid == own_pid {
+        hide_visible_own_desktop_windows(&app);
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || windows_tracker::terminate_process_by_pid(pid))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-async fn kill_process_group(pids: Vec<u32>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || telemetry::kill_process_group(&pids))
+async fn kill_process_group(app: AppHandle, pids: Vec<u32>) -> Result<(), String> {
+    let own_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    let mut external_pids = Vec::with_capacity(pids.len());
+    let mut matched_own = false;
+    for pid in pids {
+        if pid == own_pid {
+            matched_own = true;
+        } else {
+            external_pids.push(pid);
+        }
+    }
+    if matched_own {
+        hide_visible_own_desktop_windows(&app);
+    }
+    if external_pids.is_empty() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || telemetry::kill_process_group(&external_pids))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -5860,9 +6837,11 @@ pub fn run(hide_native: bool) {
     let initial_cfg = config::load_config();
     let initial_autostart = initial_cfg.autostart;
     let initial_pinned_clipboard = initial_cfg.pinned_clipboard.clone();
+    let initial_hotkeys = initial_cfg.hotkeys.clone();
     win_shell::set_keep_native_secondary_taskbar(
         win_shell::secondary_native_taskbar_should_stay_visible(&initial_cfg.secondary_taskbar_mode),
     );
+    win_shell::set_hotkey_router_mask(win_shell::hotkey_mask_from_settings(&initial_hotkeys));
 
     let overlay_open = Arc::new(AtomicBool::new(false));
     let fullscreen_suppressed = Arc::new(AtomicBool::new(false));
@@ -5876,6 +6855,7 @@ pub fn run(hide_native: bool) {
     let start_backdrop_shown_gen = Arc::new(AtomicU64::new(u64::MAX));
     let flyout_backdrop_shown_gen = Arc::new(AtomicU64::new(u64::MAX));
     let flyout_glide_gen = Arc::new(AtomicU64::new(0));
+    let frameless_resize_gen = Arc::new(AtomicU64::new(0));
     let last_external_fg = Arc::new(AtomicIsize::new(0));
     let suppress_native_start_auto_open_until_ms =
         Arc::new(AtomicU64::new(monotonic_ms().saturating_add(2000)));
@@ -5924,6 +6904,7 @@ pub fn run(hide_native: bool) {
         start_backdrop_shown_gen: Arc::clone(&start_backdrop_shown_gen),
         flyout_backdrop_shown_gen: Arc::clone(&flyout_backdrop_shown_gen),
         flyout_glide_gen: Arc::clone(&flyout_glide_gen),
+        frameless_resize_gen: Arc::clone(&frameless_resize_gen),
         dpi_override: AtomicU32::new(0),
         last_external_fg: Arc::clone(&last_external_fg),
         suppress_native_start_auto_open_until_ms: Arc::clone(
@@ -5966,6 +6947,14 @@ pub fn run(hide_native: bool) {
             open_start_settings,
             open_style_studio,
             consume_pending_handoff,
+            start_frameless_resize,
+            show_shell_window,
+            hide_shell_window,
+            minimize_shell_window,
+            toggle_maximize_shell_window,
+            set_shell_window_always_on_top,
+            get_shell_window_state,
+            set_hotkey_settings,
             open_flyout,
             surface_commit_ack,
             surface_exit_ack,
@@ -6188,6 +7177,13 @@ pub fn run(hide_native: bool) {
                                         if actions.secondary_taskbar_visible != Some(true) {
                                             sync_secondary_taskbar(&h);
                                         }
+                                        if matches!(
+                                            ev,
+                                            ShellAppBarEvent::DisplayChanged
+                                                | ShellAppBarEvent::DpiChanged(_)
+                                        ) {
+                                            relocate_visible_desktop_windows_on_display_change(&h);
+                                        }
                                     }
                                 });
                             },
@@ -6251,6 +7247,7 @@ pub fn run(hide_native: bool) {
                     win_shell::install_overlay_borderless_subclass(hwnd);
                     let _ = position_start_window_on_monitor(&handle, &start_win, hwnd, None);
                 }
+                set_webview_memory_low(&start_win, true);
                 let h_blur = handle.clone();
                 start_win.on_window_event(move |ev| {
                     if let tauri::WindowEvent::Focused(false) = ev {
@@ -6270,6 +7267,7 @@ pub fn run(hide_native: bool) {
                     win_shell::install_overlay_borderless_subclass(hwnd);
                     win_shell::install_flyout_noactivate_subclass(hwnd);
                 }
+                set_webview_memory_low(&fly_win, true);
                 let h_blur = handle.clone();
                 fly_win.on_window_event(move |ev| {
                     if let tauri::WindowEvent::Focused(false) = ev {
@@ -6283,7 +7281,109 @@ pub fn run(hide_native: bool) {
                 });
             }
 
-            // Global lone-Win key hook, Win+L lock, global click-outside & Ctrl+Alt+Shift+Esc emergency restore.
+            // Persist monitor-relative desktop window geometry when native drag moves finish (AD-9 §1)
+            let h_drag_commit = handle.clone();
+            win_shell::set_desktop_bounds_commit_handler(move |label, _hwnd| {
+                let h = h_drag_commit.clone();
+                let _ = h_drag_commit.run_on_main_thread(move || {
+                    persist_desktop_window_bounds(&h, label);
+                });
+            });
+
+            // Style, subclass, allowlist, & pre-warm PrismBar 2.0 desktop windows (`explorer`, `task_manager`)
+            let setup_monitors = current_monitors_for_host();
+            let setup_text_scale = win_shell::windows_text_scale_factor();
+            for &desktop_label in coordinator::DESKTOP_WINDOW_LABELS {
+                if let Some(win) = app.get_webview_window(desktop_label) {
+                    if let Some(hwnd) = win_hwnd(&win) {
+                        let saved = lock_unpoisoned(&app.state::<AppState>().config)
+                            .shell_windows
+                            .get(desktop_label)
+                            .cloned();
+                        let saved_aot = saved.as_ref().is_some_and(|s| s.always_on_top);
+                        let resolved = coordinator::resolve_desktop_window_bounds(
+                            saved.as_ref(),
+                            desktop_window_default_size(desktop_label),
+                            &setup_monitors,
+                            setup_text_scale,
+                        );
+                        win_shell::style_desktop_window(hwnd, desktop_label, saved_aot);
+                        windows_tracker::register_own_desktop_window(
+                            hwnd,
+                            desktop_label,
+                            desktop_window_group_key(desktop_label),
+                            desktop_window_display_name(desktop_label),
+                        );
+                        win_shell::set_window_bounds_atomic(
+                            hwnd,
+                            resolved.rect_px.left,
+                            resolved.rect_px.top,
+                            resolved.rect_px.width(),
+                            resolved.rect_px.height(),
+                            saved_aot,
+                        );
+                        sync_shell_window_backdrop(
+                            &handle,
+                            desktop_label,
+                            hwnd,
+                            resolved.rect_px,
+                            resolved.effective_scale,
+                            false,
+                            resolved.maximized,
+                        );
+                    }
+                    set_webview_memory_low(&win, true);
+                    let h_close = handle.clone();
+                    win.on_window_event(move |ev| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                            api.prevent_close();
+                            let h = h_close.clone();
+                            let _ = h_close.run_on_main_thread(move || {
+                                let _ = hide_shell_window_internal(&h, desktop_label);
+                            });
+                        }
+                    });
+                }
+            }
+
+            // Style & pre-warm PrismBar 2.0 overlays (`alttab`, `osd`, `clipboard`) — `alttab` excluded from backdrop (AD-12)
+            let primary_mon = active_monitor_for_overlay(&setup_monitors);
+            for &overlay_label in coordinator::OVERLAY_WINDOW_LABELS {
+                if let Some(win) = app.get_webview_window(overlay_label) {
+                    if let Some(hwnd) = win_hwnd(&win) {
+                        if overlay_label == "osd" {
+                            win_shell::style_osd_window(hwnd);
+                        } else {
+                            win_shell::style_overlay_window(hwnd, false);
+                            win_shell::install_overlay_borderless_subclass(hwnd);
+                        }
+                        let (rect, sf) =
+                            compute_overlay_window_rect(overlay_label, &primary_mon, setup_text_scale);
+                        win_shell::set_window_bounds_atomic(
+                            hwnd,
+                            rect.left,
+                            rect.top,
+                            rect.width(),
+                            rect.height(),
+                            true,
+                        );
+                        sync_shell_window_backdrop(&handle, overlay_label, hwnd, rect, sf, false, false);
+                    }
+                    set_webview_memory_low(&win, true);
+                    let h_close = handle.clone();
+                    win.on_window_event(move |ev| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                            api.prevent_close();
+                            let h = h_close.clone();
+                            let _ = h_close.run_on_main_thread(move || {
+                                let _ = hide_shell_window_internal(&h, overlay_label);
+                            });
+                        }
+                    });
+                }
+            }
+
+            // Centralized non-blocking global hotkey router (AD-11), click-outside & Ctrl+Alt+Shift+Esc emergency restore.
             // Dispatch off the low-level hook thread onto the main GUI thread.
             let h_hook = handle.clone();
             let hook_overlay_open = Arc::clone(&overlay_open);
@@ -6325,6 +7425,71 @@ pub fn run(hide_native: bool) {
                                 )
                             });
                         }
+                    });
+                }
+                ShellHookEvent::OpenExplorer => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        let _ = show_shell_window_internal(&h, "explorer");
+                    });
+                }
+                ShellHookEvent::ToggleTaskManager => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                            .is_window_visible("task_manager");
+                        if visible {
+                            let _ = hide_shell_window_internal(&h, "task_manager");
+                        } else {
+                            let _ = show_shell_window_internal(&h, "task_manager");
+                        }
+                    });
+                }
+                ShellHookEvent::ToggleClipboard => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                            .is_window_visible("clipboard");
+                        if visible {
+                            let _ = hide_shell_window_internal(&h, "clipboard");
+                        } else {
+                            let _ = show_shell_window_internal(&h, "clipboard");
+                        }
+                    });
+                }
+                ShellHookEvent::AltTabStep { reverse } => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        let already_visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                            .is_window_visible("alttab");
+                        if !already_visible {
+                            let _ = show_shell_window_internal(&h, "alttab");
+                        }
+                        let _ = h.emit_to("alttab", "alttab-show", AltTabShowEvent { reverse });
+                    });
+                }
+                ShellHookEvent::AltTabNavigate(direction) => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        let _ = h.emit_to(
+                            "alttab",
+                            "alttab-navigate",
+                            AltTabNavigateEvent { direction },
+                        );
+                    });
+                }
+                ShellHookEvent::AltTabCommit => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        let _ = h.emit_to("alttab", "alttab-commit", ());
+                        let _ = hide_shell_window_internal(&h, "alttab");
+                    });
+                }
+                ShellHookEvent::AltTabCancel => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        let _ = h.emit_to("alttab", "alttab-cancel", ());
+                        let _ = hide_shell_window_internal(&h, "alttab");
                     });
                 }
                 ShellHookEvent::LockWorkstation => {
@@ -6390,6 +7555,7 @@ pub fn run(hide_native: bool) {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
                         backdrop::shutdown();
+                        win_shell::stop_shell_hook_thread();
                         if h.state::<AppState>().hide_native {
                             win_shell::restore_native_taskbar();
                         }
@@ -6771,6 +7937,7 @@ mod integration_tests {
             start_backdrop_shown_gen: Arc::new(AtomicU64::new(u64::MAX)),
             flyout_backdrop_shown_gen: Arc::new(AtomicU64::new(u64::MAX)),
             flyout_glide_gen: Arc::new(AtomicU64::new(0)),
+            frameless_resize_gen: Arc::new(AtomicU64::new(0)),
             dpi_override: AtomicU32::new(0),
             last_external_fg: Arc::new(AtomicIsize::new(0)),
             suppress_native_start_auto_open_until_ms: Arc::new(AtomicU64::new(0)),
@@ -8346,6 +9513,63 @@ mod integration_tests {
             (0, 0, 0.0, 1.0)
         );
         assert_eq!(compute_exit_fallback_ms(135, "none", 2.0, true), 35);
+    }
+
+    #[test]
+    fn story14_shell_host_commands_overlay_rects_and_hotkey_router_invariants() {
+        let src = include_str!("lib.rs");
+        for cmd in [
+            "start_frameless_resize",
+            "show_shell_window",
+            "hide_shell_window",
+            "minimize_shell_window",
+            "toggle_maximize_shell_window",
+            "set_shell_window_always_on_top",
+            "get_shell_window_state",
+            "set_hotkey_settings",
+        ] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 1.4 command `{cmd}`"
+            );
+        }
+        assert!(src.contains("api.prevent_close()"));
+
+        // Overlay rect sizing honors dpi * TextScaleFactor and clamps inside work area
+        let mon = coordinator::MonitorWorkArea {
+            id: r"\\.\DISPLAY1".to_string(),
+            work_area: PixelRect::new(0, 0, 1920, 1028),
+            monitor_rect: PixelRect::new(0, 0, 1920, 1080),
+            dpi: 144, // 1.5x
+            is_primary: true,
+        };
+        for label in coordinator::OVERLAY_WINDOW_LABELS {
+            let (rect, sf) = compute_overlay_window_rect(label, &mon, 1.25);
+            assert!((sf - 1.875).abs() < 0.001);
+            assert!(rect.left >= mon.work_area.left);
+            assert!(rect.top >= mon.work_area.top);
+            assert!(rect.right <= mon.work_area.right);
+            assert!(rect.bottom <= mon.work_area.bottom);
+            assert!(rect.width() >= 160 && rect.height() >= 64);
+        }
+
+        // HotkeySettings -> router mask mapping matches defaults & per-chord toggles
+        let defaults = config::HotkeySettings::default();
+        let def_mask = win_shell::hotkey_mask_from_settings(&defaults);
+        assert_eq!(def_mask, win_shell::HOTKEY_MASK_DEFAULT);
+
+        let all_on = config::HotkeySettings {
+            win_start: true,
+            win_x: true,
+            win_e: true,
+            ctrl_shift_esc: true,
+            alt_tab: true,
+            win_v: true,
+        };
+        assert_eq!(
+            win_shell::hotkey_mask_from_settings(&all_on),
+            win_shell::HOTKEY_MASK_ALL
+        );
     }
 }
 }

@@ -1,11 +1,13 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import './styles/fonts.css';
 import './styles/tokens.css';
 import './styles/themes.css';
 import { TaskbarView } from './components/TaskbarView';
 import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';
+import { DesktopHostView, OverlayHostView } from './components/ShellHostFrame';
 import {
   applyThemeProfileToDocument,
   DEFAULT_THEME_PROFILE,
@@ -16,11 +18,31 @@ import {
   getBackdropMode,
   getThemeProfile,
   isTauri,
+  normalizeStartStatePayload,
   onEvent,
   type BackdropMode,
+  type StartStateEvent,
+  type WindowVisibilityEvent,
 } from './lib/ipc';
+import {
+  initialWindowHiddenForView,
+  resolveShellView,
+  shouldApplyWindowVisibility,
+} from './lib/shellHostLogic';
 
-const view = new URLSearchParams(window.location.search).get('view') || 'taskbar';
+const view = resolveShellView(window.location.search);
+
+function currentWindowLabel(): string {
+  if (isTauri()) {
+    try {
+      const label = getCurrentWebviewWindow().label;
+      if (label) return label;
+    } catch {
+      // fall back to resolved view query parameter
+    }
+  }
+  return view;
+}
 
 function applyBackdropMode(mode: unknown) {
   if (mode === 'dcomp' || mode === 'none') {
@@ -28,8 +50,17 @@ function applyBackdropMode(mode: unknown) {
   }
 }
 
+function setDocumentWindowHidden(hidden: boolean) {
+  document.documentElement.dataset.windowHidden = hidden ? 'true' : 'false';
+}
+
 if (typeof document !== 'undefined') {
+  const tauriEnv = isTauri();
+  const winLabel = currentWindowLabel();
   document.documentElement.dataset.backdrop = 'dcomp';
+  document.documentElement.dataset.shellView = view;
+  setDocumentWindowHidden(initialWindowHiddenForView(view, tauriEnv));
+
   let appliedTheme: ThemeProfile | null = null;
   applyThemeProfileToDocument(DEFAULT_THEME_PROFILE);
 
@@ -43,7 +74,7 @@ if (typeof document !== 'undefined') {
     appliedTheme = applyThemeProfileToDocument(next);
   };
 
-  if (isTauri()) {
+  if (tauriEnv) {
     void getBackdropMode()
       .then((mode) => applyBackdropMode(mode))
       .catch(() => {
@@ -59,13 +90,42 @@ if (typeof document !== 'undefined') {
     void onEvent<ThemeProfile>('theme-updated', (profile) => {
       commitTheme(profile);
     });
+    void onEvent<WindowVisibilityEvent>('window-visibility', (payload) => {
+      if (shouldApplyWindowVisibility(winLabel, payload)) {
+        setDocumentWindowHidden(!payload.visible);
+      }
+    });
+    if (view === 'start') {
+      void onEvent<boolean | StartStateEvent>('start-state', (payload) => {
+        const next = normalizeStartStatePayload(payload);
+        if (next.open) setDocumentWindowHidden(false);
+      });
+    } else if (view === 'flyout') {
+      void onEvent<unknown>('flyout-show', () => setDocumentWindowHidden(false));
+      void onEvent<unknown>('flyout-hide-immediate', () => setDocumentWindowHidden(true));
+    }
   }
 }
 
 const Root: React.FC = () => {
-  if (view === 'start') return <StartView />;
-  if (view === 'flyout') return <FlyoutView />;
-  return <TaskbarView />;
+  switch (view) {
+    case 'start':
+      return <StartView />;
+    case 'flyout':
+      return <FlyoutView />;
+    case 'explorer':
+      return <DesktopHostView label="explorer" />;
+    case 'task_manager':
+      return <DesktopHostView label="task_manager" />;
+    case 'alttab':
+      return <OverlayHostView label="alttab" />;
+    case 'osd':
+      return <OverlayHostView label="osd" />;
+    case 'clipboard':
+      return <OverlayHostView label="clipboard" />;
+    default:
+      return <TaskbarView />;
+  }
 };
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

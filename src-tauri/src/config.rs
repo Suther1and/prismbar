@@ -735,6 +735,142 @@ pub struct FrecencyEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct SavedWindowBounds {
+    #[serde(default)]
+    pub monitor_id: String,
+    #[serde(default)]
+    pub offset_x_logical: f64,
+    #[serde(default)]
+    pub offset_y_logical: f64,
+    #[serde(default)]
+    pub width_logical: f64,
+    #[serde(default)]
+    pub height_logical: f64,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub always_on_top: bool,
+}
+
+fn default_hotkey_enabled_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeySettings {
+    #[serde(default = "default_hotkey_enabled_true")]
+    pub win_start: bool,
+    #[serde(default = "default_hotkey_enabled_true")]
+    pub win_x: bool,
+    #[serde(default)]
+    pub win_e: bool,
+    #[serde(default)]
+    pub ctrl_shift_esc: bool,
+    #[serde(default)]
+    pub alt_tab: bool,
+    #[serde(default)]
+    pub win_v: bool,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            win_start: true,
+            win_x: true,
+            win_e: false,
+            ctrl_shift_esc: false,
+            alt_tab: false,
+            win_v: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeySettingsPatch {
+    pub win_start: Option<bool>,
+    pub win_x: Option<bool>,
+    pub win_e: Option<bool>,
+    pub ctrl_shift_esc: Option<bool>,
+    pub alt_tab: Option<bool>,
+    pub win_v: Option<bool>,
+}
+
+pub fn set_shell_window_bounds(
+    cfg: &mut TestBarConfig,
+    label: &str,
+    mut bounds: SavedWindowBounds,
+) -> Result<bool, String> {
+    let norm = label.trim();
+    if !matches!(norm, "explorer" | "task_manager") {
+        return Err(format!(
+            "Сохранение геометрии доступно только для explorer и task_manager (получено: '{label}')"
+        ));
+    }
+    if !bounds.offset_x_logical.is_finite() {
+        bounds.offset_x_logical = 0.0;
+    }
+    if !bounds.offset_y_logical.is_finite() {
+        bounds.offset_y_logical = 0.0;
+    }
+    if !bounds.width_logical.is_finite() || bounds.width_logical < 780.0 {
+        bounds.width_logical = 780.0;
+    }
+    if !bounds.height_logical.is_finite() || bounds.height_logical < 520.0 {
+        bounds.height_logical = 520.0;
+    }
+    bounds.monitor_id = bounds.monitor_id.trim().to_string();
+    let changed = cfg.shell_windows.get(norm) != Some(&bounds);
+    if changed {
+        cfg.shell_windows.insert(norm.to_string(), bounds);
+    }
+    Ok(changed)
+}
+
+pub fn set_hotkey_settings(cfg: &mut TestBarConfig, patch: HotkeySettingsPatch) -> bool {
+    let mut changed = false;
+    if let Some(v) = patch.win_start {
+        if cfg.hotkeys.win_start != v {
+            cfg.hotkeys.win_start = v;
+            changed = true;
+        }
+    }
+    if let Some(v) = patch.win_x {
+        if cfg.hotkeys.win_x != v {
+            cfg.hotkeys.win_x = v;
+            changed = true;
+        }
+    }
+    if let Some(v) = patch.win_e {
+        if cfg.hotkeys.win_e != v {
+            cfg.hotkeys.win_e = v;
+            changed = true;
+        }
+    }
+    if let Some(v) = patch.ctrl_shift_esc {
+        if cfg.hotkeys.ctrl_shift_esc != v {
+            cfg.hotkeys.ctrl_shift_esc = v;
+            changed = true;
+        }
+    }
+    if let Some(v) = patch.alt_tab {
+        if cfg.hotkeys.alt_tab != v {
+            cfg.hotkeys.alt_tab = v;
+            changed = true;
+        }
+    }
+    if let Some(v) = patch.win_v {
+        if cfg.hotkeys.win_v != v {
+            cfg.hotkeys.win_v = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct TestBarConfig {
     #[serde(default)]
     pub schema_version: u32,
@@ -798,6 +934,10 @@ pub struct TestBarConfig {
     pub mac_window_position: String, // "center" | "bottom"
     #[serde(default = "default_mac_terminal_app")]
     pub mac_terminal_app: String, // "auto" | "terminal" | "iterm" | "warp" | "ghostty"
+    #[serde(default)]
+    pub shell_windows: HashMap<String, SavedWindowBounds>,
+    #[serde(default)]
+    pub hotkeys: HotkeySettings,
 }
 
 fn find_first_existing(candidates: &[PathBuf]) -> Option<String> {
@@ -3068,6 +3208,8 @@ impl Default for TestBarConfig {
             mac_command_key: default_mac_command_key(),
             mac_window_position: default_mac_window_position(),
             mac_terminal_app: default_mac_terminal_app(),
+            shell_windows: HashMap::new(),
+            hotkeys: HotkeySettings::default(),
         }
     }
 }
@@ -5497,6 +5639,77 @@ mod tests {
     const DEFAULT_SPACES_COUNT: usize = 3;
     #[cfg(not(target_os = "macos"))]
     const DEFAULT_SPACES_COUNT: usize = 4;
+
+    #[test]
+    fn shell_window_bounds_and_hotkey_settings_persist_clamp_and_validate() {
+        let mut cfg = TestBarConfig::default();
+        assert!(cfg.hotkeys.win_start);
+        assert!(cfg.hotkeys.win_x);
+        assert!(!cfg.hotkeys.win_e);
+        assert!(!cfg.hotkeys.ctrl_shift_esc);
+        assert!(!cfg.hotkeys.alt_tab);
+        assert!(!cfg.hotkeys.win_v);
+        assert!(cfg.shell_windows.is_empty());
+
+        // Reject non-desktop labels
+        assert!(set_shell_window_bounds(
+            &mut cfg,
+            "taskbar",
+            SavedWindowBounds {
+                monitor_id: r"\\.\DISPLAY1".to_string(),
+                offset_x_logical: 20.0,
+                offset_y_logical: 20.0,
+                width_logical: 1000.0,
+                height_logical: 700.0,
+                maximized: false,
+                always_on_top: false,
+            }
+        )
+        .is_err());
+
+        // Clamp under-minimum and non-finite coordinates cleanly
+        let changed = set_shell_window_bounds(
+            &mut cfg,
+            "explorer",
+            SavedWindowBounds {
+                monitor_id: r" \\.\DISPLAY2 ".to_string(),
+                offset_x_logical: f64::NAN,
+                offset_y_logical: 40.0,
+                width_logical: 400.0,
+                height_logical: 300.0,
+                maximized: false,
+                always_on_top: false,
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        let saved = cfg.shell_windows.get("explorer").unwrap();
+        assert_eq!(saved.monitor_id, r"\\.\DISPLAY2");
+        assert_eq!(saved.offset_x_logical, 0.0);
+        assert_eq!(saved.offset_y_logical, 40.0);
+        assert_eq!(saved.width_logical, 780.0);
+        assert_eq!(saved.height_logical, 520.0);
+
+        // Hotkey patch updates only specified fields
+        assert!(set_hotkey_settings(
+            &mut cfg,
+            HotkeySettingsPatch {
+                win_e: Some(true),
+                alt_tab: Some(true),
+                ..Default::default()
+            }
+        ));
+        assert!(cfg.hotkeys.win_e);
+        assert!(cfg.hotkeys.alt_tab);
+        assert!(!cfg.hotkeys.ctrl_shift_esc);
+        assert!(!cfg.hotkeys.win_v);
+
+        // Atomic JSON round-trip preserves new fields cleanly
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let parsed: TestBarConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.shell_windows, cfg.shell_windows);
+        assert_eq!(parsed.hotkeys, cfg.hotkeys);
+    }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         static DIR_SEQ: AtomicU64 = AtomicU64::new(0);

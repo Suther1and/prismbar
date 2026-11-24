@@ -68,12 +68,13 @@ use windows::Win32::System::WinRT::{
     DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, RO_INIT_SINGLETHREADED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
-    KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, UnregisterClassW, MSG, PM_NOREMOVE, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    WM_APP, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, IsWindow, KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassExW,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, GWL_EXSTYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_NOREMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
+    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::coordinator::PixelRect;
@@ -98,6 +99,27 @@ const ROUNDED_BLEED_GUARD_PX: f32 = 0.5;
 /// Default Architectural Obsidian canvas RGB (`#0e0e11`) used when Windows "Transparency effects"
 /// (`EnableTransparency`) is disabled and no theme override has been provided yet.
 const DEFAULT_SOLID_FALLBACK_RGB: (u8, u8, u8) = (14, 14, 17);
+
+/// Surfaces explicitly excluded from window-level DComp blur underlays (`AD-9` §3, `AD-12`):
+/// `alttab` sits directly above the native `alttab-thumbs` DWM thumbnail backing HWND so a blur
+/// underlay must never interpose between them.
+pub const EXCLUDED_BACKDROP_LABELS: &[&str] = &["alttab"];
+
+/// Returns `true` when `label` MUST NEVER receive a window-level DComp blur underlay.
+pub fn is_backdrop_excluded_label(label: &str) -> bool {
+    let norm = label.trim();
+    EXCLUDED_BACKDROP_LABELS
+        .iter()
+        .any(|excluded| excluded.eq_ignore_ascii_case(norm))
+}
+
+/// Returns the default Win32 Z-order band (`WS_EX_TOPMOST`) for a surface underlay (`AD-9` §3):
+/// desktop windows (`explorer`, `task_manager`) start non-topmost and switch dynamically only when
+/// Always-on-Top is toggled, while shell/overlay surfaces (`taskbar`, `start`, `flyout`, `osd`,
+/// `clipboard`) reside in the topmost band.
+pub fn default_backdrop_topmost_for_label(label: &str) -> bool {
+    !matches!(label.trim(), "explorer" | "task_manager")
+}
 
 /// Upper bound on cached D2D1 effect brush entries so live opacity slider drags never leak COM factories.
 const MAX_EFFECT_BRUSH_CACHE: usize = 16;
@@ -679,6 +701,8 @@ struct DetailedSurfaceState {
     hwnd: isize,
     logical_visible: bool,
     underlay_shown: bool,
+    topmost: bool,
+    outer_rect: PixelRect,
     corner_radius_px: f32,
     applied_style: Option<BackdropStyle>,
     solid_rgb: (u8, u8, u8),
@@ -699,6 +723,16 @@ enum BackdropCmd {
         owner_hwnd: isize,
         x: i32,
         y: i32,
+    },
+    SyncBounds {
+        label: String,
+        owner_hwnd: isize,
+        outer_rect_px: PixelRect,
+    },
+    SetTopmost {
+        label: String,
+        owner_hwnd: isize,
+        topmost: bool,
     },
     SyncZOrder {
         label: String,
@@ -785,6 +819,8 @@ struct SurfaceState {
     insets: BackdropInsets,
     corner_radius_px: f32,
     card: CardGeometry,
+    /// Whether this underlay resides in the `WS_EX_TOPMOST` Z-order band (`AD-9` §3).
+    topmost: bool,
     /// Whether the owner WebView2 surface is logically visible (independent of Matte hiding).
     logical_visible: bool,
     /// Whether this DComp underlay HWND + brush are currently shown behind the owner.
@@ -1064,15 +1100,19 @@ impl StaEngine {
         outer_rect: PixelRect,
         insets: BackdropInsets,
         corner_radius_px: f32,
+        topmost: bool,
     ) -> windows::core::Result<SurfaceState> {
         let hinst = unsafe { GetModuleHandleW(None)? };
+        let mut ex_style = WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW;
+        if topmost {
+            ex_style |= WS_EX_TOPMOST;
+        }
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST,
+                ex_style,
                 PCWSTR(self.class_name_wide.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP | WS_CLIPSIBLINGS,
@@ -1151,6 +1191,7 @@ impl StaEngine {
             insets,
             corner_radius_px,
             card,
+            topmost,
             logical_visible: false,
             underlay_shown: false,
             brush_attached: false,
@@ -1177,6 +1218,9 @@ impl StaEngine {
                 style,
                 visible,
             } => {
+                if is_backdrop_excluded_label(&label) {
+                    return true;
+                }
                 let corner_radius_px = sanitize_corner_radius(corner_radius_px);
                 let style_changed = self.style != style;
                 self.style = style;
@@ -1187,11 +1231,17 @@ impl StaEngine {
 
                 let mut just_created = false;
                 if !self.surfaces.contains_key(&label) {
+                    let initial_topmost = if is_valid_owner(owner_hwnd) {
+                        owner_is_topmost(owner_hwnd)
+                    } else {
+                        default_backdrop_topmost_for_label(&label)
+                    };
                     if let Ok(surface) = self.create_surface(
                         owner_hwnd,
                         outer_rect_px,
                         card_inset_px,
                         corner_radius_px,
+                        initial_topmost,
                     ) {
                         self.surfaces.insert(label.clone(), surface);
                         just_created = true;
@@ -1292,6 +1342,72 @@ impl StaEngine {
                         move_underlay_behind_owner(surface.hwnd, surface.owner_hwnd, x, y);
                     } else {
                         position_underlay_hidden(surface.hwnd, surface.outer_rect);
+                    }
+                }
+                true
+            }
+            BackdropCmd::SyncBounds {
+                label,
+                owner_hwnd,
+                outer_rect_px,
+            } => {
+                if is_backdrop_excluded_label(&label) {
+                    return true;
+                }
+                let anim_res = &self.anim_res;
+                if let Some(surface) = self.surfaces.get_mut(&label) {
+                    if owner_hwnd != 0 {
+                        surface.owner_hwnd = owner_hwnd;
+                    }
+                    let rect_changed = surface.outer_rect != outer_rect_px;
+                    if !rect_changed && owner_hwnd == 0 {
+                        return true;
+                    }
+                    surface.outer_rect = outer_rect_px;
+                    let next_card = compute_card_geometry(
+                        outer_rect_px,
+                        surface.insets,
+                        surface.corner_radius_px,
+                    );
+                    if rect_changed {
+                        surface.card = next_card;
+                        update_card_clip_geometry(&surface.sprite, &surface.rrect, surface.card);
+                    }
+                    if surface.underlay_shown {
+                        if surface_can_show(surface) {
+                            position_underlay_behind_owner(
+                                surface.hwnd,
+                                surface.owner_hwnd,
+                                outer_rect_px,
+                                true,
+                            );
+                        } else {
+                            hide_underlay_only(surface, anim_res);
+                        }
+                    } else if rect_changed {
+                        position_underlay_hidden(surface.hwnd, outer_rect_px);
+                    }
+                }
+                true
+            }
+            BackdropCmd::SetTopmost {
+                label,
+                owner_hwnd,
+                topmost,
+            } => {
+                if is_backdrop_excluded_label(&label) {
+                    return true;
+                }
+                if let Some(surface) = self.surfaces.get_mut(&label) {
+                    if owner_hwnd != 0 {
+                        surface.owner_hwnd = owner_hwnd;
+                    }
+                    if surface.topmost != topmost {
+                        surface.topmost = topmost;
+                        apply_underlay_topmost_band(surface.hwnd, topmost);
+                    }
+                    if surface.underlay_shown {
+                        anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
                     }
                 }
                 true
@@ -1517,6 +1633,8 @@ impl StaEngine {
                     hwnd: s.hwnd.0 as isize,
                     logical_visible: s.logical_visible,
                     underlay_shown: s.underlay_shown,
+                    topmost: s.topmost,
+                    outer_rect: s.outer_rect,
                     corner_radius_px: s.corner_radius_px,
                     applied_style: s.applied_style,
                     solid_rgb,
@@ -1776,6 +1894,35 @@ fn is_valid_owner(owner_hwnd: isize) -> bool {
     unsafe { IsWindow(HWND(owner_hwnd as *mut c_void)).as_bool() }
 }
 
+fn owner_is_topmost(owner_hwnd: isize) -> bool {
+    if !is_valid_owner(owner_hwnd) {
+        return true;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(HWND(owner_hwnd as *mut c_void), GWL_EXSTYLE) as u32;
+        (ex & WS_EX_TOPMOST.0) != 0
+    }
+}
+
+fn apply_underlay_topmost_band(underlay: HWND, topmost: bool) {
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            underlay,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        );
+    }
+}
+
 fn position_underlay_behind_owner(
     underlay: HWND,
     owner_hwnd: isize,
@@ -1865,6 +2012,8 @@ fn cmd_label(cmd: &BackdropCmd) -> Option<&str> {
     match cmd {
         BackdropCmd::AttachOrSync { label, .. }
         | BackdropCmd::SyncPosition { label, .. }
+        | BackdropCmd::SyncBounds { label, .. }
+        | BackdropCmd::SetTopmost { label, .. }
         | BackdropCmd::SyncZOrder { label, .. }
         | BackdropCmd::SetVisible { label, .. }
         | BackdropCmd::AnimateIn { label, .. }
@@ -1932,8 +2081,19 @@ fn coalesce_backdrop_cmds(raw: Vec<BackdropCmd>) -> Vec<BackdropCmd> {
                 (
                     BackdropCmd::SyncPosition { .. },
                     BackdropCmd::SyncPosition { .. }
+                    | BackdropCmd::SyncBounds { .. }
                     | BackdropCmd::AttachOrSync { .. }
                     | BackdropCmd::Detach { .. },
+                )
+                | (
+                    BackdropCmd::SyncBounds { .. },
+                    BackdropCmd::SyncBounds { .. }
+                    | BackdropCmd::AttachOrSync { .. }
+                    | BackdropCmd::Detach { .. },
+                )
+                | (
+                    BackdropCmd::SetTopmost { .. },
+                    BackdropCmd::SetTopmost { .. } | BackdropCmd::Detach { .. },
                 )
                 | (
                     BackdropCmd::SyncZOrder { .. },
@@ -2127,7 +2287,8 @@ impl BackdropManager {
     }
 
     /// Creates or synchronizes the DComp backdrop underlay for a named surface
-    /// (`"taskbar"`, `"taskbar-secondary"`, `"start"`, `"flyout"`).
+    /// (`"taskbar"`, `"taskbar-secondary"`, `"start"`, `"flyout"`, `"explorer"`, `"task_manager"`,
+    /// `"osd"`, `"clipboard"`). Explicitly ignores `"alttab"` (`AD-9` §3, `AD-12`).
     #[allow(clippy::too_many_arguments)]
     pub fn attach_or_sync(
         &self,
@@ -2139,6 +2300,9 @@ impl BackdropManager {
         style: BackdropStyle,
         visible: bool,
     ) {
+        if is_backdrop_excluded_label(label) {
+            return;
+        }
         self.post(BackdropCmd::AttachOrSync {
             label: label.to_string(),
             owner_hwnd,
@@ -2153,6 +2317,9 @@ impl BackdropManager {
     /// Fast-path position update (e.g. horizontal taskbar hover preview glide) preserving size
     /// and anchoring immediately behind `owner_hwnd`.
     pub fn sync_position(&self, label: &str, owner_hwnd: isize, x: i32, y: i32) {
+        if is_backdrop_excluded_label(label) {
+            return;
+        }
         self.post(BackdropCmd::SyncPosition {
             label: label.to_string(),
             owner_hwnd,
@@ -2161,8 +2328,37 @@ impl BackdropManager {
         });
     }
 
-    /// Re-anchors an already-visible underlay immediately beneath `owner_hwnd` in topmost Z-order.
+    /// Live move/resize bounds sync (invoked from desktop `WM_WINDOWPOSCHANGED` subclassing and
+    /// custom borderless resize loops) preserving the surface's Z-order band (`AD-9` §3).
+    pub fn sync_bounds(&self, label: &str, owner_hwnd: isize, outer_rect_px: PixelRect) {
+        if is_backdrop_excluded_label(label) {
+            return;
+        }
+        self.post(BackdropCmd::SyncBounds {
+            label: label.to_string(),
+            owner_hwnd,
+            outer_rect_px,
+        });
+    }
+
+    /// Switches a desktop surface underlay between non-topmost and topmost bands dynamically
+    /// (e.g. when `task_manager` toggles Always-on-Top) and re-anchors behind `owner_hwnd`.
+    pub fn set_topmost(&self, label: &str, owner_hwnd: isize, topmost: bool) {
+        if is_backdrop_excluded_label(label) {
+            return;
+        }
+        self.post(BackdropCmd::SetTopmost {
+            label: label.to_string(),
+            owner_hwnd,
+            topmost,
+        });
+    }
+
+    /// Re-anchors an already-visible underlay immediately beneath `owner_hwnd` in its Z-order band.
     pub fn sync_z_order(&self, label: &str, owner_hwnd: isize) {
+        if is_backdrop_excluded_label(label) {
+            return;
+        }
         self.post(BackdropCmd::SyncZOrder {
             label: label.to_string(),
             owner_hwnd,
@@ -2292,6 +2488,14 @@ pub fn attach_or_sync(
 
 pub fn sync_position(label: &str, owner_hwnd: isize, x: i32, y: i32) {
     global().sync_position(label, owner_hwnd, x, y);
+}
+
+pub fn sync_bounds(label: &str, owner_hwnd: isize, outer_rect_px: PixelRect) {
+    global().sync_bounds(label, owner_hwnd, outer_rect_px);
+}
+
+pub fn set_topmost(label: &str, owner_hwnd: isize, topmost: bool) {
+    global().set_topmost(label, owner_hwnd, topmost);
 }
 
 pub fn sync_z_order(label: &str, owner_hwnd: isize) {
@@ -2821,6 +3025,159 @@ mod tests {
         let s_ghost_r = query(&mgr, "ghost").expect("ghost surface still exists");
         assert!(!s_ghost_r.underlay_shown);
         assert!((s_ghost_r.corner_radius_px - 14.0).abs() < 1e-4);
+
+        mgr.shutdown();
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn desktop_banding_sync_bounds_topmost_toggle_and_alttab_exclusion() {
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, SW_SHOWNOACTIVATE,
+        };
+        let _z_lock = crate::WIN32_TOPMOST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        assert!(is_backdrop_excluded_label("alttab"));
+        assert!(is_backdrop_excluded_label(" AltTab "));
+        assert!(!is_backdrop_excluded_label("explorer"));
+        assert!(!default_backdrop_topmost_for_label("explorer"));
+        assert!(!default_backdrop_topmost_for_label("task_manager"));
+        assert!(default_backdrop_topmost_for_label("taskbar"));
+        assert!(default_backdrop_topmost_for_label("osd"));
+        assert!(default_backdrop_topmost_for_label("clipboard"));
+
+        let mgr = BackdropManager::with_class_name("TestBarDCompDesktopBandingTest");
+        assert!(mgr.is_active());
+
+        let cls = wide_null("STATIC");
+        // Non-topmost desktop owner window (matching explorer / task_manager default)
+        let owner = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                100,
+                100,
+                800,
+                540,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .expect("create dummy non-topmost owner window")
+        };
+        unsafe {
+            let _ = ShowWindow(owner, SW_SHOWNOACTIVATE);
+        }
+
+        let query = |m: &BackdropManager, label: &str| -> Option<DetailedSurfaceState> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            m.post(BackdropCmd::QueryDetailedState {
+                label: label.to_string(),
+                reply: tx,
+            });
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+
+        let blur_style = BackdropStyle::new(
+            GlassDepth::Frosted,
+            NativeBackdropMode::Blur,
+            0.78,
+            (14, 14, 17),
+        );
+
+        // 1. alttab MUST NEVER create an underlay (AD-9 §3, AD-12)
+        mgr.attach_or_sync(
+            "alttab",
+            owner.0 as isize,
+            PixelRect::new(100, 100, 900, 640),
+            BackdropInsets::ZERO,
+            12.0,
+            blur_style,
+            true,
+        );
+        assert!(
+            query(&mgr, "alttab").is_none(),
+            "alttab must be excluded from backdrop.rs underlays"
+        );
+
+        // 2. task_manager starts non-topmost -> underlay MUST NOT have WS_EX_TOPMOST
+        mgr.attach_or_sync(
+            "task_manager",
+            owner.0 as isize,
+            PixelRect::new(100, 100, 900, 640),
+            BackdropInsets::ZERO,
+            12.0,
+            blur_style,
+            true,
+        );
+        let s1 = query(&mgr, "task_manager").expect("task_manager surface must exist");
+        let underlay = HWND(s1.hwnd as *mut c_void);
+        assert!(!s1.topmost, "desktop underlay must start non-topmost");
+        assert!(s1.underlay_shown);
+        assert!(unsafe { IsWindowVisible(underlay).as_bool() });
+        let ex1 = unsafe { GetWindowLongPtrW(underlay, GWL_EXSTYLE) as u32 };
+        assert_eq!(
+            ex1 & WS_EX_TOPMOST.0,
+            0,
+            "non-topmost desktop underlay must not carry WS_EX_TOPMOST"
+        );
+
+        // 3. SyncBounds updates move + resize cleanly
+        let resized = PixelRect::new(140, 130, 1040, 730);
+        mgr.sync_bounds("task_manager", owner.0 as isize, resized);
+        let s2 = query(&mgr, "task_manager").expect("surface exists after sync_bounds");
+        assert_eq!(s2.outer_rect, resized);
+
+        // 4. Toggling Always-on-Top switches underlay dynamically between topmost and non-topmost
+        unsafe {
+            let _ = SetWindowPos(
+                owner,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        mgr.set_topmost("task_manager", owner.0 as isize, true);
+        let s3 = query(&mgr, "task_manager").expect("surface exists after topmost=true");
+        assert!(s3.topmost);
+        let ex3 = unsafe { GetWindowLongPtrW(underlay, GWL_EXSTYLE) as u32 };
+        assert_ne!(
+            ex3 & WS_EX_TOPMOST.0,
+            0,
+            "Always-on-Top toggle must promote underlay to WS_EX_TOPMOST"
+        );
+
+        unsafe {
+            let _ = SetWindowPos(
+                owner,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        mgr.set_topmost("task_manager", owner.0 as isize, false);
+        let s4 = query(&mgr, "task_manager").expect("surface exists after topmost=false");
+        assert!(!s4.topmost);
+        let ex4 = unsafe { GetWindowLongPtrW(underlay, GWL_EXSTYLE) as u32 };
+        assert_eq!(
+            ex4 & WS_EX_TOPMOST.0,
+            0,
+            "Disabling Always-on-Top must demote underlay out of WS_EX_TOPMOST"
+        );
 
         mgr.shutdown();
         unsafe {

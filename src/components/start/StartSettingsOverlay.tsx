@@ -16,11 +16,13 @@ import {
   restoreBatteryDevice,
   searchWeatherCities,
   setAppearanceSettings,
+  setHotkeySettings,
   setMacSettings,
   setSpaceWidgets,
   setTaskbarWidgets,
   type ClockDateFormat,
   type ClockLayout,
+  type HotkeySettingsPatch,
   type MacCommandKeyMode,
   type MacTerminalApp,
   type MacWindowPosition,
@@ -72,6 +74,7 @@ export interface StartSettingsOverlayProps {
   onSetBarMode: (mode: 'dock' | 'edge') => Promise<void>;
   onSetSecondaryMode: (mode: SecondaryTaskbarMode) => Promise<void>;
   onSetAutostart: (enable: boolean) => Promise<void>;
+  onSetHotkeys?: (patch: HotkeySettingsPatch) => Promise<void>;
   onSetAppearance: (params: Parameters<typeof setAppearanceSettings>[0]) => Promise<void>;
   onSetTaskbarWidgets?: (params: Parameters<typeof setTaskbarWidgets>[0]) => Promise<void>;
   onOpenSpaceWidgets?: (spaceId: string) => void;
@@ -383,6 +386,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   onSetBarMode,
   onSetSecondaryMode,
   onSetAutostart,
+  onSetHotkeys = (patch) => setHotkeySettings(patch).then(() => {}),
   onSetAppearance,
   onSetTaskbarWidgets = (params) => setTaskbarWidgets(params).then(() => {}),
   onOpenSpaceWidgets,
@@ -1586,6 +1590,110 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       ),
     },
     {
+      id: 'system-hotkeys',
+      section: 'system',
+      keywords:
+        'горячие клавиши hotkeys маршрутизатор win+e explorer проводник ctrl+shift+esc диспетчер задач task manager alt+tab переключатель win+v буфер обмена win+x',
+      render: () => {
+        const hk = {
+          winStart: config?.hotkeys?.winStart ?? true,
+          winX: config?.hotkeys?.winX ?? true,
+          winE: config?.hotkeys?.winE ?? false,
+          ctrlShiftEsc: config?.hotkeys?.ctrlShiftEsc ?? false,
+          altTab: config?.hotkeys?.altTab ?? false,
+          winV: config?.hotkeys?.winV ?? false,
+        };
+        const items: ReadonlyArray<{
+          key: keyof typeof hk;
+          chord: string;
+          title: string;
+          desc: string;
+        }> = [
+          {
+            key: 'winStart',
+            chord: 'Win',
+            title: 'Меню «Пуск» PrismBar',
+            desc: 'Перехват одиночного нажатия клавиши Windows',
+          },
+          {
+            key: 'winX',
+            chord: 'Win+X',
+            title: 'Системное меню Power User',
+            desc: 'Быстрое меню системных инструментов у кнопки «Пуск»',
+          },
+          {
+            key: 'winE',
+            chord: 'Win+E',
+            title: 'Obsidian Explorer',
+            desc: 'Открывать встроенное окно проводника вместо explorer.exe',
+          },
+          {
+            key: 'ctrlShiftEsc',
+            chord: 'Ctrl+Shift+Esc',
+            title: 'Obsidian Task Manager',
+            desc: 'Открывать встроенный диспетчер задач поверх рабочего стола',
+          },
+          {
+            key: 'altTab',
+            chord: 'Alt+Tab',
+            title: 'Переключатель окон',
+            desc: 'Быстрый переключатель окон PrismBar без размытия фона',
+          },
+          {
+            key: 'winV',
+            chord: 'Win+V',
+            title: 'Буфер обмена',
+            desc: 'Открывать всплывающую историю буфера обмена PrismBar',
+          },
+        ];
+
+        return (
+          <div className="set-card" key="system-hotkeys">
+            <div className="set-card-head">
+              <div>
+                <div className="set-card-title">Горячие клавиши PrismBar 2.0</div>
+                <div className="set-card-sub">
+                  Глобальный маршрутизатор клавиатуры. Аварийный выход Ctrl+Alt+Shift+Esc всегда активен.
+                </div>
+              </div>
+            </div>
+            <div className="set-rows">
+              {items.map((item) => {
+                const enabled = hk[item.key];
+                const busyId = `hotkey:${item.key}`;
+                return (
+                  <div className="set-toggle-row" key={item.key}>
+                    <div>
+                      <div className="set-row-title">
+                        <span style={{ fontFamily: 'var(--font-mono)', marginRight: 8 }}>
+                          {item.chord}
+                        </span>
+                        {item.title}
+                      </div>
+                      <div className="set-row-desc">{item.desc}</div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={enabled}
+                      aria-label={`${item.chord} ${item.title}`}
+                      disabled={busyKey === busyId}
+                      className={`glass-switch ${enabled ? 'on' : ''}`}
+                      onClick={() =>
+                        void runAction(busyId, () => onSetHotkeys({ [item.key]: !enabled }))
+                      }
+                    >
+                      <span className="glass-switch-thumb" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
       id: 'system-recovery',
       section: 'system',
       keywords: isMac
@@ -1634,7 +1742,12 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   ];
 
   const availableBlocks = isMac
-    ? studioBlocks.filter((block) => block.section !== 'bar' && block.id !== 'devices-tray')
+    ? studioBlocks.filter(
+        (block) =>
+          block.section !== 'bar' &&
+          block.id !== 'devices-tray' &&
+          block.id !== 'system-hotkeys',
+      )
     : studioBlocks.filter((block) => block.id !== 'mac-command-key');
 
   const trimmedSearch = searchQuery.trim();

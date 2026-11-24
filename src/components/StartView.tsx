@@ -50,6 +50,7 @@ import {
   restoreAllTrayApps,
   restoreTrayApp,
   setAppearanceSettings,
+  setHotkeySettings,
   setMacSettings,
   setSpaceWidgetLayout,
   setSpaceWidgets,
@@ -3570,6 +3571,10 @@ export const StartView: React.FC = () => {
           }}
           onSetAutostart={async (enable) => {
             const next = await ipc<TestBarConfig>('set_autostart', { enable });
+            handleApplyConfig(next);
+          }}
+          onSetHotkeys={async (patch) => {
+            const next = await setHotkeySettings(patch);
             handleApplyConfig(next);
           }}
           onSetAppearance={async (params) => {

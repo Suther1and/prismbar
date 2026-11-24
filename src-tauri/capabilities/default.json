@@ -1,12 +1,24 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for PrismBar multi-window shell",
-  "windows": ["taskbar", "taskbar-secondary", "start", "flyout"],
+  "description": "Default capabilities for PrismBar 2.0 multi-window shell",
+  "windows": [
+    "taskbar",
+    "taskbar-secondary",
+    "start",
+    "flyout",
+    "explorer",
+    "task_manager",
+    "alttab",
+    "osd",
+    "clipboard"
+  ],
   "permissions": [
     "core:default",
     "core:event:default",
     "core:window:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-always-on-top",
     "core:webview:default",
     "updater:default"
   ]

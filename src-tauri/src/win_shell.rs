@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -44,8 +44,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
-    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
-    VK_RWIN, VK_SHIFT,
+    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, SHQueryUserNotificationState, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
@@ -62,27 +63,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, SetWindowsHookExW, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
     TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, GWLP_WNDPROC,
-    GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, MA_NOACTIVATE,
-    MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SHOW_WINDOW_CMD, SM_CXSCREEN, SM_CYSCREEN,
-    SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT,
+    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SHOW_WINDOW_CMD, SM_CXSCREEN,
+    SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub use crate::coordinator::{FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL};
 use crate::coordinator::{
     classify_fullscreen, classify_fullscreen_for_monitor_zorder, compute_appbar_rect, BarMode,
-    DetailedForegroundWindow, ForegroundWindowInfo, MonitorFullscreenState, NotificationState,
-    PixelRect, ZOrderWindowCandidate,
+    DetailedForegroundWindow, ForegroundWindowInfo, MonitorFullscreenState, MonitorWorkArea,
+    NotificationState, PixelRect, ZOrderWindowCandidate,
 };
 
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\TestBar_SingleInstance_v1";
@@ -101,6 +101,36 @@ pub const LLKHF_LOWER_IL_INJECTED_FLAG: u32 = 0x0000_0002;
 pub const LLKHF_ALTDOWN_FLAG: u32 = 0x0000_0020;
 pub const MIN_TEXT_SCALE_PERCENT: u32 = 100;
 pub const MAX_TEXT_SCALE_PERCENT: u32 = 225;
+
+/// Centralized hotkey router bitmask (`AD-11` §3), read lock-free inside `WH_KEYBOARD_LL`.
+pub const HOTKEY_MASK_START_WIN: u32 = 1 << 0;
+pub const HOTKEY_MASK_WIN_X: u32 = 1 << 1;
+pub const HOTKEY_MASK_EXPLORER_WIN_E: u32 = 1 << 2;
+pub const HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC: u32 = 1 << 3;
+pub const HOTKEY_MASK_ALTTAB: u32 = 1 << 4;
+pub const HOTKEY_MASK_CLIPBOARD_WIN_V: u32 = 1 << 5;
+pub const HOTKEY_MASK_ANY_WIN_CHORD: u32 = HOTKEY_MASK_START_WIN
+    | HOTKEY_MASK_WIN_X
+    | HOTKEY_MASK_EXPLORER_WIN_E
+    | HOTKEY_MASK_CLIPBOARD_WIN_V;
+pub const HOTKEY_MASK_DEFAULT: u32 = HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X;
+pub const HOTKEY_MASK_ALL: u32 = HOTKEY_MASK_START_WIN
+    | HOTKEY_MASK_WIN_X
+    | HOTKEY_MASK_EXPLORER_WIN_E
+    | HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC
+    | HOTKEY_MASK_ALTTAB
+    | HOTKEY_MASK_CLIPBOARD_WIN_V;
+
+/// Bitmask tracking modifier keys currently latched/intercepted by the router so teardown or
+/// emergency `Ctrl+Alt+Shift+Esc` releases them cleanly without leaving stuck keys (`AD-11` §3).
+pub const LATCHED_MOD_LWIN: u8 = 1 << 0;
+pub const LATCHED_MOD_RWIN: u8 = 1 << 1;
+pub const LATCHED_MOD_LALT: u8 = 1 << 2;
+pub const LATCHED_MOD_RALT: u8 = 1 << 3;
+pub const LATCHED_MOD_LCTRL: u8 = 1 << 4;
+pub const LATCHED_MOD_RCTRL: u8 = 1 << 5;
+pub const LATCHED_MOD_LSHIFT: u8 = 1 << 6;
+pub const LATCHED_MOD_RSHIFT: u8 = 1 << 7;
 
 const ACCESSIBILITY_SUBKEY: &str = r"Software\Microsoft\Accessibility";
 const TEXT_SCALE_FACTOR_VALUE: &str = "TextScaleFactor";
@@ -133,13 +163,77 @@ static FG_IS_ELEVATED: AtomicBool = AtomicBool::new(false);
 static LAST_ELEVATED_CHECK_HWND: AtomicIsize = AtomicIsize::new(0);
 
 static OVERLAY_ORIG_WNDPROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+static DESKTOP_SUBCLASS_LABELS: OnceLock<Mutex<HashMap<isize, &'static str>>> = OnceLock::new();
+static DESKTOP_BOUNDS_COMMIT_CB: OnceLock<Mutex<Option<Arc<dyn Fn(&'static str, isize) + Send + Sync>>>> = OnceLock::new();
 static FLYOUT_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+static OSD_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static FLYOUT_NON_ACTIVATING: AtomicBool = AtomicBool::new(false);
+static HOTKEY_ROUTER_MASK: AtomicU32 = AtomicU32::new(HOTKEY_MASK_DEFAULT);
+static ALTTAB_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LATCHED_MODIFIERS_MASK: AtomicU8 = AtomicU8::new(0);
+static EMERGENCY_LL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static WINDOW_GLIDE_GEN: AtomicU64 = AtomicU64::new(0);
 static CLEAN_EXIT_EVENT: Mutex<Option<CleanExitEventGuard>> = Mutex::new(None);
 
 fn overlay_orig_wndprocs() -> &'static Mutex<HashMap<isize, isize>> {
     OVERLAY_ORIG_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn desktop_subclass_labels() -> &'static Mutex<HashMap<isize, &'static str>> {
+    DESKTOP_SUBCLASS_LABELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn desktop_bounds_commit_cb() -> &'static Mutex<Option<Arc<dyn Fn(&'static str, isize) + Send + Sync>>> {
+    DESKTOP_BOUNDS_COMMIT_CB.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_desktop_bounds_commit_handler<F>(cb: F)
+where
+    F: Fn(&'static str, isize) + Send + Sync + 'static,
+{
+    let mut slot = desktop_bounds_commit_cb()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = Some(Arc::new(cb));
+}
+
+pub fn hotkey_mask_from_settings(settings: &crate::config::HotkeySettings) -> u32 {
+    let mut mask = 0u32;
+    if settings.win_start {
+        mask |= HOTKEY_MASK_START_WIN;
+    }
+    if settings.win_x {
+        mask |= HOTKEY_MASK_WIN_X;
+    }
+    if settings.win_e {
+        mask |= HOTKEY_MASK_EXPLORER_WIN_E;
+    }
+    if settings.ctrl_shift_esc {
+        mask |= HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC;
+    }
+    if settings.alt_tab {
+        mask |= HOTKEY_MASK_ALTTAB;
+    }
+    if settings.win_v {
+        mask |= HOTKEY_MASK_CLIPBOARD_WIN_V;
+    }
+    mask
+}
+
+pub fn set_hotkey_router_mask(mask: u32) {
+    HOTKEY_ROUTER_MASK.store(mask & HOTKEY_MASK_ALL, Ordering::Release);
+}
+
+pub fn hotkey_router_mask() -> u32 {
+    HOTKEY_ROUTER_MASK.load(Ordering::Acquire)
+}
+
+pub fn is_alttab_session_active() -> bool {
+    ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn clear_alttab_session_active() {
+    ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
 }
 
 pub(crate) fn set_overlay_open_hint(open: bool) {
@@ -245,10 +339,26 @@ pub fn ensure_process_dpi_aware() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AltTabDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellHookEvent {
     ToggleStart,
     OpenWinXMenu,
+    OpenExplorer,
+    ToggleTaskManager,
+    ToggleClipboard,
+    AltTabStep { reverse: bool },
+    AltTabNavigate(AltTabDirection),
+    AltTabCommit,
+    AltTabCancel,
     LockWorkstation,
     NativeStartSuppressed(isize),
     EmergencyRestore,
@@ -947,6 +1057,281 @@ pub fn secondary_monitor_rects() -> Vec<MonitorRect> {
     monitors
 }
 
+fn monitor_work_area_from_hmonitor(hmon: HMONITOR) -> Option<MonitorWorkArea> {
+    if hmon.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let end = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let id = String::from_utf16_lossy(&info.szDevice[..end]).trim().to_string();
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let mr = info.monitorInfo.rcMonitor;
+        let wr = info.monitorInfo.rcWork;
+        Some(MonitorWorkArea {
+            id: if id.is_empty() {
+                if is_primary {
+                    "primary".to_string()
+                } else {
+                    format!("display_{}_{}", mr.left, mr.top)
+                }
+            } else {
+                id
+            },
+            is_primary,
+            monitor_rect: PixelRect::new(mr.left, mr.top, mr.right, mr.bottom),
+            work_area: PixelRect::new(wr.left, wr.top, wr.right, wr.bottom),
+            dpi: monitor_dpi(hmon),
+        })
+    }
+}
+
+/// Enumerates all attached display monitors with stable Win32 device IDs (`MONITORINFOEXW::szDevice`),
+/// physical monitor rects, DPI-aware work areas, and effective DPIs (`AD-9` §5).
+/// Primary monitor is ordered first, followed deterministically by `(left, top)`.
+pub fn enumerate_monitors_with_work_area() -> Vec<MonitorWorkArea> {
+    extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let out = &mut *(lparam.0 as *mut Vec<MonitorWorkArea>);
+            if let Some(m) = monitor_work_area_from_hmonitor(hmon) {
+                out.push(m);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut monitors: Vec<MonitorWorkArea> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_proc),
+            LPARAM(&mut monitors as *mut _ as isize),
+        );
+    }
+    monitors.sort_by_key(|m| (!m.is_primary, m.monitor_rect.left, m.monitor_rect.top));
+    monitors
+}
+
+/// Resolves the `MonitorWorkArea` currently hosting `hwnd_raw`.
+pub fn monitor_work_area_for_hwnd(hwnd_raw: isize) -> Option<MonitorWorkArea> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hmon = unsafe { MonitorFromWindow(HWND(hwnd_raw as *mut _), MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area_from_hmonitor(hmon)
+}
+
+/// Returns the live OS cursor position in physical screen coordinates.
+pub fn current_cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `true` while the primary left mouse button is physically held down.
+pub fn is_primary_mouse_button_down() -> bool {
+    is_vk_physically_down(VK_LBUTTON)
+}
+
+/// Minimizes a desktop shell window cleanly via `ShowWindow(SW_MINIMIZE)`.
+pub fn minimize_window(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if IsWindow(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+}
+
+/// Applies frameless desktop-app styling (`explorer`, `task_manager`) without `WS_THICKFRAME`
+/// border artifacts (`AD-9` §1, §3): borderless `WS_POPUP`, `WS_EX_APPWINDOW`, non-topmost by
+/// default (topmost only when `always_on_top` is enabled), DWM NC rendering/border/auto-round
+/// disabled, and `WM_WINDOWPOSCHANGED` / `WM_EXITSIZEMOVE` subclass installed before frame change.
+pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+
+        let strip_style = (WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_BORDER.0
+            | WS_DLGFRAME.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0) as isize;
+        let add_style = (WS_POPUP.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0) as isize;
+        let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        style = (style & !strip_style) | add_style;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+
+        let strip_ex = (WS_EX_TOOLWINDOW.0
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_WINDOWEDGE.0
+            | WS_EX_DLGMODALFRAME.0
+            | WS_EX_CLIENTEDGE.0) as isize;
+        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        ex &= !strip_ex;
+        ex |= WS_EX_APPWINDOW.0 as isize;
+        if always_on_top {
+            ex |= WS_EX_TOPMOST.0 as isize;
+        } else {
+            ex &= !(WS_EX_TOPMOST.0 as isize);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &ncrp as *const _ as *const _,
+            std::mem::size_of_val(&ncrp) as u32,
+        );
+        let border_none: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_none as *const _ as *const _,
+            std::mem::size_of_val(&border_none) as u32,
+        );
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+
+        install_desktop_window_subclass(hwnd_raw, label);
+
+        let z_insert = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            z_insert,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
+        );
+    }
+}
+
+/// Switches a frameless desktop window between topmost (`HWND_TOPMOST`) and normal
+/// (`HWND_NOTOPMOST`) Z-order bands without stealing focus or adding frame borders.
+pub fn set_desktop_window_topmost(hwnd_raw: isize, always_on_top: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let z_insert = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            z_insert,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        );
+    }
+}
+
+/// Shows or hides a frameless desktop window (`explorer` / `task_manager`) via `SW_SHOW`/`SW_HIDE`
+/// respecting its non-topmost or Always-on-Top Z-order band (`AD-9` §1, §3).
+pub fn set_desktop_window_visible(hwnd_raw: isize, visible: bool, always_on_top: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if visible {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            if always_on_top {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
+            force_focus_window(hwnd_raw);
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Styles the dedicated `osd` overlay strictly as `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+/// WS_EX_TRANSPARENT | WS_EX_TOPMOST` with permanent `WM_MOUSEACTIVATE -> MA_NOACTIVATE` (`AD-13`).
+pub fn style_osd_window(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    OSD_SUBCLASSED_HWND.store(hwnd_raw, Ordering::SeqCst);
+    style_overlay_window(hwnd_raw, true);
+    set_window_hit_transparent(hwnd_raw, true);
+}
+
+/// Registers a desktop window HWND (`explorer` / `task_manager`) with the borderless subclass so
+/// `WM_WINDOWPOSCHANGED` keeps its DComp underlay synchronized 1:1 during `startDragging` / custom
+/// resize and `WM_EXITSIZEMOVE` persists final monitor bounds (`AD-9` §3, §5).
+pub fn install_desktop_window_subclass(hwnd_raw: isize, label: &'static str) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    desktop_subclass_labels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hwnd_raw, label);
+    install_overlay_borderless_subclass(hwnd_raw);
+}
+
 /// Apply borderless tool-window topmost styling so windows never show in Alt+Tab
 /// and never receive unwanted Windows 11 DWM square drop-shadow outlines or borders (BUG #2).
 pub fn style_overlay_window(hwnd_raw: isize, no_activate: bool) {
@@ -1230,10 +1615,20 @@ pub fn is_cursor_near_window(hwnd_raw: isize, pad_x: i32, pad_top: i32, pad_bott
     }
 }
 
+pub fn is_window_iconic(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool()
+    }
+}
+
 pub fn get_window_pixel_rect(hwnd_raw: isize) -> Option<PixelRect> {
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return None;
         }
         let mut r = RECT::default();
@@ -1390,11 +1785,13 @@ unsafe extern "system" fn overlay_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let hwnd_raw = hwnd.0 as isize;
-    if msg == WM_MOUSEACTIVATE
-        && hwnd_raw == FLYOUT_SUBCLASSED_HWND.load(Ordering::SeqCst)
-        && FLYOUT_NON_ACTIVATING.load(Ordering::SeqCst)
-    {
-        return LRESULT(MA_NOACTIVATE as isize);
+    if msg == WM_MOUSEACTIVATE {
+        if hwnd_raw == OSD_SUBCLASSED_HWND.load(Ordering::SeqCst)
+            || (hwnd_raw == FLYOUT_SUBCLASSED_HWND.load(Ordering::SeqCst)
+                && FLYOUT_NON_ACTIVATING.load(Ordering::SeqCst))
+        {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
     }
 
     // Suppress all GDI non-client painting (prevents classic 23px title bar on DWMNCRP_DISABLED HWNDs).
@@ -1424,12 +1821,62 @@ unsafe extern "system" fn overlay_wnd_proc(
         DefWindowProcW(hwnd, msg, wparam, effective_lparam)
     };
 
+    if msg == WM_WINDOWPOSCHANGED && lparam.0 != 0 {
+        let desktop_label = desktop_subclass_labels()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&hwnd_raw).copied());
+        if let Some(label) = desktop_label {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                crate::backdrop::set_visible(label, false);
+            } else {
+                let wp = &*(lparam.0 as *const WINDOWPOS);
+                let moved_or_sized =
+                    (wp.flags.0 & (SWP_NOMOVE.0 | SWP_NOSIZE.0)) != (SWP_NOMOVE.0 | SWP_NOSIZE.0);
+                if moved_or_sized && wp.cx > 0 && wp.cy > 0 {
+                    crate::backdrop::sync_bounds(
+                        label,
+                        hwnd_raw,
+                        PixelRect::new(wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy),
+                    );
+                }
+                if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
+                    crate::backdrop::sync_z_order(label, hwnd_raw);
+                }
+            }
+        }
+    } else if msg == WM_EXITSIZEMOVE {
+        let desktop_label = desktop_subclass_labels()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&hwnd_raw).copied());
+        if let Some(label) = desktop_label {
+            let cb = desktop_bounds_commit_cb()
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(handler) = cb {
+                handler(label, hwnd_raw);
+            }
+        }
+    }
+
     if msg == WM_NCDESTROY {
         overlay_orig_wndprocs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&hwnd_raw);
+        desktop_subclass_labels()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hwnd_raw);
         let _ = FLYOUT_SUBCLASSED_HWND.compare_exchange(
+            hwnd_raw,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        let _ = OSD_SUBCLASSED_HWND.compare_exchange(
             hwnd_raw,
             0,
             Ordering::SeqCst,
@@ -2642,10 +3089,18 @@ pub enum WinKeyAction {
     None,
     ToggleStart,
     OpenWinXMenu,
+    OpenExplorer,
+    ToggleTaskManager,
+    ToggleClipboard,
+    AltTabStep { reverse: bool },
+    AltTabNavigate(AltTabDirection),
+    AltTabCommit,
+    AltTabCancel,
     LockWorkstation,
+    EmergencyRestore,
 }
 
-/// Pure decision returned by the Hold-and-Forward `WH_KEYBOARD_LL` state machine (BUG #4, AD-3).
+/// Pure decision returned by the centralized non-blocking `WH_KEYBOARD_LL` hotkey router (`AD-3`, `AD-11` §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinHookDecision {
     /// When `true`, `ll_keyboard_proc` returns `LRESULT(1)` to swallow the physical event.
@@ -2653,6 +3108,15 @@ pub struct WinHookDecision {
     /// When `Some(win_vk)`, atomically inject `[win_vk DOWN, current_key DOWN]` via `SendInput`
     /// before returning `LRESULT(1)` to swallow the physical `current_key DOWN`.
     pub forward_win_chord_vk: Option<u16>,
+    /// When `true`, inject a tagged `[0xE8 DOWN, 0xE8 UP]` mask tap while a modifier is held
+    /// (`KeyTransition::Down`) so native Windows Start or an active app's Alt menu bar never activates (`AD-11` §3).
+    pub suppress_start_mask: bool,
+    /// When `Some(vk)`, atomically inject `[0xE8 DOWN, 0xE8 UP, vk UP]` tagged `TESTBAR_INJECTED_EXTRA_INFO`
+    /// and swallow the physical `KEYUP` via `LRESULT(1)` so `0xE8` strictly precedes `vk UP` (`AGENTS.md`).
+    pub masked_keyup_vk: Option<u16>,
+    /// When `Some(win_vk)`, inject a tagged `[win_vk DOWN, win_vk UP]` tap so native Windows Start
+    /// opens when `winStart` interception is disabled while another `Win+*` chord remains active.
+    pub forward_native_win_tap_vk: Option<u16>,
     /// Optional off-hook action to enqueue via bounded `try_send`.
     pub action: WinKeyAction,
 }
@@ -2661,14 +3125,46 @@ impl WinHookDecision {
     pub const PASS: Self = Self {
         swallow: false,
         forward_win_chord_vk: None,
+        suppress_start_mask: false,
+        masked_keyup_vk: None,
+        forward_native_win_tap_vk: None,
         action: WinKeyAction::None,
     };
 
     pub const SWALLOW: Self = Self {
         swallow: true,
         forward_win_chord_vk: None,
+        suppress_start_mask: false,
+        masked_keyup_vk: None,
+        forward_native_win_tap_vk: None,
         action: WinKeyAction::None,
     };
+}
+
+/// Live modifier breakdown passed alongside `PhysicalKeySnapshot` to the centralized hotkey router.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl RouterModifiers {
+    pub fn any(self) -> bool {
+        self.ctrl || self.shift || self.alt
+    }
+}
+
+fn is_ctrl_vk(vk: u16) -> bool {
+    vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0
+}
+
+fn is_shift_vk(vk: u16) -> bool {
+    vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
+}
+
+fn is_alt_vk(vk: u16) -> bool {
+    vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0
 }
 
 /// Returns `true` for bare Shift/Ctrl/Alt modifier virtual-key codes.
@@ -2719,6 +3215,10 @@ pub struct WinKeyStateMachine {
     rwin_down: bool,
     win_forwarded: bool,
     combo_used: bool,
+    suppress_start_on_win_up: bool,
+    swallowed_chord_vk: Option<u16>,
+    alttab_session_active: bool,
+    ctrl_shift_esc_held: bool,
 }
 
 impl WinKeyStateMachine {
@@ -2728,6 +3228,10 @@ impl WinKeyStateMachine {
             rwin_down: false,
             win_forwarded: false,
             combo_used: false,
+            suppress_start_on_win_up: false,
+            swallowed_chord_vk: None,
+            alttab_session_active: false,
+            ctrl_shift_esc_held: false,
         }
     }
 
@@ -2753,6 +3257,33 @@ impl WinKeyStateMachine {
         self.combo_used
     }
 
+    pub fn is_alttab_session_active(&self) -> bool {
+        self.alttab_session_active
+    }
+
+    pub fn clear_alttab_session(&mut self) {
+        self.alttab_session_active = false;
+    }
+
+    /// Computes the bitmask of modifiers currently latched/intercepted by this router so
+    /// emergency recovery or hook teardown can release them cleanly (`AD-11` §3).
+    pub fn latched_modifiers_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.lwin_down {
+            mask |= LATCHED_MOD_LWIN;
+        }
+        if self.rwin_down {
+            mask |= LATCHED_MOD_RWIN;
+        }
+        if self.alttab_session_active {
+            mask |= LATCHED_MOD_LALT;
+        }
+        if self.ctrl_shift_esc_held {
+            mask |= LATCHED_MOD_LCTRL | LATCHED_MOD_LSHIFT;
+        }
+        mask
+    }
+
     /// Reconciles tracked Win key flags against OS async key state ONLY when Win was actually
     /// forwarded to `win32k` (e.g. after UAC or `Ctrl+Alt+Del` swallowed `Win Up` on Secure Desktop).
     pub(crate) fn reconcile_physical_win_keys(
@@ -2769,6 +3300,8 @@ impl WinKeyStateMachine {
         if !self.lwin_down && !self.rwin_down {
             self.combo_used = false;
             self.win_forwarded = false;
+            self.suppress_start_on_win_up = false;
+            self.swallowed_chord_vk = None;
         }
     }
 
@@ -2782,7 +3315,8 @@ impl WinKeyStateMachine {
         }
     }
 
-    /// Evaluates one low-level keyboard event and returns the exact Hold-and-Forward decision.
+    /// Evaluates one low-level keyboard event using default PrismBar Start/Win+X routing mask
+    /// (backward-compatible entrypoint preserving all baseline Hold-and-Forward tests).
     pub fn on_ll_key_event(
         &mut self,
         vk: u16,
@@ -2792,13 +3326,44 @@ impl WinKeyStateMachine {
         phys: PhysicalKeySnapshot,
         fg_elevated: bool,
     ) -> WinHookDecision {
+        let mods = RouterModifiers {
+            ctrl: false,
+            shift: false,
+            alt: (flags & LLKHF_ALTDOWN_FLAG) != 0,
+        };
+        self.on_ll_key_event_routed(
+            vk,
+            transition,
+            flags,
+            dw_extra_info,
+            phys,
+            mods,
+            fg_elevated,
+            HOTKEY_MASK_DEFAULT,
+        )
+    }
+
+    /// Evaluates one low-level keyboard event through the centralized PrismBar 2.0 hotkey router
+    /// (`AD-3`, `AD-11` §3): lone `Win`, `Win+X`, `Win+L`, `Win+E`, `Win+V` (with `0xE8`
+    /// Start-suppression when Win was forwarded), `Ctrl+Shift+Esc`, `Alt+Tab`/`Alt+Shift+Tab`
+    /// session navigation, and emergency `Ctrl+Alt+Shift+Esc` fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_ll_key_event_routed(
+        &mut self,
+        vk: u16,
+        transition: KeyTransition,
+        flags: u32,
+        dw_extra_info: usize,
+        phys: PhysicalKeySnapshot,
+        mods: RouterModifiers,
+        fg_elevated: bool,
+        router_mask: u32,
+    ) -> WinHookDecision {
         let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
         let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
 
-        // Always pass our own tagged SendInput events (chord forwards, Win+N/Win+B, Escape
-        // dismissal), dummy mask keys, and injected non-Win keys (IME/macros/typing).
-        // External untagged injected VK_LWIN/VK_RWIN (e.g. Start11/PowerToys/keyboard drivers)
-        // MUST still flow through Hold-and-Forward so they can never leak native Win11 Start!
+        // Always pass our own tagged SendInput events (chord forwards, 0xE8 masks, Escape
+        // dismissal, modifier release), dummy mask keys, and injected non-Win keys.
         if vk == VK_DUMMY_MASK
             || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO
             || (is_injected && !is_win)
@@ -2806,20 +3371,161 @@ impl WinKeyStateMachine {
             return WinHookDecision::PASS;
         }
 
-        // Never trap elevated Admin windows when idle (UIPI would block SendInput chord forwarding).
+        let alt_down = (flags & LLKHF_ALTDOWN_FLAG) != 0 || mods.alt;
+        let ctrl_down = mods.ctrl;
+        let shift_down = mods.shift;
+        let any_non_win_mod = phys.modifier_down || ctrl_down || shift_down || alt_down;
+
+        // Emergency recovery Ctrl+Alt+Shift+Esc is ALWAYS active in WH_KEYBOARD_LL regardless of
+        // router_mask or foreground elevation, acting as a redundant backup to RegisterHotKey (AD-2/AD-11).
+        if vk == VK_ESCAPE.0
+            && transition == KeyTransition::Down
+            && ctrl_down
+            && shift_down
+            && alt_down
+            && !self.is_any_win_down()
+        {
+            self.alttab_session_active = false;
+            self.ctrl_shift_esc_held = false;
+            self.swallowed_chord_vk = None;
+            return WinHookDecision {
+                swallow: true,
+                action: WinKeyAction::EmergencyRestore,
+                ..WinHookDecision::PASS
+            };
+        }
+
+        // Release matching swallowed Ctrl+Shift+Esc key-up cleanly
+        if vk == VK_ESCAPE.0 && transition == KeyTransition::Up && self.ctrl_shift_esc_held {
+            self.ctrl_shift_esc_held = false;
+            return WinHookDecision::SWALLOW;
+        }
+
+        // Active Alt+Tab switcher session routing (`Tab`, `Shift+Tab`, arrows, `Esc`, `Alt UP`)
+        if self.alttab_session_active {
+            if is_alt_vk(vk) && transition == KeyTransition::Up {
+                self.alttab_session_active = false;
+                // Strictly swallow physical Alt UP and inject atomic [0xE8 DOWN, 0xE8 UP, Alt UP]
+                // so 0xE8 always arrives BEFORE Alt UP and never triggers app menu mnemonics (AGENTS.md).
+                return WinHookDecision {
+                    swallow: true,
+                    masked_keyup_vk: Some(vk),
+                    action: WinKeyAction::AltTabCommit,
+                    ..WinHookDecision::PASS
+                };
+            }
+            // Safety valve: if Alt is no longer physically held (e.g. UAC / Secure Desktop ate Alt UP),
+            // auto-cancel the session so Alt+Tab never stalls open.
+            if !alt_down && !is_alt_vk(vk) && !is_shift_vk(vk) {
+                self.alttab_session_active = false;
+                return WinHookDecision {
+                    swallow: false,
+                    action: WinKeyAction::AltTabCancel,
+                    ..WinHookDecision::PASS
+                };
+            }
+            if transition == KeyTransition::Down {
+                if vk == VK_TAB.0 {
+                    return WinHookDecision {
+                        swallow: true,
+                        action: WinKeyAction::AltTabStep {
+                            reverse: shift_down,
+                        },
+                        ..WinHookDecision::PASS
+                    };
+                }
+                if vk == VK_ESCAPE.0 {
+                    self.alttab_session_active = false;
+                    return WinHookDecision {
+                        swallow: true,
+                        suppress_start_mask: true,
+                        action: WinKeyAction::AltTabCancel,
+                        ..WinHookDecision::PASS
+                    };
+                }
+                let nav = match vk {
+                    x if x == VK_LEFT.0 => Some(AltTabDirection::Left),
+                    x if x == VK_RIGHT.0 => Some(AltTabDirection::Right),
+                    x if x == VK_UP.0 => Some(AltTabDirection::Up),
+                    x if x == VK_DOWN.0 => Some(AltTabDirection::Down),
+                    _ => None,
+                };
+                if let Some(dir) = nav {
+                    return WinHookDecision {
+                        swallow: true,
+                        action: WinKeyAction::AltTabNavigate(dir),
+                        ..WinHookDecision::PASS
+                    };
+                }
+            }
+            // Swallow Tab/Arrow key-ups while Alt+Tab session owns navigation
+            if transition == KeyTransition::Up
+                && (vk == VK_TAB.0
+                    || vk == VK_LEFT.0
+                    || vk == VK_RIGHT.0
+                    || vk == VK_UP.0
+                    || vk == VK_DOWN.0)
+            {
+                return WinHookDecision::SWALLOW;
+            }
+        }
+
+        // Never trap elevated Admin windows when idle (UIPI blocks Medium-IL SendInput chord forwarding;
+        // Epic 3's Elevated Helper handles Ctrl+Shift+Esc & Alt+Tab over elevated windows per AD-11 §3).
         if fg_elevated && !self.is_any_win_down() {
             return WinHookDecision::PASS;
         }
 
-        let alt_down = (flags & LLKHF_ALTDOWN_FLAG) != 0;
+        // Non-Win centralized chords when Win is NOT held:
+        if !self.is_any_win_down() && !is_win {
+            // Ctrl+Shift+Esc -> Obsidian Task Manager (never shadows Ctrl+Alt+Shift+Esc because !alt_down)
+            if (router_mask & HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC) != 0
+                && vk == VK_ESCAPE.0
+                && transition == KeyTransition::Down
+                && ctrl_down
+                && shift_down
+                && !alt_down
+            {
+                if self.ctrl_shift_esc_held {
+                    return WinHookDecision::SWALLOW;
+                }
+                self.ctrl_shift_esc_held = true;
+                return WinHookDecision {
+                    swallow: true,
+                    action: WinKeyAction::ToggleTaskManager,
+                    ..WinHookDecision::PASS
+                };
+            }
+
+            // Alt+Tab / Alt+Shift+Tab -> PrismBar Window Switcher (excludes Ctrl+Alt+Tab)
+            if (router_mask & HOTKEY_MASK_ALTTAB) != 0
+                && vk == VK_TAB.0
+                && transition == KeyTransition::Down
+                && alt_down
+                && !ctrl_down
+            {
+                self.alttab_session_active = true;
+                return WinHookDecision {
+                    swallow: true,
+                    suppress_start_mask: true,
+                    action: WinKeyAction::AltTabStep {
+                        reverse: shift_down,
+                    },
+                    ..WinHookDecision::PASS
+                };
+            }
+        }
 
         if is_win {
             match transition {
                 KeyTransition::Down => {
-                    // Only reconcile against GetAsyncKeyState when win32k actually saw a forwarded Win DOWN;
-                    // for swallowed unforwarded Win holds, GetAsyncKeyState(VK_LWIN) is intentionally 0!
                     if self.is_any_win_down() && self.win_forwarded {
                         self.reconcile_physical_win_keys(phys.lwin_down, phys.rwin_down);
+                    }
+
+                    // If no Win-based chord (Start/Win+X/Win+E/Win+V) is enabled at all, pass Win natively.
+                    if !self.is_any_win_down() && (router_mask & HOTKEY_MASK_ANY_WIN_CHORD) == 0 {
+                        return WinHookDecision::PASS;
                     }
 
                     let was_this_down = self.is_win_key_down(vk);
@@ -2835,41 +3541,35 @@ impl WinKeyStateMachine {
                     }
 
                     if was_this_down {
-                        // OS key auto-repeat while held: preserve combo/forwarded state.
                         if alt_down {
                             self.combo_used = true;
                         }
                         return WinHookDecision {
                             swallow: !self.win_forwarded,
-                            forward_win_chord_vk: None,
-                            action: WinKeyAction::None,
+                            ..WinHookDecision::PASS
                         };
                     }
 
                     if other_down {
-                        // Dual-Win chord (LWin + RWin): never trigger Start.
                         self.combo_used = true;
                         return WinHookDecision {
                             swallow: !self.win_forwarded,
-                            forward_win_chord_vk: None,
-                            action: WinKeyAction::None,
+                            ..WinHookDecision::PASS
                         };
                     }
 
-                    if alt_down || phys.modifier_down {
-                        // Modifier-first hold (e.g. Shift+Win+S, Ctrl+Win+Left, or Alt+Shift rollover):
-                        // NEVER forward bare Win DOWN to win32k yet! Swallow with combo_used=true,
-                        // win_forwarded=false so releasing Shift+Win without a 3rd key NEVER opens
-                        // native Start (nor TestBar Start), while pressing a 3rd non-modifier key
-                        // atomically forwards [Win DOWN, key DOWN] with Shift/Ctrl already down in win32k!
+                    if any_non_win_mod {
                         self.combo_used = true;
                         self.win_forwarded = false;
+                        self.suppress_start_on_win_up = false;
                         return WinHookDecision::SWALLOW;
                     }
 
                     // Fresh lone Win press from idle: SWALLOW completely so win32k never arms Start!
                     self.combo_used = false;
                     self.win_forwarded = false;
+                    self.suppress_start_on_win_up = false;
+                    self.swallowed_chord_vk = None;
                     WinHookDecision::SWALLOW
                 }
                 KeyTransition::Up => {
@@ -2889,108 +3589,173 @@ impl WinKeyStateMachine {
                         if !other_down {
                             self.combo_used = false;
                             self.win_forwarded = false;
+                            self.suppress_start_on_win_up = false;
+                            self.swallowed_chord_vk = None;
                         }
                         return WinHookDecision::PASS;
                     }
 
                     if other_down {
-                        // Other Win key still held (dual-Win chord).
                         self.combo_used = true;
                         return WinHookDecision {
                             swallow: !self.win_forwarded,
-                            forward_win_chord_vk: None,
-                            action: WinKeyAction::None,
+                            ..WinHookDecision::PASS
                         };
                     }
 
                     let was_forwarded = self.win_forwarded;
                     let was_combo = self.combo_used || alt_down;
+                    let suppress_mask = self.suppress_start_on_win_up;
                     self.win_forwarded = false;
                     self.combo_used = false;
+                    self.suppress_start_on_win_up = false;
+                    self.swallowed_chord_vk = None;
 
                     if was_forwarded {
-                        // win32k saw Win DOWN for a chord -> pass physical Win UP to release cleanly.
-                        WinHookDecision::PASS
-                    } else {
-                        // win32k NEVER saw Win DOWN -> swallow Win UP and toggle TestBar Start on clean tap.
-                        WinHookDecision {
-                            swallow: true,
-                            forward_win_chord_vk: None,
-                            action: if was_combo {
-                                WinKeyAction::None
-                            } else {
-                                WinKeyAction::ToggleStart
-                            },
+                        // win32k saw Win DOWN for an earlier chord: if a chained consumed Win+E / Win+V
+                        // requires Start suppression, atomically inject [0xE8 DOWN, 0xE8 UP, vk UP] and
+                        // swallow physical Win UP so 0xE8 strictly precedes Win UP (AGENTS.md).
+                        if suppress_mask {
+                            WinHookDecision {
+                                swallow: true,
+                                masked_keyup_vk: Some(vk),
+                                ..WinHookDecision::PASS
+                            }
+                        } else {
+                            WinHookDecision::PASS
                         }
+                    } else if !was_combo {
+                        if (router_mask & HOTKEY_MASK_START_WIN) != 0 {
+                            WinHookDecision {
+                                swallow: true,
+                                action: WinKeyAction::ToggleStart,
+                                ..WinHookDecision::PASS
+                            }
+                        } else {
+                            // Lone Win tap while Win Start interception is disabled but another Win+*
+                            // chord is active: replay a tagged native Win tap so Windows Start opens.
+                            WinHookDecision {
+                                swallow: true,
+                                forward_native_win_tap_vk: Some(vk),
+                                ..WinHookDecision::PASS
+                            }
+                        }
+                    } else {
+                        WinHookDecision::SWALLOW
                     }
                 }
             }
         } else {
-            // Non-Win key: releasing a prior key (typing rollover) never poisons lone Win.
             if transition != KeyTransition::Down {
+                if self.swallowed_chord_vk == Some(vk) {
+                    self.swallowed_chord_vk = None;
+                    return WinHookDecision::SWALLOW;
+                }
                 return WinHookDecision::PASS;
             }
             if !self.is_any_win_down() {
                 return WinHookDecision::PASS;
             }
 
+            // Reconcile stale forwarded Win key BEFORE evaluating Win+E / Win+V so a UAC-dropped
+            // physical Win UP can never hijack normal 'e'/'v' typing!
             if self.win_forwarded {
-                // Reconcile forwarded Win state (e.g. Secure Desktop ate Win UP).
                 self.reconcile_physical_win_keys(phys.lwin_down, phys.rwin_down);
-                if self.is_any_win_down() {
-                    self.combo_used = true;
+                if !self.is_any_win_down() {
+                    return WinHookDecision::PASS;
                 }
+            }
+
+            // Consumed PrismBar 2.0 Win+E (Obsidian Explorer) and Win+V (Clipboard HUD):
+            // intercept even if an earlier chord in the same Win hold forwarded Win DOWN, using
+            // 0xE8 Start suppression so native Start never leaks on Win UP (`AD-11` §3).
+            if !any_non_win_mod {
+                if vk == b'E' as u16 && (router_mask & HOTKEY_MASK_EXPLORER_WIN_E) != 0 {
+                    let is_repeat = self.swallowed_chord_vk == Some(vk);
+                    self.combo_used = true;
+                    self.swallowed_chord_vk = Some(vk);
+                    let need_mask = self.win_forwarded;
+                    if need_mask {
+                        self.suppress_start_on_win_up = true;
+                    }
+                    return WinHookDecision {
+                        swallow: true,
+                        suppress_start_mask: need_mask,
+                        action: if is_repeat {
+                            WinKeyAction::None
+                        } else {
+                            WinKeyAction::OpenExplorer
+                        },
+                        ..WinHookDecision::PASS
+                    };
+                }
+                if vk == b'V' as u16 && (router_mask & HOTKEY_MASK_CLIPBOARD_WIN_V) != 0 {
+                    let is_repeat = self.swallowed_chord_vk == Some(vk);
+                    self.combo_used = true;
+                    self.swallowed_chord_vk = Some(vk);
+                    let need_mask = self.win_forwarded;
+                    if need_mask {
+                        self.suppress_start_on_win_up = true;
+                    }
+                    return WinHookDecision {
+                        swallow: true,
+                        suppress_start_mask: need_mask,
+                        action: if is_repeat {
+                            WinKeyAction::None
+                        } else {
+                            WinKeyAction::ToggleClipboard
+                        },
+                        ..WinHookDecision::PASS
+                    };
+                }
+            }
+
+            if self.win_forwarded {
+                self.combo_used = true;
                 return WinHookDecision::PASS;
             }
 
-            // Bare modifiers (Shift/Ctrl/Alt) while Win is held & unforwarded:
-            // let win32k update the modifier state natively WITHOUT forwarding Win DOWN yet!
-            // If user releases Win without pressing a non-modifier key (e.g. grazed Win+Shift or
-            // aborted Win+Shift+S), win32k never saw Win DOWN -> zero native Start popup, and
-            // combo_used=true prevents falsely toggling TestBar Start. If a non-modifier key
-            // follows (e.g. 'S' in Win+Shift+S or Left in Win+Ctrl+Left), Shift/Ctrl is already
-            // down in win32k so injecting [Win DOWN, key DOWN] fires the OS chord cleanly!
             if is_bare_modifier_vk(vk) {
                 self.combo_used = true;
                 return WinHookDecision::PASS;
             }
 
-            // First non-modifier, non-Win KeyDown while Win is held & swallowed!
             let active_win_vk = if self.lwin_down { VK_LWIN.0 } else { VK_RWIN.0 };
 
             // Pure Win+L (no Ctrl/Shift/Alt): Windows ignores injected Win+L, so invoke LockWorkStation() off-hook.
-            if vk == b'L' as u16 && !alt_down && !phys.modifier_down {
+            if vk == b'L' as u16 && !any_non_win_mod {
                 self.lwin_down = false;
                 self.rwin_down = false;
                 self.win_forwarded = false;
                 self.combo_used = false;
+                self.suppress_start_on_win_up = false;
+                self.swallowed_chord_vk = None;
                 return WinHookDecision {
                     swallow: true,
-                    forward_win_chord_vk: None,
                     action: WinKeyAction::LockWorkstation,
+                    ..WinHookDecision::PASS
                 };
             }
 
-            // Pure Win+X (no Ctrl/Shift/Alt): swallow 'X' and open PrismBar's glass Win+X menu
-            // instead of native Windows Win+X; keep Win held as combo_used so Win UP stays swallowed.
-            if vk == b'X' as u16 && !alt_down && !phys.modifier_down {
+            // Pure Win+X (no Ctrl/Shift/Alt): swallow 'X' and open PrismBar's glass Win+X menu when enabled.
+            if vk == b'X' as u16 && !any_non_win_mod && (router_mask & HOTKEY_MASK_WIN_X) != 0 {
                 self.combo_used = true;
                 self.win_forwarded = false;
                 return WinHookDecision {
                     swallow: true,
-                    forward_win_chord_vk: None,
                     action: WinKeyAction::OpenWinXMenu,
+                    ..WinHookDecision::PASS
                 };
             }
 
-            // All other chords (Win+D/E/R/V/Tab/Shift+S/Arrows/Space/1..9/...):
+            // All other chords (Win+R, Win+D, Win+Shift+S, Win+Tab, Win+Arrows, or disabled Win+E/Win+V):
             // atomically inject [win_vk DOWN, key DOWN] and swallow physical key DOWN!
             self.win_forwarded = true;
             self.combo_used = true;
             WinHookDecision {
                 swallow: true,
                 forward_win_chord_vk: Some(active_win_vk),
-                action: WinKeyAction::None,
+                ..WinHookDecision::PASS
             }
         }
     }
@@ -3004,6 +3769,177 @@ impl WinKeyStateMachine {
         };
         self.on_ll_key_event(vk, transition, flags, 0, phys, false)
             .action
+    }
+}
+
+/// Builds a tagged `[0xE8 DOWN, 0xE8 UP]` `SendInput` batch to suppress native Windows Start or
+/// an active window's Alt menu bar on modifier release (`AD-11` §3).
+pub fn build_dummy_mask_inputs() -> [INPUT; 2] {
+    [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(VK_DUMMY_MASK),
+                    dwExtraInfo: TESTBAR_INJECTED_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(VK_DUMMY_MASK),
+                    dwFlags: KEYEVENTF_KEYUP,
+                    dwExtraInfo: TESTBAR_INJECTED_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        },
+    ]
+}
+
+fn send_dummy_mask_tap() {
+    let inputs = build_dummy_mask_inputs();
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Builds an atomic 3-event `[0xE8 DOWN, 0xE8 UP, vk UP]` `SendInput` batch tagged
+/// `TESTBAR_INJECTED_EXTRA_INFO`, guaranteeing `0xE8` strictly precedes `vk UP` when
+/// swallowing physical `Alt UP` or `Win UP` via `LRESULT(1)` (`AGENTS.md`, `AD-11` §3).
+pub fn build_masked_keyup_inputs(vk: u16, extended: bool) -> [INPUT; 3] {
+    let mask = build_dummy_mask_inputs();
+    let mut flags = KEYEVENTF_KEYUP;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let scan = if vk == VK_LWIN.0 {
+        0x5B
+    } else if vk == VK_RWIN.0 {
+        0x5C
+    } else {
+        0
+    };
+    [
+        mask[0],
+        mask[1],
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: flags,
+                    dwExtraInfo: TESTBAR_INJECTED_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        },
+    ]
+}
+
+fn send_masked_keyup(vk: u16, extended: bool) {
+    let inputs = build_masked_keyup_inputs(vk, extended);
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Builds a tagged `[win_vk DOWN, win_vk UP]` tap so native Windows Start opens when the
+/// user disables PrismBar Start interception while keeping other `Win+*` chords enabled.
+pub fn build_native_win_tap_inputs(win_vk: u16) -> [INPUT; 2] {
+    let scan = if win_vk == VK_LWIN.0 { 0x5B } else { 0x5C };
+    [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(win_vk),
+                    wScan: scan,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY,
+                    dwExtraInfo: TESTBAR_INJECTED_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(win_vk),
+                    wScan: scan,
+                    dwFlags: KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY,
+                    dwExtraInfo: TESTBAR_INJECTED_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        },
+    ]
+}
+
+fn send_native_win_tap(win_vk: u16) {
+    let inputs = build_native_win_tap_inputs(win_vk);
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Builds a tagged `SendInput` `KEYEVENTF_KEYUP` batch releasing every modifier key marked in
+/// `latched_mask` (`LATCHED_MOD_*`), prefixed with `[0xE8 DOWN, 0xE8 UP]` whenever a Win key is
+/// included so releasing Win never pops native Start (`AD-2`, `AD-11` §3).
+pub fn build_modifier_release_inputs(latched_mask: u8) -> Vec<INPUT> {
+    if latched_mask == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(10);
+    if (latched_mask & (LATCHED_MOD_LWIN | LATCHED_MOD_RWIN)) != 0 {
+        out.extend_from_slice(&build_dummy_mask_inputs());
+    }
+    let specs: [(u8, VIRTUAL_KEY, bool); 8] = [
+        (LATCHED_MOD_LWIN, VK_LWIN, true),
+        (LATCHED_MOD_RWIN, VK_RWIN, true),
+        (LATCHED_MOD_LALT, VK_LMENU, false),
+        (LATCHED_MOD_RALT, VK_RMENU, true),
+        (LATCHED_MOD_LCTRL, VK_LCONTROL, false),
+        (LATCHED_MOD_RCTRL, VK_RCONTROL, true),
+        (LATCHED_MOD_LSHIFT, VK_LSHIFT, false),
+        (LATCHED_MOD_RSHIFT, VK_RSHIFT, false),
+    ];
+    for (bit, vk, extended) in specs {
+        if (latched_mask & bit) != 0 {
+            let mut flags = KEYEVENTF_KEYUP;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            out.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: flags,
+                        dwExtraInfo: TESTBAR_INJECTED_EXTRA_INFO,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    out
+}
+
+/// Synthesizes clean tagged `KEYUP` releases for any modifiers latched during hook interception
+/// (must be called AFTER unhooking `WH_KEYBOARD_LL` on process exit or `Ctrl+Alt+Shift+Esc`).
+pub fn release_latched_modifiers() {
+    ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+    let mask = LATCHED_MODIFIERS_MASK.swap(0, Ordering::AcqRel);
+    let inputs = build_modifier_release_inputs(mask);
+    if !inputs.is_empty() {
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
     }
 }
 
@@ -3208,6 +4144,7 @@ pub(crate) fn stop_shell_hook_thread() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
+    release_latched_modifiers();
 }
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
@@ -3743,7 +4680,10 @@ unsafe extern "system" fn win_event_start_guard_proc(
     }
     notify_desktop_activity();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !NATIVE_HIDDEN.load(Ordering::Acquire) || is_restore_in_progress() {
+        if !NATIVE_HIDDEN.load(Ordering::Acquire)
+            || is_restore_in_progress()
+            || (hotkey_router_mask() & HOTKEY_MASK_START_WIN) == 0
+        {
             return;
         }
         if !is_hwnd_native_start_menu(hwnd) {
@@ -3936,6 +4876,9 @@ where
             HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
             WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
+            ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+            LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
+            EMERGENCY_LL_TRIGGERED.store(false, Ordering::Release);
             let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
             let _ = HOOK_EVENT_SENDER.try_with(|slot| {
                 *slot.borrow_mut() = Some(sender);
@@ -3980,6 +4923,8 @@ where
                     }
                     WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
                     WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
+                    ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+                    LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
                     let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
                     hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
                     continue;
@@ -3988,12 +4933,15 @@ where
                 DispatchMessageW(&msg);
             }
 
-            // Unhook global hooks and hotkey BEFORE performing any taskbar restoration.
+            // Unhook global hooks and hotkey BEFORE performing any modifier release or taskbar restoration.
             if let Ok(h) = hook {
                 let _ = UnhookWindowsHookEx(h);
             }
             if hotkey_ok {
                 let _ = UnregisterHotKey(HWND::default(), HOTKEY_EMERGENCY_ID);
+            }
+            if EMERGENCY_LL_TRIGGERED.swap(false, Ordering::AcqRel) {
+                emergency_triggered = true;
             }
 
             let mouse_tid = MOUSE_HOOK_THREAD_ID.load(Ordering::SeqCst);
@@ -4012,6 +4960,7 @@ where
             WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
             WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
             let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
+            release_latched_modifiers();
 
             if emergency_triggered {
                 if NATIVE_HIDDEN.load(Ordering::SeqCst) {
@@ -4035,13 +4984,20 @@ fn is_vk_physically_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
 }
 
+fn query_router_modifiers(flags: u32) -> RouterModifiers {
+    RouterModifiers {
+        ctrl: is_vk_physically_down(VK_CONTROL),
+        shift: is_vk_physically_down(VK_SHIFT),
+        alt: (flags & LLKHF_ALTDOWN_FLAG) != 0 || is_vk_physically_down(VK_MENU),
+    }
+}
+
 fn query_physical_keys() -> PhysicalKeySnapshot {
+    let mods = query_router_modifiers(0);
     PhysicalKeySnapshot {
         lwin_down: is_vk_physically_down(VK_LWIN),
         rwin_down: is_vk_physically_down(VK_RWIN),
-        modifier_down: is_vk_physically_down(VK_CONTROL)
-            || is_vk_physically_down(VK_SHIFT)
-            || is_vk_physically_down(VK_MENU),
+        modifier_down: mods.any(),
     }
 }
 
@@ -4156,19 +5112,28 @@ fn send_win_chord_forward(win_vk: u16, key_vk: u16, key_scan: u16, key_flags: u3
 ///   are ALL swallowed with ZERO `SendInput` and ZERO `0xE8` — `win32k` never sees Win on taps.
 /// - First non-Win key of a chord atomically injects `[win_vk DOWN, key DOWN]` and swallows
 ///   physical `key DOWN` (except `Win+L`, which swallows `'L'` and enqueues `LockWorkstation`).
-fn dispatch_ll_keyboard_event_ex<FQuery, FForwardChord>(
+fn dispatch_ll_keyboard_event_routed<FQuery, FMods, FForwardChord, FMask, FMaskedKeyUp, FWinTap>(
     msg: u32,
     vk_code: u32,
     scan_code: u16,
     flags: u32,
     dw_extra_info: usize,
     fg_elevated: bool,
+    router_mask: u32,
     query_physical: FQuery,
+    query_mods: FMods,
     forward_chord: FForwardChord,
+    send_mask_tap: FMask,
+    send_masked_up: FMaskedKeyUp,
+    send_win_tap: FWinTap,
 ) -> bool
 where
     FQuery: FnOnce() -> PhysicalKeySnapshot,
+    FMods: FnOnce(u32) -> RouterModifiers,
     FForwardChord: FnOnce(u16, u16, u16, u32) -> bool,
+    FMask: FnOnce(),
+    FMaskedKeyUp: FnOnce(u16, bool),
+    FWinTap: FnOnce(u16),
 {
     let transition = match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => KeyTransition::Down,
@@ -4182,10 +5147,6 @@ where
     let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
     let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
 
-    // Fast-path pass our own tagged SendInput batches, 0xE8 mask keys, and injected non-Win keys
-    // without touching TLS state -> zero re-entrancy hazards, zero typing/IME interference.
-    // External untagged injected VK_LWIN/VK_RWIN (Start11/PowerToys/drivers) STILL enter
-    // Hold-and-Forward so they can never leak native Start!
     if vk == VK_DUMMY_MASK
         || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO
         || (is_injected && !is_win)
@@ -4204,21 +5165,63 @@ where
     let decision = HOOK_WIN_KEY_STATE
         .try_with(|cell| {
             let mut state = cell.get();
-            if fg_elevated && !state.is_any_win_down() {
-                return WinHookDecision::PASS;
+            // Honor external UI/coordinator dismissal of the Alt+Tab overlay immediately (AD-11).
+            if state.is_alttab_session_active() && !ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire) {
+                state.clear_alttab_session();
             }
             if state.is_any_win_down() && WIN_COMBO_CLICK_FLAG.swap(false, Ordering::AcqRel) {
                 state.mark_combo_used();
             } else if !state.is_any_win_down() && is_win && transition == KeyTransition::Down {
                 WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
             }
+            let pre_latched = state.latched_modifiers_mask();
+            let needs_mods = state.is_alttab_session_active()
+                || state.is_any_win_down()
+                || is_win
+                || vk == VK_ESCAPE.0
+                || vk == VK_TAB.0
+                || is_ctrl_vk(vk)
+                || is_shift_vk(vk)
+                || is_alt_vk(vk);
+            let mods = if needs_mods {
+                query_mods(flags)
+            } else {
+                RouterModifiers::default()
+            };
             let phys = if transition == KeyTransition::Down && (state.is_any_win_down() || is_win) {
                 query_physical()
             } else {
                 PhysicalKeySnapshot::default()
             };
-            let dec = state.on_ll_key_event(vk, transition, flags, dw_extra_info, phys, fg_elevated);
+            let dec = state.on_ll_key_event_routed(
+                vk,
+                transition,
+                flags,
+                dw_extra_info,
+                phys,
+                mods,
+                fg_elevated,
+                router_mask,
+            );
             WIN_KEY_HELD_ATOMIC.store(state.is_any_win_down(), Ordering::Release);
+            ALTTAB_SESSION_ACTIVE.store(state.is_alttab_session_active(), Ordering::Release);
+            if dec.action == WinKeyAction::EmergencyRestore {
+                // Preserve pre-clear latched modifiers + currently held Ctrl/Alt/Shift/Win so
+                // teardown `release_latched_modifiers()` never leaves stuck keys after Ctrl+Alt+Shift+Esc.
+                let mut emergency_mask = pre_latched
+                    | LATCHED_MOD_LCTRL
+                    | LATCHED_MOD_LSHIFT
+                    | LATCHED_MOD_LALT;
+                if phys.lwin_down {
+                    emergency_mask |= LATCHED_MOD_LWIN;
+                }
+                if phys.rwin_down {
+                    emergency_mask |= LATCHED_MOD_RWIN;
+                }
+                LATCHED_MODIFIERS_MASK.fetch_or(emergency_mask, Ordering::AcqRel);
+            } else {
+                LATCHED_MODIFIERS_MASK.store(state.latched_modifiers_mask(), Ordering::Release);
+            }
             cell.set(state);
             dec
         })
@@ -4226,11 +5229,10 @@ where
 
     if let Some(win_vk) = decision.forward_win_chord_vk {
         if !forward_chord(win_vk, vk, scan_code, flags) {
-            // UIPI blocked SendInput (foreground became elevated before poller refreshed):
-            // revert win_forwarded so we never claim win32k saw Win DOWN, and pass key through.
             let _ = HOOK_WIN_KEY_STATE.try_with(|cell| {
                 let mut state = cell.get();
                 state.revert_win_forwarded();
+                LATCHED_MODIFIERS_MASK.store(state.latched_modifiers_mask(), Ordering::Release);
                 cell.set(state);
             });
             return false;
@@ -4238,53 +5240,109 @@ where
         return true;
     }
 
-    match decision.action {
-        WinKeyAction::ToggleStart => {
-            let _ = HOOK_EVENT_SENDER.try_with(|slot| {
-                if let Ok(guard) = slot.try_borrow() {
-                    if let Some(sender) = guard.as_ref() {
-                        let _ = sender.try_send(ShellHookEvent::ToggleStart);
-                    }
+    if let Some(key_vk) = decision.masked_keyup_vk {
+        let extended = (flags & LLKHF_EXTENDED_FLAG) != 0
+            || key_vk == VK_LWIN.0
+            || key_vk == VK_RWIN.0
+            || key_vk == VK_RMENU.0;
+        send_masked_up(key_vk, extended);
+    } else if let Some(win_vk) = decision.forward_native_win_tap_vk {
+        send_win_tap(win_vk);
+    } else if decision.suppress_start_mask {
+        send_mask_tap();
+    }
+
+    let hook_event = match decision.action {
+        WinKeyAction::ToggleStart => Some(ShellHookEvent::ToggleStart),
+        WinKeyAction::OpenWinXMenu => Some(ShellHookEvent::OpenWinXMenu),
+        WinKeyAction::OpenExplorer => Some(ShellHookEvent::OpenExplorer),
+        WinKeyAction::ToggleTaskManager => Some(ShellHookEvent::ToggleTaskManager),
+        WinKeyAction::ToggleClipboard => Some(ShellHookEvent::ToggleClipboard),
+        WinKeyAction::AltTabStep { reverse } => Some(ShellHookEvent::AltTabStep { reverse }),
+        WinKeyAction::AltTabNavigate(dir) => Some(ShellHookEvent::AltTabNavigate(dir)),
+        WinKeyAction::AltTabCommit => Some(ShellHookEvent::AltTabCommit),
+        WinKeyAction::AltTabCancel => Some(ShellHookEvent::AltTabCancel),
+        WinKeyAction::LockWorkstation => Some(ShellHookEvent::LockWorkstation),
+        WinKeyAction::EmergencyRestore => {
+            EMERGENCY_LL_TRIGGERED.store(true, Ordering::SeqCst);
+            let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
-            });
+            }
+            None
         }
-        WinKeyAction::OpenWinXMenu => {
-            let _ = HOOK_EVENT_SENDER.try_with(|slot| {
-                if let Ok(guard) = slot.try_borrow() {
-                    if let Some(sender) = guard.as_ref() {
-                        let _ = sender.try_send(ShellHookEvent::OpenWinXMenu);
-                    }
+        WinKeyAction::None => None,
+    };
+
+    if let Some(ev) = hook_event {
+        let _ = HOOK_EVENT_SENDER.try_with(|slot| {
+            if let Ok(guard) = slot.try_borrow() {
+                if let Some(sender) = guard.as_ref() {
+                    let _ = sender.try_send(ev);
                 }
-            });
-        }
-        WinKeyAction::LockWorkstation => {
-            let _ = HOOK_EVENT_SENDER.try_with(|slot| {
-                if let Ok(guard) = slot.try_borrow() {
-                    if let Some(sender) = guard.as_ref() {
-                        let _ = sender.try_send(ShellHookEvent::LockWorkstation);
-                    }
-                }
-            });
-        }
-        WinKeyAction::None => {}
+            }
+        });
     }
 
     decision.swallow
+}
+
+#[allow(dead_code)]
+fn dispatch_ll_keyboard_event_ex<FQuery, FForwardChord>(
+    msg: u32,
+    vk_code: u32,
+    scan_code: u16,
+    flags: u32,
+    dw_extra_info: usize,
+    fg_elevated: bool,
+    query_physical: FQuery,
+    forward_chord: FForwardChord,
+) -> bool
+where
+    FQuery: FnOnce() -> PhysicalKeySnapshot,
+    FForwardChord: FnOnce(u16, u16, u16, u32) -> bool,
+{
+    dispatch_ll_keyboard_event_routed(
+        msg,
+        vk_code,
+        scan_code,
+        flags,
+        dw_extra_info,
+        fg_elevated,
+        HOTKEY_MASK_DEFAULT,
+        query_physical,
+        |f| RouterModifiers {
+            ctrl: false,
+            shift: false,
+            alt: (f & LLKHF_ALTDOWN_FLAG) != 0,
+        },
+        forward_chord,
+        || {},
+        |_, _| {},
+        |_| {},
+    )
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         let suppress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            dispatch_ll_keyboard_event_ex(
+            dispatch_ll_keyboard_event_routed(
                 wparam.0 as u32,
                 kb.vkCode,
                 kb.scanCode as u16,
                 kb.flags.0,
                 kb.dwExtraInfo,
                 is_foreground_elevated(),
+                hotkey_router_mask(),
                 query_physical_keys,
+                query_router_modifiers,
                 send_win_chord_forward,
+                send_dummy_mask_tap,
+                send_masked_keyup,
+                send_native_win_tap,
             )
         }))
         .unwrap_or(false);
@@ -6513,5 +7571,597 @@ mod tests {
             src.contains("WM_APP_REINSTALL_KB_HOOK"),
             "keyboard hook thread must support self-healing WH_KEYBOARD_LL reinstall"
         );
+    }
+
+    #[test]
+    fn centralized_hotkey_router_handles_all_chords_e8_mask_and_passthrough() {
+        let idle = PhysicalKeySnapshot::default();
+        let no_mods = RouterModifiers::default();
+
+        // 1. Disabled Win+E / Win+V forward cleanly to Windows (just like Win+R / Win+D / Win+Shift+S)
+        for ch in [b'E', b'V', b'R', b'D'] {
+            let mut sm = WinKeyStateMachine::new();
+            assert_eq!(
+                sm.on_ll_key_event_routed(
+                    VK_LWIN.0,
+                    KeyTransition::Down,
+                    LLKHF_EXTENDED_FLAG,
+                    0,
+                    idle,
+                    no_mods,
+                    false,
+                    HOTKEY_MASK_DEFAULT,
+                ),
+                WinHookDecision::SWALLOW
+            );
+            let dec = sm.on_ll_key_event_routed(
+                ch as u16,
+                KeyTransition::Down,
+                0,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_DEFAULT,
+            );
+            assert!(dec.swallow);
+            assert_eq!(dec.forward_win_chord_vk, Some(VK_LWIN.0));
+            assert_eq!(dec.action, WinKeyAction::None);
+        }
+
+        // 2. Enabled Win+E and Win+V consume chord without forwarding and never trigger Start on Win UP
+        for (ch, expected_action) in [
+            (b'E', WinKeyAction::OpenExplorer),
+            (b'V', WinKeyAction::ToggleClipboard),
+        ] {
+            let mut sm = WinKeyStateMachine::new();
+            let _ = sm.on_ll_key_event_routed(
+                VK_LWIN.0,
+                KeyTransition::Down,
+                LLKHF_EXTENDED_FLAG,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_ALL,
+            );
+            let dec = sm.on_ll_key_event_routed(
+                ch as u16,
+                KeyTransition::Down,
+                0,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_ALL,
+            );
+            assert!(dec.swallow);
+            assert_eq!(dec.forward_win_chord_vk, None);
+            assert_eq!(dec.action, expected_action);
+            // Key repeat while held is swallowed without duplicating event
+            let rep = sm.on_ll_key_event_routed(
+                ch as u16,
+                KeyTransition::Down,
+                0,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_ALL,
+            );
+            assert!(rep.swallow);
+            assert_eq!(rep.action, WinKeyAction::None);
+            // Key-up of swallowed chord key is swallowed cleanly
+            assert_eq!(
+                sm.on_ll_key_event_routed(
+                    ch as u16,
+                    KeyTransition::Up,
+                    0,
+                    0,
+                    idle,
+                    no_mods,
+                    false,
+                    HOTKEY_MASK_ALL,
+                ),
+                WinHookDecision::SWALLOW
+            );
+            // Releasing Win never opens Start
+            let up = sm.on_ll_key_event_routed(
+                VK_LWIN.0,
+                KeyTransition::Up,
+                LLKHF_EXTENDED_FLAG,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_ALL,
+            );
+            assert!(up.swallow);
+            assert_eq!(up.action, WinKeyAction::None);
+        }
+
+        // 3. Chained Win+D (forwarded) -> Win+E (consumed) engages atomic masked Win UP ([0xE8, 0xE8 UP, Win UP])
+        let mut sm_chain = WinKeyStateMachine::new();
+        let phys_lwin_held = PhysicalKeySnapshot {
+            lwin_down: true,
+            rwin_down: false,
+            modifier_down: false,
+        };
+        let _ = sm_chain.on_ll_key_event_routed(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        let d_fwd = sm_chain.on_ll_key_event_routed(
+            b'D' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            phys_lwin_held,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert_eq!(d_fwd.forward_win_chord_vk, Some(VK_LWIN.0));
+        let e_chain = sm_chain.on_ll_key_event_routed(
+            b'E' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            phys_lwin_held,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(e_chain.swallow);
+        assert!(e_chain.suppress_start_mask);
+        assert_eq!(e_chain.action, WinKeyAction::OpenExplorer);
+        let win_up_chain = sm_chain.on_ll_key_event_routed(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(win_up_chain.swallow);
+        assert_eq!(win_up_chain.masked_keyup_vk, Some(VK_LWIN.0));
+        assert_eq!(win_up_chain.action, WinKeyAction::None);
+
+        // 3b. Stale forwarded Win key (UAC ate Win UP) reconciles BEFORE Win+E/Win+V so 'e' passes natively!
+        let mut sm_stale = WinKeyStateMachine::new();
+        let _ = sm_stale.on_ll_key_event_routed(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        let _ = sm_stale.on_ll_key_event_routed(
+            b'D' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            phys_lwin_held,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        let stale_e = sm_stale.on_ll_key_event_routed(
+            b'E' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            idle, // physical lwin_down == false after UAC ate Win UP
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert_eq!(stale_e, WinHookDecision::PASS);
+        assert!(!sm_stale.is_any_win_down());
+
+        // 3c. Disabling all Win chords (mask == 0) passes Win natively; disabling only winStart replays native Win tap
+        let mut sm_off = WinKeyStateMachine::new();
+        assert_eq!(
+            sm_off.on_ll_key_event_routed(
+                VK_LWIN.0,
+                KeyTransition::Down,
+                LLKHF_EXTENDED_FLAG,
+                0,
+                idle,
+                no_mods,
+                false,
+                0,
+            ),
+            WinHookDecision::PASS
+        );
+        let mut sm_native_start = WinKeyStateMachine::new();
+        assert_eq!(
+            sm_native_start.on_ll_key_event_routed(
+                VK_LWIN.0,
+                KeyTransition::Down,
+                LLKHF_EXTENDED_FLAG,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_EXPLORER_WIN_E,
+            ),
+            WinHookDecision::SWALLOW
+        );
+        let tap_up = sm_native_start.on_ll_key_event_routed(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle,
+            no_mods,
+            false,
+            HOTKEY_MASK_EXPLORER_WIN_E,
+        );
+        assert!(tap_up.swallow);
+        assert_eq!(tap_up.forward_native_win_tap_vk, Some(VK_LWIN.0));
+        assert_eq!(tap_up.action, WinKeyAction::None);
+
+        // 4. Ctrl+Shift+Esc toggles Task Manager once without shadowing emergency Ctrl+Alt+Shift+Esc
+        let mut sm_tm = WinKeyStateMachine::new();
+        let ctrl_shift = RouterModifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        let tm_down = sm_tm.on_ll_key_event_routed(
+            VK_ESCAPE.0,
+            KeyTransition::Down,
+            0,
+            0,
+            idle,
+            ctrl_shift,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(tm_down.swallow);
+        assert_eq!(tm_down.action, WinKeyAction::ToggleTaskManager);
+        let tm_rep = sm_tm.on_ll_key_event_routed(
+            VK_ESCAPE.0,
+            KeyTransition::Down,
+            0,
+            0,
+            idle,
+            ctrl_shift,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(tm_rep.swallow);
+        assert_eq!(tm_rep.action, WinKeyAction::None);
+        let tm_up = sm_tm.on_ll_key_event_routed(
+            VK_ESCAPE.0,
+            KeyTransition::Up,
+            0,
+            0,
+            idle,
+            ctrl_shift,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(tm_up.swallow);
+
+        // Emergency Ctrl+Alt+Shift+Esc ALWAYS fires even with HOTKEY_MASK == 0 and fg_elevated == true
+        let ctrl_alt_shift = RouterModifiers {
+            ctrl: true,
+            shift: true,
+            alt: true,
+        };
+        let em = sm_tm.on_ll_key_event_routed(
+            VK_ESCAPE.0,
+            KeyTransition::Down,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            idle,
+            ctrl_alt_shift,
+            true,
+            0,
+        );
+        assert!(em.swallow);
+        assert_eq!(em.action, WinKeyAction::EmergencyRestore);
+
+        // 5. Alt+Tab / Alt+Shift+Tab session navigation, commit on Alt UP, cancel on Esc, and Ctrl+Alt+Tab passthrough
+        let mut sm_at = WinKeyStateMachine::new();
+        let alt_only = RouterModifiers {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        };
+        let alt_shift = RouterModifiers {
+            ctrl: false,
+            shift: true,
+            alt: true,
+        };
+        // Ctrl+Alt+Tab passes cleanly to Windows
+        let ctrl_alt = RouterModifiers {
+            ctrl: true,
+            shift: false,
+            alt: true,
+        };
+        assert_eq!(
+            sm_at.on_ll_key_event_routed(
+                VK_TAB.0,
+                KeyTransition::Down,
+                LLKHF_ALTDOWN_FLAG,
+                0,
+                idle,
+                ctrl_alt,
+                false,
+                HOTKEY_MASK_ALL,
+            ),
+            WinHookDecision::PASS
+        );
+
+        let step1 = sm_at.on_ll_key_event_routed(
+            VK_TAB.0,
+            KeyTransition::Down,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            idle,
+            alt_only,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(step1.swallow);
+        assert!(step1.suppress_start_mask);
+        assert_eq!(step1.action, WinKeyAction::AltTabStep { reverse: false });
+        assert!(sm_at.is_alttab_session_active());
+        assert_ne!(sm_at.latched_modifiers_mask() & LATCHED_MOD_LALT, 0);
+
+        let step_rev = sm_at.on_ll_key_event_routed(
+            VK_TAB.0,
+            KeyTransition::Down,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            idle,
+            alt_shift,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert_eq!(step_rev.action, WinKeyAction::AltTabStep { reverse: true });
+
+        let nav_r = sm_at.on_ll_key_event_routed(
+            VK_RIGHT.0,
+            KeyTransition::Down,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            idle,
+            alt_only,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert_eq!(nav_r.action, WinKeyAction::AltTabNavigate(AltTabDirection::Right));
+
+        let commit = sm_at.on_ll_key_event_routed(
+            VK_LMENU.0,
+            KeyTransition::Up,
+            0,
+            0,
+            idle,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(commit.swallow);
+        assert_eq!(commit.masked_keyup_vk, Some(VK_LMENU.0));
+        assert_eq!(commit.action, WinKeyAction::AltTabCommit);
+        assert!(!sm_at.is_alttab_session_active());
+
+        // Alt+Tab -> Esc cancels cleanly and masks Alt menu bar
+        let _ = sm_at.on_ll_key_event_routed(
+            VK_TAB.0,
+            KeyTransition::Down,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            idle,
+            alt_only,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        let esc = sm_at.on_ll_key_event_routed(
+            VK_ESCAPE.0,
+            KeyTransition::Down,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            idle,
+            alt_only,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(esc.swallow);
+        assert!(esc.suppress_start_mask);
+        assert_eq!(esc.action, WinKeyAction::AltTabCancel);
+        assert!(!sm_at.is_alttab_session_active());
+    }
+
+    #[test]
+    fn modifier_release_batch_and_saturated_hook_channel_never_block() {
+        // 1. Empty mask yields empty SendInput batch
+        assert!(build_modifier_release_inputs(0).is_empty());
+
+        // 2. Win + Alt latched yields [0xE8 DOWN, 0xE8 UP, LWIN UP (EXT), LALT UP], all tagged TBAR
+        let batch = build_modifier_release_inputs(LATCHED_MOD_LWIN | LATCHED_MOD_LALT);
+        assert_eq!(batch.len(), 4);
+        unsafe {
+            assert_eq!(batch[0].Anonymous.ki.wVk.0, VK_DUMMY_MASK);
+            assert_eq!(batch[0].Anonymous.ki.dwFlags.0, 0);
+            assert_eq!(batch[1].Anonymous.ki.wVk.0, VK_DUMMY_MASK);
+            assert_eq!(batch[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(batch[2].Anonymous.ki.wVk, VK_LWIN);
+            assert_eq!(batch[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY);
+            assert_eq!(batch[3].Anonymous.ki.wVk, VK_LMENU);
+            assert_eq!(batch[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            for inp in &batch {
+                assert_eq!(inp.Anonymous.ki.dwExtraInfo, TESTBAR_INJECTED_EXTRA_INFO);
+            }
+        }
+
+        // 2b. Atomic masked keyup batch puts [0xE8 DOWN, 0xE8 UP, vk UP] in strict order
+        let masked_alt_up = build_masked_keyup_inputs(VK_LMENU.0, false);
+        unsafe {
+            assert_eq!(masked_alt_up[0].Anonymous.ki.wVk.0, VK_DUMMY_MASK);
+            assert_eq!(masked_alt_up[1].Anonymous.ki.wVk.0, VK_DUMMY_MASK);
+            assert_eq!(masked_alt_up[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(masked_alt_up[2].Anonymous.ki.wVk, VK_LMENU);
+            assert_eq!(masked_alt_up[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            for inp in &masked_alt_up {
+                assert_eq!(inp.Anonymous.ki.dwExtraInfo, TESTBAR_INJECTED_EXTRA_INFO);
+            }
+        }
+
+        // 3. Saturated bounded hook channel (capacity 64) NEVER blocks hook callback (AD-3)
+        let ch = HookEventChannel::new();
+        let (sender, _blocked_rx) = ch.into_parts();
+        HOOK_EVENT_SENDER.with(|slot| {
+            *slot.borrow_mut() = Some(sender.clone());
+        });
+        HOOK_WIN_KEY_STATE.with(|c| c.set(WinKeyStateMachine::new()));
+
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            // Simulate 100 rapid Ctrl+Shift+Esc presses into an unread bounded channel (cap=64)
+            let _ = dispatch_ll_keyboard_event_routed(
+                WM_KEYDOWN,
+                VK_ESCAPE.0 as u32,
+                1,
+                0,
+                0,
+                false,
+                HOTKEY_MASK_ALL,
+                PhysicalKeySnapshot::default,
+                |_| RouterModifiers {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                },
+                |_, _, _, _| true,
+                || {},
+                |_, _| {},
+                |_| {},
+            );
+            let _ = dispatch_ll_keyboard_event_routed(
+                WM_KEYUP,
+                VK_ESCAPE.0 as u32,
+                1,
+                0,
+                0,
+                false,
+                HOTKEY_MASK_ALL,
+                PhysicalKeySnapshot::default,
+                |_| RouterModifiers::default(),
+                |_, _, _, _| true,
+                || {},
+                |_, _| {},
+                |_| {},
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "hook dispatch must stay strictly non-blocking even when bounded channel is saturated (took {:?})",
+            elapsed
+        );
+        assert_eq!(
+            sender.dropped_count(),
+            (100 - HOOK_EVENT_CHANNEL_CAPACITY) as u64
+        );
+
+        // 4. External clear_alttab_session_active() syncs into hook TLS state (F5)
+        let _ = dispatch_ll_keyboard_event_routed(
+            WM_SYSKEYDOWN,
+            VK_TAB.0 as u32,
+            0x0F,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            false,
+            HOTKEY_MASK_ALL,
+            PhysicalKeySnapshot::default,
+            |_| RouterModifiers {
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            |_, _, _, _| true,
+            || {},
+            |_, _| {},
+            |_| {},
+        );
+        assert!(ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire));
+        clear_alttab_session_active();
+        let alt_up_swallowed = dispatch_ll_keyboard_event_routed(
+            WM_KEYUP,
+            VK_LMENU.0 as u32,
+            0x38,
+            0,
+            0,
+            false,
+            HOTKEY_MASK_ALL,
+            PhysicalKeySnapshot::default,
+            |_| RouterModifiers::default(),
+            |_, _, _, _| true,
+            || {},
+            |_, _| {},
+            |_| {},
+        );
+        assert!(!alt_up_swallowed);
+
+        // 5. Emergency Ctrl+Alt+Shift+Esc preserves LATCHED_MODIFIERS_MASK for teardown release (F4)
+        LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
+        let em_swallowed = dispatch_ll_keyboard_event_routed(
+            WM_SYSKEYDOWN,
+            VK_ESCAPE.0 as u32,
+            1,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            true,
+            0,
+            PhysicalKeySnapshot::default,
+            |_| RouterModifiers {
+                ctrl: true,
+                shift: true,
+                alt: true,
+            },
+            |_, _, _, _| true,
+            || {},
+            |_, _| {},
+            |_| {},
+        );
+        assert!(em_swallowed);
+        let preserved = LATCHED_MODIFIERS_MASK.swap(0, Ordering::AcqRel);
+        assert_ne!(preserved & LATCHED_MOD_LCTRL, 0);
+        assert_ne!(preserved & LATCHED_MOD_LSHIFT, 0);
+        assert_ne!(preserved & LATCHED_MOD_LALT, 0);
+        EMERGENCY_LL_TRIGGERED.store(false, Ordering::SeqCst);
+
+        HOOK_EVENT_SENDER.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        HOOK_WIN_KEY_STATE.with(|c| c.set(WinKeyStateMachine::new()));
+    }
+
+    #[test]
+    fn enumerate_monitors_with_work_area_returns_primary_with_valid_id() {
+        let monitors = enumerate_monitors_with_work_area();
+        assert!(!monitors.is_empty(), "at least one monitor must be enumerated");
+        assert!(monitors[0].is_primary, "primary monitor must sort first");
+        assert!(!monitors[0].id.is_empty());
+        assert!(monitors[0].monitor_rect.width() > 0);
+        assert!(monitors[0].work_area.width() > 0);
+        assert!(monitors[0].dpi >= 96);
     }
 }

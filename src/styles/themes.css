@@ -554,3 +554,12 @@
     animation-name: spaceFadeIn !important;
   }
 }
+
+/* --- Pre-Warmed Hidden Window Idle Suspension (AD-9 §5) ---
+   Guarantees hidden WebView2 surfaces burn zero CSS animation / transition CPU cycles. */
+:root[data-window-hidden="true"] *,
+:root[data-window-hidden="true"] *::before,
+:root[data-window-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}

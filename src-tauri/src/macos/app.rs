@@ -6,7 +6,9 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::config::{self, CustomSpace, PinItem, SpaceHeaderWidget, TestBarConfig};
+use crate::config::{
+    self, CustomSpace, HotkeySettingsPatch, PinItem, SpaceHeaderWidget, TestBarConfig,
+};
 use crate::theme_profile::{
     self, ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
     ThemeWatcherHandle,
@@ -173,9 +175,33 @@ impl<'de, T: serde::de::DeserializeOwned, R: tauri::Runtime> tauri::ipc::Command
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "targetKind", content = "value", rename_all = "snake_case")]
+pub enum LockTarget {
+    Path(String),
+    Port(u16),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingHandoff {
     OpenStyleStudio { origin: String },
+    OpenLocation {
+        path: String,
+        #[serde(rename = "selectFile", default, skip_serializing_if = "Option::is_none")]
+        select_file: Option<String>,
+    },
+    FocusProcess { pid: u32 },
+    InspectLock { target: LockTarget },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MacShellWindowState {
+    pub label: String,
+    pub visible: bool,
+    pub maximized: bool,
+    pub always_on_top: bool,
+    pub idle_suspended: bool,
 }
 
 pub struct MacAppState {
@@ -1107,6 +1133,86 @@ fn open_style_studio(app: AppHandle, state: State<MacAppState>, origin: Option<S
 #[tauri::command]
 fn consume_pending_handoff(state: State<MacAppState>, label: String) -> Option<PendingHandoff> {
     lock_unpoisoned(&state.pending_handoffs).remove(label.trim())
+}
+
+#[tauri::command]
+fn start_frameless_resize(_label: String, _edge: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+fn show_shell_window(label: String) -> Result<MacShellWindowState, String> {
+    Ok(MacShellWindowState {
+        label,
+        visible: true,
+        maximized: false,
+        always_on_top: false,
+        idle_suspended: false,
+    })
+}
+
+#[tauri::command]
+fn hide_shell_window(label: String) -> Result<MacShellWindowState, String> {
+    Ok(MacShellWindowState {
+        label,
+        visible: false,
+        maximized: false,
+        always_on_top: false,
+        idle_suspended: true,
+    })
+}
+
+#[tauri::command]
+fn minimize_shell_window(_label: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_maximize_shell_window(label: String) -> Result<MacShellWindowState, String> {
+    Ok(MacShellWindowState {
+        label,
+        visible: true,
+        maximized: false,
+        always_on_top: false,
+        idle_suspended: false,
+    })
+}
+
+#[tauri::command]
+fn set_shell_window_always_on_top(
+    label: String,
+    enabled: bool,
+) -> Result<MacShellWindowState, String> {
+    Ok(MacShellWindowState {
+        label,
+        visible: true,
+        maximized: false,
+        always_on_top: enabled,
+        idle_suspended: false,
+    })
+}
+
+#[tauri::command]
+fn get_shell_window_state(label: String) -> Result<MacShellWindowState, String> {
+    Ok(MacShellWindowState {
+        label,
+        visible: false,
+        maximized: false,
+        always_on_top: false,
+        idle_suspended: true,
+    })
+}
+
+#[tauri::command]
+fn set_hotkey_settings(
+    app: AppHandle,
+    state: State<MacAppState>,
+    patch: HotkeySettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_hotkey_settings(cfg, patch.clone())
+    })?;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -2528,6 +2634,14 @@ pub fn run() {
             open_start_settings,
             open_style_studio,
             consume_pending_handoff,
+            start_frameless_resize,
+            show_shell_window,
+            hide_shell_window,
+            minimize_shell_window,
+            toggle_maximize_shell_window,
+            set_shell_window_always_on_top,
+            get_shell_window_state,
+            set_hotkey_settings,
             surface_commit_ack,
             surface_exit_ack,
             get_backdrop_mode,

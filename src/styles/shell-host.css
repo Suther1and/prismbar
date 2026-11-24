@@ -1,0 +1,502 @@
+/* ==========================================================================
+   PrismBar 2.0 — Reusable Frameless Multi-Window Shell Host (AD-9, AD-12, AD-13)
+   Architectural Obsidian matte surfaces, 8-edge borderless resize hit zones,
+   46px draggable title bar, custom 6px dark scrollbars, zero neon/aura slop.
+   ========================================================================== */
+
+.shell-host-root {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  color: var(--ink-primary, #f4f4f8);
+  font-family: var(--font-ui);
+  user-select: none;
+}
+
+.shell-host-chassis {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface-shell, var(--bg-canvas, #0e0e11));
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  border-radius: var(--radius-chassis, 14px);
+  box-shadow: var(--bevel-inset-highlight, none);
+}
+
+.shell-host-chassis[data-maximized="true"] {
+  border-radius: 0;
+  border-color: transparent;
+}
+
+/* 8 Borderless Resize Hit Zones: 6px edges, 10px corners (AD-9 §1) */
+.shell-resize-handle {
+  position: fixed;
+  z-index: 95;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  touch-action: none;
+}
+
+.shell-resize-handle[data-edge="n"] {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.shell-resize-handle[data-edge="s"] {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.shell-resize-handle[data-edge="w"] {
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.shell-resize-handle[data-edge="e"] {
+  right: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.shell-resize-handle[data-edge="nw"] {
+  top: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+
+.shell-resize-handle[data-edge="ne"] {
+  top: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+}
+
+.shell-resize-handle[data-edge="sw"] {
+  bottom: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+}
+
+.shell-resize-handle[data-edge="se"] {
+  bottom: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+
+/* Frameless 46px Header & Window Controls */
+.shell-host-header {
+  height: 46px;
+  min-height: 46px;
+  padding: 0 10px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg-rail, #121216);
+  border-bottom: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+}
+
+.shell-host-drag {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.shell-host-mark {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  color: var(--accent, #d95826);
+}
+
+.shell-host-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink-primary, #f4f4f8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shell-host-kbd {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 7px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  color: var(--ink-muted, #9494a3);
+}
+
+.shell-host-extras {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shell-host-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.shell-win-btn {
+  height: 30px;
+  min-width: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary, #c2c2cf);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.shell-win-btn:hover {
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--border-hairline, rgba(244, 244, 246, 0.075));
+  color: var(--ink-primary, #f4f4f8);
+}
+
+.shell-win-btn:focus-visible {
+  outline: 2px solid var(--accent, #d95826);
+  outline-offset: 1px;
+}
+
+.shell-win-btn.is-active {
+  background: rgba(var(--accent-rgb, 217, 88, 38), 0.16);
+  border-color: rgba(var(--accent-rgb, 217, 88, 38), 0.42);
+  color: var(--ink-primary, #f4f4f8);
+}
+
+.shell-win-btn.is-close:hover {
+  background: rgba(229, 72, 77, 0.18);
+  border-color: rgba(229, 72, 77, 0.42);
+  color: #ff8c91;
+}
+
+.shell-win-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--border-hairline, rgba(244, 244, 246, 0.075));
+}
+
+/* Main Desktop Host Body */
+.shell-host-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  background: transparent;
+}
+
+.shell-host-stage {
+  flex: 1;
+  min-height: 0;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.shell-host-summary {
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shell-host-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent, #d95826);
+}
+
+.shell-host-heading {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f8);
+}
+
+.shell-host-sub {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-muted, #9494a3);
+}
+
+.shell-host-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.shell-host-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell-host-card-label {
+  font-size: 11px;
+  color: var(--ink-muted, #9494a3);
+}
+
+.shell-host-card-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f8);
+}
+
+.shell-host-footer {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ink-muted, #9494a3);
+}
+
+/* Pre-Warmed Overlay Shell Hosts (`alttab`, `osd`, `clipboard`) */
+.shell-overlay-root {
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--ink-primary, #f4f4f8);
+  font-family: var(--font-ui);
+  user-select: none;
+}
+
+/* Alt+Tab Switcher Host: strictly solid/matte opaque, zero backdrop blur (AD-12) */
+.shell-alttab-card {
+  width: calc(100% - 16px);
+  height: calc(100% - 16px);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg-rail, #121216);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  border-radius: var(--radius-lg, 14px);
+  backdrop-filter: none !important;
+}
+
+.shell-alttab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.shell-alttab-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f8);
+}
+
+.shell-alttab-strip {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.shell-alttab-slot {
+  padding: 12px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.shell-alttab-slot.is-selected {
+  border-color: var(--accent, #d95826);
+  background: var(--bg-surface-2, #1f1f26);
+}
+
+.shell-alttab-slot-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f8);
+}
+
+.shell-alttab-slot-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted, #9494a3);
+}
+
+/* System OSD Pill Host: permanently click-through & non-activating (AD-13) */
+.shell-osd-root {
+  pointer-events: none;
+}
+
+.shell-osd-pill {
+  width: calc(100% - 12px);
+  height: calc(100% - 12px);
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--surface-flyout, var(--bg-surface-1, #17171c));
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  border-radius: var(--radius-lg, 14px);
+}
+
+.shell-osd-icon {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-surface-2, #1f1f26);
+  color: var(--accent, #d95826);
+}
+
+.shell-osd-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell-osd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.shell-osd-label {
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f8);
+}
+
+.shell-osd-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted, #9494a3);
+}
+
+.shell-osd-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--bg-surface-3, #282831);
+  overflow: hidden;
+}
+
+.shell-osd-fill {
+  height: 100%;
+  width: 64%;
+  border-radius: 999px;
+  background: var(--accent, #d95826);
+}
+
+/* Clipboard HUD Host (`Win+V`) */
+.shell-clipboard-card {
+  width: calc(100% - 12px);
+  height: calc(100% - 12px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface-shell, var(--bg-canvas, #0e0e11));
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  border-radius: var(--radius-lg, 14px);
+}
+
+.shell-clipboard-head {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 12px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-rail, #121216);
+  border-bottom: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+}
+
+.shell-clipboard-body {
+  flex: 1;
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}

@@ -81,6 +81,75 @@ static LAST_WINDOW_MONITOR: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::n
 /// internal icon cache or per-thread COM teardown.
 static SHELL_ICON_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnDesktopWindowEntry {
+    pub label: String,
+    pub group_key: String,
+    pub display_name: String,
+}
+
+/// Allowlist of own-process desktop HWNDs (`explorer`, `task_manager`) that appear on the
+/// taskbar / Alt+Tab under synthetic keys (`prismbar:explorer`, `prismbar:task_manager`) while
+/// shell/overlay/underlay windows remain strictly excluded (`AD-9` §2).
+static OWN_DESKTOP_WINDOWS: OnceLock<Mutex<HashMap<isize, OwnDesktopWindowEntry>>> =
+    OnceLock::new();
+
+fn own_desktop_windows() -> &'static Mutex<HashMap<isize, OwnDesktopWindowEntry>> {
+    OWN_DESKTOP_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_own_desktop_window(
+    hwnd_raw: isize,
+    label: &str,
+    group_key: &str,
+    display_name: &str,
+) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    lock_unpoisoned(own_desktop_windows()).insert(
+        hwnd_raw,
+        OwnDesktopWindowEntry {
+            label: label.to_string(),
+            group_key: group_key.to_string(),
+            display_name: display_name.to_string(),
+        },
+    );
+}
+
+pub fn unregister_own_desktop_window(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    lock_unpoisoned(own_desktop_windows()).remove(&hwnd_raw);
+}
+
+pub fn lookup_own_desktop_window(hwnd_raw: isize) -> Option<OwnDesktopWindowEntry> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    lock_unpoisoned(own_desktop_windows()).get(&hwnd_raw).cloned()
+}
+
+pub fn is_own_process_hwnd(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+fn own_desktop_windows_snapshot() -> HashMap<isize, OwnDesktopWindowEntry> {
+    lock_unpoisoned(own_desktop_windows()).clone()
+}
+
 fn shell_icon_lock() -> &'static Mutex<()> {
     SHELL_ICON_LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -1416,6 +1485,11 @@ pub fn icon_source_for_window(win: &OpenWindowInfo) -> Option<String> {
         return Some(format!("shell:AppsFolder\\{aumid}"));
     }
     let exe = win.exe_path.trim();
+    if exe.to_ascii_lowercase().starts_with("prismbar:") {
+        return std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
     if !exe.is_empty() && !is_application_frame_host(exe) {
         return Some(exe.to_string());
     }
@@ -1431,10 +1505,14 @@ pub fn compute_window_group_key(
     pid: u32,
     title: &str,
 ) -> String {
+    let trimmed_exe = exe_path.trim();
+    if trimmed_exe.to_ascii_lowercase().starts_with("prismbar:") {
+        return trimmed_exe.to_ascii_lowercase();
+    }
     if let Some(a) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
         return format!("aumid:{}", a.to_ascii_lowercase());
     }
-    let norm_exe = exe_path.trim().replace('/', "\\").to_lowercase();
+    let norm_exe = trimmed_exe.replace('/', "\\").to_lowercase();
     if norm_exe.is_empty() {
         format!("pid:{pid}")
     } else if is_application_frame_host(&norm_exe) {
@@ -1756,6 +1834,7 @@ pub fn list_open_window_groups_cached_with_sources(
 ) -> (Vec<AppWindowGroup>, Vec<(String, String)>) {
     struct Ctx {
         own_pid: u32,
+        own_desktop_map: HashMap<isize, OwnDesktopWindowEntry>,
         fg_hwnd: HWND,
         primary_monitor_rc: PixelRect,
         primary_work_rc: PixelRect,
@@ -1831,33 +1910,47 @@ pub fn list_open_window_groups_cached_with_sources(
 
             let mut host_pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut host_pid));
-            if host_pid == 0 || host_pid == ctx.own_pid {
+            let hwnd_raw = hwnd.0 as isize;
+            if host_pid == 0 {
                 return BOOL(1);
             }
-            ctx.active_pids.insert(host_pid);
-
-            let (host_exe, host_aumid) = cached_process_exe_and_aumid(host_pid);
-            let is_uwp_host = is_application_frame_host(&host_exe);
-
-            let (effective_pid, exe_path, aumid) = if is_uwp_host {
-                if let Some(child_pid) = resolve_uwp_child_pid(hwnd, host_pid) {
-                    ctx.active_pids.insert(child_pid);
-                    let (child_exe_raw, child_aumid) = cached_process_exe_and_aumid(child_pid);
-                    let child_exe = if child_exe_raw.is_empty() {
-                        host_exe.clone()
-                    } else {
-                        child_exe_raw
-                    };
-                    (child_pid, child_exe, child_aumid)
-                } else {
-                    (host_pid, host_exe, None)
+            let own_desktop_entry = if host_pid == ctx.own_pid {
+                match ctx.own_desktop_map.get(&hwnd_raw) {
+                    Some(entry) => Some(entry.clone()),
+                    None => return BOOL(1),
                 }
             } else {
-                (host_pid, host_exe, host_aumid)
+                None
             };
+            ctx.active_pids.insert(host_pid);
 
-            let exe_name = display_name_for_window(&exe_path, is_uwp_host, &title);
-            let hwnd_raw = hwnd.0 as isize;
+            let (effective_pid, exe_path, aumid, exe_name) = if let Some(entry) = own_desktop_entry
+            {
+                (host_pid, entry.group_key, None, entry.display_name)
+            } else {
+                let (host_exe, host_aumid) = cached_process_exe_and_aumid(host_pid);
+                let is_uwp_host = is_application_frame_host(&host_exe);
+
+                let (effective_pid, exe_path, aumid) = if is_uwp_host {
+                    if let Some(child_pid) = resolve_uwp_child_pid(hwnd, host_pid) {
+                        ctx.active_pids.insert(child_pid);
+                        let (child_exe_raw, child_aumid) = cached_process_exe_and_aumid(child_pid);
+                        let child_exe = if child_exe_raw.is_empty() {
+                            host_exe.clone()
+                        } else {
+                            child_exe_raw
+                        };
+                        (child_pid, child_exe, child_aumid)
+                    } else {
+                        (host_pid, host_exe, None)
+                    }
+                } else {
+                    (host_pid, host_exe, host_aumid)
+                };
+
+                let exe_name = display_name_for_window(&exe_path, is_uwp_host, &title);
+                (effective_pid, exe_path, aumid, exe_name)
+            };
             let is_minimized = IsIconic(hwnd).as_bool();
             ctx.live_hwnds.insert(hwnd_raw);
 
@@ -1904,6 +1997,7 @@ pub fn list_open_window_groups_cached_with_sources(
 
     let mut ctx = Ctx {
         own_pid: unsafe { GetCurrentProcessId() },
+        own_desktop_map: own_desktop_windows_snapshot(),
         fg_hwnd: unsafe { GetForegroundWindow() },
         primary_monitor_rc,
         primary_work_rc,
@@ -2495,6 +2589,9 @@ fn terminate_single_pid_outcome(pid: u32) -> PidTerminateOutcome {
 pub fn terminate_process_by_pid(pid: u32) -> Result<(), String> {
     if pid == 0 {
         return Err("Некорректный PID процесса".to_string());
+    }
+    if pid == unsafe { GetCurrentProcessId() } {
+        return Err("Нельзя завершить собственный процесс PrismBar".to_string());
     }
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
@@ -5290,5 +5387,81 @@ mod tests {
         assert_eq!(resolve_launch_working_dir("notepad.exe"), expected_home);
 
         let _ = std::fs::remove_dir_all(&sys_dir);
+    }
+
+    #[test]
+    fn own_desktop_window_allowlist_grouping_and_self_pid_kill_guard() {
+        let fake_explorer_hwnd: isize = 0x5052_4953;
+        let fake_tm_hwnd: isize = 0x5052_4954;
+        let unregistered_hwnd: isize = 0x5052_4955;
+
+        register_own_desktop_window(
+            fake_explorer_hwnd,
+            "explorer",
+            "prismbar:explorer",
+            "Obsidian Explorer",
+        );
+        register_own_desktop_window(
+            fake_tm_hwnd,
+            "task_manager",
+            "prismbar:task_manager",
+            "Obsidian Task Manager",
+        );
+
+        let exp = lookup_own_desktop_window(fake_explorer_hwnd)
+            .expect("registered explorer desktop window should resolve");
+        assert_eq!(exp.label, "explorer");
+        assert_eq!(exp.group_key, "prismbar:explorer");
+        assert_eq!(exp.display_name, "Obsidian Explorer");
+
+        let tm = lookup_own_desktop_window(fake_tm_hwnd)
+            .expect("registered task_manager desktop window should resolve");
+        assert_eq!(tm.label, "task_manager");
+        assert_eq!(tm.group_key, "prismbar:task_manager");
+        assert!(lookup_own_desktop_window(unregistered_hwnd).is_none());
+
+        // Synthetic prismbar:* group keys stay distinct from taskbar/start/flyout/host exe grouping
+        let exp_win = OpenWindowInfo {
+            hwnd: fake_explorer_hwnd,
+            pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
+            title: "Obsidian Explorer".to_string(),
+            exe_path: "prismbar:explorer".to_string(),
+            exe_name: "Obsidian Explorer".to_string(),
+            aumid: None,
+            is_active: false,
+            is_minimized: false,
+            is_topmost: false,
+            monitor: "primary".to_string(),
+        };
+        let tm_win = OpenWindowInfo {
+            hwnd: fake_tm_hwnd,
+            exe_path: "prismbar:task_manager".to_string(),
+            exe_name: "Obsidian Task Manager".to_string(),
+            title: "Obsidian Task Manager".to_string(),
+            ..exp_win.clone()
+        };
+        assert_eq!(
+            compute_window_group_key(&exp_win.exe_path, exp_win.aumid.as_deref(), exp_win.pid, &exp_win.title),
+            "prismbar:explorer"
+        );
+        assert_eq!(
+            compute_window_group_key(&tm_win.exe_path, tm_win.aumid.as_deref(), tm_win.pid, &tm_win.title),
+            "prismbar:task_manager"
+        );
+        assert_ne!(
+            compute_window_group_key(&exp_win.exe_path, exp_win.aumid.as_deref(), exp_win.pid, &exp_win.title),
+            compute_window_group_key(&tm_win.exe_path, tm_win.aumid.as_deref(), tm_win.pid, &tm_win.title)
+        );
+        assert!(icon_source_for_window(&exp_win).is_some());
+
+        // Self-PID termination must be refused instead of killing the PrismBar shell host (AD-9 §2)
+        let own_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        let kill_res = terminate_process_by_pid(own_pid);
+        assert!(kill_res.is_err());
+
+        unregister_own_desktop_window(fake_explorer_hwnd);
+        unregister_own_desktop_window(fake_tm_hwnd);
+        assert!(lookup_own_desktop_window(fake_explorer_hwnd).is_none());
+        assert!(lookup_own_desktop_window(fake_tm_hwnd).is_none());
     }
 }
