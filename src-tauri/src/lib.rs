@@ -61,9 +61,9 @@ use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
 use backdrop::{BackdropInsets, BackdropStyle};
 use config::{CustomSpace, PinItem, SpaceHeaderWidget, TestBarConfig};
 use coordinator::{
-    BarMode, CoordinatorActions, FlyoutKind, ModalPickerGuard, PixelRect, WindowCoordinator,
-    DOCK_APPBAR_LOGICAL_HEIGHT, EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL,
-    START_ROOT_PAD_LOGICAL,
+    BarMode, CoordinatorActions, FlyoutKind, ModalPickerGuard, PendingHandoff, PixelRect,
+    WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT, EDGE_APPBAR_LOGICAL_HEIGHT,
+    FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL,
 };
 use icon_cache::IconCache;
 use media::MediaState;
@@ -2988,6 +2988,37 @@ fn open_start_settings(app: AppHandle) {
 }
 
 #[tauri::command]
+fn open_style_studio(app: AppHandle, state: State<AppState>, origin: Option<String>) {
+    let resolved_origin = origin
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "settings".to_string());
+    let handoff = PendingHandoff::OpenStyleStudio {
+        origin: resolved_origin.clone(),
+    };
+    let already_open = {
+        let mut coord = lock_unpoisoned(&state.coordinator);
+        coord.queue_pending_handoff("start", handoff.clone());
+        coord.is_start_open()
+    };
+    dispatch_coordinator(&app, None, |coord| {
+        coord.request_toggle_start(Some(true), monotonic_ms())
+    });
+    if already_open {
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            refocus_start_if_open(&h, &h.state::<AppState>());
+        });
+    }
+    let _ = app.emit_to("start", "style-studio-open", &handoff);
+}
+
+#[tauri::command]
+fn consume_pending_handoff(state: State<AppState>, label: String) -> Option<PendingHandoff> {
+    lock_unpoisoned(&state.coordinator).consume_pending_handoff(label.trim())
+}
+
+#[tauri::command]
 fn open_flyout(app: AppHandle, mut req: FlyoutRequest) {
     req.no_activate = req.kind.is_non_activating();
     let monitor = req.monitor.clone();
@@ -4583,6 +4614,134 @@ fn reset_theme_profile(
 }
 
 #[tauri::command]
+fn sync_theme_profile(
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).sync_ecosystem_snapshot()?;
+    sync_backdrop_for_theme(&app, &updated);
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn save_theme_preset(
+    app: AppHandle,
+    state: State<AppState>,
+    name: String,
+    overwrite_id: Option<String>,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).save_preset(name, overwrite_id)?;
+    sync_backdrop_for_theme(&app, &updated);
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn apply_theme_preset(
+    app: AppHandle,
+    state: State<AppState>,
+    preset_id: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).apply_preset(preset_id)?;
+    sync_backdrop_for_theme(&app, &updated);
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn rename_theme_preset(
+    app: AppHandle,
+    state: State<AppState>,
+    preset_id: String,
+    name: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).rename_preset(preset_id, name)?;
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_theme_preset(
+    app: AppHandle,
+    state: State<AppState>,
+    preset_id: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).delete_preset(preset_id)?;
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn import_theme_profile_json(
+    app: AppHandle,
+    state: State<AppState>,
+    raw: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).import_json_str(&raw)?;
+    sync_backdrop_for_theme(&app, &updated);
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn export_theme_profile_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _modal_guard = ModalPickerGuard::acquire(&state.coordinator);
+        let theme_snapshot = lock_unpoisoned(&state.theme).snapshot();
+        let picked = rfd::FileDialog::new()
+            .set_title("Экспорт профиля темы PrismBar")
+            .add_filter("JSON", &["json"])
+            .set_file_name("prismbar-theme.json")
+            .save_file();
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            refocus_start_if_open(&h, &h.state::<AppState>());
+        });
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let payload = theme_profile::export_theme_json(&theme_snapshot)?;
+        std::fs::write(&path, payload)
+            .map_err(|e| format!("Не удалось записать профиль темы: {e}"))?;
+        Ok(Some(path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn import_theme_profile_dialog(app: AppHandle) -> Result<Option<ThemeProfile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _modal_guard = ModalPickerGuard::acquire(&state.coordinator);
+        let picked = rfd::FileDialog::new()
+            .set_title("Импорт профиля темы PrismBar")
+            .add_filter("JSON", &["json"])
+            .pick_file();
+        let h_refocus = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            refocus_start_if_open(&h_refocus, &h_refocus.state::<AppState>());
+        });
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let raw = theme_profile::read_theme_import_file(&path)?;
+        let updated = lock_unpoisoned(&state.theme).import_json_str(&raw)?;
+        let h_sync = app.clone();
+        let snapshot_for_sync = updated.clone();
+        let _ = app.run_on_main_thread(move || {
+            sync_backdrop_for_theme(&h_sync, &snapshot_for_sync);
+        });
+        let _ = app.emit("theme-updated", &updated);
+        Ok(Some(updated))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
 fn consume_theme_recovery_notice(state: State<AppState>) -> Option<ThemeRecoveryNotice> {
     lock_unpoisoned(&state.theme).consume_recovery_notice()
 }
@@ -5789,6 +5948,14 @@ pub fn run(hide_native: bool) {
             get_theme_profile,
             update_theme_profile,
             reset_theme_profile,
+            sync_theme_profile,
+            save_theme_preset,
+            apply_theme_preset,
+            rename_theme_preset,
+            delete_theme_preset,
+            import_theme_profile_json,
+            export_theme_profile_dialog,
+            import_theme_profile_dialog,
             consume_theme_recovery_notice,
             set_bar_mode,
             set_secondary_taskbar_mode,
@@ -5797,6 +5964,8 @@ pub fn run(hide_native: bool) {
             resize_taskbar_dock,
             toggle_start,
             open_start_settings,
+            open_style_studio,
+            consume_pending_handoff,
             open_flyout,
             surface_commit_ack,
             surface_exit_ack,

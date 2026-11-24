@@ -1,8 +1,9 @@
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -16,6 +17,73 @@ pub const DEFAULT_SCRIM_ALPHA: f64 = 0.76;
 pub const DEFAULT_ACCENT_HEX: &str = "#d95826";
 pub const DEFAULT_ACCENT_RGB: &str = "217, 88, 38";
 pub const DEFAULT_PRESET_ID: &str = "architectural-obsidian";
+pub const BUILTIN_PRESET_NIGHT_OLED: &str = "night-oled";
+pub const BUILTIN_PRESET_FROSTED_BASALT: &str = "frosted-basalt";
+pub const BUILTIN_PRESET_IDS: &[&str] = &[
+    DEFAULT_PRESET_ID,
+    BUILTIN_PRESET_NIGHT_OLED,
+    BUILTIN_PRESET_FROSTED_BASALT,
+];
+
+const MAX_PRESET_NAME_CHARS: usize = 48;
+
+pub fn is_builtin_preset_id(id: &str) -> bool {
+    BUILTIN_PRESET_IDS.contains(&id.trim())
+}
+
+pub fn builtin_preset_groups(
+    preset_id: &str,
+) -> Option<(ThemePalette, ThemeGlass, ThemeAccent, ThemeGeometry, ThemeMotion)> {
+    match preset_id.trim() {
+        DEFAULT_PRESET_ID => Some((
+            ThemePalette::default(),
+            ThemeGlass::default(),
+            ThemeAccent::default(),
+            ThemeGeometry::default(),
+            ThemeMotion::default(),
+        )),
+        BUILTIN_PRESET_NIGHT_OLED => Some((
+            ThemePalette {
+                base_preset: "oled".to_string(),
+                ..ThemePalette::default()
+            },
+            ThemeGlass::default(),
+            ThemeAccent {
+                mode: "custom".to_string(),
+                hex: "#4f86f7".to_string(),
+                rgb: "79, 134, 247".to_string(),
+                ..ThemeAccent::default()
+            },
+            ThemeGeometry::default(),
+            ThemeMotion {
+                preset: "snappy".to_string(),
+                ..ThemeMotion::default()
+            },
+        )),
+        BUILTIN_PRESET_FROSTED_BASALT => Some((
+            ThemePalette {
+                base_preset: "basalt".to_string(),
+                ..ThemePalette::default()
+            },
+            ThemeGlass {
+                depth_preset: "frosted".to_string(),
+                opacity: 0.76,
+                backdrop_mode: "blur".to_string(),
+                specular_bevel: 0.0,
+                extra: Map::new(),
+            },
+            ThemeAccent {
+                mode: "custom".to_string(),
+                hex: "#2db57d".to_string(),
+                rgb: "45, 181, 125".to_string(),
+                ..ThemeAccent::default()
+            },
+            ThemeGeometry::default(),
+            ThemeMotion::default(),
+        )),
+        _ => None,
+    }
+}
 
 pub const BASE_PRESETS: &[&str] = &[
     "obsidian",
@@ -529,7 +597,12 @@ impl ThemeProfile {
         normalize_geometry(&mut self.geometry);
         normalize_motion(&mut self.motion);
 
-        for preset in &mut self.presets {
+        if self.presets.len() > MAX_PRESETS {
+            self.presets.truncate(MAX_PRESETS);
+        }
+        let mut seen_preset_ids: HashSet<String> = HashSet::with_capacity(self.presets.len());
+        let mut sanitized_presets: Vec<ThemePresetRecord> = Vec::with_capacity(self.presets.len());
+        for mut preset in std::mem::take(&mut self.presets) {
             normalize_palette(&mut preset.palette);
             normalize_glass(&mut preset.glass);
             normalize_accent(&mut preset.accent);
@@ -538,10 +611,25 @@ impl ThemeProfile {
             if preset.updated_at.trim().is_empty() {
                 preset.updated_at = default_updated_at();
             }
+            let trimmed_name = preset.name.trim();
+            preset.name = if trimmed_name.is_empty() {
+                "Пресет".to_string()
+            } else {
+                trimmed_name.chars().take(MAX_PRESET_NAME_CHARS).collect()
+            };
+            let trimmed_id = preset.id.trim().to_string();
+            let valid_id = !trimmed_id.is_empty()
+                && !is_builtin_preset_id(&trimmed_id)
+                && !seen_preset_ids.contains(&trimmed_id);
+            preset.id = if valid_id {
+                trimmed_id
+            } else {
+                next_unique_custom_preset_id(&seen_preset_ids)
+            };
+            seen_preset_ids.insert(preset.id.clone());
+            sanitized_presets.push(preset);
         }
-        if self.presets.len() > MAX_PRESETS {
-            self.presets.truncate(MAX_PRESETS);
-        }
+        self.presets = sanitized_presets;
 
         self.recompute_resolved_tokens_with_os_accent(os_accent_hex);
     }
@@ -835,6 +923,227 @@ impl ThemeService {
         self.last_written_hash = hash;
         self.last_written_revision = next.revision;
         Ok(next)
+    }
+
+    pub fn sync_ecosystem_snapshot(&mut self) -> Result<ThemeProfile, String> {
+        let mut next = self.profile.clone();
+        next.normalize_and_resolve();
+        next.revision = self.profile.revision.saturating_add(1).max(1);
+        next.updated_at = default_updated_at();
+        let hash = save_theme_to(&self.path, &next)?;
+        self.profile = next.clone();
+        self.last_written_hash = hash;
+        self.last_written_revision = next.revision;
+        Ok(next)
+    }
+
+    pub fn save_preset(
+        &mut self,
+        name: String,
+        overwrite_id: Option<String>,
+    ) -> Result<ThemeProfile, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Введите название пресета".to_string());
+        }
+        let clean_name: String = trimmed.chars().take(MAX_PRESET_NAME_CHARS).collect();
+
+        let mut next = self.profile.clone();
+        let now_str = default_updated_at();
+
+        if let Some(raw_id) = overwrite_id {
+            let target_id = raw_id.trim();
+            if !target_id.is_empty() {
+                if is_builtin_preset_id(target_id) {
+                    return Err("Встроенный пресет нельзя перезаписать".to_string());
+                }
+                let Some(existing) = next.presets.iter_mut().find(|p| p.id == target_id) else {
+                    return Err("Пресет для обновления не найден".to_string());
+                };
+                existing.name = clean_name;
+                existing.updated_at = now_str.clone();
+                let mut pal = next.palette.clone();
+                pal.extra = merge_extra_maps(&existing.palette.extra, &pal.extra);
+                pal.base_fine_tune.extra = merge_extra_maps(
+                    &existing.palette.base_fine_tune.extra,
+                    &pal.base_fine_tune.extra,
+                );
+                let mut gl = next.glass.clone();
+                gl.extra = merge_extra_maps(&existing.glass.extra, &gl.extra);
+                let mut ac = next.accent.clone();
+                ac.extra = merge_extra_maps(&existing.accent.extra, &ac.extra);
+                let mut geo = next.geometry.clone();
+                geo.extra = merge_extra_maps(&existing.geometry.extra, &geo.extra);
+                let mut mot = next.motion.clone();
+                mot.extra = merge_extra_maps(&existing.motion.extra, &mot.extra);
+                existing.palette = pal;
+                existing.glass = gl;
+                existing.accent = ac;
+                existing.geometry = geo;
+                existing.motion = mot;
+                next.active_preset_id = Some(target_id.to_string());
+            } else {
+                return Err("Некорректный идентификатор пресета".to_string());
+            }
+        } else {
+            if next.presets.len() >= MAX_PRESETS {
+                return Err(format!(
+                    "Достигнут лимит пользовательских пресетов ({MAX_PRESETS})"
+                ));
+            }
+            let new_id = next_custom_preset_id(&next.presets);
+            next.presets.push(ThemePresetRecord {
+                id: new_id.clone(),
+                name: clean_name,
+                updated_at: now_str.clone(),
+                palette: next.palette.clone(),
+                glass: next.glass.clone(),
+                accent: next.accent.clone(),
+                geometry: next.geometry.clone(),
+                motion: next.motion.clone(),
+                extra: Map::new(),
+            });
+            next.active_preset_id = Some(new_id);
+        }
+
+        next.normalize_and_resolve();
+        next.revision = self.profile.revision.saturating_add(1).max(1);
+        next.updated_at = now_str;
+        let hash = save_theme_to(&self.path, &next)?;
+        self.profile = next.clone();
+        self.last_written_hash = hash;
+        self.last_written_revision = next.revision;
+        Ok(next)
+    }
+
+    pub fn apply_preset(&mut self, preset_id: String) -> Result<ThemeProfile, String> {
+        let target_id = preset_id.trim();
+        if target_id.is_empty() {
+            return Err("Пресет не найден".to_string());
+        }
+        let mut next = self.profile.clone();
+
+        if let Some((palette, glass, accent, geometry, motion)) = builtin_preset_groups(target_id) {
+            // Preserve unknown forward-compatible group keys while applying built-in values
+            let mut p = palette;
+            p.extra = self.profile.palette.extra.clone();
+            p.base_fine_tune.extra = self.profile.palette.base_fine_tune.extra.clone();
+            let mut g = glass;
+            g.extra = self.profile.glass.extra.clone();
+            let mut a = accent;
+            a.extra = self.profile.accent.extra.clone();
+            let mut geo = geometry;
+            geo.extra = self.profile.geometry.extra.clone();
+            let mut m = motion;
+            m.extra = self.profile.motion.extra.clone();
+
+            next.palette = p;
+            next.glass = g;
+            next.accent = a;
+            next.geometry = geo;
+            next.motion = m;
+            next.active_preset_id = Some(target_id.to_string());
+        } else if let Some(custom) = self.profile.presets.iter().find(|p| p.id == target_id) {
+            let mut p = custom.palette.clone();
+            p.extra = merge_extra_maps(&self.profile.palette.extra, &p.extra);
+            p.base_fine_tune.extra = merge_extra_maps(
+                &self.profile.palette.base_fine_tune.extra,
+                &p.base_fine_tune.extra,
+            );
+            let mut g = custom.glass.clone();
+            g.extra = merge_extra_maps(&self.profile.glass.extra, &g.extra);
+            let mut a = custom.accent.clone();
+            a.extra = merge_extra_maps(&self.profile.accent.extra, &a.extra);
+            let mut geo = custom.geometry.clone();
+            geo.extra = merge_extra_maps(&self.profile.geometry.extra, &geo.extra);
+            let mut m = custom.motion.clone();
+            m.extra = merge_extra_maps(&self.profile.motion.extra, &m.extra);
+
+            next.palette = p;
+            next.glass = g;
+            next.accent = a;
+            next.geometry = geo;
+            next.motion = m;
+            next.active_preset_id = Some(custom.id.clone());
+        } else {
+            return Err("Пресет не найден".to_string());
+        }
+
+        next.normalize_and_resolve();
+        next.revision = self.profile.revision.saturating_add(1).max(1);
+        next.updated_at = default_updated_at();
+        let hash = save_theme_to(&self.path, &next)?;
+        self.profile = next.clone();
+        self.last_written_hash = hash;
+        self.last_written_revision = next.revision;
+        Ok(next)
+    }
+
+    pub fn rename_preset(
+        &mut self,
+        preset_id: String,
+        new_name: String,
+    ) -> Result<ThemeProfile, String> {
+        let target_id = preset_id.trim();
+        let trimmed_name = new_name.trim();
+        if trimmed_name.is_empty() {
+            return Err("Введите название пресета".to_string());
+        }
+        if is_builtin_preset_id(target_id) {
+            return Err("Встроенный пресет нельзя переименовать".to_string());
+        }
+        let mut next = self.profile.clone();
+        let now_str = default_updated_at();
+        let Some(preset) = next.presets.iter_mut().find(|p| p.id == target_id) else {
+            return Err("Пресет не найден".to_string());
+        };
+        preset.name = trimmed_name.chars().take(MAX_PRESET_NAME_CHARS).collect();
+        preset.updated_at = now_str.clone();
+
+        next.normalize_and_resolve();
+        next.revision = self.profile.revision.saturating_add(1).max(1);
+        next.updated_at = now_str;
+        let hash = save_theme_to(&self.path, &next)?;
+        self.profile = next.clone();
+        self.last_written_hash = hash;
+        self.last_written_revision = next.revision;
+        Ok(next)
+    }
+
+    pub fn delete_preset(&mut self, preset_id: String) -> Result<ThemeProfile, String> {
+        let target_id = preset_id.trim();
+        if is_builtin_preset_id(target_id) {
+            return Err("Встроенный пресет нельзя удалить".to_string());
+        }
+        let mut next = self.profile.clone();
+        let Some(idx) = next.presets.iter().position(|p| p.id == target_id) else {
+            return Err("Пресет не найден".to_string());
+        };
+        next.presets.remove(idx);
+        if next.active_preset_id.as_deref() == Some(target_id) {
+            next.active_preset_id = None;
+        }
+
+        next.normalize_and_resolve();
+        next.revision = self.profile.revision.saturating_add(1).max(1);
+        next.updated_at = default_updated_at();
+        let hash = save_theme_to(&self.path, &next)?;
+        self.profile = next.clone();
+        self.last_written_hash = hash;
+        self.last_written_revision = next.revision;
+        Ok(next)
+    }
+
+    pub fn import_json_str(&mut self, raw: &str) -> Result<ThemeProfile, String> {
+        let mut imported = import_theme_json(raw).map_err(format_russian_theme_import_error)?;
+        imported.revision = self.profile.revision.saturating_add(1).max(1);
+        imported.updated_at = default_updated_at();
+        imported.normalize_and_resolve();
+        let hash = save_theme_to(&self.path, &imported)?;
+        self.profile = imported.clone();
+        self.last_written_hash = hash;
+        self.last_written_revision = imported.revision;
+        Ok(imported)
     }
 
     /// Applies a legacy Settings overlay appearance update without writing to `config.json`.
@@ -1799,6 +2108,67 @@ pub fn import_theme_json(raw: &str) -> Result<ThemeProfile, String> {
     Ok(profile)
 }
 
+/// Reads an imported theme JSON file while enforcing the `2 MiB` (`MAX_THEME_IMPORT_BYTES`)
+/// ceiling before allocating unbounded memory or decoding UTF-8.
+pub fn read_theme_import_file(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Не удалось прочитать профиль темы: {e}"))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_THEME_IMPORT_BYTES as u64 {
+            return Err("Файл профиля темы превышает лимит 2 МБ".to_string());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_THEME_IMPORT_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Не удалось прочитать профиль темы: {e}"))?;
+    if buf.len() > MAX_THEME_IMPORT_BYTES {
+        return Err("Файл профиля темы превышает лимит 2 МБ".to_string());
+    }
+    String::from_utf8(buf)
+        .map_err(|_| "Неверный формат JSON профиля темы: файл должен быть в кодировке UTF-8".to_string())
+}
+
+fn merge_extra_maps(base: &Map<String, Value>, overlay: &Map<String, Value>) -> Map<String, Value> {
+    let mut merged = base.clone();
+    for (k, v) in overlay {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+fn format_russian_theme_import_error(err: String) -> String {
+    if err.contains("empty theme.json") {
+        "Пустой JSON профиля темы".to_string()
+    } else if err.contains("exceeds 2 MiB") {
+        "Файл профиля темы превышает лимит 2 МБ".to_string()
+    } else if err.contains("must be a JSON object") {
+        "Профиль темы должен быть JSON-объектом".to_string()
+    } else {
+        format!("Неверный формат JSON профиля темы: {err}")
+    }
+}
+
+fn next_unique_custom_preset_id(seen: &HashSet<String>) -> String {
+    static PRESET_SEQ: AtomicU64 = AtomicU64::new(1);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    loop {
+        let seq = PRESET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("preset-{ts}-{seq}");
+        if !is_builtin_preset_id(&candidate) && !seen.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
+fn next_custom_preset_id(existing: &[ThemePresetRecord]) -> String {
+    let seen: HashSet<String> = existing.iter().map(|p| p.id.clone()).collect();
+    next_unique_custom_preset_id(&seen)
+}
+
 fn read_file_bytes_with_retries(path: &Path) -> Option<Vec<u8>> {
     for attempt in 0..=EXTERNAL_READ_RETRIES {
         match fs::read(path) {
@@ -2509,6 +2879,202 @@ mod tests {
         );
 
         drop(_handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn style_presets_crud_builtin_custom_rename_delete_and_unknown_key_preservation() {
+        let dir = temp_dir_for("presets_crud");
+        let theme_path = dir.join("ObsidianShell").join("theme.json");
+        let mut svc = ThemeService::load_or_init_with_paths(
+            theme_path.clone(),
+            dir.join("none1.json"),
+            dir.join("none2.json"),
+        );
+
+        // Apply built-in presets
+        let oled = svc
+            .apply_preset(BUILTIN_PRESET_NIGHT_OLED.to_string())
+            .expect("apply night-oled");
+        assert_eq!(oled.active_preset_id.as_deref(), Some("night-oled"));
+        assert_eq!(oled.palette.base_preset, "oled");
+        assert_eq!(oled.accent.hex, "#4f86f7");
+        assert_eq!(oled.motion.preset, "snappy");
+
+        let frosted = svc
+            .apply_preset(BUILTIN_PRESET_FROSTED_BASALT.to_string())
+            .expect("apply frosted-basalt");
+        assert_eq!(frosted.active_preset_id.as_deref(), Some("frosted-basalt"));
+        assert_eq!(frosted.palette.base_preset, "basalt");
+        assert_eq!(frosted.glass.depth_preset, "frosted");
+        assert_eq!(frosted.glass.opacity, 0.76);
+        assert_eq!(frosted.glass.backdrop_mode, "blur");
+        assert_eq!(frosted.accent.hex, "#2db57d");
+
+        // Built-ins cannot be renamed, deleted, or overwritten
+        assert!(svc
+            .rename_preset(DEFAULT_PRESET_ID.to_string(), "Новый".to_string())
+            .is_err());
+        assert!(svc.delete_preset(DEFAULT_PRESET_ID.to_string()).is_err());
+        assert!(svc
+            .save_preset("Test".to_string(), Some(DEFAULT_PRESET_ID.to_string()))
+            .is_err());
+        assert!(svc.save_preset("   ".to_string(), None).is_err());
+
+        // Customize and save custom preset
+        svc.apply_patch(ThemePatch {
+            palette: Some(ThemePalettePatch {
+                base_preset: Some("espresso".to_string()),
+                ..Default::default()
+            }),
+            accent: Some(ThemeAccentPatch {
+                hex: Some("#e59f30".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let saved = svc.save_preset("  Мой Эспрессо  ".to_string(), None).unwrap();
+        assert_eq!(saved.presets.len(), 1);
+        let custom_id = saved.presets[0].id.clone();
+        assert_eq!(saved.presets[0].name, "Мой Эспрессо");
+        assert_eq!(saved.active_preset_id.as_deref(), Some(custom_id.as_str()));
+
+        // Inject unknown key inside custom preset AND inside active profile group on disk
+        let mut disk_val: Value =
+            serde_json::from_str(&fs::read_to_string(&theme_path).unwrap()).unwrap();
+        disk_val["presets"][0]["futurePresetTag"] = Value::String("keep".into());
+        disk_val["presets"][0]["palette"]["presetGroupExtra"] = Value::String("keep-preset".into());
+        disk_val["palette"]["activeGroupExtra"] = Value::String("keep-active".into());
+        fs::write(&theme_path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+        let mut reloaded_svc = ThemeService::load_or_init_with_paths(
+            theme_path.clone(),
+            dir.join("none1.json"),
+            dir.join("none2.json"),
+        );
+
+        let renamed = reloaded_svc
+            .rename_preset(custom_id.clone(), "Тёплый Эспрессо".to_string())
+            .unwrap();
+        assert_eq!(renamed.presets[0].name, "Тёплый Эспрессо");
+        assert_eq!(
+            renamed.presets[0].extra.get("futurePresetTag"),
+            Some(&Value::String("keep".into()))
+        );
+
+        // Overwriting an existing custom preset preserves its nested group unknown keys
+        let overwritten = reloaded_svc
+            .save_preset("Тёплый Эспрессо".to_string(), Some(custom_id.clone()))
+            .unwrap();
+        assert_eq!(
+            overwritten.presets[0].palette.extra.get("presetGroupExtra"),
+            Some(&Value::String("keep-preset".into()))
+        );
+
+        // Switch to obsidian, then switch back to custom preset: active profile group extra survives
+        reloaded_svc
+            .apply_preset(DEFAULT_PRESET_ID.to_string())
+            .unwrap();
+        assert_eq!(reloaded_svc.snapshot().palette.base_preset, "obsidian");
+        let applied_custom = reloaded_svc.apply_preset(custom_id.clone()).unwrap();
+        assert_eq!(applied_custom.palette.base_preset, "espresso");
+        assert_eq!(applied_custom.accent.hex, "#e59f30");
+        assert_eq!(
+            applied_custom.palette.extra.get("activeGroupExtra"),
+            Some(&Value::String("keep-active".into()))
+        );
+
+        // Deleting active custom preset clears activePresetId while preserving active styling
+        let after_del = reloaded_svc.delete_preset(custom_id.clone()).unwrap();
+        assert!(after_del.presets.is_empty());
+        assert_eq!(after_del.active_preset_id, None);
+        assert_eq!(after_del.palette.base_preset, "espresso");
+        assert!(reloaded_svc.delete_preset(custom_id).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_theme_json_monotonic_revision_clamping_and_error_rejection() {
+        let dir = temp_dir_for("import_json");
+        let theme_path = dir.join("ObsidianShell").join("theme.json");
+        let mut svc = ThemeService::load_or_init_with_paths(
+            theme_path.clone(),
+            dir.join("none1.json"),
+            dir.join("none2.json"),
+        );
+
+        // Advance revision to 4
+        for _ in 0..3 {
+            svc.sync_ecosystem_snapshot().unwrap();
+        }
+        assert_eq!(svc.snapshot().revision, 4);
+
+        // Invalid inputs rejected without mutating state
+        assert!(svc.import_json_str("").is_err());
+        assert!(svc.import_json_str("[]").is_err());
+        assert!(svc.import_json_str("{broken").is_err());
+        assert_eq!(svc.snapshot().revision, 4);
+
+        // Valid JSON with lower revision (1), out-of-range opacity, and unknown key
+        let imported = svc
+            .import_json_str(
+                r##"{
+                  "schemaVersion": 1,
+                  "revision": 1,
+                  "futureRoot": "preserved",
+                  "palette": { "basePreset": "pine" },
+                  "glass": { "depthPreset": "liquid", "opacity": 0.25, "backdropMode": "blur" },
+                  "accent": { "mode": "custom", "hex": "#9a75f5" },
+                  "geometry": { "radiusProfile": "sharp", "density": "compact", "fontScale": 1.15 },
+                  "motion": { "preset": "snappy", "speedScale": 1.5, "tactilePress": false }
+                }"##,
+            )
+            .expect("import valid theme json");
+
+        assert_eq!(imported.revision, 5, "revision must stay strictly monotonic");
+        assert_eq!(imported.palette.base_preset, "pine");
+        assert_eq!(imported.glass.opacity, 0.55, "opacity clamped to AD-8 min");
+        assert!(imported.resolved_tokens.scrim_active);
+        assert_eq!(imported.resolved_tokens.accent_hex, "#9a75f5");
+        assert_eq!(imported.resolved_tokens.taskbar_height_px, 52);
+        assert_eq!(
+            imported.extra.get("futureRoot"),
+            Some(&Value::String("preserved".into()))
+        );
+
+        // Oversized binary file is rejected before unbounded allocation or UTF-8 decoding
+        let huge_path = dir.join("oversized.json");
+        fs::write(&huge_path, vec![0xFFu8; MAX_THEME_IMPORT_BYTES + 16]).unwrap();
+        let huge_err = read_theme_import_file(&huge_path).unwrap_err();
+        assert!(
+            huge_err.contains("превышает лимит 2 МБ"),
+            "expected Russian 2 MiB error, got: {huge_err}"
+        );
+
+        // Imported presets with colliding built-in, empty, or duplicate IDs are sanitized cleanly
+        let sanitized = svc
+            .import_json_str(
+                r##"{
+                  "schemaVersion": 1,
+                  "presets": [
+                    { "id": "architectural-obsidian", "name": "Collision" },
+                    { "id": "  ", "name": "EmptyId" },
+                    { "id": "dup-1", "name": "FirstDup" },
+                    { "id": "dup-1", "name": "SecondDup" }
+                  ]
+                }"##,
+            )
+            .expect("import with colliding preset IDs");
+        assert_eq!(sanitized.presets.len(), 4);
+        let ids: HashSet<&str> = sanitized.presets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), 4, "all imported preset IDs must be unique");
+        assert!(
+            sanitized.presets.iter().all(|p| !p.id.is_empty() && !is_builtin_preset_id(&p.id)),
+            "imported custom preset IDs must never be empty or collide with built-in IDs"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

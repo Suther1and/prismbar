@@ -1120,6 +1120,59 @@ export function resetThemeProfile(): Promise<ThemeProfile> {
   return ipc<ThemeProfile>('reset_theme_profile');
 }
 
+export function syncThemeProfile(): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('sync_theme_profile');
+}
+
+export function saveThemePreset(
+  name: string,
+  overwriteId?: string | null,
+): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('save_theme_preset', {
+    name,
+    overwriteId: overwriteId ?? null,
+  });
+}
+
+export function applyThemePreset(presetId: string): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('apply_theme_preset', { presetId });
+}
+
+export function renameThemePreset(presetId: string, name: string): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('rename_theme_preset', { presetId, name });
+}
+
+export function deleteThemePreset(presetId: string): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('delete_theme_preset', { presetId });
+}
+
+export function importThemeProfileJson(raw: string): Promise<ThemeProfile> {
+  return ipc<ThemeProfile>('import_theme_profile_json', { raw });
+}
+
+export function exportThemeProfileDialog(): Promise<string | null> {
+  return ipc<string | null>('export_theme_profile_dialog');
+}
+
+export function importThemeProfileDialog(): Promise<ThemeProfile | null> {
+  return ipc<ThemeProfile | null>('import_theme_profile_dialog');
+}
+
+export interface OpenStyleStudioHandoff {
+  kind: 'open_style_studio';
+  origin: string;
+}
+
+export type PendingHandoff = OpenStyleStudioHandoff;
+
+export function openStyleStudio(origin?: string): Promise<void> {
+  return ipc<void>('open_style_studio', { origin: origin ?? null });
+}
+
+export function consumePendingHandoff(label: string): Promise<PendingHandoff | null> {
+  return ipc<PendingHandoff | null>('consume_pending_handoff', { label });
+}
+
 export function consumeThemeRecoveryNotice(): Promise<ThemeRecoveryNotice | null> {
   return ipc<ThemeRecoveryNotice | null>('consume_theme_recovery_notice');
 }

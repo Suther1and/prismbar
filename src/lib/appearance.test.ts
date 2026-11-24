@@ -298,7 +298,7 @@ describe('appearance engine & presets', () => {
     expect(settingsStudioCssSrc).toContain('min(604px, calc(100% - 32px))');
     expect(settingsStudioCssSrc).toContain('::-webkit-scrollbar');
 
-    // 5. StartSettingsOverlay renders Studio tabs, themes, glass options, swatches & controls cleanly
+    // 5. StartSettingsOverlay renders Studio tabs and Architectural Obsidian Style Studio cleanly
     const html = renderToStaticMarkup(
       createElement(StartSettingsOverlay, {
         open: true,
@@ -322,16 +322,18 @@ describe('appearance engine & presets', () => {
     expect(html).toContain('Устройства и трей');
     expect(html).toContain('Система');
     expect(html).toContain('Поиск настроек');
-    expect(html).toContain('Карбон');
-    expect(html).toContain('Сплошной');
-    expect(html).toContain('Сталь');
-    expect(html).toContain('Градиенты и фоновая аура');
-    expect(html).toContain('Подсветка при наведении и от курсора');
-    expect(html).toContain('Сбросить вид');
+    expect(html).toContain('Студия стиля');
+    expect(html).toContain('База поверхности');
+    expect(html).toContain('Материал и прозрачность');
+    expect(html).toContain('Акцентный цвет');
+    expect(html).toContain('Предпросмотр Экосистемы');
+    expect(html).toContain('Сбросить');
+    expect(html).not.toContain('Градиенты и фоновая аура');
+    expect(html).not.toContain('Подсветка при наведении и от курсора');
 
-    // 6. Source contracts on StartSettingsOverlay (search + bar + start sections)
+    // 6. Source contracts on StartSettingsOverlay (Style Studio + search + bar + start sections)
+    expect(startSettingsSrc).toContain('StyleStudio');
     expect(startSettingsSrc).toContain('onOpenSpaceWidgets');
-    expect(startSettingsSrc).toContain('resetVisuals: true');
     expect(startSettingsSrc).toContain('widgetsPosition');
     expect(startSettingsSrc).toContain('clockDateFormat');
     expect(startSettingsSrc).toContain('clockLayout');

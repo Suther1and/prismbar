@@ -21,6 +21,10 @@ export interface ObsidianSliderProps {
   onDragStateChange?: (dragging: boolean) => void;
   /** Disable fill/thumb CSS transitions (used during initial surface open/hydration to prevent flying thumbs). */
   noTransition?: boolean;
+  /** Optional default value restored on double-click (`EXPERIENCE.md` obsidian-slider). */
+  defaultValue?: number;
+  /** Optional callback fired after double-click reset. */
+  onReset?: () => void;
   disabled?: boolean;
   ariaLabel: string;
   className?: string;
@@ -57,6 +61,8 @@ export const ObsidianSlider: React.FC<ObsidianSliderProps> = ({
   onCommit,
   onDragStateChange,
   noTransition = false,
+  defaultValue,
+  onReset,
   disabled = false,
   ariaLabel,
   className = '',
@@ -211,8 +217,8 @@ export const ObsidianSlider: React.FC<ObsidianSliderProps> = ({
     dragRectRef.current = null;
     setDragging(false);
     setDetentHit(false);
-    onDragStateChange?.(false);
     onCommit?.(lastEmittedRef.current);
+    onDragStateChange?.(false);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -252,6 +258,22 @@ export const ObsidianSlider: React.FC<ObsidianSliderProps> = ({
     onCommit?.(next);
   };
 
+  const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    if (typeof defaultValue !== 'number' && !onReset) return;
+    e.preventDefault();
+    if (onReset) {
+      onReset();
+      return;
+    }
+    if (typeof defaultValue === 'number') {
+      const target = quantizeStep(clamp(defaultValue, min, max), min, max, step);
+      lastEmittedRef.current = target;
+      onChange(target);
+      onCommit?.(target);
+    }
+  };
+
   const rootCls = className ? `obs-slider ${className}` : 'obs-slider';
 
   const effectivePeak = muted ? 0 : (peakNorm ?? 0);
@@ -284,6 +306,7 @@ export const ObsidianSlider: React.FC<ObsidianSliderProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={finishDrag}
       onPointerCancel={finishDrag}
+      onDoubleClick={handleDoubleClick}
       onKeyDown={handleKeyDown}
     >
       <div ref={trackRef} className="obs-slider-track-wrap">

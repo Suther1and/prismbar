@@ -34,6 +34,9 @@ if (typeof document !== 'undefined') {
   applyThemeProfileToDocument(DEFAULT_THEME_PROFILE);
 
   const commitTheme = (next: ThemeProfile | null | undefined) => {
+    if (document.documentElement.dataset.themeDragging === '1') {
+      return;
+    }
     if (!next || !shouldApplyThemeUpdate(appliedTheme, next)) {
       return;
     }

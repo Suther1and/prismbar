@@ -172,10 +172,17 @@ impl<'de, T: serde::de::DeserializeOwned, R: tauri::Runtime> tauri::ipc::Command
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingHandoff {
+    OpenStyleStudio { origin: String },
+}
+
 pub struct MacAppState {
     pub config: Mutex<TestBarConfig>,
     pub theme: Arc<Mutex<ThemeService>>,
     pub theme_watcher: Mutex<Option<ThemeWatcherHandle>>,
+    pub pending_handoffs: Mutex<HashMap<String, PendingHandoff>>,
     pub icon_cache: Mutex<IconCache>,
     pub icon_sources: Mutex<HashMap<String, String>>,
     pub installed_apps: Mutex<Vec<IndexedApp>>,
@@ -853,6 +860,141 @@ fn reset_theme_profile(
 }
 
 #[tauri::command]
+fn sync_theme_profile(
+    app: AppHandle,
+    state: State<MacAppState>,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).sync_ecosystem_snapshot()?;
+    let h = app.clone();
+    let depth = updated.backdrop_depth_key().to_string();
+    let _ = app.run_on_main_thread(move || {
+        sync_window_blur(&h, &depth);
+    });
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn save_theme_preset(
+    app: AppHandle,
+    state: State<MacAppState>,
+    name: String,
+    overwrite_id: Option<String>,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).save_preset(name, overwrite_id)?;
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn apply_theme_preset(
+    app: AppHandle,
+    state: State<MacAppState>,
+    preset_id: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).apply_preset(preset_id)?;
+    let h = app.clone();
+    let depth = updated.backdrop_depth_key().to_string();
+    let _ = app.run_on_main_thread(move || {
+        sync_window_blur(&h, &depth);
+    });
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn rename_theme_preset(
+    app: AppHandle,
+    state: State<MacAppState>,
+    preset_id: String,
+    name: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).rename_preset(preset_id, name)?;
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn delete_theme_preset(
+    app: AppHandle,
+    state: State<MacAppState>,
+    preset_id: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).delete_preset(preset_id)?;
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn import_theme_profile_json(
+    app: AppHandle,
+    state: State<MacAppState>,
+    raw: String,
+) -> Result<ThemeProfile, String> {
+    let updated = lock_unpoisoned(&state.theme).import_json_str(&raw)?;
+    let h = app.clone();
+    let depth = updated.backdrop_depth_key().to_string();
+    let _ = app.run_on_main_thread(move || {
+        sync_window_blur(&h, &depth);
+    });
+    let _ = app.emit("theme-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn export_theme_profile_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let theme_snapshot = lock_unpoisoned(&app.state::<MacAppState>().theme).snapshot();
+    let picked = run_dialog_on_main(&app, || {
+        rfd::FileDialog::new()
+            .set_title("Экспорт профиля темы PrismBar")
+            .add_filter("JSON", &["json"])
+            .set_file_name("prismbar-theme.json")
+            .save_file()
+    })
+    .await?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let payload = theme_profile::export_theme_json(&theme_snapshot)?;
+        std::fs::write(&path, payload)
+            .map_err(|e| format!("Не удалось записать профиль темы: {e}"))?;
+        Ok(Some(path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn import_theme_profile_dialog(app: AppHandle) -> Result<Option<ThemeProfile>, String> {
+    let picked = run_dialog_on_main(&app, || {
+        rfd::FileDialog::new()
+            .set_title("Импорт профиля темы PrismBar")
+            .add_filter("JSON", &["json"])
+            .pick_file()
+    })
+    .await?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let h_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw = theme_profile::read_theme_import_file(&path)?;
+        let st = h_app.state::<MacAppState>();
+        let updated = lock_unpoisoned(&st.theme).import_json_str(&raw)?;
+        let h_blur = h_app.clone();
+        let depth = updated.backdrop_depth_key().to_string();
+        let _ = h_app.run_on_main_thread(move || {
+            sync_window_blur(&h_blur, &depth);
+        });
+        let _ = h_app.emit("theme-updated", &updated);
+        Ok(Some(updated))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
 fn consume_theme_recovery_notice(state: State<MacAppState>) -> Option<ThemeRecoveryNotice> {
     lock_unpoisoned(&state.theme).consume_recovery_notice()
 }
@@ -943,6 +1085,28 @@ fn open_start_settings(app: AppHandle) {
         show_start(&h);
         let _ = h.emit_to("start", "open-start-settings", ());
     });
+}
+
+#[tauri::command]
+fn open_style_studio(app: AppHandle, state: State<MacAppState>, origin: Option<String>) {
+    let resolved_origin = origin
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "settings".to_string());
+    let handoff = PendingHandoff::OpenStyleStudio {
+        origin: resolved_origin,
+    };
+    lock_unpoisoned(&state.pending_handoffs).insert("start".to_string(), handoff.clone());
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_start(&h);
+        let _ = h.emit_to("start", "style-studio-open", &handoff);
+    });
+}
+
+#[tauri::command]
+fn consume_pending_handoff(state: State<MacAppState>, label: String) -> Option<PendingHandoff> {
+    lock_unpoisoned(&state.pending_handoffs).remove(label.trim())
 }
 
 #[tauri::command]
@@ -2319,6 +2483,7 @@ pub fn run() {
         config: Mutex::new(initial_cfg),
         theme: theme_service,
         theme_watcher: Mutex::new(None),
+        pending_handoffs: Mutex::new(HashMap::new()),
         icon_cache: Mutex::new(IconCache::default()),
         icon_sources: Mutex::new(HashMap::new()),
         installed_apps: Mutex::new(Vec::new()),
@@ -2348,11 +2513,21 @@ pub fn run() {
             get_theme_profile,
             update_theme_profile,
             reset_theme_profile,
+            sync_theme_profile,
+            save_theme_preset,
+            apply_theme_preset,
+            rename_theme_preset,
+            delete_theme_preset,
+            import_theme_profile_json,
+            export_theme_profile_dialog,
+            import_theme_profile_dialog,
             consume_theme_recovery_notice,
             set_autostart,
             set_appearance_settings,
             toggle_start,
             open_start_settings,
+            open_style_studio,
+            consume_pending_handoff,
             surface_commit_ack,
             surface_exit_ack,
             get_backdrop_mode,

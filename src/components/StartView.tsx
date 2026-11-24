@@ -11,6 +11,7 @@ import {
   animateSurfaceOut,
   applyConfigUpdate,
   checkForUpdates,
+  consumePendingHandoff,
   consumeThemeRecoveryNotice,
   createSpace,
   deleteSpace,
@@ -63,6 +64,7 @@ import {
   type ClipboardEntry,
   type IndexedApp,
   type IndexedFile,
+  type PendingHandoff,
   type MediaState,
   type NetworkSnapshot,
   type PeripheralBattery,
@@ -162,6 +164,7 @@ import { StartFileExplorer } from './start/StartFileExplorer';
 import { StartHeader } from './start/StartHeader';
 import { StartPinDrawer } from './start/StartPinDrawer';
 import { StartSettingsOverlay } from './start/StartSettingsOverlay';
+import { StyleStudio } from './studio/StyleStudio';
 import { renderStandaloneWidgetCard, StartSpaces } from './start/StartSpaces';
 
 const EMPTY_RANKED_SEARCH: RankedSearchResult = {
@@ -293,7 +296,18 @@ export const StartView: React.FC = () => {
   const [editMode, setEditMode] = useState(false);
   const [shiftHeld, setShiftHeld] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(() => {
+    if (isTauri() || typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('settings') === '1';
+  });
+  const [styleStudioOrigin, setStyleStudioOrigin] = useState<string | null>(() => {
+    if (isTauri() || typeof window === 'undefined') return null;
+    const param = new URLSearchParams(window.location.search).get('studio');
+    return param === '1' ? 'preview' : null;
+  });
+  const styleStudioPresence = useAnimatedPresence(styleStudioOrigin !== null, 115);
+  const styleStudioModalRef = useRef<HTMLDivElement | null>(null);
+  const openStandaloneStyleStudioRef = useRef<(origin: string) => void>(() => {});
   const [periphOpen, setPeriphOpen] = useState(false);
   const [weatherOpen, setWeatherOpen] = useState(false);
   const [activeHeaderWidgetId, setActiveHeaderWidgetId] = useState<SpaceWidgetId | null>(null);
@@ -552,6 +566,9 @@ export const StartView: React.FC = () => {
   }, []);
 
   const applyIncomingTheme = useCallback((next: ThemeProfile | null | undefined) => {
+    if (typeof document !== 'undefined' && document.documentElement.dataset.themeDragging === '1') {
+      return;
+    }
     if (!next || !shouldApplyThemeUpdate(hydratedThemeRef.current, next)) return;
     hydratedThemeRef.current = next;
     setThemeProfile(next);
@@ -591,16 +608,38 @@ export const StartView: React.FC = () => {
         void consumeThemeRecoveryNotice().catch(() => {});
       }
     });
+    const unlistenStudio = onEvent<PendingHandoff>('style-studio-open', (handoff) => {
+      if (!active) return;
+      const origin =
+        handoff && handoff.kind === 'open_style_studio' ? handoff.origin : 'external';
+      openStandaloneStyleStudioRef.current(origin);
+      void consumePendingHandoff('start').catch(() => {});
+    });
+    void consumePendingHandoff('start')
+      .then((handoff) => {
+        if (active && handoff?.kind === 'open_style_studio') {
+          openStandaloneStyleStudioRef.current(handoff.origin);
+        }
+      })
+      .catch(() => {});
     return () => {
       active = false;
       void unlistenTheme.then((u) => u());
       void unlistenRecovery.then((u) => u());
+      void unlistenStudio.then((u) => u());
     };
   }, [applyIncomingTheme, surfaceThemeRecoveryOnce]);
 
   useEffect(() => {
     if (!isTauri() || anim.phase !== 'open') return;
     let active = true;
+    void consumePendingHandoff('start')
+      .then((handoff) => {
+        if (active && handoff?.kind === 'open_style_studio') {
+          openStandaloneStyleStudioRef.current(handoff.origin);
+        }
+      })
+      .catch(() => {});
     const queued = queuedRecoveryNoticeRef.current;
     if (queued) {
       surfaceThemeRecoveryOnce(queued);
@@ -694,12 +733,32 @@ export const StartView: React.FC = () => {
     setManagingSpaceId(null);
     setWidgetBuilderOpen(false);
     setSettingsOpen(false);
+    setStyleStudioOrigin(null);
     setDrawerOpen(false);
     setTileCtx(null);
     setEmptyCtx(null);
     setTileEdit(null);
     setShiftHeld(false);
   }, []);
+
+  openStandaloneStyleStudioRef.current = (origin: string) => {
+    if (closeCleanupTimerRef.current !== null) {
+      window.clearTimeout(closeCleanupTimerRef.current);
+      closeCleanupTimerRef.current = null;
+    }
+    resetTransientOverlays();
+    setActiveExplorerPath(null);
+    explorerSessionRef.current = null;
+    setStyleStudioOrigin(origin);
+  };
+
+  useEffect(() => {
+    if (styleStudioOrigin === null) return;
+    const rafId = window.requestAnimationFrame(() => {
+      styleStudioModalRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [styleStudioOrigin]);
 
   // Core startup hydration (lightweight, zero thundering herd)
   const hydrateCoreData = useCallback(() => {
@@ -1162,6 +1221,7 @@ export const StartView: React.FC = () => {
         setTileCtx(null);
         setEmptyCtx(null);
         setTileEdit(null);
+        setStyleStudioOrigin(null);
         setSettingsOpen(true);
       }),
     ];
@@ -2545,6 +2605,7 @@ export const StartView: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (tileEdit) {
           setTileEdit(null);
         } else if (emptyCtx) {
@@ -2562,6 +2623,8 @@ export const StartView: React.FC = () => {
           setWidgetBuilderOpen(false);
         } else if (drawerOpen) {
           setDrawerOpen(false);
+        } else if (styleStudioOrigin !== null) {
+          setStyleStudioOrigin(null);
         } else if (settingsOpen) {
           setSettingsOpen(false);
         } else if (activeHeaderWidgetId) {
@@ -2591,6 +2654,7 @@ export const StartView: React.FC = () => {
         !searchOpen &&
         !drawerOpen &&
         !settingsOpen &&
+        styleStudioOrigin === null &&
         !addingSpace &&
         !managingSpaceId &&
         !widgetBuilderOpen &&
@@ -2632,6 +2696,7 @@ export const StartView: React.FC = () => {
       if (
         !drawerOpen &&
         !settingsOpen &&
+        styleStudioOrigin === null &&
         !addingSpace &&
         !managingSpaceId &&
         !widgetBuilderOpen &&
@@ -2680,6 +2745,7 @@ export const StartView: React.FC = () => {
     activeExplorerPath,
     drawerOpen,
     settingsOpen,
+    styleStudioOrigin,
     periphOpen,
     weatherOpen,
     searchCtx,
@@ -3492,6 +3558,7 @@ export const StartView: React.FC = () => {
           open={settingsOpen}
           config={config}
           themeProfile={themeProfile}
+          onThemeProfileChange={applyIncomingTheme}
           onClose={() => setSettingsOpen(false)}
           onSetBarMode={async (mode) => {
             const next = await ipc<TestBarConfig>('set_bar_mode', { mode });
@@ -3563,6 +3630,33 @@ export const StartView: React.FC = () => {
           onCheckForUpdates={handleCheckForUpdates}
           onInstallUpdate={handleInstallUpdate}
         />
+
+        {styleStudioPresence.mounted && (
+          <div
+            className="ss-standalone-backdrop"
+            data-phase={styleStudioPresence.phase}
+            onClick={() => setStyleStudioOrigin(null)}
+          >
+            <div
+              ref={styleStudioModalRef}
+              className="ss-standalone-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Студия стиля PrismBar"
+              tabIndex={-1}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <StyleStudio
+                mode="standalone"
+                origin={styleStudioOrigin}
+                platform={platform}
+                themeProfile={themeProfile}
+                onThemeProfileChange={applyIncomingTheme}
+                onClose={() => setStyleStudioOrigin(null)}
+              />
+            </div>
+          </div>
+        )}
 
         <StartCommandPalette
           open={searchOpen}

@@ -21,18 +21,22 @@ import {
   addGameCombo,
   addQuickTodo,
   applyConfigUpdate,
+  applyThemePreset,
   checkForUpdates,
   clearDoneQuickTodos,
   clearIconCache,
+  consumePendingHandoff,
   createSpace,
   deleteClipboardEntry,
   deleteCustomSpace,
   deleteGameCombo,
   deleteQuickTodo,
   deleteSpace,
+  deleteThemePreset,
   dismissOverlays,
   emptyRecycleBin,
   exportConfigDialog,
+  exportThemeProfileDialog,
   fetchIconsBatch,
   fsCopyFilesToClipboard,
   fsCreateFolder,
@@ -53,6 +57,8 @@ import {
   ICON_CACHE_MAX_ENTRIES,
   iconCache,
   importConfigDialog,
+  importThemeProfileDialog,
+  importThemeProfileJson,
   installUpdate,
   isCacheIconKey,
   isNonLaunchableUwpHostExe,
@@ -66,17 +72,20 @@ import {
   normalizeStartStatePayload,
   onEvent,
   openScreenSnip,
+  openStyleStudio,
   pasteClipboardEntry,
   pickCustomIconImage,
   recordFrecency,
   refreshIndexes,
   refreshPeripheralBatteries,
+  renameThemePreset,
   reorderSpaces,
   restoreAllBatteryDevices,
   restoreAllTrayApps,
   restoreBatteryDevice,
   restoreTrayApp,
   saveQuickNotesText,
+  saveThemePreset,
   searchWeatherCities,
   seekMedia,
   selectMediaSession,
@@ -88,6 +97,7 @@ import {
   setSessionState,
   setSpaceWidgetLayout,
   setSpaceWidgets,
+  syncThemeProfile,
   setTaskbarWidgets,
   shouldApplyConfigUpdate,
   snapWindow,
@@ -1118,5 +1128,59 @@ describe('normalizeStartStatePayload and typed Wave 1B IPC wrappers', () => {
         delete g.window!.__TAURI_INTERNALS__;
       }
     }
+  });
+
+  it('serializes Story 1.3 Style Studio preset CRUD, JSON export/import, sync & AD-15 handoff commands', async () => {
+    await syncThemeProfile();
+    expect(invokeMock).toHaveBeenLastCalledWith('sync_theme_profile', undefined);
+
+    await saveThemePreset('Ночной стиль');
+    expect(invokeMock).toHaveBeenLastCalledWith('save_theme_preset', {
+      name: 'Ночной стиль',
+      overwriteId: null,
+    });
+
+    await saveThemePreset('Обновлённый', 'preset-1');
+    expect(invokeMock).toHaveBeenLastCalledWith('save_theme_preset', {
+      name: 'Обновлённый',
+      overwriteId: 'preset-1',
+    });
+
+    await applyThemePreset('night-oled');
+    expect(invokeMock).toHaveBeenLastCalledWith('apply_theme_preset', {
+      presetId: 'night-oled',
+    });
+
+    await renameThemePreset('preset-1', 'Новое имя');
+    expect(invokeMock).toHaveBeenLastCalledWith('rename_theme_preset', {
+      presetId: 'preset-1',
+      name: 'Новое имя',
+    });
+
+    await deleteThemePreset('preset-1');
+    expect(invokeMock).toHaveBeenLastCalledWith('delete_theme_preset', {
+      presetId: 'preset-1',
+    });
+
+    await importThemeProfileJson('{"schemaVersion":1}');
+    expect(invokeMock).toHaveBeenLastCalledWith('import_theme_profile_json', {
+      raw: '{"schemaVersion":1}',
+    });
+
+    await exportThemeProfileDialog();
+    expect(invokeMock).toHaveBeenLastCalledWith('export_theme_profile_dialog', undefined);
+
+    await importThemeProfileDialog();
+    expect(invokeMock).toHaveBeenLastCalledWith('import_theme_profile_dialog', undefined);
+
+    await openStyleStudio('explorer');
+    expect(invokeMock).toHaveBeenLastCalledWith('open_style_studio', {
+      origin: 'explorer',
+    });
+
+    await consumePendingHandoff('start');
+    expect(invokeMock).toHaveBeenLastCalledWith('consume_pending_handoff', {
+      label: 'start',
+    });
   });
 });

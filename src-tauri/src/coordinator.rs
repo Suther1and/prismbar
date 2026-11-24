@@ -475,6 +475,15 @@ pub struct CoordinatorActions {
 
 /// Pure, Win32-independent state machine owning lifecycle, focus, preemption,
 /// anti-double-toggle debounce, modal picker guard, per-monitor fullscreen suppression,
+/// Typed cross-module handoff stored before showing a target window (`AD-15` §1).
+/// Views call `consume_pending_handoff(label)` on mount/show hydration so handoffs never drop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingHandoff {
+    OpenStyleStudio { origin: String },
+}
+
+/// Pure, Win32-independent state machine managing visibility, focus-loss debounce, fullscreen suppression,
 /// and monotonic animation generations for the pre-warmed TestBar windows.
 #[derive(Debug, Default)]
 pub struct WindowCoordinator {
@@ -492,11 +501,24 @@ pub struct WindowCoordinator {
     start_anim_gen: u64,
     flyout_anim_gen: u64,
     start_target_monitor: Option<String>,
+    pending_handoffs: HashMap<String, PendingHandoff>,
 }
 
 impl WindowCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn queue_pending_handoff(&mut self, label: impl Into<String>, handoff: PendingHandoff) {
+        self.pending_handoffs.insert(label.into(), handoff);
+    }
+
+    pub fn consume_pending_handoff(&mut self, label: &str) -> Option<PendingHandoff> {
+        self.pending_handoffs.remove(label)
+    }
+
+    pub fn peek_pending_handoff(&self, label: &str) -> Option<&PendingHandoff> {
+        self.pending_handoffs.get(label)
     }
 
     pub fn is_start_open(&self) -> bool {
@@ -2841,5 +2863,40 @@ mod tests {
         assert!(debounced_with_preview.hide_flyout_immediate);
         assert_eq!(debounced_with_preview.taskbar_visible, Some(false));
         assert!(!coord.is_fullscreen_overlay_active());
+    }
+
+    #[test]
+    fn pending_handoff_queues_overwrites_and_consumes_once_per_window() {
+        let mut coord = WindowCoordinator::new();
+        assert_eq!(coord.consume_pending_handoff("start"), None);
+
+        coord.queue_pending_handoff(
+            "start",
+            PendingHandoff::OpenStyleStudio {
+                origin: "explorer".to_string(),
+            },
+        );
+        assert_eq!(
+            coord.peek_pending_handoff("start"),
+            Some(&PendingHandoff::OpenStyleStudio {
+                origin: "explorer".to_string()
+            })
+        );
+
+        // Later handoff replaces earlier unconsumed handoff for the same window label
+        coord.queue_pending_handoff(
+            "start",
+            PendingHandoff::OpenStyleStudio {
+                origin: "task_manager".to_string(),
+            },
+        );
+        assert_eq!(
+            coord.consume_pending_handoff("start"),
+            Some(PendingHandoff::OpenStyleStudio {
+                origin: "task_manager".to_string()
+            })
+        );
+        // Consumed atomically (never replays twice)
+        assert_eq!(coord.consume_pending_handoff("start"), None);
     }
 }

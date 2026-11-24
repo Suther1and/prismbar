@@ -2,12 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/widgets.css';
 import '../../styles/settings-studio.css';
 import {
-  GLASS_DEPTH_OPTIONS,
-  GLOBAL_ACCENT_PALETTE,
-  resolveAppearanceState,
-  THEME_PRESETS,
-} from '../../lib/appearance';
-import type { ThemeProfile } from '../../lib/theme';
+  DEFAULT_THEME_PROFILE,
+  normalizeThemeProfile,
+  type ThemeProfile,
+} from '../../lib/theme';
+import { getBasePresetLabel, getGlassDepthLabel } from '../../lib/studioLogic';
+import { StyleStudio } from '../studio/StyleStudio';
 import { formatCityOptionSubtitle, formatIpcError } from '../../lib/flyoutLogic';
 import {
   openAccessibilitySettings,
@@ -67,6 +67,7 @@ export interface StartSettingsOverlayProps {
   open: boolean;
   config: TestBarConfig | null;
   themeProfile?: ThemeProfile | null;
+  onThemeProfileChange?: (next: ThemeProfile) => void;
   onClose: () => void;
   onSetBarMode: (mode: 'dock' | 'edge') => Promise<void>;
   onSetSecondaryMode: (mode: SecondaryTaskbarMode) => Promise<void>;
@@ -114,8 +115,8 @@ const SETTINGS_TABS: ReadonlyArray<{
   {
     id: 'appearance',
     label: 'Внешний вид',
-    title: 'Внешний вид',
-    subtitle: 'Темы, глубина фона, единый акцент и эффекты подсветки',
+    title: 'Студия стиля',
+    subtitle: 'Профиль темы экосистемы, пресеты и живой предпросмотр',
     icon: <PaletteIcon className="ic14" />,
   },
   {
@@ -366,15 +367,6 @@ function formatClockSamplePreview(
   return `${time} / ${date}`;
 }
 
-function hexToRgbTriplet(hex: string): string {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return '16, 19, 28';
-  const r = Number.parseInt(clean.slice(0, 2), 16);
-  const g = Number.parseInt(clean.slice(2, 4), 16);
-  const b = Number.parseInt(clean.slice(4, 6), 16);
-  return `${r}, ${g}, ${b}`;
-}
-
 interface StudioBlock {
   id: string;
   section: SettingsTabId;
@@ -386,6 +378,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   open,
   config,
   themeProfile,
+  onThemeProfileChange,
   onClose,
   onSetBarMode,
   onSetSecondaryMode,
@@ -496,31 +489,12 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
     return () => window.clearTimeout(timer);
   }, [open, activeTab, searchQuery, cityQuery, isMac]);
 
-  const appearance = themeProfile
-    ? resolveAppearanceState({
-        themePreset:
-          themeProfile.palette.basePreset === 'oled'
-            ? 'carbon'
-            : themeProfile.palette.basePreset === 'pine'
-              ? 'emerald'
-              : themeProfile.palette.basePreset === 'midnight' ||
-                  themeProfile.palette.basePreset === 'amethyst' ||
-                  themeProfile.palette.basePreset === 'graphite'
-                ? themeProfile.palette.basePreset
-                : 'obsidian',
-        glassDepth:
-          themeProfile.glass.depthPreset === 'light' || themeProfile.glass.depthPreset === 'liquid'
-            ? 'crystal'
-            : themeProfile.glass.depthPreset === 'frosted'
-              ? 'obsidian'
-              : 'solid',
-        accentMode: themeProfile.accent.mode,
-        accentHex: themeProfile.resolvedTokens.accentHex,
-        accentRgb: themeProfile.resolvedTokens.accentRgb,
-        surfaceGradients: themeProfile.palette.surfaceGradients,
-        hoverGlow: false,
-      })
-    : resolveAppearanceState(config);
+  const effectiveTheme = useMemo(
+    () => normalizeThemeProfile(themeProfile ?? DEFAULT_THEME_PROFILE),
+    [themeProfile],
+  );
+  const activeBaseLabel = getBasePresetLabel(effectiveTheme.palette.basePreset);
+  const activeGlassLabel = getGlassDepthLabel(effectiveTheme.glass.depthPreset);
   const barMode = config?.barMode === 'edge' ? 'edge' : 'dock';
   const secondaryMode: SecondaryTaskbarMode = config?.secondaryTaskbarMode ?? 'testbar';
   const autostart = config?.autostart ?? false;
@@ -571,14 +545,6 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
     [config, effectivePlatform],
   );
 
-  const activeThemeMeta =
-    THEME_PRESETS.find((t) => t.id === appearance.themePreset) ?? THEME_PRESETS[0];
-  const activeGlassMeta =
-    GLASS_DEPTH_OPTIONS.find((g) => g.id === appearance.glassDepth) ?? GLASS_DEPTH_OPTIONS[1];
-  const activeSwatchMeta = GLOBAL_ACCENT_PALETTE.find(
-    (s) => s.hex.toUpperCase() === appearance.accentHex.toUpperCase(),
-  );
-
   const runAction = async (key: string, fn: () => Promise<void>) => {
     if (busyKey !== null) return;
     setBusyKey(key);
@@ -610,395 +576,31 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
     );
   };
 
-  // Preview inline CSS vars reflecting live theme/glass/accent/gradient/glow state
-  const pvAlphaMap = {
-    crystal: 0.58,
-    obsidian: 0.76,
-    matte: 0.90,
-    solid: 1,
-  } as const;
-  const pvAlpha = pvAlphaMap[appearance.glassDepth];
-  const pvBaseRgb = hexToRgbTriplet(activeThemeMeta.baseHex);
-  const pvElevRgb = hexToRgbTriplet(activeThemeMeta.elevatedHex);
-  const pvSurface =
-    appearance.glassDepth === 'solid' && !appearance.surfaceGradients
-      ? activeThemeMeta.baseHex
-      : appearance.surfaceGradients
-        ? `linear-gradient(180deg, rgba(${pvElevRgb}, ${pvAlpha}) 0%, rgba(${pvBaseRgb}, ${pvAlpha}) 100%)`
-        : `rgba(${pvElevRgb}, ${pvAlpha})`;
-  const pvAccentHex =
-    appearance.accentMode === 'custom' ? appearance.accentHex : activeThemeMeta.accentHintHex;
-  const pvAccentRgb =
-    appearance.accentMode === 'custom'
-      ? appearance.accentRgb
-      : hexToRgbTriplet(activeThemeMeta.accentHintHex);
-  const pvHeroBg = appearance.surfaceGradients
-    ? `linear-gradient(135deg, rgba(${pvAccentRgb}, 0.24), rgba(255, 255, 255, 0.04))`
-    : `rgba(${pvAccentRgb}, 0.16)`;
-
   const studioBlocks: StudioBlock[] = [
     {
-      id: 'appearance-preview',
+      id: 'appearance-studio',
       section: 'appearance',
       keywords:
-        'предпросмотр превью внешний вид тема стекло акцент градиент подсветка preview appearance',
+        'студия стиля внешний вид тема обсидиан полночь эспрессо хвоя графит oled базальт аметист стекло прозрачность mica acrylic акцент палитра терракота кобальт изумруд янтарь гранат пресет скругления плотность шрифт движение анимация импорт экспорт сброс style studio theme glass opacity accent preset radius density font motion',
       render: () => (
-        <div className="set-group" key="appearance-preview">
-          <div className="studio-group-head">
-            <span className="set-group-title">Живой предпросмотр</span>
-            <button
-              type="button"
-              className="studio-reset-btn"
-              disabled={busyKey === 'resetVisuals'}
-              onClick={() =>
-                void runAction('resetVisuals', () => onSetAppearance({ resetVisuals: true }))
-              }
-            >
-              <RefreshIcon className="ic12" />
-              <span>Сбросить вид</span>
-            </button>
-          </div>
-          <div className="studio-live-preview">
-            <div
-              className="studio-pv-stage"
-              style={
-                {
-                  '--pv-surface': pvSurface,
-                  '--pv-border': activeThemeMeta.borderHex,
-                  '--pv-accent': pvAccentHex,
-                  '--pv-accent-rgb': pvAccentRgb,
-                  '--pv-hero-bg': pvHeroBg,
-                } as React.CSSProperties
-              }
-            >
-              <div className="studio-pv-backdrop-grid" aria-hidden="true" />
-              <div className="studio-pv-start">
-                {appearance.surfaceGradients && (
-                  <div className="studio-pv-aura" aria-hidden="true" />
-                )}
-                <div className="studio-pv-header">
-                  <div className="studio-pv-pills">
-                    <span className="studio-pv-tab active" />
-                    <span className="studio-pv-tab" />
-                    <span className="studio-pv-tab" />
-                  </div>
-                  <span className="studio-pv-clock" />
-                </div>
-                <div className="studio-pv-tiles">
-                  <div
-                    className={`studio-pv-tile hero ${appearance.hoverGlow ? 'glow' : ''}`}
-                  >
-                    <span className="studio-pv-tile-ic" />
-                    <div className="studio-pv-tile-lines">
-                      <span className="studio-pv-line" />
-                      <span className="studio-pv-line sub" />
-                    </div>
-                  </div>
-                  <div className="studio-pv-tile">
-                    <span className="studio-pv-tile-ic" />
-                    <div className="studio-pv-tile-lines">
-                      <span className="studio-pv-line" />
-                      <span className="studio-pv-line sub" />
-                    </div>
-                  </div>
-                  <div className="studio-pv-tile">
-                    <span className="studio-pv-tile-ic" />
-                    <div className="studio-pv-tile-lines">
-                      <span className="studio-pv-line" />
-                      <span className="studio-pv-line sub" />
-                    </div>
-                  </div>
-                </div>
-              </div>
-              {!isMac && (
-                <div className="studio-pv-dock" aria-hidden="true">
-                  <span className="studio-pv-dot accent" />
-                  <span className="studio-pv-dot" />
-                  <span className="studio-pv-dot" />
-                  <span className="studio-pv-sep" />
-                  <span className="studio-pv-clock" />
-                </div>
-              )}
-            </div>
-
-            <div className="studio-pv-meta">
-              <div className="studio-pv-summary-title">
-                {activeThemeMeta.label} · {activeGlassMeta.label}
-              </div>
-              <div className="studio-pv-badges">
-                <span className="studio-pv-badge">
-                  <span
-                    className="studio-pv-swatch-dot"
-                    style={{ background: pvAccentHex }}
-                  />
-                  {appearance.accentMode === 'custom'
-                    ? `Единый · ${activeSwatchMeta?.label ?? appearance.accentHex}`
-                    : 'Акцент по вкладке'}
-                </span>
-                <span className="studio-pv-badge">
-                  Градиенты: {appearance.surfaceGradients ? 'Вкл' : 'Выкл'}
-                </span>
-                <span className="studio-pv-badge">
-                  Подсветка: {appearance.hoverGlow ? 'Вкл' : 'Выкл'}
-                </span>
-              </div>
+        <div className="studio-search-jump-card" key="appearance-studio">
+          <div className="studio-search-jump-meta">
+            <div className="studio-search-jump-title">Студия стиля</div>
+            <div className="studio-search-jump-sub">
+              {activeBaseLabel} · {activeGlassLabel} · {Math.round(effectiveTheme.glass.opacity * 100)}% ·{' '}
+              {effectiveTheme.resolvedTokens.accentHex}
             </div>
           </div>
-        </div>
-      ),
-    },
-    {
-      id: 'appearance-theme',
-      section: 'appearance',
-      keywords:
-        'тема оформление палитра тёмная обсидиан карбон oled полночь изумруд аметист графит theme obsidian carbon midnight emerald amethyst graphite',
-      render: () => (
-        <div className="set-group" key="appearance-theme">
-          <div className="set-group-title">Тема оформления</div>
-          <div className="studio-theme-grid" role="radiogroup" aria-label="Тема оформления">
-            {THEME_PRESETS.map((opt) => {
-              const active = appearance.themePreset === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  disabled={busyKey === 'themePreset'}
-                  className={`studio-theme-card ${active ? 'active' : ''}`}
-                  onClick={() =>
-                    void runAction('themePreset', () =>
-                      onSetAppearance({ themePreset: opt.id }),
-                    )
-                  }
-                >
-                  {active && (
-                    <span className="lp-check" aria-hidden="true">
-                      <CheckIcon size={10} />
-                    </span>
-                  )}
-                  <div
-                    className="studio-theme-thumb"
-                    style={{
-                      background: opt.baseHex,
-                      border: `1px solid ${opt.borderHex}`,
-                    }}
-                  >
-                    <div
-                      className="studio-theme-side"
-                      style={{ background: opt.elevatedHex }}
-                    />
-                    <div
-                      className="studio-theme-main"
-                      style={{ background: opt.elevatedHex }}
-                    >
-                      <span
-                        className="studio-theme-accent-bar"
-                        style={{ background: opt.accentHintHex }}
-                      />
-                      <div className="studio-theme-lines">
-                        <span />
-                        <span />
-                      </div>
-                    </div>
-                  </div>
-                  <div className="studio-theme-name">{opt.label}</div>
-                  <div className="studio-theme-hint">{opt.hint}</div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'appearance-glass',
-      section: 'appearance',
-      keywords:
-        'фон глубина стекла прозрачность акрил кристалл обсидиан матовый сплошной без прозрачности glass crystal obsidian matte solid',
-      render: () => (
-        <div className="set-group" key="appearance-glass">
-          <div className="set-group-title">Фон и глубина стекла</div>
-          <div
-            className="studio-glass-grid"
-            role="radiogroup"
-            aria-label="Фон и глубина стекла"
+          <button
+            type="button"
+            className="ss-btn ss-btn-primary ss-btn-sm"
+            onClick={() => {
+              setSearchQuery('');
+              setActiveTab('appearance');
+            }}
           >
-            {GLASS_DEPTH_OPTIONS.map((opt) => {
-              const active = appearance.glassDepth === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  disabled={busyKey === 'glassDepth'}
-                  className={`set-glass-card ${active ? 'active' : ''}`}
-                  onClick={() =>
-                    void runAction('glassDepth', () =>
-                      onSetAppearance({ glassDepth: opt.id }),
-                    )
-                  }
-                >
-                  {active && (
-                    <span className="lp-check" aria-hidden="true">
-                      <CheckIcon size={10} />
-                    </span>
-                  )}
-                  <div className={`set-glass-swatch sw-${opt.id}`}>
-                    <span className="set-glass-bar" />
-                  </div>
-                  <div className="set-glass-name">{opt.label}</div>
-                  <div className="set-glass-hint">{opt.hint}</div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'appearance-accent',
-      section: 'appearance',
-      keywords:
-        'акцент цвет палитра по вкладке единый акцент индиго кобальт бирюза изумруд янтарь оранж коралл роза аметист сталь accent color',
-      render: () => (
-        <div className="set-group" key="appearance-accent">
-          <div className="set-group-title">Акцентный цвет</div>
-          <div className="studio-seg-2" role="radiogroup" aria-label="Режим акцента">
-            {(
-              [
-                ['per_space', 'По вкладке', 'У каждой вкладки свой цвет'],
-                ['custom', 'Единый акцент', 'Один цвет для всей оболочки'],
-              ] as const
-            ).map(([modeKey, label, hint]) => (
-              <button
-                key={modeKey}
-                type="button"
-                role="radio"
-                aria-checked={appearance.accentMode === modeKey}
-                disabled={busyKey === 'accentMode'}
-                className={`set-seg-card ${appearance.accentMode === modeKey ? 'active' : ''}`}
-                onClick={() =>
-                  void runAction('accentMode', () =>
-                    onSetAppearance({ accentMode: modeKey }),
-                  )
-                }
-              >
-                <span className="set-seg-title">{label}</span>
-                <span className="set-seg-hint">{hint}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="studio-swatch-row">
-            <div className="studio-swatches" role="radiogroup" aria-label="Палитра акцента">
-              {GLOBAL_ACCENT_PALETTE.map((swatch) => {
-                const selected =
-                  appearance.accentMode === 'custom' &&
-                  appearance.accentHex.toUpperCase() === swatch.hex.toUpperCase();
-                return (
-                  <button
-                    key={swatch.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    aria-label={swatch.label}
-                    title={swatch.label}
-                    disabled={busyKey === 'accentColor'}
-                    className={`studio-accent-swatch ${selected ? 'active' : ''} ${
-                      appearance.accentMode === 'per_space' ? 'muted' : ''
-                    }`}
-                    onClick={() =>
-                      void runAction('accentColor', () =>
-                        onSetAppearance({
-                          accentMode: 'custom',
-                          accentHex: swatch.hex,
-                          accentRgb: swatch.rgb,
-                        }),
-                      )
-                    }
-                  >
-                    <span
-                      className="studio-accent-fill"
-                      style={{ background: swatch.hex }}
-                    >
-                      {selected && <CheckIcon size={11} />}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            <span className="studio-accent-name">
-              {appearance.accentMode === 'custom' ? (
-                <>
-                  Цвет: <strong>{activeSwatchMeta?.label ?? appearance.accentHex}</strong>
-                </>
-              ) : (
-                'Выберите цвет для единого акцента'
-              )}
-            </span>
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'appearance-effects',
-      section: 'appearance',
-      keywords:
-        'эффекты градиенты фоновая аура подсветка наведение курсор блик свечение сбросить вид effects gradients aura hover glow reset',
-      render: () => (
-        <div className="set-group" key="appearance-effects">
-          <div className="set-group-title">Эффекты</div>
-          <div className="set-toggle-list">
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">Градиенты и фоновая аура</div>
-                <div className="set-row-desc">
-                  Мягкие градиентные заливки карточек, ползунков и свечение шапки «Пуска»
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={appearance.surfaceGradients}
-                aria-label="Градиенты и фоновая аура"
-                disabled={busyKey === 'surfaceGradients'}
-                className={`glass-switch ${appearance.surfaceGradients ? 'on' : ''}`}
-                onClick={() =>
-                  void runAction('surfaceGradients', () =>
-                    onSetAppearance({ surfaceGradients: !appearance.surfaceGradients }),
-                  )
-                }
-              >
-                <span className="glass-switch-thumb" />
-              </button>
-            </div>
-
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">Подсветка при наведении и от курсора</div>
-                <div className="set-row-desc">
-                  Световой блик за указателем мыши на плитках{isMac ? ' и карточках' : ', карточках и панели задач'}
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={appearance.hoverGlow}
-                aria-label="Подсветка при наведении и от курсора"
-                disabled={busyKey === 'hoverGlow'}
-                className={`glass-switch ${appearance.hoverGlow ? 'on' : ''}`}
-                onClick={() =>
-                  void runAction('hoverGlow', () =>
-                    onSetAppearance({ hoverGlow: !appearance.hoverGlow }),
-                  )
-                }
-              >
-                <span className="glass-switch-thumb" />
-              </button>
-            </div>
-          </div>
+            Открыть Студию стиля
+          </button>
         </div>
       ),
     },
@@ -2052,13 +1654,14 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   }
 
   const activeMeta = tabsList.find((t) => t.id === activeTab) ?? tabsList[0];
+  const isStyleStudioActive = !isSearching && activeTab === 'appearance';
 
   if (!mounted) return null;
 
   return (
     <div className="settings-backdrop" data-phase={phase} onClick={onClose}>
       <div
-        className="settings-modal studio-modal"
+        className={`settings-modal studio-modal${isStyleStudioActive ? ' is-style-studio' : ''}`}
         data-phase={phase}
         role="dialog"
         aria-label="Настройки PrismBar"
@@ -2128,8 +1731,8 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           </nav>
 
           <div className="studio-sidebar-foot">
-            <span>{activeThemeMeta.label}</span>
-            <span>{activeGlassMeta.label}</span>
+            <span>{activeBaseLabel}</span>
+            <span>{activeGlassLabel}</span>
           </div>
         </aside>
 
@@ -2139,75 +1742,87 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           role="tabpanel"
           aria-label={isSearching ? 'Результаты поиска' : activeMeta.title}
         >
-          <header className="set-pane-head">
-            <div>
-              <h2 className="set-pane-title">
-                {isSearching ? 'Результаты поиска' : activeMeta.title}
-              </h2>
-              <p className="set-pane-sub">
-                {isSearching
-                  ? `Найдено разделов: ${matchedBlocks.length}`
-                  : activeMeta.subtitle}
-              </p>
-            </div>
-            <div className="studio-head-actions">
-              {isSearching && (
-                <button
-                  type="button"
-                  className="pin-any-btn"
-                  onClick={() => setSearchQuery('')}
-                >
-                  Сбросить поиск
-                </button>
+          {isStyleStudioActive ? (
+            <StyleStudio
+              mode="embedded"
+              platform={effectivePlatform}
+              themeProfile={effectiveTheme}
+              onThemeProfileChange={onThemeProfileChange}
+              onClose={onClose}
+            />
+          ) : (
+            <>
+              <header className="set-pane-head">
+                <div>
+                  <h2 className="set-pane-title">
+                    {isSearching ? 'Результаты поиска' : activeMeta.title}
+                  </h2>
+                  <p className="set-pane-sub">
+                    {isSearching
+                      ? `Найдено разделов: ${matchedBlocks.length}`
+                      : activeMeta.subtitle}
+                  </p>
+                </div>
+                <div className="studio-head-actions">
+                  {isSearching && (
+                    <button
+                      type="button"
+                      className="pin-any-btn"
+                      onClick={() => setSearchQuery('')}
+                    >
+                      Сбросить поиск
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="hdr-btn"
+                    aria-label="Закрыть настройки"
+                    onClick={onClose}
+                  >
+                    <CloseWindowIcon className="ic14" />
+                  </button>
+                </div>
+              </header>
+
+              {settingsError && (
+                <div className="set-error-banner" role="alert">
+                  {settingsError}
+                </div>
               )}
-              <button
-                type="button"
-                className="hdr-btn"
-                aria-label="Закрыть настройки"
-                onClick={onClose}
-              >
-                <CloseWindowIcon className="ic14" />
-              </button>
-            </div>
-          </header>
 
-          {settingsError && (
-            <div className="set-error-banner" role="alert">
-              {settingsError}
-            </div>
-          )}
-
-          <div className="set-pane-body" key={isSearching ? 'search' : activeTab}>
-            {isSearching && matchedBlocks.length === 0 ? (
-              <div className="studio-search-empty">
-                <div>По запросу «{trimmedSearch}» настройки не найдены</div>
-                <button
-                  type="button"
-                  className="pin-any-btn"
-                  onClick={() => setSearchQuery('')}
-                >
-                  Показать все настройки
-                </button>
-              </div>
-            ) : (
-              matchedBlocks.map((block) => {
-                if (!isSearching) {
-                  return block.render();
-                }
-                const tabMeta = tabsList.find((t) => t.id === block.section);
-                return (
-                  <div key={block.id} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                    {tabMeta && (
-                      <div>
-                        <span className="studio-search-section-badge">{tabMeta.label}</span>
-                      </div>
-                    )}
-                    {block.render()}
+              <div className="set-pane-body" key={isSearching ? 'search' : activeTab}>
+                {isSearching && matchedBlocks.length === 0 ? (
+                  <div className="studio-search-empty">
+                    <div>По запросу «{trimmedSearch}» настройки не найдены</div>
+                    <button
+                      type="button"
+                      className="pin-any-btn"
+                      onClick={() => setSearchQuery('')}
+                    >
+                      Показать все настройки
+                    </button>
                   </div>
-                );
-              })
-            )}
-          </div>
+                ) : (
+                  matchedBlocks.map((block) => {
+                    if (!isSearching) {
+                      return block.render();
+                    }
+                    const tabMeta = tabsList.find((t) => t.id === block.section);
+                    return (
+                      <div key={block.id} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        {tabMeta && (
+                          <div>
+                            <span className="studio-search-section-badge">{tabMeta.label}</span>
+                          </div>
+                        )}
+                        {block.render()}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
         </section>
       </div>
     </div>

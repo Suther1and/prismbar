@@ -245,17 +245,29 @@
 :root[data-gradients="on"][data-glass] {
   --surface-shell: linear-gradient(
     180deg,
-    rgba(var(--theme-rgb-hi), var(--glass-alpha-hi)) 0%,
+    color-mix(
+      in srgb,
+      rgba(var(--theme-rgb-hi), var(--glass-alpha-hi)) calc(var(--gradient-strength, 0.5) * 100%),
+      rgba(var(--theme-rgb-lo), var(--glass-alpha-hi))
+    ) 0%,
     rgba(var(--theme-rgb-lo), var(--glass-alpha-lo)) 100%
   );
   --surface-dock: linear-gradient(
     180deg,
-    rgba(var(--theme-dock-rgb-hi), var(--glass-alpha-hi)) 0%,
+    color-mix(
+      in srgb,
+      rgba(var(--theme-dock-rgb-hi), var(--glass-alpha-hi)) calc(var(--gradient-strength, 0.5) * 100%),
+      rgba(var(--theme-dock-rgb-lo), var(--glass-alpha-hi))
+    ) 0%,
     rgba(var(--theme-dock-rgb-lo), var(--glass-alpha-lo)) 100%
   );
   --surface-flyout: linear-gradient(
     180deg,
-    rgba(var(--theme-rgb-hi), var(--glass-fly-hi)) 0%,
+    color-mix(
+      in srgb,
+      rgba(var(--theme-rgb-hi), var(--glass-fly-hi)) calc(var(--gradient-strength, 0.5) * 100%),
+      rgba(var(--theme-rgb-lo), var(--glass-fly-hi))
+    ) 0%,
     rgba(var(--theme-rgb-lo), var(--glass-fly-lo)) 100%
   );
 }
@@ -276,19 +288,37 @@
 :root[data-gradients="on"][data-glass-opaque="true"] {
   --surface-shell: linear-gradient(
     180deg,
-    var(--bg-surface-1, #17171c) 0%,
+    color-mix(
+      in srgb,
+      var(--bg-surface-1, #17171c) calc(var(--gradient-strength, 0.5) * 100%),
+      var(--bg-canvas, #0e0e11)
+    ) 0%,
     var(--bg-canvas, #0e0e11) 100%
   );
   --surface-dock: linear-gradient(
     180deg,
-    var(--bg-surface-1, #17171c) 0%,
+    color-mix(
+      in srgb,
+      var(--bg-surface-1, #17171c) calc(var(--gradient-strength, 0.5) * 100%),
+      var(--bg-canvas, #0e0e11)
+    ) 0%,
     var(--bg-canvas, #0e0e11) 100%
   );
   --surface-flyout: linear-gradient(
     180deg,
-    var(--bg-surface-1, #17171c) 0%,
+    color-mix(
+      in srgb,
+      var(--bg-surface-1, #17171c) calc(var(--gradient-strength, 0.5) * 100%),
+      var(--bg-canvas, #0e0e11)
+    ) 0%,
     var(--bg-canvas, #0e0e11) 100%
   );
+}
+
+/* Opt-in fine-tuning hairline specular bevel & subtle accent ring (strictly 0 by default) */
+:root {
+  --bevel-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, calc(var(--specular-bevel, 0) * 0.14));
+  --accent-optin-glow: 0 0 calc(var(--accent-glow-strength, 0) * 14px) rgba(var(--accent-rgb, 217, 88, 38), calc(var(--accent-glow-strength, 0) * 0.28));
 }
 
 /* Secondary overlays & floating panels stay high-opacity (0.97) */
