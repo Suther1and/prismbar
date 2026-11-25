@@ -30,7 +30,7 @@ export const DEFAULT_HOTKEY_SETTINGS: HotkeySettings = {
   winX: true,
   winE: true,
   ctrlShiftEsc: true,
-  altTab: false,
+  altTab: true,
   winV: false,
 };
 

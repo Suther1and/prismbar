@@ -215,6 +215,73 @@ export interface HotkeySettingsPatch {
   winV?: boolean;
 }
 
+export interface AltTabSettings {
+  currentMonitorOnly: boolean;
+  compactMode: boolean;
+}
+
+export interface AltTabSettingsPatch {
+  currentMonitorOnly?: boolean;
+  compactMode?: boolean;
+}
+
+export interface AltTabWindowItem {
+  hwnd: number;
+  pid: number;
+  title: string;
+  appName: string;
+  exePath: string;
+  aumid?: string | null;
+  iconKey?: string | null;
+  iconData?: string | null;
+  monitorId: string;
+  isActive: boolean;
+  isMinimized: boolean;
+  isOwnDesktop: boolean;
+  ownLabel?: string | null;
+}
+
+export interface AltTabSessionPayload {
+  active: boolean;
+  sessionId: number;
+  items: AltTabWindowItem[];
+  selectedIndex: number | null;
+  selectedHwnd: number | null;
+  columns: number;
+  compactMode: boolean;
+  currentMonitorOnly: boolean;
+  activeMonitorId: string;
+}
+
+export interface AltTabCssRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface AltTabThumbSlot {
+  hwnd: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  clipRect?: AltTabCssRect | null;
+}
+
+export interface AltTabThumbSyncResult {
+  hwnd: number;
+  destRect: AltTabCssRect | null;
+  fallback: boolean;
+  fallbackImage?: string | null;
+}
+
+export interface AltTabCloseResult {
+  closed: boolean;
+  error?: string | null;
+  session: AltTabSessionPayload;
+}
+
 export interface ShellWindowState {
   label: string;
   visible: boolean;
@@ -533,6 +600,7 @@ export interface TestBarConfig {
   frecency?: Record<string, FrecencyEntry>;
   shellWindows?: Record<string, SavedWindowBounds>;
   hotkeys?: HotkeySettings;
+  alttab?: AltTabSettings;
   explorer?: ExplorerSessionConfig;
   taskManager?: TaskManagerSettings;
   taskbarPins: PinItem[];
@@ -1952,6 +2020,44 @@ export function getShellWindowState(label: ShellWindowLabel): Promise<ShellWindo
 
 export function setHotkeySettings(patch: HotkeySettingsPatch): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('set_hotkey_settings', { patch });
+}
+
+export function setAltTabSettings(patch: AltTabSettingsPatch): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('set_alttab_settings', { patch });
+}
+
+export function getAltTabState(): Promise<AltTabSessionPayload> {
+  return ipc<AltTabSessionPayload>('get_alttab_state');
+}
+
+export function syncAltTabThumbnails(
+  sessionId: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  slots: AltTabThumbSlot[],
+): Promise<AltTabThumbSyncResult[]> {
+  return ipc<AltTabThumbSyncResult[]>('sync_alttab_thumbnails', {
+    sessionId,
+    viewportWidth,
+    viewportHeight,
+    slots,
+  });
+}
+
+export function alttabSelect(hwnd: number): Promise<AltTabSessionPayload> {
+  return ipc<AltTabSessionPayload>('alttab_select', { hwnd });
+}
+
+export function alttabCommit(hwnd?: number | null): Promise<void> {
+  return ipc<void>('alttab_commit', { hwnd: hwnd ?? null });
+}
+
+export function alttabCancel(): Promise<void> {
+  return ipc<void>('alttab_cancel');
+}
+
+export function alttabCloseWindow(hwnd: number): Promise<AltTabCloseResult> {
+  return ipc<AltTabCloseResult>('alttab_close_window', { hwnd });
 }
 
 export function openTaskManager(

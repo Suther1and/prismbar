@@ -50,6 +50,7 @@ import {
   reorderSpaces,
   restoreAllTrayApps,
   restoreTrayApp,
+  setAltTabSettings,
   setAppearanceSettings,
   setHotkeySettings,
   setMacSettings,
@@ -3581,6 +3582,10 @@ export const StartView: React.FC = () => {
           }}
           onSetHotkeys={async (patch) => {
             const next = await setHotkeySettings(patch);
+            handleApplyConfig(next);
+          }}
+          onSetAltTabSettings={async (patch) => {
+            const next = await setAltTabSettings(patch);
             handleApplyConfig(next);
           }}
           onSetAppearance={async (params) => {

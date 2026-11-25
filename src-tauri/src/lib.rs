@@ -10,6 +10,8 @@ pub mod config;
 #[cfg(target_os = "windows")]
 pub mod coordinator;
 #[cfg(target_os = "windows")]
+pub mod dwm_thumbs;
+#[cfg(target_os = "windows")]
 pub mod elevated_helper;
 #[cfg(target_os = "windows")]
 pub mod file_explorer;
@@ -66,14 +68,15 @@ use apps_indexer::{IndexedApp, IndexedFile, SteamGame};
 use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
 use backdrop::{BackdropInsets, BackdropStyle};
 use config::{
-    CustomSpace, HotkeySettingsPatch, PinItem, SpaceHeaderWidget, TaskManagerSettingsPatch,
-    TestBarConfig,
+    AltTabSettingsPatch, CustomSpace, HotkeySettingsPatch, PinItem, SpaceHeaderWidget,
+    TaskManagerSettingsPatch, TestBarConfig,
 };
 use coordinator::{
-    BarMode, CoordinatorActions, FlyoutKind, HotkeyEventSource, HotkeyRelayKind, LockTarget,
-    ModalPickerGuard, PendingHandoff, PixelRect, ResizeEdge, ShellWindowState,
-    TaskManagerHotkeyAction, WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT,
-    EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL,
+    AltTabSession, AltTabSessionPayload, BarMode, CoordinatorActions, FlyoutKind,
+    HotkeyEventSource, HotkeyRelayKind, LockTarget, ModalPickerGuard, PendingHandoff, PixelRect,
+    ResizeEdge, ShellWindowState, TaskManagerHotkeyAction, WindowCoordinator,
+    DOCK_APPBAR_LOGICAL_HEIGHT, EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL,
+    START_ROOT_PAD_LOGICAL,
 };
 use elevated_helper::{
     HelperError, HelperProcessDetailsPayload, HelperPushEvent, HelperRelayAction, HelperRpcRequest,
@@ -388,6 +391,7 @@ pub struct AppState {
     pub helper: Arc<HelperRuntime>,
     pub tm_poller: Arc<TaskManagerPollerControl>,
     pub lock_scans: Arc<locks_startup::LockScanCoordinator>,
+    pub alttab_session: Mutex<AltTabSession>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -399,14 +403,11 @@ pub struct WindowVisibilityEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct AltTabShowEvent {
-    pub reverse: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AltTabNavigateEvent {
-    pub direction: AltTabDirection,
+pub struct AltTabCloseResult {
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub session: AltTabSessionPayload,
 }
 
 impl AppState {
@@ -3112,6 +3113,21 @@ fn close_start_and_flyout(app: &AppHandle, close_start: bool, close_flyout: bool
     apply_coordinator_actions(app, &flyout_act, None);
 }
 
+/// Immediately hides Start Menu, Flyout, and their DComp blur underlays with zero exit animation
+/// delay (including cancelling any in-flight exit timers) so stale surfaces never linger behind `alttab`.
+fn close_start_and_flyout_immediate(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let (start_act, flyout_act) = {
+        let mut coord = lock_unpoisoned(&state.coordinator);
+        let s = coord.hide_start_immediate();
+        let f = coord.hide_flyout_immediate();
+        state.sync_overlay_flag(&coord);
+        (s, f)
+    };
+    apply_coordinator_actions(app, &start_act, None);
+    apply_coordinator_actions(app, &flyout_act, None);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlyoutRequest {
@@ -3791,6 +3807,7 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         backdrop::set_visible(label, true);
         backdrop::sync_z_order(label, hwnd);
         let _ = win.set_focus();
+        windows_tracker::record_window_mru(hwnd);
         if resolved.fell_back_to_primary {
             persist_desktop_window_bounds(app, label);
         }
@@ -3801,6 +3818,7 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         {
             let mut coord = lock_unpoisoned(&st.coordinator);
             let _ = coord.show_shell_window(label);
+            st.sync_overlay_flag(&coord);
         }
         win_shell::set_window_bounds_atomic(
             hwnd,
@@ -3844,16 +3862,27 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         st.frameless_resize_gen.fetch_add(1, Ordering::AcqRel);
     }
     if label == "alttab" {
+        dwm_thumbs::hide_and_clear();
+        lock_unpoisoned(&st.alttab_session).close();
+        let was_helper_owned = win_shell::take_alttab_helper_owns_session();
         win_shell::clear_alttab_session_active();
-        let helper_clone = Arc::clone(&st.helper);
-        let mask = win_shell::hotkey_router_mask();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            helper_clone.sync_hotkey_relay(mask, false);
-        });
+        let relay_gen = st.helper.mark_alttab_relay_active(false);
+        if was_helper_owned {
+            let helper_clone = Arc::clone(&st.helper);
+            let mask = win_shell::hotkey_router_mask();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                helper_clone.sync_hotkey_relay_if_gen(mask, false, relay_gen);
+            });
+        }
+        let _ = app.emit_to("alttab", "alttab-hide", ());
     }
     {
         let mut coord = lock_unpoisoned(&st.coordinator);
+        if label == "alttab" {
+            coord.clear_alttab_step_dedup();
+        }
         let _ = coord.hide_shell_window(label);
+        st.sync_overlay_flag(&coord);
     }
     if label == "explorer" {
         st.explorer_services.suspend_all();
@@ -4265,11 +4294,545 @@ fn set_hotkey_settings(
     let mask = win_shell::hotkey_mask_from_settings(&updated.hotkeys);
     win_shell::set_hotkey_router_mask(mask);
     let helper_clone = Arc::clone(&state.helper);
-    let alttab_active = win_shell::is_alttab_session_active();
+    let alttab_active = win_shell::is_alttab_helper_owns_session();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         helper_clone.sync_hotkey_relay(mask, alttab_active);
     });
     Ok(updated)
+}
+
+#[tauri::command]
+fn set_alttab_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    patch: AltTabSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_alttab_settings(cfg, patch.clone())
+    })?;
+    if updated.alttab.compact_mode {
+        dwm_thumbs::hide_and_clear();
+    }
+    Ok(updated)
+}
+
+fn format_alttab_helper_error(err: HelperError) -> String {
+    match err {
+        HelperError::AccessDenied(_) | HelperError::PplProtected(_) => {
+            "Окно защищено системой — закрытие недоступно".to_string()
+        }
+        HelperError::SelfProtected(_) => {
+            "Системное окно PrismBar нельзя закрыть из переключателя".to_string()
+        }
+        HelperError::VersionMismatch { .. } => {
+            "Требуется обновить Привилегированный помощник".to_string()
+        }
+        HelperError::HelperUnavailable(_) => {
+            "Окно запущено от имени администратора — включите Привилегированный помощник"
+                .to_string()
+        }
+        other => other.to_russian_message(),
+    }
+}
+
+fn handle_alttab_step(
+    app: &AppHandle,
+    source: HotkeyEventSource,
+    reverse: bool,
+    relay_event_id: Option<u64>,
+) {
+    let st = app.state::<AppState>();
+    let accepted = lock_unpoisoned(&st.coordinator).accept_hotkey_event(
+        source,
+        HotkeyRelayKind::AltTabStep { reverse },
+        relay_event_id,
+        monotonic_ms(),
+    );
+    if !accepted {
+        return;
+    }
+
+    let already_active = {
+        let coord_vis = lock_unpoisoned(&st.coordinator).is_window_visible("alttab");
+        let sess_active = lock_unpoisoned(&st.alttab_session).is_active();
+        coord_vis && sess_active
+    };
+
+    if already_active {
+        let payload = lock_unpoisoned(&st.alttab_session).step(reverse);
+        let _ = app.emit_to("alttab", "alttab-show", &payload);
+        return;
+    }
+
+    // Fresh Alt+Tab open: immediately hide Start/Flyout (zero exit animation lag), enumerate MRU
+    // windows with cache-only icons (<= 40ms open budget), size for DPI+TextScale, show `alttab`
+    // topmost and position `alttab-thumbs` directly underneath only when at least one non-minimized
+    // window exists (AD-12).
+    if source == HotkeyEventSource::ElevatedHelperRelay {
+        win_shell::set_alttab_helper_owns_session(true);
+        let _ = st.helper.mark_alttab_relay_active(true);
+    }
+    close_start_and_flyout_immediate(app);
+
+    let settings = lock_unpoisoned(&st.config).alttab.clone();
+    let monitors = current_monitors_for_host();
+    let active_mon = active_monitor_for_overlay(&monitors);
+    let mon_filter = settings
+        .current_monitor_only
+        .then_some(active_mon.id.as_str());
+    let (items, icon_sources) =
+        windows_tracker::list_alttab_windows_mru_with_sources(&st.icon_cache, mon_filter);
+    st.register_icon_sources(icon_sources);
+    let text_scale = win_shell::windows_text_scale_factor();
+    let (rect, sf, columns) = coordinator::compute_alttab_overlay_rect(
+        items.len(),
+        settings.compact_mode,
+        &active_mon,
+        text_scale,
+    );
+
+    let opened_at_ms = monotonic_ms();
+    let payload = lock_unpoisoned(&st.alttab_session).open(
+        items,
+        reverse,
+        columns,
+        settings.compact_mode,
+        settings.current_monitor_only,
+        active_mon.id.clone(),
+        rect,
+        sf,
+        opened_at_ms,
+    );
+
+    let Some(win) = app.get_webview_window("alttab") else {
+        return;
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return;
+    };
+
+    let latest_theme = st.current_theme_snapshot();
+    {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        let _ = coord.show_shell_window("alttab");
+        st.sync_overlay_flag(&coord);
+    }
+    win_shell::set_window_bounds_atomic(
+        hwnd,
+        rect.left,
+        rect.top,
+        rect.width(),
+        rect.height(),
+        true,
+    );
+    set_webview_memory_low(&win, false);
+    let _ = app.emit_to("alttab", "theme-updated", &latest_theme);
+    let _ = app.emit_to(
+        "alttab",
+        "window-visibility",
+        WindowVisibilityEvent {
+            label: "alttab".to_string(),
+            visible: true,
+        },
+    );
+    let _ = emit_shell_window_state(app, &st, "alttab");
+    let _ = app.emit_to("alttab", "alttab-show", &payload);
+
+    win_shell::set_window_visible(hwnd, true, false);
+    let has_live_window = payload.items.iter().any(|w| !w.is_minimized);
+    if !settings.compact_mode && has_live_window {
+        dwm_thumbs::show_behind(hwnd, rect);
+    } else {
+        dwm_thumbs::hide_and_clear();
+    }
+    let _ = win.set_focus();
+}
+
+fn handle_alttab_navigate(
+    app: &AppHandle,
+    source: HotkeyEventSource,
+    direction: AltTabDirection,
+    relay_event_id: Option<u64>,
+) {
+    let st = app.state::<AppState>();
+    let accepted = lock_unpoisoned(&st.coordinator).accept_hotkey_event(
+        source,
+        HotkeyRelayKind::AltTabNavigate,
+        relay_event_id,
+        monotonic_ms(),
+    );
+    if !accepted {
+        return;
+    }
+    let payload = lock_unpoisoned(&st.alttab_session).navigate(direction);
+    if let Some(payload) = payload {
+        let _ = app.emit_to("alttab", "alttab-show", &payload);
+    }
+}
+
+fn handle_alttab_commit(
+    app: &AppHandle,
+    source: Option<HotkeyEventSource>,
+    relay_event_id: Option<u64>,
+    explicit_hwnd: Option<isize>,
+) {
+    let st = app.state::<AppState>();
+    if let Some(src) = source {
+        let accepted = lock_unpoisoned(&st.coordinator).accept_hotkey_event(
+            src,
+            HotkeyRelayKind::AltTabCommit,
+            relay_event_id,
+            monotonic_ms(),
+        );
+        if !accepted {
+            return;
+        }
+    }
+
+    let (was_active, selected_hwnd) = {
+        let sess = lock_unpoisoned(&st.alttab_session);
+        (sess.is_active(), sess.selected_hwnd())
+    };
+    let target_hwnd = explicit_hwnd.filter(|&h| h != 0).or(selected_hwnd);
+
+    if !was_active && !lock_unpoisoned(&st.coordinator).is_window_visible("alttab") {
+        return;
+    }
+
+    // Tear down DWM thumbnails, authoritative session, and cross-source step dedup FIRST so any
+    // focus-loss event triggered by handing foreground to `target_hwnd` is ignored cleanly,
+    // while `alttab` still holds foreground to grant `SetForegroundWindow` permission reliably.
+    // When Helper itself originated this commit, Helper's hook thread already cleared
+    // `HELPER_RELAY_ALTTAB_ACTIVE = false` synchronously — consume helper ownership here so
+    // `hide_shell_window_internal("alttab")` does not spawn a redundant `SetElevatedHookRelay(false)` RPC.
+    dwm_thumbs::hide_and_clear();
+    lock_unpoisoned(&st.alttab_session).close();
+    lock_unpoisoned(&st.coordinator).clear_alttab_step_dedup();
+    if source == Some(HotkeyEventSource::ElevatedHelperRelay) {
+        let _ = win_shell::take_alttab_helper_owns_session();
+        let _ = st.helper.mark_alttab_relay_active(false);
+    }
+
+    if let Some(hwnd) = target_hwnd {
+        let own_desktop = windows_tracker::lookup_own_desktop_window(hwnd);
+        windows_tracker::record_window_mru(hwnd);
+        win_shell::allow_set_foreground_any();
+        if let Some(own) = own_desktop {
+            let always_on_top = lock_unpoisoned(&st.coordinator)
+                .shell_window_state(&own.label)
+                .is_some_and(|s| s.always_on_top);
+            // Synchronous restore (`ShowWindow(SW_RESTORE)`) ensures `get_window_pixel_rect`
+            // sees the restored non-iconic bounds immediately before syncing the backdrop.
+            win_shell::set_desktop_window_visible(hwnd, true, always_on_top);
+            if let Some(rect) = win_shell::get_window_pixel_rect(hwnd) {
+                backdrop::sync_bounds(&own.label, hwnd, rect);
+            }
+            backdrop::set_visible(&own.label, true);
+            backdrop::sync_z_order(&own.label, hwnd);
+        } else {
+            windows_tracker::focus_or_toggle_window(hwnd, false);
+        }
+    }
+
+    let _ = hide_shell_window_internal(app, "alttab");
+    let _ = reevaluate_fullscreen(app, None);
+}
+
+fn handle_alttab_cancel(
+    app: &AppHandle,
+    source: Option<HotkeyEventSource>,
+    relay_event_id: Option<u64>,
+) {
+    let st = app.state::<AppState>();
+    if let Some(src) = source {
+        let accepted = lock_unpoisoned(&st.coordinator).accept_hotkey_event(
+            src,
+            HotkeyRelayKind::AltTabCancel,
+            relay_event_id,
+            monotonic_ms(),
+        );
+        if !accepted {
+            return;
+        }
+    }
+    lock_unpoisoned(&st.coordinator).clear_alttab_step_dedup();
+    // Helper-originated cancel already cleared `HELPER_RELAY_ALTTAB_ACTIVE = false` synchronously
+    // on Helper's hook thread — consume helper ownership here to avoid a redundant teardown RPC.
+    if source == Some(HotkeyEventSource::ElevatedHelperRelay) {
+        let _ = win_shell::take_alttab_helper_owns_session();
+        let _ = st.helper.mark_alttab_relay_active(false);
+    }
+    let active = lock_unpoisoned(&st.alttab_session).is_active()
+        || lock_unpoisoned(&st.coordinator).is_window_visible("alttab");
+    if active {
+        let _ = hide_shell_window_internal(app, "alttab");
+    } else {
+        dwm_thumbs::hide_and_clear();
+        let was_helper_owned = win_shell::take_alttab_helper_owns_session();
+        win_shell::clear_alttab_session_active();
+        let relay_gen = st.helper.mark_alttab_relay_active(false);
+        if was_helper_owned {
+            let helper_clone = Arc::clone(&st.helper);
+            let mask = win_shell::hotkey_router_mask();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                helper_clone.sync_hotkey_relay_if_gen(mask, false, relay_gen);
+            });
+        }
+    }
+}
+
+fn handle_alttab_global_mouse_down(app: &AppHandle, x: i32, y: i32) -> bool {
+    let st = app.state::<AppState>();
+    let alttab_open = lock_unpoisoned(&st.coordinator).is_window_visible("alttab")
+        || lock_unpoisoned(&st.alttab_session).is_active();
+    if !alttab_open {
+        return false;
+    }
+    let inside_alttab = app
+        .get_webview_window("alttab")
+        .and_then(|w| win_hwnd(&w))
+        .and_then(win_shell::get_window_pixel_rect)
+        .is_some_and(|r| r.contains(x, y));
+    if !inside_alttab {
+        handle_alttab_cancel(app, None, None);
+    }
+    true
+}
+
+#[tauri::command]
+fn get_alttab_state(state: State<AppState>) -> AltTabSessionPayload {
+    lock_unpoisoned(&state.alttab_session).snapshot()
+}
+
+#[tauri::command]
+async fn sync_alttab_thumbnails(
+    app: AppHandle,
+    session_id: u64,
+    viewport_width: f64,
+    viewport_height: f64,
+    slots: Vec<dwm_thumbs::AltTabThumbSlot>,
+) -> Result<Vec<dwm_thumbs::AltTabThumbSyncResult>, String> {
+    let (expected_epoch, should_hide_inactive) = {
+        let state = app.state::<AppState>();
+        let sess = lock_unpoisoned(&state.alttab_session);
+        if !sess.is_active() || sess.compact_mode() {
+            (None, true)
+        } else if sess.session_id() != session_id {
+            // Stale call from an earlier session: do NOT hide the newer active session's thumbs.
+            (None, false)
+        } else {
+            (Some(dwm_thumbs::current_epoch()), false)
+        }
+    };
+    let Some(expected_epoch) = expected_epoch else {
+        if should_hide_inactive {
+            dwm_thumbs::hide_and_clear();
+        }
+        return Ok(Vec::new());
+    };
+    let Some(alttab_hwnd) = app.get_webview_window("alttab").and_then(|w| win_hwnd(&w)) else {
+        return Ok(Vec::new());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        dwm_thumbs::sync_slots(
+            alttab_hwnd,
+            expected_epoch,
+            viewport_width,
+            viewport_height,
+            slots,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+fn alttab_select(state: State<AppState>, hwnd: isize) -> AltTabSessionPayload {
+    let mut sess = lock_unpoisoned(&state.alttab_session);
+    let _ = sess.select_hwnd(hwnd);
+    sess.snapshot()
+}
+
+#[tauri::command]
+fn alttab_commit(app: AppHandle, hwnd: Option<isize>) -> Result<(), String> {
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        handle_alttab_commit(&h, None, None, hwnd);
+    })
+    .map_err(|e| format!("failed to commit alttab on main thread: {e}"))
+}
+
+#[tauri::command]
+fn alttab_cancel(app: AppHandle) -> Result<(), String> {
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        handle_alttab_cancel(&h, None, None);
+    })
+    .map_err(|e| format!("failed to cancel alttab on main thread: {e}"))
+}
+
+#[tauri::command]
+async fn alttab_close_window(app: AppHandle, hwnd: isize) -> Result<AltTabCloseResult, String> {
+    if hwnd == 0 {
+        let snap = lock_unpoisoned(&app.state::<AppState>().alttab_session).snapshot();
+        return Ok(AltTabCloseResult {
+            closed: false,
+            error: Some("Окно не найдено".to_string()),
+            session: snap,
+        });
+    }
+
+    let expected_session_id = {
+        let state = app.state::<AppState>();
+        let sess = lock_unpoisoned(&state.alttab_session);
+        if !sess.is_active() {
+            return Ok(AltTabCloseResult {
+                closed: false,
+                error: None,
+                session: sess.snapshot(),
+            });
+        }
+        sess.session_id()
+    };
+
+    // 1. Own-process desktop window (`explorer`, `task_manager`): hide via WindowCoordinator (AD-9 §2)
+    if let Some(own) = windows_tracker::lookup_own_desktop_window(hwnd) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let h = app.clone();
+        let own_label = own.label.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = hide_shell_window_internal(&h, &own_label);
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    } else if windows_tracker::is_own_process_hwnd(hwnd) {
+        let snap = lock_unpoisoned(&app.state::<AppState>().alttab_session).snapshot();
+        return Ok(AltTabCloseResult {
+            closed: false,
+            error: Some("Системное окно PrismBar нельзя закрыть из переключателя".to_string()),
+            session: snap,
+        });
+    } else {
+        // 2. Normal external window -> try `WM_CLOSE`; on UIPI `ERROR_ACCESS_DENIED` fall back to Helper
+        let app_bg = app.clone();
+        let close_outcome: Result<(), String> = tauri::async_runtime::spawn_blocking(move || {
+            match windows_tracker::try_close_window(hwnd) {
+                Ok(()) => Ok(()),
+                Err(code) if code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 => {
+                    let st = app_bg.state::<AppState>();
+                    if helper_ready_for_rpc(&st) {
+                        st.helper
+                            .call(HelperRpcRequest::SoftCloseWindow { hwnd })
+                            .map(|_| ())
+                            .map_err(format_alttab_helper_error)
+                    } else {
+                        Err(
+                            "Окно запущено от имени администратора — включите Привилегированный помощник"
+                                .to_string(),
+                        )
+                    }
+                }
+                Err(_) => Err("Не удалось отправить запрос на закрытие окна".to_string()),
+            }
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?;
+
+        if let Err(err_msg) = close_outcome {
+            let snap = lock_unpoisoned(&app.state::<AppState>().alttab_session).snapshot();
+            return Ok(AltTabCloseResult {
+                closed: false,
+                error: Some(err_msg),
+                session: snap,
+            });
+        }
+    }
+
+    // 3. Window closed/hidden cleanly: unregister its thumbnail, prune MRU, update session & layout
+    dwm_thumbs::unregister_target(hwnd);
+    dwm_thumbs::remove_fallback_thumbnail(hwnd);
+    windows_tracker::remove_window_mru(hwnd);
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<AltTabSessionPayload>();
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = h.state::<AppState>();
+        let (matched, is_empty, compact, mon_id, item_count, stale_snap) = {
+            let mut sess = lock_unpoisoned(&st.alttab_session);
+            if !sess.is_active() || sess.session_id() != expected_session_id {
+                (false, false, false, String::new(), 0, Some(sess.snapshot()))
+            } else if !sess.remove_hwnd(hwnd) {
+                (false, false, false, String::new(), 0, Some(sess.snapshot()))
+            } else {
+                (
+                    true,
+                    sess.items().is_empty(),
+                    sess.compact_mode(),
+                    sess.active_monitor_id().to_string(),
+                    sess.items().len(),
+                    None,
+                )
+            }
+        };
+
+        if !matched {
+            if let Some(snap) = stale_snap {
+                let _ = tx.send(snap);
+            }
+            return;
+        }
+
+        if is_empty {
+            let _ = hide_shell_window_internal(&h, "alttab");
+            let snap = lock_unpoisoned(&st.alttab_session).snapshot();
+            let _ = tx.send(snap);
+            return;
+        }
+
+        let monitors = current_monitors_for_host();
+        let target_mon = monitors
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&mon_id))
+            .cloned()
+            .unwrap_or_else(|| active_monitor_for_overlay(&monitors));
+        let text_scale = win_shell::windows_text_scale_factor();
+        let (rect, sf, cols) =
+            coordinator::compute_alttab_overlay_rect(item_count, compact, &target_mon, text_scale);
+
+        let snap = {
+            let mut sess = lock_unpoisoned(&st.alttab_session);
+            sess.update_layout(cols, rect, sf);
+            sess.snapshot()
+        };
+
+        if let Some(alttab_hwnd) = h.get_webview_window("alttab").and_then(|w| win_hwnd(&w)) {
+            win_shell::set_window_bounds_atomic(
+                alttab_hwnd,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                true,
+            );
+            let has_live_window = snap.items.iter().any(|w| !w.is_minimized);
+            if !compact && has_live_window {
+                dwm_thumbs::show_behind(alttab_hwnd, rect);
+            } else {
+                dwm_thumbs::hide_and_clear();
+            }
+        }
+        let _ = h.emit_to("alttab", "alttab-show", &snap);
+        let _ = tx.send(snap);
+    });
+
+    let session = rx
+        .await
+        .unwrap_or_else(|_| lock_unpoisoned(&app.state::<AppState>().alttab_session).snapshot());
+    Ok(AltTabCloseResult {
+        closed: true,
+        error: None,
+        session,
+    })
 }
 
 fn normalize_tm_section(raw: Option<&str>) -> String {
@@ -6706,7 +7269,11 @@ async fn get_jump_list(
 #[tauri::command]
 async fn get_window_thumbnail(hwnd: isize) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        windows_tracker::capture_window_thumbnail(hwnd, 440, 260)
+        let thumb = windows_tracker::capture_window_thumbnail(hwnd, 440, 260);
+        if let Some(ref data_url) = thumb {
+            dwm_thumbs::cache_fallback_thumbnail(hwnd, data_url);
+        }
+        thumb
     })
     .await
     .map_err(|e| format!("task join error: {e}"))
@@ -6717,6 +7284,9 @@ async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Res
     let own_desktop = windows_tracker::lookup_own_desktop_window(hwnd);
     tauri::async_runtime::spawn_blocking(move || {
         windows_tracker::focus_or_toggle_window(hwnd, toggle_minimize);
+        if !toggle_minimize {
+            windows_tracker::record_window_mru(hwnd);
+        }
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?;
@@ -9352,6 +9922,7 @@ async fn run_winx_action(app: AppHandle, action: String) -> Result<(), String> {
 fn restore_windows_taskbar_and_exit(app: AppHandle, state: State<AppState>) {
     state.tm_poller.stop();
     state.helper.detach_and_stop_relay();
+    dwm_thumbs::shutdown();
     backdrop::shutdown();
     win_shell::stop_shell_hook_thread();
     if state.hide_native {
@@ -9392,6 +9963,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
             .helper
             .shutdown_helper_and_wait(std::time::Duration::from_secs(2));
         quick_toggles::shutdown();
+        dwm_thumbs::shutdown();
         backdrop::shutdown();
         win_shell::stop_shell_hook_thread();
         if hide_native {
@@ -9524,6 +10096,7 @@ pub fn run(hide_native: bool) {
         helper: Arc::clone(&helper_runtime),
         tm_poller: Arc::clone(&tm_poller),
         lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
+        alttab_session: Mutex::new(AltTabSession::new()),
     };
     let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
@@ -9602,6 +10175,13 @@ pub fn run(hide_native: bool) {
             set_shell_window_always_on_top,
             get_shell_window_state,
             set_hotkey_settings,
+            set_alttab_settings,
+            get_alttab_state,
+            sync_alttab_thumbnails,
+            alttab_select,
+            alttab_commit,
+            alttab_cancel,
+            alttab_close_window,
             open_task_manager,
             open_native_task_manager,
             set_task_manager_settings,
@@ -9910,6 +10490,7 @@ pub fn run(hide_native: bool) {
                                 });
                             },
                         ) {
+                            dwm_thumbs::shutdown();
                             backdrop::shutdown();
                             win_shell::restore_native_taskbar();
                             return Err(err.into());
@@ -10055,20 +10636,28 @@ pub fn run(hide_native: bool) {
                         );
                     }
                     set_webview_memory_low(&win, true);
+                    let desktop_hwnd_for_mru = win_hwnd(&win).unwrap_or(0);
                     let h_close = handle.clone();
-                    win.on_window_event(move |ev| {
-                        if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                    win.on_window_event(move |ev| match ev {
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
                             api.prevent_close();
                             let h = h_close.clone();
                             let _ = h_close.run_on_main_thread(move || {
                                 let _ = hide_shell_window_internal(&h, desktop_label);
                             });
                         }
+                        tauri::WindowEvent::Focused(true) => {
+                            if desktop_hwnd_for_mru != 0 {
+                                windows_tracker::record_window_mru(desktop_hwnd_for_mru);
+                            }
+                        }
+                        _ => {}
                     });
                 }
             }
 
             // Style & pre-warm PrismBar 2.0 overlays (`alttab`, `osd`, `clipboard`) — `alttab` excluded from backdrop (AD-12)
+            let _ = dwm_thumbs::prewarm();
             let primary_mon = active_monitor_for_overlay(&setup_monitors);
             for &overlay_label in coordinator::OVERLAY_WINDOW_LABELS {
                 if let Some(win) = app.get_webview_window(overlay_label) {
@@ -10093,14 +10682,38 @@ pub fn run(hide_native: bool) {
                     }
                     set_webview_memory_low(&win, true);
                     let h_close = handle.clone();
-                    win.on_window_event(move |ev| {
-                        if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                    win.on_window_event(move |ev| match ev {
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
                             api.prevent_close();
                             let h = h_close.clone();
                             let _ = h_close.run_on_main_thread(move || {
                                 let _ = hide_shell_window_internal(&h, overlay_label);
                             });
                         }
+                        tauri::WindowEvent::Focused(false) if overlay_label == "alttab" => {
+                            let h = h_close.clone();
+                            let _ = h_close.run_on_main_thread(move || {
+                                let st = h.state::<AppState>();
+                                let now = monotonic_ms();
+                                if !lock_unpoisoned(&st.alttab_session)
+                                    .should_cancel_on_focus_lost(now)
+                                {
+                                    return;
+                                }
+                                // Skip only when foreground still belongs to `alttab` itself (or its
+                                // embedded WebView2 child HWND). Spurious blur during commit is already
+                                // skipped because `handle_alttab_commit` closes `alttab_session` first.
+                                let still_foreground = h
+                                    .get_webview_window("alttab")
+                                    .and_then(|w| win_hwnd(&w))
+                                    .is_some_and(win_shell::is_foreground_window_or_child);
+                                if still_foreground {
+                                    return;
+                                }
+                                handle_alttab_cancel(&h, None, None);
+                            });
+                        }
+                        _ => {}
                     });
                 }
             }
@@ -10176,46 +10789,30 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::AltTabStep { reverse } => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                            .accept_hotkey_event(
-                                HotkeyEventSource::LocalMediumIl,
-                                HotkeyRelayKind::AltTabStep { reverse },
-                                None,
-                                monotonic_ms(),
-                            );
-                        if !accepted {
-                            return;
-                        }
-                        let already_visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                            .is_window_visible("alttab");
-                        if !already_visible {
-                            let _ = show_shell_window_internal(&h, "alttab");
-                        }
-                        let _ = h.emit_to("alttab", "alttab-show", AltTabShowEvent { reverse });
+                        handle_alttab_step(&h, HotkeyEventSource::LocalMediumIl, reverse, None);
                     });
                 }
                 ShellHookEvent::AltTabNavigate(direction) => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        let _ = h.emit_to(
-                            "alttab",
-                            "alttab-navigate",
-                            AltTabNavigateEvent { direction },
+                        handle_alttab_navigate(
+                            &h,
+                            HotkeyEventSource::LocalMediumIl,
+                            direction,
+                            None,
                         );
                     });
                 }
                 ShellHookEvent::AltTabCommit => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        let _ = h.emit_to("alttab", "alttab-commit", ());
-                        let _ = hide_shell_window_internal(&h, "alttab");
+                        handle_alttab_commit(&h, Some(HotkeyEventSource::LocalMediumIl), None, None);
                     });
                 }
                 ShellHookEvent::AltTabCancel => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        let _ = h.emit_to("alttab", "alttab-cancel", ());
-                        let _ = hide_shell_window_internal(&h, "alttab");
+                        handle_alttab_cancel(&h, Some(HotkeyEventSource::LocalMediumIl), None);
                     });
                 }
                 ShellHookEvent::LockWorkstation => {
@@ -10271,6 +10868,9 @@ pub fn run(hide_native: bool) {
                     }
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
+                        if handle_alttab_global_mouse_down(&h, x, y) {
+                            return;
+                        }
                         let rects = active_shell_window_rects(&h);
                         dispatch_coordinator(&h, None, |coord| {
                             coord.on_global_mouse_down(x, y, &rects, monotonic_ms())
@@ -10283,6 +10883,7 @@ pub fn run(hide_native: bool) {
                         let st = h.state::<AppState>();
                         st.tm_poller.stop();
                         st.helper.detach_and_stop_relay();
+                        dwm_thumbs::shutdown();
                         backdrop::shutdown();
                         win_shell::stop_shell_hook_thread();
                         if st.hide_native {
@@ -10311,65 +10912,35 @@ pub fn run(hide_native: bool) {
                                 );
                             }
                             HelperRelayAction::AltTabStep { reverse } => {
-                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                                    .accept_hotkey_event(
-                                        HotkeyEventSource::ElevatedHelperRelay,
-                                        HotkeyRelayKind::AltTabStep { reverse },
-                                        Some(event_id),
-                                        monotonic_ms(),
-                                    );
-                                if !accepted {
-                                    return;
-                                }
-                                let already_visible =
-                                    lock_unpoisoned(&h.state::<AppState>().coordinator)
-                                        .is_window_visible("alttab");
-                                if !already_visible {
-                                    let _ = show_shell_window_internal(&h, "alttab");
-                                }
-                                let _ = h.emit_to("alttab", "alttab-show", AltTabShowEvent { reverse });
+                                handle_alttab_step(
+                                    &h,
+                                    HotkeyEventSource::ElevatedHelperRelay,
+                                    reverse,
+                                    Some(event_id),
+                                );
                             }
                             HelperRelayAction::AltTabNavigate { direction } => {
-                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                                    .accept_hotkey_event(
-                                        HotkeyEventSource::ElevatedHelperRelay,
-                                        HotkeyRelayKind::AltTabNavigate,
-                                        Some(event_id),
-                                        monotonic_ms(),
-                                    );
-                                if accepted {
-                                    let _ = h.emit_to(
-                                        "alttab",
-                                        "alttab-navigate",
-                                        AltTabNavigateEvent { direction },
-                                    );
-                                }
+                                handle_alttab_navigate(
+                                    &h,
+                                    HotkeyEventSource::ElevatedHelperRelay,
+                                    direction,
+                                    Some(event_id),
+                                );
                             }
                             HelperRelayAction::AltTabCommit => {
-                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                                    .accept_hotkey_event(
-                                        HotkeyEventSource::ElevatedHelperRelay,
-                                        HotkeyRelayKind::AltTabCommit,
-                                        Some(event_id),
-                                        monotonic_ms(),
-                                    );
-                                if accepted {
-                                    let _ = h.emit_to("alttab", "alttab-commit", ());
-                                    let _ = hide_shell_window_internal(&h, "alttab");
-                                }
+                                handle_alttab_commit(
+                                    &h,
+                                    Some(HotkeyEventSource::ElevatedHelperRelay),
+                                    Some(event_id),
+                                    None,
+                                );
                             }
                             HelperRelayAction::AltTabCancel => {
-                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                                    .accept_hotkey_event(
-                                        HotkeyEventSource::ElevatedHelperRelay,
-                                        HotkeyRelayKind::AltTabCancel,
-                                        Some(event_id),
-                                        monotonic_ms(),
-                                    );
-                                if accepted {
-                                    let _ = h.emit_to("alttab", "alttab-cancel", ());
-                                    let _ = hide_shell_window_internal(&h, "alttab");
-                                }
+                                handle_alttab_cancel(
+                                    &h,
+                                    Some(HotkeyEventSource::ElevatedHelperRelay),
+                                    Some(event_id),
+                                );
                             }
                         });
                     }
@@ -10449,6 +11020,7 @@ pub fn run(hide_native: bool) {
                         invalidate_sensor_poll_cache();
                     }
                     if !status.connected || status.version_mismatch {
+                        win_shell::set_alttab_helper_owns_session(false);
                         let interrupted = st.lock_scans.drain_helper_scans_on_disconnect();
                         for meta in interrupted {
                             let ev = locks_startup::LockScanProgressEvent {
@@ -10807,6 +11379,7 @@ pub fn run(hide_native: bool) {
             st.tm_poller.stop();
             st.helper.detach_and_stop_relay();
             quick_toggles::shutdown();
+            dwm_thumbs::shutdown();
             backdrop::shutdown();
             win_shell::stop_shell_hook_thread();
             if hide_native {
@@ -10864,6 +11437,7 @@ mod integration_tests {
             helper: HelperRuntime::new(elevated_helper::HELPER_VERSION, win_shell::HOTKEY_MASK_DEFAULT),
             tm_poller: Arc::new(TaskManagerPollerControl::new(config::TM_POLL_INTERVAL_DEFAULT_MS)),
             lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
+            alttab_session: Mutex::new(AltTabSession::new()),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
             last_window_groups: Mutex::new(Vec::new()),
@@ -12895,6 +13469,46 @@ mod integration_tests {
         assert!(empty.ok);
         assert_eq!(empty.cleaned_count, 0);
         assert_eq!(empty.message, "Битых записей для очистки не найдено");
+    }
+
+    #[test]
+    fn story41_alttab_commands_shutdown_parity_and_hotkey_default_invariants() {
+        let src = include_str!("lib.rs");
+        for cmd in [
+            "set_alttab_settings",
+            "get_alttab_state",
+            "sync_alttab_thumbnails",
+            "alttab_select",
+            "alttab_commit",
+            "alttab_cancel",
+            "alttab_close_window",
+        ] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 4.1 Alt+Tab command `{cmd}`"
+            );
+        }
+
+        // Every `backdrop::shutdown()` teardown site must also invoke `dwm_thumbs::shutdown()` (AD-12)
+        let backdrop_shutdowns = src.matches("backdrop::shutdown();").count();
+        let dwm_shutdowns = src.matches("dwm_thumbs::shutdown();").count();
+        assert!(backdrop_shutdowns >= 5);
+        assert_eq!(
+            dwm_shutdowns, backdrop_shutdowns,
+            "every backdrop::shutdown() path must also tear down alttab-thumbs via dwm_thumbs::shutdown()"
+        );
+
+        // `hotkeys.alt_tab` defaults to enabled and matches `HOTKEY_MASK_DEFAULT`
+        let defaults = config::HotkeySettings::default();
+        assert!(defaults.alt_tab);
+        assert_ne!(
+            win_shell::HOTKEY_MASK_DEFAULT & win_shell::HOTKEY_MASK_ALTTAB,
+            0
+        );
+        assert_eq!(
+            win_shell::hotkey_mask_from_settings(&defaults),
+            win_shell::HOTKEY_MASK_DEFAULT
+        );
     }
 }
 }

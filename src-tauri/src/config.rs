@@ -767,7 +767,7 @@ pub struct HotkeySettings {
     pub win_e: bool,
     #[serde(default = "default_hotkey_enabled_true")]
     pub ctrl_shift_esc: bool,
-    #[serde(default)]
+    #[serde(default = "default_hotkey_enabled_true")]
     pub alt_tab: bool,
     #[serde(default)]
     pub win_v: bool,
@@ -780,10 +780,27 @@ impl Default for HotkeySettings {
             win_x: true,
             win_e: true,
             ctrl_shift_esc: true,
-            alt_tab: false,
+            alt_tab: true,
             win_v: false,
         }
     }
+}
+
+/// Persisted behavioral preferences for PrismBar's Window Switcher (`Alt+Tab`, Story 4.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AltTabSettings {
+    #[serde(default)]
+    pub current_monitor_only: bool,
+    #[serde(default)]
+    pub compact_mode: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AltTabSettingsPatch {
+    pub current_monitor_only: Option<bool>,
+    pub compact_mode: Option<bool>,
 }
 
 pub const TM_POLL_INTERVAL_DEFAULT_MS: u32 = 1000;
@@ -1436,6 +1453,23 @@ pub fn set_hotkey_settings(cfg: &mut TestBarConfig, patch: HotkeySettingsPatch) 
     changed
 }
 
+pub fn set_alttab_settings(cfg: &mut TestBarConfig, patch: AltTabSettingsPatch) -> bool {
+    let mut changed = false;
+    if let Some(v) = patch.current_monitor_only {
+        if cfg.alttab.current_monitor_only != v {
+            cfg.alttab.current_monitor_only = v;
+            changed = true;
+        }
+    }
+    if let Some(v) = patch.compact_mode {
+        if cfg.alttab.compact_mode != v {
+            cfg.alttab.compact_mode = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TestBarConfig {
@@ -1505,6 +1539,8 @@ pub struct TestBarConfig {
     pub shell_windows: HashMap<String, SavedWindowBounds>,
     #[serde(default)]
     pub hotkeys: HotkeySettings,
+    #[serde(default)]
+    pub alttab: AltTabSettings,
     #[serde(default)]
     pub explorer: ExplorerSessionConfig,
     #[serde(default)]
@@ -3789,6 +3825,7 @@ impl Default for TestBarConfig {
             mac_terminal_app: default_mac_terminal_app(),
             shell_windows: HashMap::new(),
             hotkeys: HotkeySettings::default(),
+            alttab: AltTabSettings::default(),
             explorer: ExplorerSessionConfig::default(),
             task_manager: TaskManagerSettings::default(),
         }
@@ -6228,8 +6265,10 @@ mod tests {
         assert!(cfg.hotkeys.win_x);
         assert!(cfg.hotkeys.win_e);
         assert!(cfg.hotkeys.ctrl_shift_esc);
-        assert!(!cfg.hotkeys.alt_tab);
+        assert!(cfg.hotkeys.alt_tab);
         assert!(!cfg.hotkeys.win_v);
+        assert!(!cfg.alttab.current_monitor_only);
+        assert!(!cfg.alttab.compact_mode);
         assert!(cfg.shell_windows.is_empty());
         assert!(cfg.task_manager.repeat_press_hides);
         assert_eq!(cfg.task_manager.poll_interval_ms, 1000);
@@ -6274,19 +6313,39 @@ mod tests {
         assert_eq!(saved.width_logical, 780.0);
         assert_eq!(saved.height_logical, 520.0);
 
-        // Hotkey patch updates only specified fields (including disabling Win+E cleanly)
+        // Hotkey patch updates only specified fields (including disabling Win+E / Alt+Tab cleanly)
         assert!(set_hotkey_settings(
             &mut cfg,
             HotkeySettingsPatch {
                 win_e: Some(false),
-                alt_tab: Some(true),
+                alt_tab: Some(false),
                 ..Default::default()
             }
         ));
         assert!(!cfg.hotkeys.win_e);
-        assert!(cfg.hotkeys.alt_tab);
+        assert!(!cfg.hotkeys.alt_tab);
         assert!(cfg.hotkeys.ctrl_shift_esc);
         assert!(!cfg.hotkeys.win_v);
+
+        // AltTabSettings atomic patch & missing-field defaults
+        assert!(set_alttab_settings(
+            &mut cfg,
+            AltTabSettingsPatch {
+                current_monitor_only: Some(true),
+                compact_mode: Some(true),
+            }
+        ));
+        assert!(cfg.alttab.current_monitor_only);
+        assert!(cfg.alttab.compact_mode);
+        assert!(!set_alttab_settings(
+            &mut cfg,
+            AltTabSettingsPatch {
+                current_monitor_only: Some(true),
+                compact_mode: None,
+            }
+        ));
+        let parsed_missing: AltTabSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed_missing, AltTabSettings::default());
 
         // TaskManagerSettings mutation normalizes poll intervals, view modes, and sensor tier atomically
         assert!(set_task_manager_settings(

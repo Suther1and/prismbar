@@ -18,6 +18,7 @@ import {
 } from '../lib/ipc';
 import { DESKTOP_HOST_META, RESIZE_HANDLES } from '../lib/shellHostLogic';
 import { CloseWindowIcon, PaletteIcon } from './Icons';
+import { AltTabView } from './overlays/AltTabView';
 
 export interface ShellHostFrameProps {
   label: DesktopWindowLabel;
@@ -364,30 +365,7 @@ export const OverlayHostView: React.FC<{ label: OverlayWindowLabel }> = ({ label
   }, [label]);
 
   if (label === 'alttab') {
-    return (
-      <div className="shell-overlay-root" data-shell-window="alttab">
-        <div className="shell-alttab-card" role="dialog" aria-label="Переключатель окон">
-          <div className="shell-alttab-head">
-            <span className="shell-alttab-title">Переключатель окон</span>
-            <span className="shell-host-kbd">Alt+Tab</span>
-          </div>
-          <div className="shell-alttab-strip">
-            <div className="shell-alttab-slot is-selected">
-              <span className="shell-alttab-slot-name">Obsidian Explorer</span>
-              <span className="shell-alttab-slot-meta">DWM Thumbnail · Эпик 4</span>
-            </div>
-            <div className="shell-alttab-slot">
-              <span className="shell-alttab-slot-name">Obsidian Task Manager</span>
-              <span className="shell-alttab-slot-meta">DWM Thumbnail · Эпик 4</span>
-            </div>
-            <div className="shell-alttab-slot">
-              <span className="shell-alttab-slot-name">PrismBar Shell</span>
-              <span className="shell-alttab-slot-meta">Без размытия · AD-12</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
+    return <AltTabView />;
   }
 
   if (label === 'osd') {

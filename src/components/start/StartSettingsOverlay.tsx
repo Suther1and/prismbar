@@ -15,11 +15,13 @@ import {
   restoreAllBatteryDevices,
   restoreBatteryDevice,
   searchWeatherCities,
+  setAltTabSettings,
   setAppearanceSettings,
   setHotkeySettings,
   setMacSettings,
   setSpaceWidgets,
   setTaskbarWidgets,
+  type AltTabSettingsPatch,
   type ClockDateFormat,
   type ClockLayout,
   type HotkeySettingsPatch,
@@ -75,6 +77,7 @@ export interface StartSettingsOverlayProps {
   onSetSecondaryMode: (mode: SecondaryTaskbarMode) => Promise<void>;
   onSetAutostart: (enable: boolean) => Promise<void>;
   onSetHotkeys?: (patch: HotkeySettingsPatch) => Promise<void>;
+  onSetAltTabSettings?: (patch: AltTabSettingsPatch) => Promise<void>;
   onSetAppearance: (params: Parameters<typeof setAppearanceSettings>[0]) => Promise<void>;
   onSetTaskbarWidgets?: (params: Parameters<typeof setTaskbarWidgets>[0]) => Promise<void>;
   onOpenSpaceWidgets?: (spaceId: string) => void;
@@ -387,6 +390,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   onSetSecondaryMode,
   onSetAutostart,
   onSetHotkeys = (patch) => setHotkeySettings(patch).then(() => {}),
+  onSetAltTabSettings = (patch) => setAltTabSettings(patch).then(() => {}),
   onSetAppearance,
   onSetTaskbarWidgets = (params) => setTaskbarWidgets(params).then(() => {}),
   onOpenSpaceWidgets,
@@ -1600,7 +1604,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           winX: config?.hotkeys?.winX ?? true,
           winE: config?.hotkeys?.winE ?? true,
           ctrlShiftEsc: config?.hotkeys?.ctrlShiftEsc ?? true,
-          altTab: config?.hotkeys?.altTab ?? false,
+          altTab: config?.hotkeys?.altTab ?? true,
           winV: config?.hotkeys?.winV ?? false,
         };
         const items: ReadonlyArray<{
@@ -1692,6 +1696,86 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       },
     },
     {
+      id: 'system-alttab',
+      section: 'system',
+      keywords:
+        'переключатель окон alt+tab монитор текущий все мониторы компактный список сетка превью миниатюры alttab compact monitor',
+      render: () => {
+        const currentMonitorOnly = config?.alttab?.currentMonitorOnly ?? false;
+        const compactMode = config?.alttab?.compactMode ?? false;
+        return (
+          <div className="set-group" key="system-alttab">
+            <div>
+              <div className="set-group-title">Переключатель окон (Alt+Tab)</div>
+              <div className="set-row-desc">
+                Область выбора окон и режим отображения карточек.
+              </div>
+            </div>
+
+            <div
+              className="studio-seg-2"
+              role="radiogroup"
+              aria-label="Мониторы в переключателе окон"
+            >
+              {(
+                [
+                  [false, 'Все мониторы', 'Показывать окна со всех дисплеев'],
+                  [true, 'Только текущий монитор', 'Фильтровать по активному монитору'],
+                ] as const
+              ).map(([onlyCurrent, label, hint]) => (
+                <button
+                  key={String(onlyCurrent)}
+                  type="button"
+                  role="radio"
+                  aria-checked={currentMonitorOnly === onlyCurrent}
+                  disabled={busyKey === 'alttab:monitor'}
+                  className={`set-seg-card ${currentMonitorOnly === onlyCurrent ? 'active' : ''}`}
+                  onClick={() =>
+                    void runAction('alttab:monitor', () =>
+                      onSetAltTabSettings({ currentMonitorOnly: onlyCurrent }),
+                    )
+                  }
+                >
+                  <span className="set-seg-title">{label}</span>
+                  <span className="set-seg-hint">{hint}</span>
+                </button>
+              ))}
+            </div>
+
+            <div
+              className="studio-seg-2"
+              role="radiogroup"
+              aria-label="Режим отображения переключателя окон"
+            >
+              {(
+                [
+                  [false, 'Сетка с превью', 'Живые DWM-миниатюры окон'],
+                  [true, 'Компактный список', 'Иконка и заголовок без превью'],
+                ] as const
+              ).map(([compact, label, hint]) => (
+                <button
+                  key={String(compact)}
+                  type="button"
+                  role="radio"
+                  aria-checked={compactMode === compact}
+                  disabled={busyKey === 'alttab:mode'}
+                  className={`set-seg-card ${compactMode === compact ? 'active' : ''}`}
+                  onClick={() =>
+                    void runAction('alttab:mode', () =>
+                      onSetAltTabSettings({ compactMode: compact }),
+                    )
+                  }
+                >
+                  <span className="set-seg-title">{label}</span>
+                  <span className="set-seg-hint">{hint}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
       id: 'system-recovery',
       section: 'system',
       keywords: isMac
@@ -1744,7 +1828,8 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
         (block) =>
           block.section !== 'bar' &&
           block.id !== 'devices-tray' &&
-          block.id !== 'system-hotkeys',
+          block.id !== 'system-hotkeys' &&
+          block.id !== 'system-alttab',
       )
     : studioBlocks.filter((block) => block.id !== 'mac-command-key');
 

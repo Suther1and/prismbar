@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits,
     GetMonitorInfoW, GetObjectW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ReleaseDC,
     SelectObject, SetBrushOrgEx, SetStretchBltMode, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+    DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -76,6 +76,10 @@ static STABLE_WINDOW_ORDER: OnceLock<Mutex<HashMap<String, Vec<isize>>>> = OnceL
 /// on a secondary display (which Win32 parks at `(-32000, -32000)`) keeps it attributed to
 /// its true monitor instead of snapping to primary.
 static LAST_WINDOW_MONITOR: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+/// True MRU window foreground activation history (index `0` = most recently focused HWND),
+/// fed by `EVENT_SYSTEM_FOREGROUND` (`win_shell.rs`) and own-desktop focus/show (`lib.rs`).
+static MRU_WINDOW_HISTORY: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+const MAX_MRU_WINDOW_HISTORY: usize = 128;
 /// Serializes cold Win32 Shell icon extractions (`IShellItemImageFactory` / `SHGetFileInfoW`)
 /// outside `IconCache` so concurrent poller/indexer/IPC threads never race on `shell32.dll`'s
 /// internal icon cache or per-thread COM teardown.
@@ -172,6 +176,48 @@ fn stable_window_order() -> &'static Mutex<HashMap<String, Vec<isize>>> {
 
 fn last_window_monitor() -> &'static Mutex<HashMap<isize, isize>> {
     LAST_WINDOW_MONITOR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mru_window_history() -> &'static Mutex<Vec<isize>> {
+    MRU_WINDOW_HISTORY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Pure MRU list update helper: moves `hwnd` to index `0`, deduplicates, and caps length.
+pub fn update_mru_history(history: &mut Vec<isize>, hwnd: isize, max_len: usize) {
+    if hwnd == 0 || max_len == 0 {
+        return;
+    }
+    history.retain(|&h| h != hwnd);
+    history.insert(0, hwnd);
+    if history.len() > max_len {
+        history.truncate(max_len);
+    }
+}
+
+/// Records `hwnd_raw` as the most recently activated top-level window for Alt+Tab MRU order.
+/// Ignores shell/overlay/underlay own-process HWNDs while allowing registered own-desktop windows.
+pub fn record_window_mru(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if is_own_process_hwnd(hwnd_raw) && lookup_own_desktop_window(hwnd_raw).is_none() {
+        return;
+    }
+    let mut guard = lock_unpoisoned(mru_window_history());
+    update_mru_history(&mut guard, hwnd_raw, MAX_MRU_WINDOW_HISTORY);
+}
+
+/// Removes a closed HWND from MRU history cleanly.
+pub fn remove_window_mru(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    lock_unpoisoned(mru_window_history()).retain(|&h| h != hwnd_raw);
+}
+
+/// Returns a snapshot of the recorded MRU HWND order (`[most_recent, ...]`).
+pub fn snapshot_window_mru() -> Vec<isize> {
+    lock_unpoisoned(mru_window_history()).clone()
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2251,15 +2297,468 @@ pub fn focus_or_toggle_window(hwnd_raw: isize, toggle_minimize: bool) {
 }
 
 pub fn close_window(hwnd_raw: isize) {
+    let _ = try_close_window(hwnd_raw);
+}
+
+/// Sends `WM_CLOSE` via `PostMessageW`, returning `Err(win32_error_code)` when rejected
+/// (e.g. `ERROR_ACCESS_DENIED` = `5` on UIPI against an elevated target window so callers
+/// can fall back cleanly to Elevated Helper `SoftCloseWindow`).
+pub fn try_close_window(hwnd_raw: isize) -> Result<(), u32> {
     if hwnd_raw == 0 {
-        return;
+        return Ok(());
     }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
-        if IsWindow(hwnd).as_bool() {
-            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        if !IsWindow(hwnd).as_bool() {
+            return Ok(());
+        }
+        match PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    Err(ERROR_ACCESS_DENIED.0)
+                } else {
+                    let code = (err.code().0 as u32) & 0xFFFF;
+                    Err(if code == 0 { 1 } else { code })
+                }
+            }
         }
     }
+}
+
+/// Window descriptor returned to PrismBar's Window Switcher (`Alt+Tab`) in true MRU order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AltTabWindowItem {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub app_name: String,
+    pub exe_path: String,
+    pub aumid: Option<String>,
+    pub icon_key: Option<String>,
+    pub icon_data: Option<String>,
+    pub monitor_id: String,
+    pub is_active: bool,
+    pub is_minimized: bool,
+    pub is_own_desktop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_label: Option<String>,
+}
+
+/// Sorts enumerated top-level windows (arriving in `EnumWindows` Z-order) into true Alt+Tab MRU
+/// order: active foreground window first, followed by remaining non-minimized windows ordered by
+/// `EVENT_SYSTEM_FOREGROUND` MRU history (falling back to Z-order), with all minimized windows
+/// placed cleanly at the tail (also ordered by MRU then Z-order).
+pub fn sort_windows_mru(
+    items: Vec<AltTabWindowItem>,
+    mru_history: &[isize],
+    current_fg: isize,
+) -> Vec<AltTabWindowItem> {
+    let mru_pos: HashMap<isize, usize> = mru_history
+        .iter()
+        .enumerate()
+        .map(|(idx, &hwnd)| (hwnd, idx))
+        .collect();
+
+    let mut indexed: Vec<(usize, AltTabWindowItem)> = items.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(z_idx, item)| {
+        let min_rank = if item.is_minimized { 1u8 } else { 0u8 };
+        let fg_rank = if !item.is_minimized && current_fg != 0 && item.hwnd == current_fg {
+            0u8
+        } else {
+            1u8
+        };
+        let mru_rank = mru_pos.get(&item.hwnd).copied().unwrap_or(usize::MAX);
+        (min_rank, fg_rank, mru_rank, *z_idx)
+    });
+
+    indexed.into_iter().map(|(_, item)| item).collect()
+}
+
+fn monitor_device_id_from_hmonitor(hmon_raw: isize) -> Option<String> {
+    if hmon_raw == 0 {
+        return None;
+    }
+    let hmon = HMONITOR(hmon_raw as *mut std::ffi::c_void);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO).as_bool() } {
+        return None;
+    }
+    let end = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let id = String::from_utf16_lossy(&info.szDevice[..end])
+        .trim()
+        .to_string();
+    if !id.is_empty() {
+        return Some(id);
+    }
+    let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    if is_primary {
+        Some("primary".to_string())
+    } else {
+        let mr = info.monitorInfo.rcMonitor;
+        Some(format!("display_{}_{}", mr.left, mr.top))
+    }
+}
+
+fn primary_monitor_device_id() -> String {
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if !hmon.is_invalid() {
+        if let Some(id) = monitor_device_id_from_hmonitor(hmon.0 as isize) {
+            return id;
+        }
+    }
+    "PRIMARY".to_string()
+}
+
+fn cached_current_exe_path() -> Option<&'static str> {
+    static CURRENT_EXE: OnceLock<Option<String>> = OnceLock::new();
+    CURRENT_EXE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .as_deref()
+}
+
+/// Fast cache-only icon lookup for `Alt+Tab` open (`<= 40ms` latency budget): checks `IconCache`
+/// exclusively in memory (`aumid_key`, `path_icon_key`, `hwnd_key`) with ZERO `SHELL_ICON_LOCK`,
+/// COM, GDI, or `SendMessageTimeoutW` I/O. Always returns the canonical `icon_key` so callers can
+/// register `icon_sources` and hydrate cache misses asynchronously via `get_icons`.
+fn lookup_cached_window_icon(
+    win: &OpenWindowInfo,
+    cache: &Mutex<IconCache>,
+) -> (Option<String>, Option<String>) {
+    let mut guard = lock_unpoisoned(cache);
+    if let Some(ref aumid) = win.aumid {
+        let trimmed = aumid.trim();
+        if !trimmed.is_empty() {
+            let key = icon_cache::aumid_key(trimmed);
+            let data = guard.get(&key);
+            return (Some(key), data);
+        }
+    }
+    if !win.exe_path.is_empty() && !is_application_frame_host(&win.exe_path) {
+        let effective_path = if win.exe_path.trim().to_ascii_lowercase().starts_with("prismbar:") {
+            cached_current_exe_path().unwrap_or(&win.exe_path)
+        } else {
+            win.exe_path.as_str()
+        };
+        let key = icon_cache::path_icon_key(effective_path);
+        let data = guard.get(&key);
+        return (Some(key), data);
+    }
+    if win.hwnd != 0 {
+        let key = icon_cache::hwnd_key(win.hwnd, 0);
+        let data = guard.get(&key);
+        return (Some(key), data);
+    }
+    (None, None)
+}
+
+/// Enumerates visible top-level windows in true MRU order for PrismBar's Window Switcher (`Alt+Tab`),
+/// applying the `OWN_DESKTOP_WINDOWS` allowlist (`AD-9` §2), resolving per-display Win32 `monitor_id`
+/// (`MONITORINFOEXW::szDevice`), performing strictly cache-only `IconCache` lookups (zero COM/disk/GDI
+/// I/O on the `<= 40ms` open path), and returning `(items, icon_sources)` so misses can be hydrated
+/// asynchronously via `get_icons`.
+pub fn list_alttab_windows_mru_with_sources(
+    cache: &Mutex<IconCache>,
+    monitor_id_filter: Option<&str>,
+) -> (Vec<AltTabWindowItem>, Vec<(String, String)>) {
+    struct RawAltTabItem {
+        win: OpenWindowInfo,
+        monitor_id: String,
+        is_own_desktop: bool,
+        own_label: Option<String>,
+    }
+
+    struct Ctx {
+        own_pid: u32,
+        own_desktop_map: HashMap<isize, OwnDesktopWindowEntry>,
+        fg_hwnd: HWND,
+        primary_monitor_rc: PixelRect,
+        primary_work_rc: PixelRect,
+        primary_monitor_id: String,
+        prev_monitors: HashMap<isize, isize>,
+        updated_monitors: HashMap<isize, isize>,
+        live_hwnds: HashSet<isize>,
+        active_pids: HashSet<u32>,
+        items: Vec<RawAltTabItem>,
+    }
+
+    extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_VISIBLE.0) == 0 {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
+
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut _ as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+
+            let title_len = GetWindowTextLengthW(hwnd);
+            if title_len <= 0 {
+                return BOOL(1);
+            }
+            let mut title_buf = vec![0u16; (title_len + 1) as usize];
+            let got = GetWindowTextW(hwnd, &mut title_buf);
+            if got <= 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&title_buf[..got as usize]);
+            if title == "Program Manager" || title == "Windows Input Experience" {
+                return BOOL(1);
+            }
+
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Windows.UI.Core.CoreWindow"
+                        | "MultitaskingViewFrame"
+                        | "PrismBarAltTabThumbsWnd"
+                ) {
+                    return BOOL(1);
+                }
+            }
+
+            let mut host_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut host_pid));
+            let hwnd_raw = hwnd.0 as isize;
+            if host_pid == 0 {
+                return BOOL(1);
+            }
+            let own_desktop_entry = if host_pid == ctx.own_pid {
+                match ctx.own_desktop_map.get(&hwnd_raw) {
+                    Some(entry) => Some(entry.clone()),
+                    None => return BOOL(1),
+                }
+            } else {
+                None
+            };
+            ctx.active_pids.insert(host_pid);
+
+            let (effective_pid, exe_path, aumid, app_name, is_own_desktop, own_label) =
+                if let Some(entry) = own_desktop_entry {
+                    (
+                        host_pid,
+                        entry.group_key,
+                        None,
+                        entry.display_name,
+                        true,
+                        Some(entry.label),
+                    )
+                } else {
+                    let (host_exe, host_aumid) = cached_process_exe_and_aumid(host_pid);
+                    let is_uwp_host = is_application_frame_host(&host_exe);
+
+                    let (effective_pid, exe_path, aumid) = if is_uwp_host {
+                        if let Some(child_pid) = resolve_uwp_child_pid(hwnd, host_pid) {
+                            ctx.active_pids.insert(child_pid);
+                            let (child_exe_raw, child_aumid) =
+                                cached_process_exe_and_aumid(child_pid);
+                            let child_exe = if child_exe_raw.is_empty() {
+                                host_exe.clone()
+                            } else {
+                                child_exe_raw
+                            };
+                            (child_pid, child_exe, child_aumid)
+                        } else {
+                            (host_pid, host_exe, None)
+                        }
+                    } else {
+                        (host_pid, host_exe, host_aumid)
+                    };
+
+                    let app_name = display_name_for_window(&exe_path, is_uwp_host, &title);
+                    (effective_pid, exe_path, aumid, app_name, false, None)
+                };
+
+            let is_minimized = IsIconic(hwnd).as_bool();
+            ctx.live_hwnds.insert(hwnd_raw);
+
+            let hmon_raw = if !is_minimized {
+                let h = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !h.is_invalid() {
+                    let raw = h.0 as isize;
+                    ctx.updated_monitors.insert(hwnd_raw, raw);
+                    Some(raw)
+                } else {
+                    ctx.prev_monitors.get(&hwnd_raw).copied()
+                }
+            } else {
+                ctx.prev_monitors.get(&hwnd_raw).copied().or_else(|| {
+                    let found = monitor_from_window_placement(
+                        hwnd,
+                        ctx.primary_monitor_rc,
+                        ctx.primary_work_rc,
+                    );
+                    if let Some(raw) = found {
+                        ctx.updated_monitors.insert(hwnd_raw, raw);
+                    }
+                    found
+                })
+            };
+
+            let monitor_id = hmon_raw
+                .and_then(monitor_device_id_from_hmonitor)
+                .unwrap_or_else(|| ctx.primary_monitor_id.clone());
+
+            ctx.items.push(RawAltTabItem {
+                win: OpenWindowInfo {
+                    hwnd: hwnd_raw,
+                    pid: effective_pid,
+                    title,
+                    exe_path,
+                    exe_name: app_name,
+                    aumid,
+                    is_active: hwnd == ctx.fg_hwnd,
+                    is_minimized,
+                    is_topmost: (ex & WS_EX_TOPMOST.0) != 0,
+                    monitor: hmon_raw
+                        .and_then(classify_hmonitor)
+                        .unwrap_or(MONITOR_PRIMARY)
+                        .to_string(),
+                },
+                monitor_id,
+                is_own_desktop,
+                own_label,
+            });
+        }
+        BOOL(1)
+    }
+
+    let (primary_monitor_rc, primary_work_rc) = primary_monitor_rects();
+    let prev_monitors = lock_unpoisoned(last_window_monitor()).clone();
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let own_desktop_map = own_desktop_windows_snapshot();
+    let raw_fg = unsafe { GetForegroundWindow() };
+    let raw_fg_isize = raw_fg.0 as isize;
+    let effective_fg = if raw_fg_isize != 0
+        && is_own_process_hwnd(raw_fg_isize)
+        && !own_desktop_map.contains_key(&raw_fg_isize)
+    {
+        0
+    } else {
+        raw_fg_isize
+    };
+
+    let mut ctx = Ctx {
+        own_pid,
+        own_desktop_map,
+        fg_hwnd: if effective_fg != 0 {
+            raw_fg
+        } else {
+            HWND::default()
+        },
+        primary_monitor_rc,
+        primary_work_rc,
+        primary_monitor_id: primary_monitor_device_id(),
+        prev_monitors,
+        updated_monitors: HashMap::new(),
+        live_hwnds: HashSet::new(),
+        active_pids: HashSet::new(),
+        items: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+
+    prune_pid_meta_cache(&ctx.active_pids);
+    {
+        let mut cache_map = lock_unpoisoned(last_window_monitor());
+        for (hwnd_raw, hmon_raw) in ctx.updated_monitors {
+            cache_map.insert(hwnd_raw, hmon_raw);
+        }
+        cache_map.retain(|hwnd_raw, _| ctx.live_hwnds.contains(hwnd_raw));
+    }
+    let mru_snapshot = {
+        let mut mru = lock_unpoisoned(mru_window_history());
+        mru.retain(|h| ctx.live_hwnds.contains(h));
+        if effective_fg != 0 && ctx.live_hwnds.contains(&effective_fg) {
+            update_mru_history(&mut mru, effective_fg, MAX_MRU_WINDOW_HISTORY);
+        }
+        mru.clone()
+    };
+
+    let filter_norm = monitor_id_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut mapped: Vec<AltTabWindowItem> = Vec::with_capacity(ctx.items.len());
+    let mut icon_sources: Vec<(String, String)> = Vec::new();
+    let mut seen_icon_keys: HashSet<String> = HashSet::new();
+    for raw in ctx.items {
+        if let Some(target_mon) = filter_norm {
+            if !raw.monitor_id.eq_ignore_ascii_case(target_mon) {
+                continue;
+            }
+        }
+        let (icon_key, icon_data) = lookup_cached_window_icon(&raw.win, cache);
+        if let (Some(ref key), Some(source)) = (&icon_key, icon_source_for_window(&raw.win)) {
+            if seen_icon_keys.insert(key.clone()) {
+                icon_sources.push((key.clone(), source));
+            }
+        }
+        mapped.push(AltTabWindowItem {
+            hwnd: raw.win.hwnd,
+            pid: raw.win.pid,
+            title: raw.win.title,
+            app_name: raw.win.exe_name,
+            exe_path: raw.win.exe_path,
+            aumid: raw.win.aumid,
+            icon_key,
+            icon_data,
+            monitor_id: raw.monitor_id,
+            is_active: raw.win.is_active,
+            is_minimized: raw.win.is_minimized,
+            is_own_desktop: raw.is_own_desktop,
+            own_label: raw.own_label,
+        });
+    }
+
+    (sort_windows_mru(mapped, &mru_snapshot, effective_fg), icon_sources)
+}
+
+pub fn list_alttab_windows_mru(
+    cache: &Mutex<IconCache>,
+    monitor_id_filter: Option<&str>,
+) -> Vec<AltTabWindowItem> {
+    list_alttab_windows_mru_with_sources(cache, monitor_id_filter).0
 }
 
 /// Pure, DWM-frame-compensated snap target geometry computation for `"left"`, `"right"`,
@@ -5611,5 +6110,77 @@ mod tests {
         unregister_own_desktop_window(fake_tm_hwnd);
         assert!(lookup_own_desktop_window(fake_explorer_hwnd).is_none());
         assert!(lookup_own_desktop_window(fake_tm_hwnd).is_none());
+    }
+
+    #[test]
+    fn alttab_mru_sort_prioritizes_foreground_then_mru_then_zorder_with_minimized_tail() {
+        let mk = |hwnd: isize, title: &str, minimized: bool| AltTabWindowItem {
+            hwnd,
+            pid: hwnd as u32,
+            title: title.to_string(),
+            app_name: title.to_string(),
+            exe_path: String::new(),
+            aumid: None,
+            icon_key: None,
+            icon_data: None,
+            monitor_id: r"\\.\DISPLAY1".to_string(),
+            is_active: hwnd == 101,
+            is_minimized: minimized,
+            is_own_desktop: false,
+            own_label: None,
+        };
+
+        let mut hist = Vec::new();
+        update_mru_history(&mut hist, 103, 8);
+        update_mru_history(&mut hist, 102, 8);
+        update_mru_history(&mut hist, 101, 8);
+        // Re-focusing 102 moves it to front without duplicates
+        update_mru_history(&mut hist, 102, 8);
+        assert_eq!(hist, vec![102, 101, 103]);
+
+        // EnumWindows Z-order: [104 (never in MRU), 103 (minimized), 101 (fg), 102 (prev MRU), 105 (minimized)]
+        let raw = vec![
+            mk(104, "ZFirst", false),
+            mk(103, "MinOlder", true),
+            mk(101, "ActiveFg", false),
+            mk(102, "PrevMru", false),
+            mk(105, "MinNever", true),
+        ];
+
+        let sorted = sort_windows_mru(raw, &hist, 101);
+        let order: Vec<isize> = sorted.iter().map(|w| w.hwnd).collect();
+        // Active fg 101 first, then MRU 102, then remaining non-minimized Z-order 104,
+        // then minimized tail ordered by MRU (103) then Z-order (105).
+        assert_eq!(order, vec![101, 102, 104, 103, 105]);
+
+        // Zero / non-existent HWND try_close_window succeeds cleanly as no-op
+        assert_eq!(try_close_window(0), Ok(()));
+        assert_eq!(try_close_window(0x7FFF_9876), Ok(()));
+
+        // Synthetic own-process desktop keys (`prismbar:explorer`, `prismbar:task_manager`) map
+        // to the exact same `exe:<hash>` cache key as `icon_source_for_window` (`current_exe()`).
+        let own_win = OpenWindowInfo {
+            hwnd: 555,
+            pid: std::process::id(),
+            title: "Проводник".to_string(),
+            exe_name: "Проводник".to_string(),
+            exe_path: "prismbar:explorer".to_string(),
+            aumid: None,
+            is_active: false,
+            is_minimized: false,
+            is_topmost: false,
+            monitor: "primary".to_string(),
+        };
+        let src_exe = icon_source_for_window(&own_win).expect("prismbar:* maps to current_exe");
+        let expected_key = icon_cache::path_icon_key(&src_exe);
+        assert!(expected_key.starts_with("exe:"));
+        let cache = Mutex::new(IconCache::new(8));
+        cache
+            .lock()
+            .unwrap()
+            .put(expected_key.clone(), "data:image/png;base64,TEST".to_string());
+        let (got_key, got_data) = lookup_cached_window_icon(&own_win, &cache);
+        assert_eq!(got_key.as_deref(), Some(expected_key.as_str()));
+        assert_eq!(got_data.as_deref(), Some("data:image/png;base64,TEST"));
     }
 }

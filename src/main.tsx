@@ -10,8 +10,10 @@ import { FlyoutView } from './components/FlyoutView';
 import { OverlayHostView } from './components/ShellHostFrame';
 import { ExplorerView } from './components/explorer/ExplorerView';
 import { TaskManagerView } from './components/taskmanager/TaskManagerView';
+import { AltTabView } from './components/overlays/AltTabView';
 import './styles/obsidian-explorer.css';
 import './styles/task-manager.css';
+import './styles/alttab.css';
 import {
   applyThemeProfileToDocument,
   DEFAULT_THEME_PROFILE,
@@ -107,6 +109,9 @@ if (typeof document !== 'undefined') {
     } else if (view === 'flyout') {
       void onEvent<unknown>('flyout-show', () => setDocumentWindowHidden(false));
       void onEvent<unknown>('flyout-hide-immediate', () => setDocumentWindowHidden(true));
+    } else if (view === 'alttab') {
+      void onEvent<unknown>('alttab-show', () => setDocumentWindowHidden(false));
+      void onEvent<unknown>('alttab-hide', () => setDocumentWindowHidden(true));
     }
   }
 }
@@ -122,7 +127,7 @@ const Root: React.FC = () => {
     case 'task_manager':
       return <TaskManagerView />;
     case 'alttab':
-      return <OverlayHostView label="alttab" />;
+      return <AltTabView />;
     case 'osd':
       return <OverlayHostView label="osd" />;
     case 'clipboard':

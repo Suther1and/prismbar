@@ -4766,6 +4766,7 @@ pub struct HelperRuntime {
     etw_rates: Arc<Mutex<Option<(Instant, HashMap<u32, u64>)>>>,
     connect_lock: Mutex<()>,
     rpc_ctrl_lock: Mutex<()>,
+    alttab_relay_gen: AtomicU64,
     wake: Arc<Condvar>,
     on_push: Arc<Mutex<Option<Arc<dyn Fn(HelperPushEvent) + Send + Sync>>>>,
     on_status_change: Arc<Mutex<Option<Arc<dyn Fn(HelperStatusSnapshot) + Send + Sync>>>>,
@@ -4818,6 +4819,7 @@ impl HelperRuntime {
             etw_rates: Arc::new(Mutex::new(None)),
             connect_lock: Mutex::new(()),
             rpc_ctrl_lock: Mutex::new(()),
+            alttab_relay_gen: AtomicU64::new(0),
             wake: Arc::new(Condvar::new()),
             on_push: Arc::new(Mutex::new(None)),
             on_status_change: Arc::new(Mutex::new(None)),
@@ -5243,15 +5245,43 @@ impl HelperRuntime {
         self.call_with_timeout(req, PIPE_CALL_DEFAULT_TIMEOUT)
     }
 
-    pub fn sync_hotkey_relay(&self, hotkey_mask: u32, alttab_session_active: bool) {
+    /// Synchronously records desired Helper `Alt+Tab` relay state and bumps the monotonic
+    /// `alttab_relay_gen` token so delayed background teardown RPCs from an earlier session
+    /// cannot overwrite a newer Elevated Helper `Alt+Tab` session.
+    pub fn mark_alttab_relay_active(&self, active: bool) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.desired_alttab_active = active;
+        self.alttab_relay_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Synchronizes the Helper hotkey relay strictly if `alttab_relay_gen` still equals
+    /// `expected_gen` both before and after acquiring `rpc_ctrl_lock`.
+    pub fn sync_hotkey_relay_if_gen(
+        &self,
+        hotkey_mask: u32,
+        alttab_session_active: bool,
+        expected_gen: u64,
+    ) {
+        if self.alttab_relay_gen.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.alttab_relay_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
             g.desired_hotkey_mask = hotkey_mask;
             g.desired_alttab_active = alttab_session_active;
         }
         let _ctrl = self.rpc_ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.alttab_relay_gen.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
         let (mask, alttab, client) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.alttab_relay_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
             if !g.status.connected || g.status.version_mismatch {
                 return;
             }
@@ -5277,6 +5307,16 @@ impl HelperRuntime {
                 st.elevated_relay_active = relay_active;
             });
         }
+    }
+
+    pub fn sync_hotkey_relay(&self, hotkey_mask: u32, alttab_session_active: bool) {
+        let gen = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.desired_hotkey_mask = hotkey_mask;
+            g.desired_alttab_active = alttab_session_active;
+            self.alttab_relay_gen.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        self.sync_hotkey_relay_if_gen(hotkey_mask, alttab_session_active, gen);
     }
 
     pub fn clear_etw_net_rates(&self) {
@@ -6930,5 +6970,50 @@ mod tests {
             .is_ok());
         drop(client);
         assert!(srv_thread.join().expect("server joined").is_ok());
+    }
+
+    #[test]
+    fn stale_alttab_relay_gen_skips_teardown_sync() {
+        let rt = HelperRuntime::new("3.3.2", HOTKEY_MASK_ALTTAB);
+
+        // 1. Pre-lock stale generation abort: teardown captures gen1, then a new Helper Alt+Tab
+        //    session starts (gen2, desired_alttab_active=true). Stale teardown must NOT clobber state.
+        let teardown_gen = rt.mark_alttab_relay_active(false);
+        let new_session_gen = rt.mark_alttab_relay_active(true);
+        assert!(new_session_gen > teardown_gen);
+
+        rt.sync_hotkey_relay_if_gen(0, false, teardown_gen);
+        {
+            let g = rt.inner.lock().unwrap();
+            assert!(
+                g.desired_alttab_active,
+                "stale teardown must not clear desired_alttab_active"
+            );
+            assert_eq!(
+                g.desired_hotkey_mask, HOTKEY_MASK_ALTTAB,
+                "stale teardown must not overwrite desired_hotkey_mask"
+            );
+        }
+
+        // 2. Post-rpc_ctrl_lock stale generation abort: thread enters sync_hotkey_relay_if_gen with
+        //    gen3 while rpc_ctrl_lock is held; before lock release, a new Helper session bumps gen4.
+        let gen3 = rt.mark_alttab_relay_active(false);
+        let ctrl_guard = rt.rpc_ctrl_lock.lock().unwrap();
+        let rt_bg = Arc::clone(&rt);
+        let bg = std::thread::spawn(move || {
+            rt_bg.sync_hotkey_relay_if_gen(HOTKEY_MASK_ALTTAB, false, gen3);
+        });
+        // Wait briefly for bg thread to park on rpc_ctrl_lock, then start a new Helper session
+        std::thread::sleep(Duration::from_millis(20));
+        let gen4 = rt.mark_alttab_relay_active(true);
+        assert!(gen4 > gen3);
+        drop(ctrl_guard);
+        bg.join().expect("bg sync joined");
+
+        let g = rt.inner.lock().unwrap();
+        assert!(
+            g.desired_alttab_active,
+            "stale post-lock teardown must not clear newly opened session"
+        );
     }
 }

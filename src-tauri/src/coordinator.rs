@@ -864,6 +864,10 @@ impl HotkeyRelayDeduplicator {
         self.last_relay_event_id = 0;
     }
 
+    pub fn clear_alttab_step_dedup(&mut self) {
+        self.last_alttab_step = None;
+    }
+
     pub fn accept(
         &mut self,
         source: HotkeyEventSource,
@@ -899,6 +903,13 @@ impl HotkeyRelayDeduplicator {
                 }
             }
             *slot = Some((source, now_ms));
+        }
+
+        if matches!(
+            kind,
+            HotkeyRelayKind::AltTabCommit | HotkeyRelayKind::AltTabCancel
+        ) {
+            self.last_alttab_step = None;
         }
 
         true
@@ -1159,6 +1170,10 @@ impl WindowCoordinator {
         self.hotkey_relay_dedup.reset_relay_session();
     }
 
+    pub fn clear_alttab_step_dedup(&mut self) {
+        self.hotkey_relay_dedup.clear_alttab_step_dedup();
+    }
+
     pub fn accept_hotkey_event(
         &mut self,
         source: HotkeyEventSource,
@@ -1269,6 +1284,7 @@ impl WindowCoordinator {
             || self.active_flyout.is_some()
             || self.fullscreen_overlay_active
             || self.secondary_fullscreen_overlay_active
+            || self.is_window_visible("alttab")
     }
 
     pub fn is_any_fullscreen_overlay_active(&self) -> bool {
@@ -1845,6 +1861,407 @@ impl Drop for ModalPickerGuard<'_> {
     fn drop(&mut self) {
         let mut guard = self.coordinator.lock().unwrap_or_else(|e| e.into_inner());
         guard.end_modal_picker();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative Alt+Tab Window Switcher Session & DPI+TextScale Layout (`AD-12`)
+// ---------------------------------------------------------------------------
+
+/// Computes balanced column count for the Alt+Tab window grid (always `1` in compact list mode).
+pub fn compute_alttab_grid_columns(
+    item_count: usize,
+    compact_mode: bool,
+    max_cols_fit: usize,
+) -> usize {
+    if compact_mode || item_count == 0 {
+        return 1;
+    }
+    let max_cols = max_cols_fit.clamp(1, 5);
+    match item_count {
+        1..=4 => item_count.min(max_cols).max(1),
+        5..=6 => 3usize.min(max_cols).max(1),
+        7..=8 => 4usize.min(max_cols).max(1),
+        _ => max_cols,
+    }
+}
+
+/// Computes the centered physical pixel rectangle, effective scale factor (`dpi * TextScaleFactor`),
+/// and authoritative grid column count for the `alttab` overlay on `monitor`.
+pub fn compute_alttab_overlay_rect(
+    item_count: usize,
+    compact_mode: bool,
+    monitor: &MonitorWorkArea,
+    text_scale: f64,
+) -> (PixelRect, f64, usize) {
+    let sf = compute_effective_scale(monitor.dpi, text_scale);
+    let wa = if monitor.work_area.width() > 0 && monitor.work_area.height() > 0 {
+        monitor.work_area
+    } else if monitor.monitor_rect.width() > 0 && monitor.monitor_rect.height() > 0 {
+        monitor.monitor_rect
+    } else {
+        PixelRect::new(0, 0, 1920, 1080)
+    };
+
+    let wa_w = wa.width().max(320);
+    let wa_h = wa.height().max(220);
+    let max_logical_w = ((wa_w as f64) / sf - 32.0).max(320.0);
+    let max_logical_h = ((wa_h as f64) / sf - 32.0).max(200.0);
+
+    // Root outer gutter (16px per side = 32px, matching `--pad-flyout` / `.alttab-root`)
+    // + `.alttab-shell` border (1px per side = 2px) + shell padding (16px per side = 32px) + header (36px)
+    let outer_gutter = 32.0;
+    let shell_border = 2.0;
+    let shell_pad = 32.0;
+    let header_block = 36.0;
+
+    let (logical_w, logical_h, columns) = if compact_mode {
+        let cols = 1usize;
+        let w = 500.0_f64.min(max_logical_w).max(320.0);
+        let body_h = if item_count == 0 {
+            128.0
+        } else {
+            let row_h = 44.0;
+            let gap = 4.0;
+            (item_count as f64) * row_h + ((item_count.saturating_sub(1)) as f64) * gap
+        };
+        let h = (outer_gutter + shell_border + shell_pad + header_block + body_h)
+            .min(max_logical_h.min(620.0))
+            .max(200.0);
+        (w, h, cols)
+    } else {
+        let card_w = 224.0;
+        let card_h = 152.0;
+        let gap = 10.0;
+        let max_cols_fit = (((max_logical_w - outer_gutter - shell_border - shell_pad + gap)
+            / (card_w + gap))
+            .floor() as usize)
+            .clamp(1, 5);
+        let cols = compute_alttab_grid_columns(item_count, false, max_cols_fit);
+        let rows = if item_count == 0 {
+            1
+        } else {
+            (item_count + cols - 1) / cols
+        };
+        let grid_w = if item_count == 0 {
+            420.0
+        } else {
+            (cols as f64) * card_w + ((cols.saturating_sub(1)) as f64) * gap
+        };
+        let grid_h = if item_count == 0 {
+            132.0
+        } else {
+            (rows as f64) * card_h + ((rows.saturating_sub(1)) as f64) * gap
+        };
+        let w = (outer_gutter + shell_border + shell_pad + grid_w)
+            .min(max_logical_w)
+            .max(320.0);
+        let h = (outer_gutter + shell_border + shell_pad + header_block + grid_h)
+            .min(max_logical_h.min(720.0))
+            .max(220.0);
+        (w, h, cols)
+    };
+
+    let max_w_px = (wa_w - 16).max(240);
+    let max_h_px = (wa_h - 16).max(160);
+    let w_px = ((logical_w * sf).round() as i32).clamp(240.min(max_w_px), max_w_px);
+    let h_px = ((logical_h * sf).round() as i32).clamp(160.min(max_h_px), max_h_px);
+
+    let left = wa.left + (wa_w - w_px) / 2;
+    let top = wa.top + (wa_h - h_px) / 2;
+    (PixelRect::new(left, top, left + w_px, top + h_px), sf, columns)
+}
+
+/// Serializable authoritative Alt+Tab session snapshot pushed to `AltTabView`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AltTabSessionPayload {
+    pub active: bool,
+    pub session_id: u64,
+    pub items: Vec<crate::windows_tracker::AltTabWindowItem>,
+    pub selected_index: Option<usize>,
+    pub selected_hwnd: Option<isize>,
+    pub columns: usize,
+    pub compact_mode: bool,
+    pub current_monitor_only: bool,
+    pub active_monitor_id: String,
+}
+
+/// Focus-loss grace window in milliseconds immediately after opening `alttab` so transient
+/// WebView2 / elevated-window focus handoff jitter never immediately cancels the switcher.
+pub const ALTTAB_OPEN_FOCUS_GRACE_MS: u64 = 160;
+
+/// Pure, authoritative Rust state machine for the Window Switcher (`Alt+Tab` / `Alt+Shift+Tab`).
+/// Owns MRU items, active selection, grid columns, compact/monitor scope, and directional wrap so
+/// even a sub-frame Alt+Tab quick tap commits the exact selected window deterministically (`AD-11`).
+#[derive(Debug, Clone)]
+pub struct AltTabSession {
+    active: bool,
+    session_id: u64,
+    opened_at_ms: u64,
+    items: Vec<crate::windows_tracker::AltTabWindowItem>,
+    selected_index: Option<usize>,
+    columns: usize,
+    compact_mode: bool,
+    current_monitor_only: bool,
+    active_monitor_id: String,
+    overlay_rect_px: Option<PixelRect>,
+    effective_scale: f64,
+}
+
+impl Default for AltTabSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AltTabSession {
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            session_id: 0,
+            opened_at_ms: 0,
+            items: Vec::new(),
+            selected_index: None,
+            columns: 1,
+            compact_mode: false,
+            current_monitor_only: false,
+            active_monitor_id: String::new(),
+            overlay_rect_px: None,
+            effective_scale: 1.0,
+        }
+    }
+
+    /// Returns `true` when `WindowEvent::Focused(false)` on `alttab` should cancel the session
+    /// (active session past the `ALTTAB_OPEN_FOCUS_GRACE_MS` startup grace window).
+    pub fn should_cancel_on_focus_lost(&self, now_ms: u64) -> bool {
+        if !self.active {
+            return false;
+        }
+        now_ms >= self.opened_at_ms
+            && now_ms.saturating_sub(self.opened_at_ms) >= ALTTAB_OPEN_FOCUS_GRACE_MS
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn compact_mode(&self) -> bool {
+        self.compact_mode
+    }
+
+    pub fn current_monitor_only(&self) -> bool {
+        self.current_monitor_only
+    }
+
+    pub fn active_monitor_id(&self) -> &str {
+        &self.active_monitor_id
+    }
+
+    pub fn overlay_rect_px(&self) -> Option<PixelRect> {
+        self.overlay_rect_px
+    }
+
+    pub fn items(&self) -> &[crate::windows_tracker::AltTabWindowItem] {
+        &self.items
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected_index
+    }
+
+    pub fn selected_hwnd(&self) -> Option<isize> {
+        self.selected_index
+            .and_then(|idx| self.items.get(idx))
+            .map(|item| item.hwnd)
+    }
+
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    pub fn snapshot(&self) -> AltTabSessionPayload {
+        AltTabSessionPayload {
+            active: self.active,
+            session_id: self.session_id,
+            items: self.items.clone(),
+            selected_index: self.selected_index,
+            selected_hwnd: self.selected_hwnd(),
+            columns: self.columns,
+            compact_mode: self.compact_mode,
+            current_monitor_only: self.current_monitor_only,
+            active_monitor_id: self.active_monitor_id.clone(),
+        }
+    }
+
+    /// Starts a fresh Alt+Tab session with MRU-ordered `items`.
+    /// Initial selection: forward -> index `1`, reverse -> `len - 1`, 1 item -> `0`, 0 items -> `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        &mut self,
+        items: Vec<crate::windows_tracker::AltTabWindowItem>,
+        reverse: bool,
+        columns: usize,
+        compact_mode: bool,
+        current_monitor_only: bool,
+        active_monitor_id: String,
+        overlay_rect_px: PixelRect,
+        effective_scale: f64,
+        opened_at_ms: u64,
+    ) -> AltTabSessionPayload {
+        self.session_id = self.session_id.wrapping_add(1).max(1);
+        self.opened_at_ms = opened_at_ms;
+        self.active = true;
+        self.selected_index = match items.len() {
+            0 => None,
+            1 => Some(0),
+            n => Some(if reverse { n - 1 } else { 1 }),
+        };
+        self.items = items;
+        self.columns = if compact_mode { 1 } else { columns.max(1) };
+        self.compact_mode = compact_mode;
+        self.current_monitor_only = current_monitor_only;
+        self.active_monitor_id = active_monitor_id;
+        self.overlay_rect_px = Some(overlay_rect_px);
+        self.effective_scale = effective_scale;
+        self.snapshot()
+    }
+
+    /// Steps selection forward (`Tab`) or backward (`Shift+Tab`) with wrap-around.
+    pub fn step(&mut self, reverse: bool) -> AltTabSessionPayload {
+        if !self.active {
+            return self.snapshot();
+        }
+        let n = self.items.len();
+        self.selected_index = match n {
+            0 => None,
+            1 => Some(0),
+            _ => {
+                let cur = self.selected_index.unwrap_or(0).min(n - 1);
+                if reverse {
+                    Some((cur + n - 1) % n)
+                } else {
+                    Some((cur + 1) % n)
+                }
+            }
+        };
+        self.snapshot()
+    }
+
+    /// Moves selection in 2D grid mode (`columns > 1`) or 1-column compact list mode (`columns == 1`).
+    pub fn navigate(&mut self, direction: crate::win_shell::AltTabDirection) -> Option<AltTabSessionPayload> {
+        if !self.active {
+            return None;
+        }
+        let n = self.items.len();
+        if n == 0 {
+            self.selected_index = None;
+            return Some(self.snapshot());
+        }
+        if n == 1 {
+            self.selected_index = Some(0);
+            return Some(self.snapshot());
+        }
+
+        let cur = self.selected_index.unwrap_or(0).min(n - 1);
+        let cols = if self.compact_mode {
+            1
+        } else {
+            self.columns.max(1)
+        };
+
+        let next = match direction {
+            crate::win_shell::AltTabDirection::Left => (cur + n - 1) % n,
+            crate::win_shell::AltTabDirection::Right => (cur + 1) % n,
+            crate::win_shell::AltTabDirection::Up => {
+                if cols <= 1 {
+                    (cur + n - 1) % n
+                } else if cur >= cols {
+                    cur - cols
+                } else {
+                    let last_row = (n - 1) / cols;
+                    let col = cur % cols;
+                    let candidate = last_row * cols + col;
+                    if candidate < n {
+                        candidate
+                    } else {
+                        n - 1
+                    }
+                }
+            }
+            crate::win_shell::AltTabDirection::Down => {
+                if cols <= 1 {
+                    (cur + 1) % n
+                } else if cur + cols < n {
+                    cur + cols
+                } else {
+                    let cur_row = cur / cols;
+                    let last_row = (n - 1) / cols;
+                    if cur_row < last_row {
+                        n - 1
+                    } else {
+                        cur % cols
+                    }
+                }
+            }
+        };
+
+        self.selected_index = Some(next);
+        Some(self.snapshot())
+    }
+
+    /// Updates authoritative selection by hovered/focused HWND.
+    pub fn select_hwnd(&mut self, hwnd: isize) -> bool {
+        if !self.active || hwnd == 0 {
+            return false;
+        }
+        if let Some(pos) = self.items.iter().position(|w| w.hwnd == hwnd) {
+            self.selected_index = Some(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates layout geometry & columns (e.g. after closing a card in place).
+    pub fn update_layout(&mut self, columns: usize, overlay_rect_px: PixelRect, effective_scale: f64) {
+        self.columns = if self.compact_mode { 1 } else { columns.max(1) };
+        self.overlay_rect_px = Some(overlay_rect_px);
+        self.effective_scale = effective_scale;
+    }
+
+    /// Removes `hwnd` from the active session and clamps selection cleanly to a neighbor (or `None`).
+    /// Returns `true` if `hwnd` was found and removed.
+    pub fn remove_hwnd(&mut self, hwnd: isize) -> bool {
+        if !self.active || hwnd == 0 {
+            return false;
+        }
+        let Some(pos) = self.items.iter().position(|w| w.hwnd == hwnd) else {
+            return false;
+        };
+        self.items.remove(pos);
+        if self.items.is_empty() {
+            self.selected_index = None;
+        } else if let Some(sel) = self.selected_index {
+            if pos < sel {
+                self.selected_index = Some(sel - 1);
+            } else if pos == sel {
+                self.selected_index = Some(sel.min(self.items.len() - 1));
+            }
+        }
+        true
+    }
+
+    /// Closes the session and clears active state immediately.
+    pub fn close(&mut self) {
+        self.active = false;
+        self.items.clear();
+        self.selected_index = None;
+        self.overlay_rect_px = None;
     }
 }
 
@@ -3892,5 +4309,207 @@ mod tests {
             Some(1),
             1500,
         ));
+
+        // Rapid (< 140ms) cross-source Alt+Tab back-and-forth after Commit or Cancel is NOT dropped
+        assert!(coord.accept_hotkey_event(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::AltTabStep { reverse: false },
+            None,
+            2000,
+        ));
+        assert!(coord.accept_hotkey_event(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::AltTabCommit,
+            None,
+            2040,
+        ));
+        // Only 60ms after LocalMediumIl step (< 140ms), ElevatedHelperRelay starts new Alt+Tab session
+        assert!(
+            coord.accept_hotkey_event(
+                HotkeyEventSource::ElevatedHelperRelay,
+                HotkeyRelayKind::AltTabStep { reverse: false },
+                Some(2),
+                2060,
+            ),
+            "AltTabCommit must clear cross-source AltTabStep dedup window"
+        );
+        // Cancel also clears cross-source AltTabStep dedup window (< 140ms -> LocalMediumIl)
+        assert!(coord.accept_hotkey_event(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::AltTabCancel,
+            Some(3),
+            2090,
+        ));
+        assert!(
+            coord.accept_hotkey_event(
+                HotkeyEventSource::LocalMediumIl,
+                HotkeyRelayKind::AltTabStep { reverse: true },
+                None,
+                2110,
+            ),
+            "AltTabCancel must clear cross-source AltTabStep dedup window"
+        );
+        // Explicit clear_alttab_step_dedup (e.g. hide/mouse-commit/focus-loss) also clears dedup
+        coord.clear_alttab_step_dedup();
+        assert!(coord.accept_hotkey_event(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::AltTabStep { reverse: false },
+            Some(4),
+            2130,
+        ));
+    }
+
+    #[test]
+    fn alttab_session_selection_navigation_removal_and_overlay_dpi_sizing() {
+        use crate::win_shell::AltTabDirection;
+        use crate::windows_tracker::AltTabWindowItem;
+
+        let mk = |hwnd: isize| AltTabWindowItem {
+            hwnd,
+            pid: hwnd as u32,
+            title: format!("Window {hwnd}"),
+            app_name: format!("App {hwnd}"),
+            exe_path: String::new(),
+            aumid: None,
+            icon_key: None,
+            icon_data: None,
+            monitor_id: r"\\.\DISPLAY1".to_string(),
+            is_active: hwnd == 10,
+            is_minimized: false,
+            is_own_desktop: false,
+            own_label: None,
+        };
+
+        let mon = MonitorWorkArea {
+            id: r"\\.\DISPLAY1".to_string(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 1920, 1080),
+            work_area: PixelRect::new(0, 0, 1920, 1016),
+            dpi: 144, // 1.5x
+        };
+
+        // 1. 4 windows: forward -> index 1 (W1), reverse -> index 3 (W3)
+        let mut sess = AltTabSession::new();
+        assert!(!sess.should_cancel_on_focus_lost(5000));
+        let (rect, sf, cols) = compute_alttab_overlay_rect(4, false, &mon, 1.5); // 2.25x effective scale
+        assert!((sf - 2.25).abs() < 0.001);
+        assert!(rect.left >= mon.work_area.left && rect.right <= mon.work_area.right);
+        assert!(rect.top >= mon.work_area.top && rect.bottom <= mon.work_area.bottom);
+        assert!(cols >= 1 && cols <= 4);
+
+        // Verify 100% DPI height includes 32px outer gutter + 2px shell border + 32px pad + 36px header + grid
+        let mon_1x = MonitorWorkArea { dpi: 96, ..mon.clone() };
+        let (rect_1x, _, cols_1x) = compute_alttab_overlay_rect(6, false, &mon_1x, 1.0);
+        assert_eq!(cols_1x, 3);
+        // 32 (outer) + 2 (border) + 32 (pad) + 36 (header) + (2*152 + 10 = 314) = 416px
+        assert_eq!(rect_1x.height(), 416);
+        // 32 (outer) + 2 (border) + 32 (pad) + (3*224 + 2*10 = 692) = 758px
+        assert_eq!(rect_1x.width(), 758);
+
+        let snap_fwd = sess.open(
+            vec![mk(10), mk(20), mk(30), mk(40)],
+            false,
+            4,
+            false,
+            false,
+            mon.id.clone(),
+            rect,
+            sf,
+            1000,
+        );
+        assert_eq!(snap_fwd.selected_index, Some(1));
+        assert_eq!(snap_fwd.selected_hwnd, Some(20));
+
+        // Focus-loss grace window (`ALTTAB_OPEN_FOCUS_GRACE_MS = 160ms`)
+        assert!(!sess.should_cancel_on_focus_lost(1000));
+        assert!(!sess.should_cancel_on_focus_lost(1000 + ALTTAB_OPEN_FOCUS_GRACE_MS - 1));
+        assert!(sess.should_cancel_on_focus_lost(1000 + ALTTAB_OPEN_FOCUS_GRACE_MS));
+
+        let snap_rev = sess.open(
+            vec![mk(10), mk(20), mk(30), mk(40)],
+            true,
+            4,
+            false,
+            false,
+            mon.id.clone(),
+            rect,
+            sf,
+            2000,
+        );
+        assert_eq!(snap_rev.selected_index, Some(3));
+        assert_eq!(snap_rev.selected_hwnd, Some(40));
+
+        // Step wrap-around forward and reverse
+        assert_eq!(sess.step(false).selected_index, Some(0));
+        assert_eq!(sess.step(true).selected_index, Some(3));
+
+        // 2. 1 window -> index 0; 0 windows -> None
+        let single = sess.open(vec![mk(10)], false, 1, false, false, mon.id.clone(), rect, sf, 2100);
+        assert_eq!(single.selected_index, Some(0));
+        assert_eq!(single.selected_hwnd, Some(10));
+        let empty = sess.open(vec![], false, 1, false, false, mon.id.clone(), rect, sf, 2200);
+        assert_eq!(empty.selected_index, None);
+        assert_eq!(empty.selected_hwnd, None);
+
+        // 3. Multi-column grid directional navigation (5 items in 3 cols: [0,1,2] / [3,4])
+        sess.open(
+            vec![mk(1), mk(2), mk(3), mk(4), mk(5)],
+            false,
+            3,
+            false,
+            false,
+            mon.id.clone(),
+            rect,
+            sf,
+            2300,
+        );
+        assert_eq!(sess.selected_index(), Some(1));
+        assert_eq!(sess.navigate(AltTabDirection::Down).unwrap().selected_index, Some(4));
+        assert_eq!(sess.navigate(AltTabDirection::Down).unwrap().selected_index, Some(1));
+        assert_eq!(sess.navigate(AltTabDirection::Right).unwrap().selected_index, Some(2));
+        // Row 0 col 2 Down clamps to last item (4) in partial last row
+        assert_eq!(sess.navigate(AltTabDirection::Down).unwrap().selected_index, Some(4));
+        assert_eq!(sess.navigate(AltTabDirection::Up).unwrap().selected_index, Some(1));
+        assert_eq!(sess.navigate(AltTabDirection::Left).unwrap().selected_index, Some(0));
+        assert_eq!(sess.navigate(AltTabDirection::Left).unwrap().selected_index, Some(4));
+
+        // 4. Compact 1-col list navigation wraps vertically
+        let (c_rect, c_sf, c_cols) = compute_alttab_overlay_rect(3, true, &mon, 1.0);
+        assert_eq!(c_cols, 1);
+        assert!(c_rect.width() > 0 && c_rect.height() > 0);
+        sess.open(
+            vec![mk(1), mk(2), mk(3)],
+            false,
+            c_cols,
+            true,
+            true,
+            mon.id.clone(),
+            c_rect,
+            c_sf,
+            2400,
+        );
+        assert_eq!(sess.selected_index(), Some(1));
+        assert_eq!(sess.navigate(AltTabDirection::Down).unwrap().selected_index, Some(2));
+        assert_eq!(sess.navigate(AltTabDirection::Down).unwrap().selected_index, Some(0));
+        assert_eq!(sess.navigate(AltTabDirection::Up).unwrap().selected_index, Some(2));
+
+        // 5. Hover selection + in-place card removal re-selects neighbor cleanly
+        assert!(sess.select_hwnd(2));
+        assert_eq!(sess.selected_hwnd(), Some(2));
+        assert!(sess.remove_hwnd(2)); // removes index 1 -> clamps to index 1 (hwnd 3)
+        assert_eq!(sess.selected_hwnd(), Some(3));
+        assert!(sess.remove_hwnd(3)); // removes last -> clamps to index 0 (hwnd 1)
+        assert_eq!(sess.selected_hwnd(), Some(1));
+        assert!(sess.remove_hwnd(1)); // empty -> None
+        assert_eq!(sess.selected_hwnd(), None);
+        assert!(sess.items().is_empty());
+
+        // 6. WindowCoordinator::has_open_overlay reports true while alttab is visible (for click-outside cancel)
+        let mut coord = WindowCoordinator::new();
+        assert!(!coord.has_open_overlay());
+        coord.show_shell_window("alttab").unwrap();
+        assert!(coord.has_open_overlay());
+        coord.hide_shell_window("alttab").unwrap();
+        assert!(!coord.has_open_overlay());
     }
 }

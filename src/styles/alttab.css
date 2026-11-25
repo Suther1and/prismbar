@@ -1,0 +1,573 @@
+/* ==========================================================================
+   PrismBar 2.0 — Window Switcher (`Alt+Tab` / `Alt+Shift+Tab`)
+   Architectural Obsidian matte surface with alpha=0 SVG cutouts (`AD-12`),
+   zero backdrop blur, zero vertical hover jump, >=24x24 close targets,
+   and 6px custom dark scrollbars.
+   ========================================================================== */
+
+.alttab-root {
+  width: 100vw;
+  height: 100vh;
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: transparent;
+  color: var(--ink-primary, #f4f4f6);
+  font-family: var(--font-ui);
+  color-scheme: dark;
+  user-select: none;
+  -webkit-user-select: none;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.alttab-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-modal, 16px);
+  background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
+  border: 1px solid var(--border-strong, rgba(244, 244, 246, 0.155));
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.64), 0 6px 14px rgba(0, 0, 0, 0.48);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* When live DWM thumbnails are active on `alttab-thumbs`, `.alttab-backdrop-svg`
+   paints the matte shell + cards + letterbox wells through an SVG alpha=0 mask. */
+.alttab-shell.has-live-cutouts {
+  background: transparent !important;
+}
+
+.alttab-backdrop-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  display: block;
+}
+
+.alttab-content {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  background: transparent;
+}
+
+.alttab-header {
+  height: 24px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px;
+}
+
+.alttab-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.alttab-title {
+  font-family: var(--font-display);
+  font-size: max(11px, calc(13px * var(--font-scale, 1)));
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink-primary, #f4f4f6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alttab-kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-secondary, #a6a6b2);
+  flex-shrink: 0;
+}
+
+.alttab-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.alttab-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-secondary, #a6a6b2);
+}
+
+.alttab-counter {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-muted, #9494a3);
+}
+
+.alttab-error-banner {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: rgba(var(--danger-rgb, 217, 85, 85), 0.14);
+  border: 1px solid rgba(var(--danger-rgb, 217, 85, 85), 0.36);
+  color: var(--danger-ink, #fca5a5);
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 500;
+  line-height: 1.32;
+}
+
+.alttab-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(244, 244, 246, 0.16) transparent;
+}
+
+.alttab-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.alttab-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.alttab-scroll::-webkit-scrollbar-thumb {
+  background: rgba(244, 244, 246, 0.16);
+  border-radius: 9999px;
+}
+
+.alttab-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(244, 244, 246, 0.28);
+}
+
+/* --- Grid Mode (`Сетка с превью`) --- */
+.alttab-grid {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.alttab-card {
+  position: relative;
+  height: 152px;
+  padding: 10px;
+  border-radius: var(--radius-lg, 12px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  outline: none;
+  transition:
+    border-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
+    background-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.alttab-shell.has-live-cutouts .alttab-card {
+  background: transparent !important;
+}
+
+.alttab-card:hover {
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.alttab-card.is-active {
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--accent, #d95826);
+  box-shadow: inset 0 0 0 1px var(--accent-border, rgba(217, 88, 38, 0.36));
+}
+
+.alttab-card:focus-visible {
+  border-color: var(--accent, #d95826);
+  box-shadow: 0 0 0 2px var(--accent-focus, rgba(217, 88, 38, 0.64));
+}
+
+.alttab-close-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: var(--radius-xs, 6px);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  background: rgba(14, 14, 17, 0.92);
+  color: var(--ink-secondary, #a6a6b2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  z-index: 3;
+  transition:
+    opacity calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
+    background-color calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
+    color calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
+    border-color calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out);
+}
+
+.alttab-card:hover .alttab-close-btn,
+.alttab-card.is-active .alttab-close-btn,
+.alttab-card:focus-within .alttab-close-btn,
+.alttab-compact-row:hover .alttab-close-btn,
+.alttab-compact-row.is-active .alttab-close-btn,
+.alttab-compact-row:focus-within .alttab-close-btn {
+  opacity: 1;
+}
+
+.alttab-close-btn:hover {
+  background: rgba(var(--danger-rgb, 217, 85, 85), 0.24);
+  border-color: rgba(var(--danger-rgb, 217, 85, 85), 0.45);
+  color: var(--danger-ink, #fca5a5);
+}
+
+.alttab-close-btn:focus-visible {
+  opacity: 1;
+  box-shadow: 0 0 0 2px var(--accent-focus, rgba(217, 88, 38, 0.64));
+}
+
+.alttab-thumb-slot {
+  position: relative;
+  flex: 1;
+  min-height: 98px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  background: var(--bg-canvas, #0e0e11);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.alttab-thumb-slot.is-live-hole {
+  background: transparent !important;
+}
+
+.alttab-fallback-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.alttab-fallback-matte {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
+  background: var(--bg-canvas, #0e0e11);
+}
+
+.alttab-fallback-icon {
+  width: 30px;
+  height: 30px;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+.alttab-fallback-monogram {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 600;
+  color: var(--ink-secondary, #a6a6b2);
+}
+
+.alttab-min-badge {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-muted, #9494a3);
+}
+
+/* Browser-only matte miniature UI preview (never rendered over live DWM holes in Tauri) */
+.alttab-preview-wire {
+  width: 100%;
+  height: 100%;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-canvas, #0e0e11);
+}
+
+.alttab-preview-wire-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.alttab-preview-wire-app {
+  font-family: var(--font-mono);
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-secondary, #a6a6b2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alttab-preview-wire-pill {
+  width: 18px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--bg-surface-3, #282831);
+  flex-shrink: 0;
+}
+
+.alttab-preview-wire-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 34px 1fr;
+  gap: 6px;
+  min-height: 0;
+}
+
+.alttab-preview-wire-rail {
+  border-radius: 5px;
+  background: var(--bg-surface-1, #17171c);
+}
+
+.alttab-preview-wire-main {
+  border-radius: 5px;
+  background: var(--bg-surface-1, #17171c);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.alttab-preview-wire-bar {
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--bg-surface-3, #282831);
+}
+
+.alttab-preview-wire-bar.is-accent {
+  background: var(--accent, #d95826);
+  opacity: 0.55;
+}
+
+.alttab-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.alttab-app-icon {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+  border-radius: 4px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.alttab-app-icon-fallback {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 600;
+  color: var(--ink-secondary, #a6a6b2);
+  flex-shrink: 0;
+}
+
+.alttab-card-title {
+  flex: 1;
+  min-width: 0;
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 500;
+  line-height: 1.32;
+  color: var(--ink-primary, #f4f4f6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --- Compact List Mode (`Компактный список`, zero DWM thumbnails) --- */
+.alttab-compact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.alttab-compact-row {
+  position: relative;
+  height: 44px;
+  padding: 0 38px 0 12px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  outline: none;
+  transition:
+    border-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
+    background-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.alttab-compact-row:hover {
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.alttab-compact-row.is-active {
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--accent, #d95826);
+  box-shadow: inset 0 0 0 1px var(--accent-border, rgba(217, 88, 38, 0.36));
+}
+
+.alttab-compact-row:focus-visible {
+  border-color: var(--accent, #d95826);
+  box-shadow: 0 0 0 2px var(--accent-focus, rgba(217, 88, 38, 0.64));
+}
+
+.alttab-compact-row .alttab-close-btn {
+  top: 9px;
+  right: 8px;
+}
+
+.alttab-compact-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.alttab-compact-title {
+  font-size: max(11px, calc(13px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-primary, #f4f4f6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alttab-compact-app {
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-muted, #9494a3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* --- Empty State --- */
+.alttab-empty {
+  flex: 1;
+  min-height: 116px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  color: var(--ink-muted, #9494a3);
+  text-align: center;
+}
+
+.alttab-empty-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-secondary, #a6a6b2);
+}
+
+.alttab-empty-label {
+  font-size: max(11px, calc(13px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-secondary, #a6a6b2);
+}
+
+/* --- Reduced Motion & Hidden Window Pause (`AD-9` §5) --- */
+@media (prefers-reduced-motion: reduce) {
+  .alttab-card,
+  .alttab-compact-row,
+  .alttab-close-btn {
+    transition: none !important;
+  }
+}
+
+:root[data-window-hidden="true"] .alttab-shell,
+:root[data-window-hidden="true"] .alttab-shell * {
+  animation-play-state: paused !important;
+  transition: none !important;
+}

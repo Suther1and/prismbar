@@ -57,15 +57,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, PostQuitMessage, PostThreadMessageW,
+    DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetAncestor, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetShellWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostQuitMessage, PostThreadMessageW,
     RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, SetWindowsHookExW, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
-    TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, GWLP_WNDPROC,
-    GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SHOW_WINDOW_CMD, SM_CXSCREEN,
+    TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GA_ROOT, GWLP_USERDATA,
+    GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SHOW_WINDOW_CMD, SM_CXSCREEN,
     SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SPI_SETWORKAREA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
@@ -117,7 +117,8 @@ pub const HOTKEY_MASK_ANY_WIN_CHORD: u32 = HOTKEY_MASK_START_WIN
 pub const HOTKEY_MASK_DEFAULT: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
-    | HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC;
+    | HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC
+    | HOTKEY_MASK_ALTTAB;
 pub const HOTKEY_MASK_ALL: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
@@ -174,6 +175,7 @@ static OSD_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static FLYOUT_NON_ACTIVATING: AtomicBool = AtomicBool::new(false);
 static HOTKEY_ROUTER_MASK: AtomicU32 = AtomicU32::new(HOTKEY_MASK_DEFAULT);
 static ALTTAB_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ALTTAB_HELPER_OWNS_SESSION: AtomicBool = AtomicBool::new(false);
 static LATCHED_MODIFIERS_MASK: AtomicU8 = AtomicU8::new(0);
 static EMERGENCY_LL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static WINDOW_GLIDE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -244,6 +246,22 @@ pub fn is_alttab_session_active() -> bool {
 
 pub fn clear_alttab_session_active() {
     ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+    ALTTAB_HELPER_OWNS_SESSION.store(false, Ordering::Release);
+}
+
+pub(crate) fn set_alttab_helper_owns_session(owned: bool) {
+    ALTTAB_HELPER_OWNS_SESSION.store(owned, Ordering::Release);
+}
+
+/// Atomically clears `ALTTAB_HELPER_OWNS_SESSION` and returns whether the Elevated Helper
+/// owned the closing `Alt+Tab` session.
+pub(crate) fn take_alttab_helper_owns_session() -> bool {
+    ALTTAB_HELPER_OWNS_SESSION.swap(false, Ordering::AcqRel)
+}
+
+/// Returns `true` while the Elevated Helper currently owns an active `Alt+Tab` session.
+pub fn is_alttab_helper_owns_session() -> bool {
+    ALTTAB_HELPER_OWNS_SESSION.load(Ordering::Acquire)
 }
 
 pub(crate) fn set_overlay_open_hint(open: bool) {
@@ -1721,6 +1739,25 @@ pub fn is_foreground_hwnd_any(hwnds: &[isize]) -> bool {
     }
     let fg_raw = unsafe { GetForegroundWindow().0 as isize };
     fg_raw != 0 && hwnds.iter().any(|&h| h != 0 && h == fg_raw)
+}
+
+/// Returns `true` when the live foreground window is `target_hwnd_raw` itself or a child window
+/// whose `GA_ROOT` ancestor is `target_hwnd_raw` (such as an embedded WebView2 host HWND).
+pub fn is_foreground_window_or_child(target_hwnd_raw: isize) -> bool {
+    if target_hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg.0 as isize == target_hwnd_raw {
+            return true;
+        }
+        let root = GetAncestor(fg, GA_ROOT);
+        !root.0.is_null() && root.0 as isize == target_hwnd_raw
+    }
 }
 
 /// Returns `true` when the live OS cursor lies inside any rect in `rects`.
@@ -4363,6 +4400,7 @@ pub fn build_modifier_release_inputs(latched_mask: u8) -> Vec<INPUT> {
 /// (must be called AFTER unhooking `WH_KEYBOARD_LL` on process exit or `Ctrl+Alt+Shift+Esc`).
 pub fn release_latched_modifiers() {
     ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+    ALTTAB_HELPER_OWNS_SESSION.store(false, Ordering::Release);
     let mask = LATCHED_MODIFIERS_MASK.swap(0, Ordering::AcqRel);
     let inputs = build_modifier_release_inputs(mask);
     if !inputs.is_empty() {
@@ -4544,6 +4582,8 @@ pub(crate) fn request_reinstall_keyboard_hook(now_ms: u64) -> bool {
 /// Posts `WM_QUIT` to the low-level keyboard hook thread, mouse hook thread, and separate WinEvent
 /// watcher thread, waiting briefly (up to 150ms) so all OS hooks unhook cleanly before `app.exit(0)`.
 pub(crate) fn stop_shell_hook_thread() {
+    ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+    ALTTAB_HELPER_OWNS_SESSION.store(false, Ordering::Release);
     let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
     if tid != 0 {
         unsafe {
@@ -5108,6 +5148,11 @@ unsafe extern "system" fn win_event_start_guard_proc(
         return;
     }
     notify_desktop_activity();
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::windows_tracker::record_window_mru(hwnd.0 as isize);
+        }));
+    }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !NATIVE_HIDDEN.load(Ordering::Acquire)
             || is_restore_in_progress()
@@ -5306,6 +5351,7 @@ where
             WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
             WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
             ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+            ALTTAB_HELPER_OWNS_SESSION.store(false, Ordering::Release);
             LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
             EMERGENCY_LL_TRIGGERED.store(false, Ordering::Release);
             let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
@@ -5353,6 +5399,7 @@ where
                     WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
                     WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
                     ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
+                    ALTTAB_HELPER_OWNS_SESSION.store(false, Ordering::Release);
                     LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
                     let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
                     hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
@@ -5594,10 +5641,18 @@ where
     let decision = HOOK_WIN_KEY_STATE
         .try_with(|cell| {
             let mut state = cell.get();
-            // Honor external UI/coordinator dismissal of the Alt+Tab overlay immediately (AD-11).
-            if state.is_alttab_session_active() && !ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire) {
+            // Honor external UI/coordinator dismissal and Elevated Helper session ownership immediately (AD-11).
+            let helper_owns_alttab = ALTTAB_HELPER_OWNS_SESSION.load(Ordering::Acquire);
+            if state.is_alttab_session_active()
+                && (!ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire) || helper_owns_alttab)
+            {
                 state.clear_alttab_session();
             }
+            let effective_router_mask = if helper_owns_alttab {
+                router_mask & !HOTKEY_MASK_ALTTAB
+            } else {
+                router_mask
+            };
             if state.is_any_win_down() && WIN_COMBO_CLICK_FLAG.swap(false, Ordering::AcqRel) {
                 state.mark_combo_used();
             } else if !state.is_any_win_down() && is_win && transition == KeyTransition::Down {
@@ -5630,7 +5685,7 @@ where
                 phys,
                 mods,
                 fg_elevated,
-                router_mask,
+                effective_router_mask,
             );
             WIN_KEY_HELD_ATOMIC.store(state.is_any_win_down(), Ordering::Release);
             ALTTAB_SESSION_ACTIVE.store(state.is_alttab_session_active(), Ordering::Release);
@@ -8611,6 +8666,85 @@ mod tests {
             |_| {},
         );
         assert!(!alt_up_swallowed);
+
+        // 4b. While Elevated Helper owns an active Alt+Tab session (`ALTTAB_HELPER_OWNS_SESSION == true`),
+        // Medium-IL WH_KEYBOARD_LL MUST yield (PASS) on Alt+Tab / Alt+Shift+Tab / arrows / Esc / Alt UP
+        // even after Medium-IL `alttab` takes foreground (`fg_elevated == false`).
+        set_alttab_helper_owns_session(true);
+        assert!(is_alttab_helper_owns_session());
+        for (msg, vk, flags, mods) in [
+            (
+                WM_SYSKEYDOWN,
+                VK_TAB.0 as u32,
+                LLKHF_ALTDOWN_FLAG,
+                RouterModifiers { ctrl: false, shift: false, alt: true },
+            ),
+            (
+                WM_SYSKEYDOWN,
+                VK_TAB.0 as u32,
+                LLKHF_ALTDOWN_FLAG,
+                RouterModifiers { ctrl: false, shift: true, alt: true },
+            ),
+            (
+                WM_SYSKEYDOWN,
+                VK_RIGHT.0 as u32,
+                LLKHF_ALTDOWN_FLAG,
+                RouterModifiers { ctrl: false, shift: false, alt: true },
+            ),
+            (
+                WM_SYSKEYDOWN,
+                VK_ESCAPE.0 as u32,
+                LLKHF_ALTDOWN_FLAG,
+                RouterModifiers { ctrl: false, shift: false, alt: true },
+            ),
+            (WM_KEYUP, VK_LMENU.0 as u32, 0, RouterModifiers::default()),
+        ] {
+            let swallowed = dispatch_ll_keyboard_event_routed(
+                msg,
+                vk,
+                0,
+                flags,
+                0,
+                false,
+                HOTKEY_MASK_ALL,
+                PhysicalKeySnapshot::default,
+                move |_| mods,
+                |_, _, _, _| true,
+                || {},
+                |_, _| {},
+                |_| {},
+            );
+            assert!(
+                !swallowed,
+                "Medium-IL hook must PASS vk={vk:#x} while Elevated Helper owns Alt+Tab session"
+            );
+        }
+        assert!(!ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire));
+
+        // Clearing session restores normal Medium-IL Alt+Tab ownership
+        clear_alttab_session_active();
+        assert!(!is_alttab_helper_owns_session());
+        let resumed_swallowed = dispatch_ll_keyboard_event_routed(
+            WM_SYSKEYDOWN,
+            VK_TAB.0 as u32,
+            0x0F,
+            LLKHF_ALTDOWN_FLAG,
+            0,
+            false,
+            HOTKEY_MASK_ALL,
+            PhysicalKeySnapshot::default,
+            |_| RouterModifiers {
+                ctrl: false,
+                shift: false,
+                alt: true,
+            },
+            |_, _, _, _| true,
+            || {},
+            |_, _| {},
+            |_| {},
+        );
+        assert!(resumed_swallowed);
+        clear_alttab_session_active();
 
         // 5. Emergency Ctrl+Alt+Shift+Esc preserves LATCHED_MODIFIERS_MASK for teardown release (F4)
         LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
