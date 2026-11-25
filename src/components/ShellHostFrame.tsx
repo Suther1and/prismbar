@@ -20,6 +20,7 @@ import { DESKTOP_HOST_META, RESIZE_HANDLES } from '../lib/shellHostLogic';
 import { CloseWindowIcon, PaletteIcon } from './Icons';
 import { AltTabView } from './overlays/AltTabView';
 import { OsdView } from './overlays/OsdView';
+import { ClipboardView } from './overlays/ClipboardView';
 
 export interface ShellHostFrameProps {
   label: DesktopWindowLabel;
@@ -354,17 +355,6 @@ export const DesktopHostView: React.FC<{ label: DesktopWindowLabel }> = ({ label
 );
 
 export const OverlayHostView: React.FC<{ label: OverlayWindowLabel }> = ({ label }) => {
-  useEffect(() => {
-    if (label === 'osd') return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTauri()) {
-        void hideShellWindow(label).catch(() => {});
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [label]);
-
   if (label === 'alttab') {
     return <AltTabView />;
   }
@@ -373,32 +363,5 @@ export const OverlayHostView: React.FC<{ label: OverlayWindowLabel }> = ({ label
     return <OsdView />;
   }
 
-  return (
-    <div className="shell-overlay-root" data-shell-window="clipboard">
-      <div className="shell-clipboard-card" role="dialog" aria-label="Буфер обмена">
-        <header className="shell-clipboard-head">
-          <span className="shell-host-title">Буфер обмена</span>
-          <div className="shell-host-actions">
-            <span className="shell-host-kbd">Win+V</span>
-            <button
-              type="button"
-              className="shell-win-btn is-close"
-              aria-label="Скрыть буфер обмена"
-              onClick={() => {
-                if (isTauri()) void hideShellWindow('clipboard').catch(() => {});
-              }}
-            >
-              <CloseWindowIcon className="ic12" />
-            </button>
-          </div>
-        </header>
-        <div className="shell-clipboard-body obs-scrim-surface">
-          <div className="shell-host-card">
-            <span className="shell-host-card-label">Статус хоста</span>
-            <span className="shell-host-card-value">Готов · интерфейс Win+V в Эпике 4</span>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+  return <ClipboardView />;
 };

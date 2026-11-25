@@ -119,7 +119,8 @@ pub const HOTKEY_MASK_DEFAULT: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
     | HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC
-    | HOTKEY_MASK_ALTTAB;
+    | HOTKEY_MASK_ALTTAB
+    | HOTKEY_MASK_CLIPBOARD_WIN_V;
 pub const HOTKEY_MASK_ALL: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
@@ -1423,6 +1424,18 @@ pub fn current_cursor_pos() -> Option<(i32, i32)> {
             Some((pt.x, pt.y))
         } else {
             None
+        }
+    }
+}
+
+/// Returns the current foreground HWND as a raw `isize` (or `0` when none).
+pub fn current_foreground_hwnd() -> isize {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && IsWindow(fg).as_bool() {
+            fg.0 as isize
+        } else {
+            0
         }
     }
 }
@@ -7158,13 +7171,21 @@ mod tests {
         let lwin = VK_LWIN.0;
         let rwin = VK_RWIN.0;
 
-        // Standard forwarded Win+<key> shortcuts: Win+D/R/V/Tab forward chord, Win+E emits OpenExplorer, Win+L emits LockWorkstation
-        for vk in [0x44u16, 0x52, 0x56, 0x09] {
+        // Standard forwarded Win+<key> shortcuts: Win+D/R/Tab forward chord, Win+E emits OpenExplorer, Win+V emits ToggleClipboard, Win+L emits LockWorkstation
+        for vk in [0x44u16, 0x52, 0x09] {
             assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
             assert_eq!(sm.on_key_event(vk, KeyTransition::Down, 0), WinKeyAction::None);
             assert_eq!(sm.on_key_event(vk, KeyTransition::Up, 0), WinKeyAction::None);
             assert_eq!(sm.on_key_event(lwin, KeyTransition::Up, 0), WinKeyAction::None);
         }
+        // Story 4.3: Win+V is enabled in HOTKEY_MASK_DEFAULT and emits ToggleClipboard
+        assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
+        assert_eq!(
+            sm.on_key_event(0x56u16, KeyTransition::Down, 0),
+            WinKeyAction::ToggleClipboard
+        );
+        assert_eq!(sm.on_key_event(0x56u16, KeyTransition::Up, 0), WinKeyAction::None);
+        assert_eq!(sm.on_key_event(lwin, KeyTransition::Up, 0), WinKeyAction::None);
         // Story 2.1: Win+E is enabled in HOTKEY_MASK_DEFAULT and emits OpenExplorer
         assert_eq!(sm.on_key_event(lwin, KeyTransition::Down, 0), WinKeyAction::None);
         assert_eq!(
@@ -8469,10 +8490,41 @@ mod tests {
             assert_eq!(dec_e.forward_win_chord_vk, None);
             assert_eq!(dec_e.action, WinKeyAction::OpenExplorer);
         }
+        // Story 4.3: Win+V is also enabled in HOTKEY_MASK_DEFAULT and emits ToggleClipboard
+        {
+            let mut sm_default_v = WinKeyStateMachine::new();
+            assert_eq!(
+                sm_default_v.on_ll_key_event_routed(
+                    VK_LWIN.0,
+                    KeyTransition::Down,
+                    LLKHF_EXTENDED_FLAG,
+                    0,
+                    idle,
+                    no_mods,
+                    false,
+                    HOTKEY_MASK_DEFAULT,
+                ),
+                WinHookDecision::SWALLOW
+            );
+            let dec_v = sm_default_v.on_ll_key_event_routed(
+                b'V' as u16,
+                KeyTransition::Down,
+                0,
+                0,
+                idle,
+                no_mods,
+                false,
+                HOTKEY_MASK_DEFAULT,
+            );
+            assert!(dec_v.swallow);
+            assert_eq!(dec_v.forward_win_chord_vk, None);
+            assert_eq!(dec_v.action, WinKeyAction::ToggleClipboard);
+        }
         let win_e_disabled_mask = HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X;
+        let win_v_disabled_mask = HOTKEY_MASK_DEFAULT & !HOTKEY_MASK_CLIPBOARD_WIN_V;
         for (ch, mask) in [
             (b'E', win_e_disabled_mask),
-            (b'V', HOTKEY_MASK_DEFAULT),
+            (b'V', win_v_disabled_mask),
             (b'R', HOTKEY_MASK_DEFAULT),
             (b'D', HOTKEY_MASK_DEFAULT),
         ] {

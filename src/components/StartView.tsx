@@ -13,6 +13,7 @@ import {
   checkForUpdates,
   consumePendingHandoff,
   consumeThemeRecoveryNotice,
+  copyClipboardItem,
   createSpace,
   deleteSpace,
   emptyRecycleBin,
@@ -42,6 +43,7 @@ import {
   openScreenSnip,
   openTaskManager,
   pasteClipboardEntry,
+  pasteClipboardItem,
   pickCustomIconImage,
   quitApp,
   recordFrecency,
@@ -52,6 +54,7 @@ import {
   restoreTrayApp,
   setAltTabSettings,
   setAppearanceSettings,
+  setClipboardSettings,
   setHotkeySettings,
   setMacSettings,
   setOsdSettings,
@@ -1722,8 +1725,11 @@ export const StartView: React.FC = () => {
             })
             .catch((err) => showToast(formatIpcError(err)));
           break;
-        case 'copy_clipboard':
-          ipc('copy_to_clipboard', { text: secondary.text })
+        case 'copy_clipboard': {
+          const copyOp = secondary.id
+            ? copyClipboardItem(secondary.id, false)
+            : ipc('copy_to_clipboard', { text: secondary.text });
+          copyOp
             .then(() => {
               showToast('Скопировано');
               setSearchOpen(false);
@@ -1731,6 +1737,7 @@ export const StartView: React.FC = () => {
             })
             .catch((err) => showToast(formatIpcError(err)));
           break;
+        }
       }
     },
     [platform, showToast],
@@ -1762,9 +1769,13 @@ export const StartView: React.FC = () => {
             })
             .catch((err) => showToast(formatIpcError(err)));
           break;
-        case 'paste_clipboard_entry':
-          pasteClipboardEntry(payload.args.text).catch((err) => showToast(formatIpcError(err)));
+        case 'paste_clipboard_entry': {
+          const pasteOp = payload.args.id
+            ? pasteClipboardItem(payload.args.id, false)
+            : pasteClipboardEntry(payload.args.text);
+          pasteOp.catch((err) => showToast(formatIpcError(err)));
           break;
+        }
         case 'set_audio_device':
           ipc<AudioState>('set_audio_device', payload.args)
             .then((nextAudio) => {
@@ -3591,6 +3602,10 @@ export const StartView: React.FC = () => {
           }}
           onSetOsdSettings={async (patch) => {
             const next = await setOsdSettings(patch);
+            handleApplyConfig(next);
+          }}
+          onSetClipboardSettings={async (patch) => {
+            const next = await setClipboardSettings(patch);
             handleApplyConfig(next);
           }}
           onSetAppearance={async (params) => {

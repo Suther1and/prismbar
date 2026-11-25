@@ -96,6 +96,7 @@ export function SegmentedControl<T extends string>({
           : 0;
     if (step !== 0) {
       e.preventDefault();
+      e.stopPropagation();
       for (let offset = 1; offset <= options.length; offset += 1) {
         const nextIdx = (activeIdx + step * offset + options.length) % options.length;
         const candidate = options[nextIdx];
@@ -109,6 +110,7 @@ export function SegmentedControl<T extends string>({
     }
     if (e.key === 'Home') {
       e.preventDefault();
+      e.stopPropagation();
       const first = options.findIndex((o) => !o.disabled);
       if (first >= 0) {
         onChange(options[first].value);
@@ -116,6 +118,7 @@ export function SegmentedControl<T extends string>({
       }
     } else if (e.key === 'End') {
       e.preventDefault();
+      e.stopPropagation();
       for (let i = options.length - 1; i >= 0; i -= 1) {
         if (!options[i].disabled) {
           onChange(options[i].value);

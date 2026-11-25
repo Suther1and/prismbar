@@ -12,10 +12,12 @@ import { ExplorerView } from './components/explorer/ExplorerView';
 import { TaskManagerView } from './components/taskmanager/TaskManagerView';
 import { AltTabView } from './components/overlays/AltTabView';
 import { OsdView } from './components/overlays/OsdView';
+import { ClipboardView } from './components/overlays/ClipboardView';
 import './styles/obsidian-explorer.css';
 import './styles/task-manager.css';
 import './styles/alttab.css';
 import './styles/osd.css';
+import './styles/clipboard.css';
 import {
   applyThemeProfileToDocument,
   DEFAULT_THEME_PROFILE,
@@ -117,6 +119,9 @@ if (typeof document !== 'undefined') {
     } else if (view === 'osd') {
       void onEvent<unknown>('osd-show', () => setDocumentWindowHidden(false));
       void onEvent<unknown>('osd-hidden', () => setDocumentWindowHidden(true));
+    } else if (view === 'clipboard') {
+      void onEvent<unknown>('clipboard-show', () => setDocumentWindowHidden(false));
+      void onEvent<unknown>('clipboard-hide', () => setDocumentWindowHidden(true));
     }
   }
 }
@@ -136,7 +141,7 @@ const Root: React.FC = () => {
     case 'osd':
       return <OsdView />;
     case 'clipboard':
-      return <OverlayHostView label="clipboard" />;
+      return <ClipboardView />;
     default:
       return <TaskbarView />;
   }

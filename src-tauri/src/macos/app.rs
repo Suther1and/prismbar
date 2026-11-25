@@ -2646,9 +2646,107 @@ fn get_clipboard_history() -> Vec<ClipboardEntry> {
     clipboard::get_clipboard_history()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MacClipboardVaultStats {
+    entry_count: usize,
+    pinned_count: usize,
+    image_count: usize,
+    memory_bytes: usize,
+    max_entries: usize,
+    max_memory_bytes: usize,
+    paused: bool,
+    capture_images: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MacClipboardHudState {
+    entries: Vec<ClipboardEntry>,
+    paused: bool,
+    stats: MacClipboardVaultStats,
+    settings: config::ClipboardSettings,
+    open_seq: u64,
+    visible: bool,
+}
+
+#[tauri::command]
+fn get_clipboard_hud_state(state: State<MacAppState>) -> MacClipboardHudState {
+    let entries = clipboard::get_clipboard_history();
+    let paused = clipboard::get_clipboard_paused();
+    let settings = state
+        .config
+        .lock()
+        .map(|c| c.clipboard.clone())
+        .unwrap_or_default();
+    let pinned_count = entries.iter().filter(|e| e.pinned).count();
+    let entry_count = entries.len();
+    MacClipboardHudState {
+        entries,
+        paused,
+        stats: MacClipboardVaultStats {
+            entry_count,
+            pinned_count,
+            image_count: 0,
+            memory_bytes: 0,
+            max_entries: settings.max_entries,
+            max_memory_bytes: settings.max_memory_mb * 1024 * 1024,
+            paused,
+            capture_images: settings.capture_images,
+        },
+        settings,
+        open_seq: 1,
+        visible: false,
+    }
+}
+
+#[tauri::command]
+async fn get_clipboard_image(_id: String) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
 #[tauri::command]
 fn copy_to_clipboard(text: String) -> Result<(), String> {
     clipboard::copy_to_clipboard(&text)
+}
+
+#[tauri::command]
+async fn copy_clipboard_item(id: String, _plain_text: Option<bool>) -> Result<(), String> {
+    let entry = clipboard::get_clipboard_history()
+        .into_iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| "Запись буфера обмена не найдена".to_string())?;
+    clipboard::copy_to_clipboard(&entry.text)
+}
+
+#[tauri::command]
+fn close_clipboard_hud(_restore_focus: Option<bool>) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+fn set_clipboard_settings(
+    app: AppHandle,
+    state: State<MacAppState>,
+    patch: config::ClipboardSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
+        config::set_clipboard_settings(cfg, patch.clone())
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn paste_clipboard_item(
+    app: AppHandle,
+    id: String,
+    _plain_text: Option<bool>,
+) -> Result<(), String> {
+    let entry = clipboard::get_clipboard_history()
+        .into_iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| "Запись буфера обмена не найдена".to_string())?;
+    paste_clipboard_entry(app, entry.text).await
 }
 
 #[tauri::command]
@@ -3537,12 +3635,18 @@ pub fn run() {
             open_terminal_at,
             power_action,
             get_clipboard_history,
+            get_clipboard_hud_state,
+            get_clipboard_image,
             copy_to_clipboard,
+            copy_clipboard_item,
             toggle_clip_pin,
             delete_clipboard_entry,
             set_clipboard_paused,
             get_clipboard_paused,
+            close_clipboard_hud,
+            set_clipboard_settings,
             paste_clipboard_entry,
+            paste_clipboard_item,
             clear_unpinned_clips,
             list_directory,
             get_file_thumbnails,

@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import '../../styles/spaces-v3.css';
-import { getActiveDeviceIndex } from '../../lib/flyoutLogic';
+import { formatIpcError, getActiveDeviceIndex } from '../../lib/flyoutLogic';
 import {
   addGameCombo,
+  copyClipboardItem,
   deleteClipboardEntry,
   deleteGameCombo,
   getAudioPeaks,
@@ -15,8 +16,10 @@ import {
   isTauri,
   loadGameCover,
   movePinInSpace,
+  onEvent,
   openTaskManager,
   pasteClipboardEntry,
+  pasteClipboardItem,
   seekMedia,
   selectMediaSession,
   setClipboardPaused,
@@ -588,17 +591,29 @@ function useSpaceWidgetCards({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [comboBuilderOpen]);
 
-  // Sync initial clipboard pause state when visible
+  // Sync clipboard pause state when visible (stays synced with Win+V Clipboard HUD)
   useEffect(() => {
     if (!startVisible) return;
     let active = true;
+    let unlistenPaused: (() => void) | null = null;
     getClipboardPaused()
       .then((paused) => {
         if (active) setClipPaused(Boolean(paused));
       })
       .catch(() => {});
+    if (isTauri()) {
+      void onEvent<boolean>('clipboard-paused-updated', (next) => {
+        if (active && typeof next === 'boolean') {
+          setClipPaused(next);
+        }
+      }).then((fn) => {
+        if (!active) fn();
+        else unlistenPaused = fn;
+      });
+    }
     return () => {
       active = false;
+      if (unlistenPaused) unlistenPaused();
     };
   }, [startVisible]);
 
@@ -1481,9 +1496,12 @@ function useSpaceWidgetCards({
             const displayPreview = c.preview || c.text;
             const lines = c.lineCount ?? 1;
 
-            const triggerClipPrimary = (shiftCopyOnly: boolean) => {
-              if (shiftCopyOnly) {
-                ipc('copy_to_clipboard', { text: c.text })
+            const triggerClipPrimary = (shiftPlainOrCopy: boolean) => {
+              if (shiftPlainOrCopy) {
+                const copyOp = c.id
+                  ? copyClipboardItem(c.id, false)
+                  : ipc('copy_to_clipboard', { text: c.text });
+                copyOp
                   .then(() => {
                     setCopiedClipId(c.id);
                     onShowToast('Скопировано');
@@ -1492,15 +1510,16 @@ function useSpaceWidgetCards({
                   .catch(() => onShowToast('Не удалось скопировать'));
                 return;
               }
-              pasteClipboardEntry(c.text)
+              const pasteOp = c.id
+                ? pasteClipboardItem(c.id, false)
+                : pasteClipboardEntry(c.text);
+              pasteOp
                 .then(() => {
                   setCopiedClipId(c.id);
                   window.setTimeout(() => setCopiedClipId((cur) => (cur === c.id ? null : cur)), 700);
                 })
-                .catch(() => {
-                  ipc('copy_to_clipboard', { text: c.text })
-                    .then(() => onShowToast('Скопировано в буфер'))
-                    .catch(() => onShowToast('Не удалось вставить запись'));
+                .catch((err) => {
+                  onShowToast(formatIpcError(err));
                 });
             };
 

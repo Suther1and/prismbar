@@ -613,6 +613,88 @@ pub fn compute_osd_window_rect(
     (PixelRect::new(x, y, x + w, y + h), sf)
 }
 
+pub const CLIPBOARD_CARD_WIDTH_LOGICAL: f64 = 364.0;
+pub const CLIPBOARD_CARD_HEIGHT_LOGICAL: f64 = 488.0;
+pub const CLIPBOARD_ROOT_PAD_LOGICAL: f64 = 16.0;
+pub const CLIPBOARD_WINDOW_WIDTH_LOGICAL: f64 =
+    CLIPBOARD_CARD_WIDTH_LOGICAL + CLIPBOARD_ROOT_PAD_LOGICAL * 2.0; // 396px
+pub const CLIPBOARD_WINDOW_HEIGHT_LOGICAL: f64 =
+    CLIPBOARD_CARD_HEIGHT_LOGICAL + CLIPBOARD_ROOT_PAD_LOGICAL * 2.0; // 520px
+pub const CLIPBOARD_CURSOR_OFFSET_LOGICAL: f64 = 12.0;
+pub const CLIPBOARD_SCREEN_MARGIN_LOGICAL: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardAnchorMode {
+    Cursor,
+    Center,
+}
+
+impl ClipboardAnchorMode {
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "center" => Self::Center,
+            _ => Self::Cursor,
+        }
+    }
+}
+
+/// Computes physical pixel bounds and effective scale for the pre-warmed `clipboard` (`Win+V`)
+/// overlay (`364×488px` card + `16px` shadow gutter = `396×520px` logical) across `100%–225%`
+/// DPI + `TextScaleFactor`, anchored either near the cursor (with smart edge flipping) or
+/// centered inside the active monitor work area (`AD-9`, `AD-14`).
+pub fn compute_clipboard_window_rect(
+    anchor_mode: ClipboardAnchorMode,
+    cursor_px: Option<(i32, i32)>,
+    mon: &MonitorWorkArea,
+    text_scale: f64,
+) -> (PixelRect, f64) {
+    let sf = compute_effective_scale(mon.dpi, text_scale);
+    let wa = if mon.work_area.width() > 0 && mon.work_area.height() > 0 {
+        mon.work_area
+    } else if mon.monitor_rect.width() > 0 && mon.monitor_rect.height() > 0 {
+        mon.monitor_rect
+    } else {
+        PixelRect::new(0, 0, 1920, 1016)
+    };
+    let wa_w = wa.width().max(260);
+    let wa_h = wa.height().max(260);
+    let w = ((CLIPBOARD_WINDOW_WIDTH_LOGICAL * sf).round() as i32).clamp(260, wa_w);
+    let h = ((CLIPBOARD_WINDOW_HEIGHT_LOGICAL * sf).round() as i32).clamp(260, wa_h);
+    let pad = (CLIPBOARD_ROOT_PAD_LOGICAL * sf).round() as i32;
+    let offset = (CLIPBOARD_CURSOR_OFFSET_LOGICAL * sf).round() as i32;
+    let margin = (CLIPBOARD_SCREEN_MARGIN_LOGICAL * sf).round() as i32;
+
+    let (raw_x, raw_y) = match (anchor_mode, cursor_px) {
+        (ClipboardAnchorMode::Cursor, Some((cx, cy))) => {
+            // Default: card top-left offset slightly down-right from cursor.
+            // Flip left/up when overflowing monitor work area edges so the cursor never lands off-HUD.
+            let right_x = cx.saturating_add(offset).saturating_sub(pad);
+            let x = if right_x.saturating_add(w) <= wa.right.saturating_sub(margin) {
+                right_x
+            } else {
+                cx.saturating_sub(offset).saturating_sub(w).saturating_add(pad)
+            };
+            let below_y = cy.saturating_add(offset).saturating_sub(pad);
+            let y = if below_y.saturating_add(h) <= wa.bottom.saturating_sub(margin) {
+                below_y
+            } else {
+                cy.saturating_sub(offset).saturating_sub(h).saturating_add(pad)
+            };
+            (x, y)
+        }
+        _ => (wa.left + (wa_w - w) / 2, wa.top + (wa_h - h) / 2),
+    };
+
+    let min_x = wa.left.saturating_add(margin).min(wa.right.saturating_sub(w));
+    let max_x = wa.right.saturating_sub(w).saturating_sub(margin).max(min_x);
+    let min_y = wa.top.saturating_add(margin).min(wa.bottom.saturating_sub(h));
+    let max_y = wa.bottom.saturating_sub(h).saturating_sub(margin).max(min_y);
+    let x = raw_x.clamp(min_x.max(wa.left), max_x.min(wa.right.saturating_sub(w).max(wa.left)));
+    let y = raw_y.clamp(min_y.max(wa.top), max_y.min(wa.bottom.saturating_sub(h).max(wa.top)));
+    (PixelRect::new(x, y, x + w, y + h), sf)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TriggerId {
     Start,
@@ -1508,6 +1590,7 @@ impl WindowCoordinator {
             || self.fullscreen_overlay_active
             || self.secondary_fullscreen_overlay_active
             || self.is_window_visible("alttab")
+            || self.is_window_visible("clipboard")
     }
 
     pub fn is_any_fullscreen_overlay_active(&self) -> bool {
@@ -4840,6 +4923,96 @@ mod tests {
         let mut coord = WindowCoordinator::new();
         coord.show_shell_window("osd").unwrap();
         assert!(coord.is_window_visible("osd"));
+        assert!(!coord.has_open_overlay());
+    }
+
+    #[test]
+    fn story43_clipboard_window_rect_cursor_flip_center_dpi_and_overlay_hook() {
+        let mon_100 = MonitorWorkArea {
+            id: "mon1".into(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 1920, 1080),
+            work_area: PixelRect::new(0, 0, 1920, 1016),
+            dpi: 96,
+        };
+
+        // 1. Center anchoring at 100% DPI -> exact 396x520 centered
+        let (center_r, sf1) =
+            compute_clipboard_window_rect(ClipboardAnchorMode::Center, None, &mon_100, 1.0);
+        assert!((sf1 - 1.0).abs() < 1e-6);
+        assert_eq!(center_r.width(), 396);
+        assert_eq!(center_r.height(), 520);
+        assert_eq!(center_r.left, (1920 - 396) / 2);
+        assert_eq!(center_r.top, (1016 - 520) / 2);
+
+        // 2. Cursor anchoring in middle -> card opens down-right of cursor
+        let (cur_mid, _) = compute_clipboard_window_rect(
+            ClipboardAnchorMode::Cursor,
+            Some((400, 300)),
+            &mon_100,
+            1.0,
+        );
+        assert_eq!(cur_mid.width(), 396);
+        assert_eq!(cur_mid.height(), 520);
+        assert!(cur_mid.left >= 390 && cur_mid.top >= 290);
+        assert!(mon_100.work_area.covers(cur_mid));
+
+        // 3. Cursor near bottom-right corner -> flips cleanly inside work area
+        let (cur_br, _) = compute_clipboard_window_rect(
+            ClipboardAnchorMode::Cursor,
+            Some((1880, 990)),
+            &mon_100,
+            1.0,
+        );
+        assert!(mon_100.work_area.covers(cur_br));
+        assert!(cur_br.right <= 1920 - 8);
+        assert!(cur_br.bottom <= 1016 - 8);
+        assert!(cur_br.left < 1880);
+        assert!(cur_br.top < 990);
+
+        // 4. 150% DPI * 1.25 TextScaleFactor = 1.875x effective scale on 4K
+        let mon_hi = MonitorWorkArea {
+            id: "mon_hi".into(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 3840, 2160),
+            work_area: PixelRect::new(0, 0, 3840, 2040),
+            dpi: 144,
+        };
+        let (hi_r, hi_sf) = compute_clipboard_window_rect(
+            ClipboardAnchorMode::Cursor,
+            Some((1200, 800)),
+            &mon_hi,
+            1.25,
+        );
+        assert!((hi_sf - 1.875).abs() < 1e-6);
+        assert_eq!(hi_r.width(), (396.0 * 1.875_f64).round() as i32);
+        assert_eq!(hi_r.height(), (520.0 * 1.875_f64).round() as i32);
+        assert!(mon_hi.work_area.covers(hi_r));
+
+        // 5. 225% DPI on compact 1280x720 work area clamps safely inside work area
+        let mon_225 = MonitorWorkArea {
+            id: "mon_225".into(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 1280, 720),
+            work_area: PixelRect::new(0, 0, 1280, 640),
+            dpi: 216,
+        };
+        let (r225, sf225) = compute_clipboard_window_rect(
+            ClipboardAnchorMode::Cursor,
+            Some((1200, 600)),
+            &mon_225,
+            1.0,
+        );
+        assert!((sf225 - 2.25).abs() < 1e-6);
+        assert!(mon_225.work_area.covers(r225));
+        assert!(r225.height() <= 640);
+
+        // 6. Clipboard visibility marks WindowCoordinator::has_open_overlay() for click-outside hook
+        let mut coord = WindowCoordinator::new();
+        assert!(!coord.has_open_overlay());
+        coord.show_shell_window("clipboard").unwrap();
+        assert!(coord.has_open_overlay());
+        coord.hide_shell_window("clipboard").unwrap();
         assert!(!coord.has_open_overlay());
     }
 }

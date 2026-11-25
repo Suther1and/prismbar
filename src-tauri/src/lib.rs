@@ -68,16 +68,17 @@ use apps_indexer::{IndexedApp, IndexedFile, SteamGame};
 use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
 use backdrop::{BackdropInsets, BackdropStyle};
 use config::{
-    AltTabSettingsPatch, CustomSpace, HotkeySettingsPatch, OsdSettingsPatch, PinItem,
-    SpaceHeaderWidget, TaskManagerSettingsPatch, TestBarConfig,
+    AltTabSettingsPatch, ClipboardSettings, ClipboardSettingsPatch, CustomSpace,
+    HotkeySettingsPatch, OsdSettingsPatch, PinItem, PinnedClipboardImageMeta, SpaceHeaderWidget,
+    TaskManagerSettingsPatch, TestBarConfig,
 };
 use coordinator::{
-    AltTabSession, AltTabSessionPayload, BarMode, CoordinatorActions, FlyoutKind,
-    HotkeyEventSource, HotkeyRelayKind, LockTarget, ModalPickerGuard, OsdCategory, OsdPayload,
-    OsdPosition, OsdSessionState, PendingHandoff, PixelRect, ResizeEdge, ShellWindowState,
-    TaskManagerHotkeyAction, WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT,
-    EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL, OSD_ROOT_PAD_LOGICAL,
-    START_ROOT_PAD_LOGICAL,
+    AltTabSession, AltTabSessionPayload, BarMode, ClipboardAnchorMode, CoordinatorActions,
+    FlyoutKind, HotkeyEventSource, HotkeyRelayKind, LockTarget, ModalPickerGuard, OsdCategory,
+    OsdPayload, OsdPosition, OsdSessionState, PendingHandoff, PixelRect, ResizeEdge,
+    ShellWindowState, TaskManagerHotkeyAction, WindowCoordinator, CLIPBOARD_ROOT_PAD_LOGICAL,
+    DOCK_APPBAR_LOGICAL_HEIGHT, EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL,
+    OSD_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL,
 };
 use elevated_helper::{
     HelperError, HelperProcessDetailsPayload, HelperPushEvent, HelperRelayAction, HelperRpcRequest,
@@ -87,7 +88,9 @@ use icon_cache::IconCache;
 use media::{MediaOsdDecision, MediaState};
 use network_monitor::NetworkSnapshot;
 use quick_toggles::QuickTogglesState;
-use system_widgets::{ClipboardEntry, NetworkInfo, PeripheralBattery, SessionAlert, TrayAppItem};
+use system_widgets::{
+    ClipboardEntry, ClipboardVaultStats, NetworkInfo, PeripheralBattery, SessionAlert, TrayAppItem,
+};
 use telemetry::{
     CollectorService, ProcessActionErrorCode, ProcessActionResult, ProcessDetailsSnapshot,
     TaskManagerProcessesSnapshot, TelemetryState, UnifiedTelemetrySnapshot,
@@ -398,6 +401,22 @@ pub struct AppState {
     pub osd_layout_hint_ms: Arc<AtomicU64>,
     pub osd_last_layout: Mutex<(isize, String)>,
     pub osd_last_volume_push_ms: Arc<AtomicU64>,
+    pub clipboard_prev_fg: Arc<AtomicIsize>,
+    pub clipboard_open_seq: Arc<AtomicU64>,
+    pub clipboard_opened_at_ms: Arc<AtomicU64>,
+    pub clipboard_sent_sig: Mutex<Option<u64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardHudState {
+    pub entries: Vec<ClipboardEntry>,
+    pub paused: bool,
+    pub stats: ClipboardVaultStats,
+    pub settings: ClipboardSettings,
+    pub open_seq: u64,
+    #[serde(default)]
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -844,6 +863,12 @@ fn hash_clipboard_entries(entries: &[ClipboardEntry]) -> u64 {
         e.text.hash(&mut h);
         e.kind.hash(&mut h);
         e.color.hash(&mut h);
+        e.created_at_ms.hash(&mut h);
+        e.has_rich_format.hash(&mut h);
+        e.image_width.hash(&mut h);
+        e.image_height.hash(&mut h);
+        e.image_bytes.hash(&mut h);
+        e.image_hash.hash(&mut h);
     }
     h.finish()
 }
@@ -918,6 +943,38 @@ fn emit_start_clips_if_dirty(app: &AppHandle, state: &AppState, clips: &[Clipboa
     };
     if dirty {
         let _ = app.emit_to("start", "clipboard-updated", clips);
+    }
+}
+
+fn emit_clipboard_hud_if_dirty(app: &AppHandle, state: &AppState, clips: &[ClipboardEntry]) {
+    let sig = hash_clipboard_entries(clips);
+    let dirty = {
+        let mut sent = lock_unpoisoned(&state.clipboard_sent_sig);
+        if *sent == Some(sig) {
+            false
+        } else {
+            *sent = Some(sig);
+            true
+        }
+    };
+    if dirty {
+        let _ = app.emit_to("clipboard", "clipboard-updated", clips);
+    }
+}
+
+fn emit_clipboard_updates_if_visible(app: &AppHandle, state: &AppState, clips: &[ClipboardEntry]) {
+    let (start_vis, hud_vis) = {
+        let coord = lock_unpoisoned(&state.coordinator);
+        (
+            should_emit_start_clipboard_update(&coord),
+            coord.is_window_visible("clipboard"),
+        )
+    };
+    if start_vis {
+        emit_start_clips_if_dirty(app, state, clips);
+    }
+    if hud_vis {
+        emit_clipboard_hud_if_dirty(app, state, clips);
     }
 }
 
@@ -3556,6 +3613,14 @@ fn compute_overlay_window_rect(
     if label == "osd" {
         return coordinator::compute_osd_window_rect(OsdPosition::BottomCenter, false, mon, text_scale);
     }
+    if label == "clipboard" {
+        return coordinator::compute_clipboard_window_rect(
+            ClipboardAnchorMode::Center,
+            None,
+            mon,
+            text_scale,
+        );
+    }
     let ts = if text_scale.is_finite() && text_scale > 0.0 {
         text_scale.clamp(1.0, 2.25)
     } else {
@@ -3567,25 +3632,12 @@ fn compute_overlay_window_rect(
     let wa_h = wa.height().max(240);
     let (logical_w, logical_h) = match label {
         "alttab" => (920.0, 380.0),
-        "clipboard" => (396.0, 520.0),
         _ => (420.0, 320.0),
     };
     let w = ((logical_w * sf).round() as i32).clamp(160, (wa_w - 16).max(160));
     let h = ((logical_h * sf).round() as i32).clamp(64, (wa_h - 16).max(64));
-
-    let (x, y) = match label {
-        "clipboard" => {
-            let margin = (18.0 * sf).round() as i32;
-            let x = (wa.right - w - margin).max(wa.left + 8);
-            let y = (wa.bottom - h - margin).max(wa.top + 8);
-            (x, y)
-        }
-        _ => {
-            let x = wa.left + (wa_w - w) / 2;
-            let y = wa.top + (wa_h - h) / 2;
-            (x, y)
-        }
-    };
+    let x = wa.left + (wa_w - w) / 2;
+    let y = wa.top + (wa_h - h) / 2;
     (PixelRect::new(x, y, x + w, y + h), sf)
 }
 
@@ -3609,8 +3661,10 @@ fn sync_shell_window_backdrop(
     } else if label == "osd" {
         // Dedicated `osd` capsule uses a 16px logical shadow gutter (`OSD_ROOT_PAD_LOGICAL`).
         BackdropInsets::uniform((OSD_ROOT_PAD_LOGICAL * sf).round() as i32)
+    } else if label == "clipboard" {
+        // Dedicated `clipboard` HUD (`364x488`) sits inside a 16px logical shadow gutter (`396x520`).
+        BackdropInsets::uniform((CLIPBOARD_ROOT_PAD_LOGICAL * sf).round() as i32)
     } else {
-        // `.shell-clipboard-card` insets 6px per side (`calc(100% - 12px)`).
         BackdropInsets::uniform((6.0 * sf).round() as i32)
     };
     let radius = if maximized {
@@ -3729,6 +3783,9 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     let monitors = current_monitors_for_host();
     let latest_theme = st.current_theme_snapshot();
 
+    if label == "clipboard" {
+        return open_clipboard_hud_internal(app);
+    }
     if coordinator::is_desktop_window_label(label) {
         let saved = lock_unpoisoned(&st.config).shell_windows.get(label).cloned();
         let saved_aot = saved.as_ref().is_some_and(|s| s.always_on_top);
@@ -3883,6 +3940,9 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     } else if label == "osd" {
         let gen = lock_unpoisoned(&st.osd_session).force_hide();
         let _ = app.emit_to("osd", "osd-hidden", OsdGenEvent { gen });
+    } else if label == "clipboard" {
+        *lock_unpoisoned(&st.clipboard_sent_sig) = None;
+        let _ = app.emit_to("clipboard", "clipboard-hide", ());
     }
     {
         let mut coord = lock_unpoisoned(&st.coordinator);
@@ -3931,6 +3991,166 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         set_webview_memory_low(&win, true);
     }
     Ok(ws)
+}
+
+const CLIPBOARD_DISMISS_DEBOUNCE_MS: u64 = 180;
+
+fn excluded_shell_overlay_hwnds(app: &AppHandle) -> Vec<isize> {
+    let mut hwnds = Vec::with_capacity(8);
+    for label in [
+        "taskbar",
+        "taskbar-secondary",
+        "start",
+        "flyout",
+        "alttab",
+        "osd",
+        "clipboard",
+    ] {
+        if let Some(win) = app.get_webview_window(label) {
+            if let Some(h) = win_hwnd(&win) {
+                hwnds.push(h);
+            }
+        }
+    }
+    hwnds
+}
+
+fn build_clipboard_hud_state(state: &AppState) -> ClipboardHudState {
+    let entries = system_widgets::get_clipboard_history();
+    let paused = system_widgets::is_clipboard_paused();
+    let stats = system_widgets::get_clipboard_vault_stats();
+    let settings = lock_unpoisoned(&state.config).clipboard.clone();
+    let open_seq = state.clipboard_open_seq.load(Ordering::Acquire);
+    let visible = lock_unpoisoned(&state.coordinator).is_window_visible("clipboard");
+    ClipboardHudState {
+        entries,
+        paused,
+        stats,
+        settings,
+        open_seq,
+        visible,
+    }
+}
+
+fn open_clipboard_hud_internal(app: &AppHandle) -> Result<ShellWindowState, String> {
+    let Some(win) = app.get_webview_window("clipboard") else {
+        return Err("Shell window `clipboard` is not registered".to_string());
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return Err("Shell window `clipboard` has no Win32 HWND".to_string());
+    };
+    let st = app.state::<AppState>();
+
+    // Record `previous_foreground_hwnd` strictly BEFORE showing `clipboard` (`AD-14` §1).
+    let excluded = excluded_shell_overlay_hwnds(app);
+    let live_fg = win_shell::current_foreground_hwnd();
+    let captured_prev = if live_fg != 0
+        && !excluded.contains(&live_fg)
+        && !win_shell::is_hwnd_native_start_menu_raw(live_fg)
+    {
+        live_fg
+    } else {
+        st.last_external_fg.load(Ordering::Acquire)
+    };
+    st.clipboard_prev_fg.store(captured_prev, Ordering::Release);
+
+    let monitors = current_monitors_for_host();
+    let cursor_px = win_shell::current_cursor_pos();
+    let mon = active_monitor_for_overlay(&monitors);
+    let text_scale = win_shell::windows_text_scale_factor();
+    let anchor_mode = {
+        let cfg = lock_unpoisoned(&st.config);
+        ClipboardAnchorMode::from_config_str(&cfg.clipboard.anchor_mode)
+    };
+    let (rect, sf) =
+        coordinator::compute_clipboard_window_rect(anchor_mode, cursor_px, &mon, text_scale);
+    let latest_theme = st.current_theme_snapshot();
+
+    let open_seq = st.clipboard_open_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    st.clipboard_opened_at_ms
+        .store(monotonic_ms(), Ordering::Release);
+    {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        let _ = coord.show_shell_window("clipboard");
+        st.sync_overlay_flag(&coord);
+    }
+
+    win_shell::set_window_bounds_atomic(
+        hwnd,
+        rect.left,
+        rect.top,
+        rect.width(),
+        rect.height(),
+        true,
+    );
+    sync_shell_window_backdrop(app, "clipboard", hwnd, rect, sf, false, false);
+    set_webview_memory_low(&win, false);
+
+    let mut hud_state = build_clipboard_hud_state(&st);
+    hud_state.open_seq = open_seq;
+    let sig = hash_clipboard_entries(&hud_state.entries);
+    *lock_unpoisoned(&st.clipboard_sent_sig) = Some(sig);
+
+    let _ = app.emit_to("clipboard", "theme-updated", &latest_theme);
+    let _ = app.emit_to(
+        "clipboard",
+        "window-visibility",
+        WindowVisibilityEvent {
+            label: "clipboard".to_string(),
+            visible: true,
+        },
+    );
+    let ws = emit_shell_window_state(app, &st, "clipboard");
+    let _ = app.emit_to("clipboard", "clipboard-show", &hud_state);
+
+    win_shell::set_window_visible(hwnd, true, false);
+    backdrop::set_visible("clipboard", true);
+    backdrop::sync_z_order("clipboard", hwnd);
+    let _ = win.set_focus();
+    Ok(ws)
+}
+
+fn close_clipboard_hud_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let prev_fg = st.clipboard_prev_fg.load(Ordering::Acquire);
+    let _ = hide_shell_window_internal(app, "clipboard")?;
+    if restore_focus && prev_fg != 0 {
+        let excluded = excluded_shell_overlay_hwnds(app);
+        if !excluded.contains(&prev_fg) {
+            windows_tracker::focus_or_toggle_window(prev_fg, false);
+        }
+    }
+    Ok(())
+}
+
+fn handle_clipboard_toggle(app: &AppHandle) {
+    let visible = lock_unpoisoned(&app.state::<AppState>().coordinator).is_window_visible("clipboard");
+    if visible {
+        let _ = close_clipboard_hud_internal(app, true);
+    } else {
+        let _ = open_clipboard_hud_internal(app);
+    }
+}
+
+fn handle_clipboard_global_mouse_down(app: &AppHandle, x: i32, y: i32) -> bool {
+    let st = app.state::<AppState>();
+    let open = lock_unpoisoned(&st.coordinator).is_window_visible("clipboard");
+    if !open {
+        return false;
+    }
+    let inside = app
+        .get_webview_window("clipboard")
+        .and_then(|w| win_hwnd(&w))
+        .and_then(win_shell::get_window_pixel_rect)
+        .is_some_and(|r| r.contains(x, y));
+    if inside {
+        return true;
+    }
+    let opened_at = st.clipboard_opened_at_ms.load(Ordering::Acquire);
+    if monotonic_ms().saturating_sub(opened_at) >= CLIPBOARD_DISMISS_DEBOUNCE_MS {
+        let _ = hide_shell_window_internal(app, "clipboard");
+    }
+    false
 }
 
 fn relocate_visible_desktop_windows_on_display_change(app: &AppHandle) {
@@ -9193,10 +9413,10 @@ async fn import_config_dialog(app: AppHandle) -> Result<Option<TestBarConfig>, S
             cfg.revision = prev_rev;
             true
         })?;
-        let clips = system_widgets::hydrate_pinned_clipboard(&updated.pinned_clipboard);
-        if should_emit_start_clipboard_update(&lock_unpoisoned(&state.coordinator)) {
-            emit_start_clips_if_dirty(&app, &state, &clips);
-        }
+        let _ = system_widgets::configure_clipboard_vault(&updated.clipboard);
+        let _ = system_widgets::hydrate_pinned_clipboard(&updated.pinned_clipboard);
+        let clips = system_widgets::hydrate_pinned_clipboard_images(&updated.pinned_clipboard_images);
+        emit_clipboard_updates_if_visible(&app, &state, &clips);
         let h_sync = app.clone();
         let bar_mode = updated.bar_mode.clone();
         let theme_snapshot = state.current_theme_snapshot();
@@ -9464,27 +9684,110 @@ fn get_clipboard_history() -> Vec<ClipboardEntry> {
 }
 
 #[tauri::command]
+fn get_clipboard_hud_state(state: State<AppState>) -> ClipboardHudState {
+    build_clipboard_hud_state(&state)
+}
+
+#[tauri::command]
+async fn get_clipboard_image(id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || system_widgets::get_clipboard_image_thumbnail(&id))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
 fn copy_to_clipboard(text: String) -> Result<(), String> {
     system_widgets::write_clipboard_text(&text)
 }
 
 #[tauri::command]
+async fn copy_clipboard_item(id: String, plain_text: Option<bool>) -> Result<(), String> {
+    let plain = plain_text.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || system_widgets::copy_clipboard_item_by_id(&id, plain))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
 fn toggle_clip_pin(app: AppHandle, state: State<AppState>, id: String) -> Vec<ClipboardEntry> {
-    let mut list = system_widgets::toggle_clipboard_pin(&id);
-    if let Some(entry) = list.iter().find(|c| c.id == id) {
-        let text = entry.text.clone();
-        let pinned = entry.pinned;
-        if mutate_config_and_emit(&app, &state, |cfg| {
-            config::set_pinned_clipboard(cfg, &text, pinned)
-        })
-        .is_err()
-        {
-            list = system_widgets::toggle_clipboard_pin(&id);
+    let Some(before_entry) = system_widgets::get_clipboard_entry(&id) else {
+        return system_widgets::get_clipboard_history();
+    };
+    let target_pinned = !before_entry.pinned;
+
+    // Drive disk + config mutations strictly from `before_entry` / `target_pinned` so unpinning
+    // an entry that gets evicted by `enforce_limits()` (due to >max_entries pins or tight RAM cap)
+    // still removes its persisted pin metadata and disk PNG without leaving zombie pins or 0-byte cards.
+    let list = if before_entry.kind == "image" {
+        if target_pinned {
+            let meta = PinnedClipboardImageMeta {
+                id: before_entry.id.clone(),
+                hash: before_entry.image_hash.clone().unwrap_or_default(),
+                width: before_entry.image_width.unwrap_or(1),
+                height: before_entry.image_height.unwrap_or(1),
+                byte_size: before_entry.image_bytes.unwrap_or(0),
+                created_at_ms: before_entry.created_at_ms,
+                label: Some(before_entry.text.clone()),
+            };
+            let persist_ok = system_widgets::get_clipboard_image_png_bytes(&id)
+                .ok_or_else(|| "PNG data unavailable".to_string())
+                .and_then(|png| system_widgets::save_pinned_image_file(&id, &png))
+                .and_then(|()| {
+                    mutate_config_and_emit(&app, &state, |cfg| {
+                        config::set_pinned_clipboard_image(cfg, meta.clone(), true)
+                    })
+                    .map(|_| ())
+                });
+            if persist_ok.is_ok() {
+                let (applied, list) = system_widgets::set_clipboard_pin_atomic(&id, true, None, true);
+                if applied.is_none() {
+                    // Entry vanished concurrently before vault commit — clean up persisted artifacts.
+                    let _ = mutate_config_and_emit(&app, &state, |cfg| {
+                        config::remove_pinned_clipboard_image_by_id(cfg, &id)
+                    });
+                    system_widgets::delete_pinned_image_file(&id);
+                }
+                list
+            } else {
+                system_widgets::delete_pinned_image_file(&id);
+                system_widgets::get_clipboard_history()
+            }
+        } else {
+            // Read PNG bytes from RAM or disk BEFORE removing disk file or mutating vault.
+            let restored_png = system_widgets::get_clipboard_image_png_bytes(&id);
+            let unpin_ok = mutate_config_and_emit(&app, &state, |cfg| {
+                config::remove_pinned_clipboard_image_by_id(cfg, &id)
+            });
+            if unpin_ok.is_ok() {
+                let (_, list) =
+                    system_widgets::set_clipboard_pin_atomic(&id, false, restored_png, false);
+                system_widgets::delete_pinned_image_file(&id);
+                list
+            } else {
+                system_widgets::get_clipboard_history()
+            }
         }
-    }
-    if should_emit_start_clipboard_update(&lock_unpoisoned(&state.coordinator)) {
-        emit_start_clips_if_dirty(&app, &state, &list);
-    }
+    } else {
+        let text = before_entry.text.clone();
+        if mutate_config_and_emit(&app, &state, |cfg| {
+            config::set_pinned_clipboard(cfg, &text, target_pinned)
+        })
+        .is_ok()
+        {
+            let (applied, list) =
+                system_widgets::set_clipboard_pin_atomic(&id, target_pinned, None, false);
+            if applied.is_none() && target_pinned {
+                let _ = mutate_config_and_emit(&app, &state, |cfg| {
+                    config::set_pinned_clipboard(cfg, &text, false)
+                });
+            }
+            list
+        } else {
+            system_widgets::get_clipboard_history()
+        }
+    };
+
+    emit_clipboard_updates_if_visible(&app, &state, &list);
     list
 }
 
@@ -9494,30 +9797,70 @@ fn delete_clipboard_entry(
     state: State<AppState>,
     id: String,
 ) -> Vec<ClipboardEntry> {
-    let removed_text = system_widgets::get_clipboard_history()
-        .into_iter()
-        .find(|c| c.id == id && c.pinned)
-        .map(|c| c.text);
+    let removed_entry = system_widgets::get_clipboard_entry(&id);
     let list = system_widgets::delete_clipboard_entry(&id);
-    if let Some(text) = removed_text {
-        let _ = mutate_config_and_emit(&app, &state, |cfg| {
-            config::set_pinned_clipboard(cfg, &text, false)
-        });
+    if let Some(entry) = removed_entry {
+        if entry.pinned {
+            if entry.kind == "image" {
+                let _ = mutate_config_and_emit(&app, &state, |cfg| {
+                    config::remove_pinned_clipboard_image_by_id(cfg, &entry.id)
+                });
+                system_widgets::delete_pinned_image_file(&entry.id);
+            } else {
+                let text = entry.text;
+                let _ = mutate_config_and_emit(&app, &state, |cfg| {
+                    config::set_pinned_clipboard(cfg, &text, false)
+                });
+            }
+        }
     }
-    if should_emit_start_clipboard_update(&lock_unpoisoned(&state.coordinator)) {
-        emit_start_clips_if_dirty(&app, &state, &list);
-    }
+    emit_clipboard_updates_if_visible(&app, &state, &list);
     list
 }
 
 #[tauri::command]
-fn set_clipboard_paused(paused: bool) -> bool {
-    system_widgets::set_clipboard_paused(paused)
+fn set_clipboard_paused(app: AppHandle, state: State<AppState>, paused: bool) -> bool {
+    let next = system_widgets::set_clipboard_paused(paused);
+    let (start_vis, hud_vis) = {
+        let coord = lock_unpoisoned(&state.coordinator);
+        (coord.is_start_visible(), coord.is_window_visible("clipboard"))
+    };
+    if start_vis {
+        let _ = app.emit_to("start", "clipboard-paused-updated", next);
+    }
+    if hud_vis {
+        let _ = app.emit_to("clipboard", "clipboard-paused-updated", next);
+    }
+    next
 }
 
 #[tauri::command]
 fn get_clipboard_paused() -> bool {
     system_widgets::is_clipboard_paused()
+}
+
+#[tauri::command]
+fn close_clipboard_hud(app: AppHandle, restore_focus: Option<bool>) -> Result<(), String> {
+    let h = app.clone();
+    let restore = restore_focus.unwrap_or(true);
+    app.run_on_main_thread(move || {
+        let _ = close_clipboard_hud_internal(&h, restore);
+    })
+    .map_err(|e| format!("failed to close clipboard HUD on main thread: {e}"))
+}
+
+#[tauri::command]
+fn set_clipboard_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    patch: ClipboardSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
+        config::set_clipboard_settings(cfg, patch.clone())
+    })?;
+    let clips = system_widgets::configure_clipboard_vault(&updated.clipboard);
+    emit_clipboard_updates_if_visible(&app, &state, &clips);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -9548,11 +9891,61 @@ async fn paste_clipboard_entry(app: AppHandle, text: String) -> Result<(), Strin
 }
 
 #[tauri::command]
+async fn paste_clipboard_item(
+    app: AppHandle,
+    id: String,
+    plain_text: Option<bool>,
+) -> Result<(), String> {
+    let plain = plain_text.unwrap_or(false);
+    let (target_hwnd, was_hud_open) = {
+        let st = app.state::<AppState>();
+        let hud_open = lock_unpoisoned(&st.coordinator).is_window_visible("clipboard");
+        let prev = if hud_open {
+            let p = st.clipboard_prev_fg.load(Ordering::Acquire);
+            if p != 0 {
+                p
+            } else {
+                st.last_external_fg.load(Ordering::Acquire)
+            }
+        } else {
+            st.last_external_fg.load(Ordering::Acquire)
+        };
+        (prev, hud_open)
+    };
+    let (hide_tx, hide_rx) = std::sync::mpsc::sync_channel::<Vec<isize>>(1);
+    let h = app.clone();
+    let dispatch_res = app.run_on_main_thread(move || {
+        let excluded = excluded_shell_overlay_hwnds(&h);
+        if was_hud_open {
+            let _ = hide_shell_window_internal(&h, "clipboard");
+        }
+        if lock_unpoisoned(&h.state::<AppState>().coordinator).is_start_visible() {
+            dispatch_coordinator(&h, None, |coord| coord.hide_start_immediate());
+        }
+        let _ = hide_tx.send(excluded);
+    });
+    let excluded = if dispatch_res.is_ok() {
+        tauri::async_runtime::spawn_blocking(move || {
+            hide_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        system_widgets::paste_clipboard_item_by_id(target_hwnd, &excluded, &id, plain)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
 fn clear_unpinned_clips(app: AppHandle, state: State<AppState>) -> Vec<ClipboardEntry> {
     let list = system_widgets::clear_unpinned_clipboard();
-    if should_emit_start_clipboard_update(&lock_unpoisoned(&state.coordinator)) {
-        emit_start_clips_if_dirty(&app, &state, &list);
-    }
+    emit_clipboard_updates_if_visible(&app, &state, &list);
     list
 }
 
@@ -10528,7 +10921,9 @@ pub fn run(hide_native: bool) {
 
     let initial_cfg = config::load_config();
     let initial_autostart = initial_cfg.autostart;
+    let initial_clipboard_settings = initial_cfg.clipboard.clone();
     let initial_pinned_clipboard = initial_cfg.pinned_clipboard.clone();
+    let initial_pinned_clipboard_images = initial_cfg.pinned_clipboard_images.clone();
     let initial_hotkeys = initial_cfg.hotkeys.clone();
     let initial_tm_poll_ms = initial_cfg.task_manager.poll_interval_ms;
     let initial_hotkey_mask = win_shell::hotkey_mask_from_settings(&initial_hotkeys);
@@ -10617,6 +11012,10 @@ pub fn run(hide_native: bool) {
         osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
         osd_last_layout: Mutex::new(system_widgets::get_keyboard_layout_with_hwnd()),
         osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
+        clipboard_prev_fg: Arc::new(AtomicIsize::new(0)),
+        clipboard_open_seq: Arc::new(AtomicU64::new(0)),
+        clipboard_opened_at_ms: Arc::new(AtomicU64::new(0)),
+        clipboard_sent_sig: Mutex::new(None),
     };
     let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
@@ -10826,12 +11225,18 @@ pub fn run(hide_native: bool) {
             select_media_session,
             get_telemetry,
             get_clipboard_history,
+            get_clipboard_hud_state,
+            get_clipboard_image,
             copy_to_clipboard,
+            copy_clipboard_item,
             toggle_clip_pin,
             delete_clipboard_entry,
             set_clipboard_paused,
             get_clipboard_paused,
+            close_clipboard_hud,
+            set_clipboard_settings,
             paste_clipboard_entry,
+            paste_clipboard_item,
             clear_unpinned_clips,
             get_keyboard_layout,
             switch_keyboard_layout,
@@ -11237,6 +11642,29 @@ pub fn run(hide_native: bool) {
                                 handle_alttab_cancel(&h, None, None);
                             });
                         }
+                        tauri::WindowEvent::Focused(false) if overlay_label == "clipboard" => {
+                            let h = h_close.clone();
+                            let _ = h_close.run_on_main_thread(move || {
+                                let st = h.state::<AppState>();
+                                if !lock_unpoisoned(&st.coordinator).is_window_visible("clipboard") {
+                                    return;
+                                }
+                                let opened_at = st.clipboard_opened_at_ms.load(Ordering::Acquire);
+                                if monotonic_ms().saturating_sub(opened_at)
+                                    < CLIPBOARD_DISMISS_DEBOUNCE_MS
+                                {
+                                    return;
+                                }
+                                let still_foreground = h
+                                    .get_webview_window("clipboard")
+                                    .and_then(|w| win_hwnd(&w))
+                                    .is_some_and(win_shell::is_foreground_window_or_child);
+                                if still_foreground {
+                                    return;
+                                }
+                                let _ = hide_shell_window_internal(&h, "clipboard");
+                            });
+                        }
                         _ => {}
                     });
                 }
@@ -11301,13 +11729,7 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::ToggleClipboard => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                            .is_window_visible("clipboard");
-                        if visible {
-                            let _ = hide_shell_window_internal(&h, "clipboard");
-                        } else {
-                            let _ = show_shell_window_internal(&h, "clipboard");
-                        }
+                        handle_clipboard_toggle(&h);
                     });
                 }
                 ShellHookEvent::AltTabStep { reverse } => {
@@ -11483,6 +11905,9 @@ pub fn run(hide_native: bool) {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
                         if handle_alttab_global_mouse_down(&h, x, y) {
+                            return;
+                        }
+                        if handle_clipboard_global_mouse_down(&h, x, y) {
                             return;
                         }
                         let rects = active_shell_window_rects(&h);
@@ -11810,16 +12235,19 @@ pub fn run(hide_native: bool) {
                 maybe_heal_broken_pins(&h_warm);
             });
 
-            // Live Clipboard History listener: hydrates persisted pins at startup, stays
-            // continuously active even while Start is hidden, and gates IPC emission to visible Start.
+            // Live Clipboard History listener: hydrates persisted text + PNG image pins at startup,
+            // stays continuously active even while Start & Clipboard HUD are hidden, and gates IPC
+            // emission strictly to visible views (`AD-6`, `AD-14` §1).
             let h_clip = handle.clone();
-            system_widgets::start_clipboard_listener(&initial_pinned_clipboard, move |entries| {
-                let st_clip = h_clip.state::<AppState>();
-                let emit = should_emit_start_clipboard_update(&lock_unpoisoned(&st_clip.coordinator));
-                if emit {
-                    emit_start_clips_if_dirty(&h_clip, &st_clip, &entries);
-                }
-            });
+            system_widgets::start_clipboard_listener(
+                &initial_clipboard_settings,
+                &initial_pinned_clipboard,
+                &initial_pinned_clipboard_images,
+                move |entries| {
+                    let st_clip = h_clip.state::<AppState>();
+                    emit_clipboard_updates_if_visible(&h_clip, &st_clip, &entries);
+                },
+            );
 
             // Async background app (Start .lnk + UWP), lightweight games (Steam/Epic/GOG), & user files indexer
             // Runs at startup and repeats cleanly every 15 minutes so new installs/downloads appear automatically.
@@ -12139,6 +12567,10 @@ mod integration_tests {
             osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
             osd_last_layout: Mutex::new((0, String::new())),
             osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
+            clipboard_prev_fg: Arc::new(AtomicIsize::new(0)),
+            clipboard_open_seq: Arc::new(AtomicU64::new(0)),
+            clipboard_opened_at_ms: Arc::new(AtomicU64::new(0)),
+            clipboard_sent_sig: Mutex::new(None),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
             last_window_groups: Mutex::new(Vec::new()),
@@ -13644,6 +14076,12 @@ mod integration_tests {
             line_count: 1,
             char_count: 5,
             kind: "text".into(),
+            created_at_ms: 1000,
+            has_rich_format: false,
+            image_width: None,
+            image_height: None,
+            image_bytes: None,
+            image_hash: None,
         }];
         let mut clip_b = clip_a.clone();
         assert_eq!(hash_clipboard_entries(&clip_a), hash_clipboard_entries(&clip_b));
@@ -14277,6 +14715,58 @@ mod integration_tests {
         assert!(is_recent_timestamp_ms(0, 0, 450));
         assert!(is_recent_timestamp_ms(100, 550, 450));
         assert!(!is_recent_timestamp_ms(100, 551, 450));
+    }
+
+    #[test]
+    fn story43_clipboard_hud_commands_backdrop_and_hotkey_default_invariants() {
+        let src = include_str!("lib.rs");
+        for sym in [
+            "get_clipboard_hud_state",
+            "get_clipboard_image",
+            "copy_clipboard_item",
+            "paste_clipboard_item",
+            "close_clipboard_hud",
+            "set_clipboard_settings",
+            "CLIPBOARD_ROOT_PAD_LOGICAL",
+            "clipboard-show",
+            "clipboard-hide",
+            "clipboard_prev_fg",
+            "handle_clipboard_toggle",
+            "handle_clipboard_global_mouse_down",
+        ] {
+            assert!(
+                src.contains(sym),
+                "lib.rs must wire Story 4.3 Clipboard HUD symbol `{sym}`"
+            );
+        }
+
+        let mac_src = include_str!("macos/app.rs");
+        for cmd in [
+            "get_clipboard_hud_state",
+            "get_clipboard_image",
+            "copy_clipboard_item",
+            "paste_clipboard_item",
+            "close_clipboard_hud",
+            "set_clipboard_settings",
+        ] {
+            assert!(
+                mac_src.contains(cmd),
+                "macos/app.rs must mirror Story 4.3 command `{cmd}`"
+            );
+        }
+
+        // `hotkeys.win_v` defaults to enabled and matches `HOTKEY_MASK_DEFAULT == HOTKEY_MASK_ALL`
+        let defaults = config::HotkeySettings::default();
+        assert!(defaults.win_v);
+        assert_ne!(
+            win_shell::HOTKEY_MASK_DEFAULT & win_shell::HOTKEY_MASK_CLIPBOARD_WIN_V,
+            0
+        );
+        assert_eq!(
+            win_shell::hotkey_mask_from_settings(&defaults),
+            win_shell::HOTKEY_MASK_DEFAULT
+        );
+        assert_eq!(win_shell::HOTKEY_MASK_DEFAULT, win_shell::HOTKEY_MASK_ALL);
     }
 }
 }

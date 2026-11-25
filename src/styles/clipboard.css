@@ -1,0 +1,681 @@
+/* ==========================================================================
+   PrismBar 2.0 — Clipboard HUD (`Win+V`, `AD-14`, `DESIGN.md`, `EXPERIENCE.md`)
+   Architectural Obsidian Kapsula-inspired HUD:
+   - Card: 364x488px inside 16px shadow gutter (396x520px window)
+   - High-opacity `--bg-elevated` (0.97) + `--border-strong`
+   - Zero vertical hover lift, inner `<svg>` pop on Pin, custom 6px dark scrollbar
+   - Strict >= 11px floor scaled via `--font-scale`, zero emoji, zero glow slop
+   ========================================================================== */
+
+.clip-hud-root {
+  width: 100vw;
+  height: 100vh;
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: transparent;
+  color: var(--ink-primary, #f4f4f6);
+  font-family: var(--font-ui);
+  color-scheme: dark;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.clip-hud {
+  width: 364px;
+  height: 488px;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--radius-lg, 12px);
+  background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
+  border: 1px solid var(--border-strong, rgba(244, 244, 246, 0.155));
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.54),
+    0 8px 16px rgba(0, 0, 0, 0.56),
+    var(--bevel-inset-highlight, inset 0 1px 0 rgba(255, 255, 255, 0));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: clipHudEnter calc(170ms * var(--motion-duration-scale, 1))
+    var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+@keyframes clipHudEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* Header: Search well + Pause / Close + SegmentedControl */
+.clip-hud-head {
+  padding: 12px 12px 10px;
+  background: var(--bg-rail, #121216);
+  border-bottom: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  flex-shrink: 0;
+}
+
+.clip-hud-top-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clip-hud-search {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: border-color calc(135ms * var(--motion-duration-scale, 1))
+    var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.clip-hud-search:focus-within {
+  border-color: var(--accent, #d95826);
+  box-shadow: 0 0 0 1px var(--accent-border, rgba(217, 88, 38, 0.36));
+}
+
+.clip-hud-search-ic {
+  color: var(--ink-muted, #9494a3);
+  flex-shrink: 0;
+}
+
+.clip-hud-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-primary, #f4f4f6);
+  font-family: inherit;
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  line-height: 1.32;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.clip-hud-search-input::placeholder {
+  color: var(--ink-muted, #9494a3);
+}
+
+.clip-hud-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs, 6px);
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted, #9494a3);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    background-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+}
+
+.clip-hud-icon-btn:hover {
+  color: var(--ink-primary, #f4f4f6);
+  background: var(--bg-surface-2, #1f1f26);
+}
+
+.clip-hud-top-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  background: var(--bg-surface-1, #17171c);
+  color: var(--ink-secondary, #a6a6b2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    background-color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    border-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+}
+
+.clip-hud-top-btn:hover {
+  color: var(--ink-primary, #f4f4f6);
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.clip-hud-top-btn.is-paused {
+  color: var(--warn-ink, #f3b558);
+  border-color: rgba(217, 145, 43, 0.42);
+  background: rgba(217, 145, 43, 0.14);
+}
+
+.clip-hud-top-btn.is-close:hover {
+  color: var(--danger-ink, #fca5a5);
+  border-color: rgba(217, 85, 85, 0.42);
+  background: rgba(217, 85, 85, 0.16);
+}
+
+.clip-hud-seg {
+  width: 100%;
+}
+
+/* Scrollable Card Feed with custom 6px dark scrollbar */
+.clip-hud-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  scrollbar-gutter: stable;
+}
+
+.clip-hud-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.clip-hud-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.clip-hud-list::-webkit-scrollbar-thumb {
+  background: rgba(244, 244, 246, 0.14);
+  border-radius: 9999px;
+}
+
+.clip-hud-list::-webkit-scrollbar-thumb:hover {
+  background: rgba(244, 244, 246, 0.24);
+}
+
+/* Clipboard Card (`DESIGN.md` clipboard-card — ZERO hover vertical lift) */
+.clip-hud-card {
+  padding: 9px 11px;
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface-1, #17171c);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  transition:
+    background-color calc(120ms * var(--motion-duration-scale, 1))
+      var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color calc(120ms * var(--motion-duration-scale, 1))
+      var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.clip-hud-card:hover {
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.clip-hud-card.is-pinned {
+  border-color: var(--accent-border, rgba(217, 88, 38, 0.36));
+}
+
+.clip-hud-card.is-selected {
+  background: var(--bg-surface-2, #1f1f26);
+  border-color: var(--accent, #d95826);
+  box-shadow: 0 0 0 1px var(--accent-border, rgba(217, 88, 38, 0.36));
+}
+
+.clip-hud-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.clip-hud-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.clip-hud-meta-text {
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink-muted, #9494a3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-hud-rich-pill {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--ink-muted, #9494a3);
+  flex-shrink: 0;
+}
+
+.clip-hud-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* Pin control: pops inner `<svg>` cleanly WITHOUT squishing the 24x24 button frame */
+.clip-hud-pin-btn,
+.clip-hud-del-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs, 6px);
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted, #9494a3);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition:
+    color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    background-color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    opacity calc(120ms * var(--motion-duration-scale, 1)) ease;
+}
+
+.clip-hud-pin-btn svg {
+  transition: transform calc(140ms * var(--motion-duration-scale, 1))
+    var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.clip-hud-pin-btn:hover {
+  color: var(--ink-primary, #f4f4f6);
+  background: var(--bg-surface-3, #282831);
+}
+
+.clip-hud-pin-btn.is-active {
+  color: var(--accent, #d95826);
+}
+
+.clip-hud-pin-btn:active svg {
+  transform: scale(0.84);
+}
+
+.clip-hud-pin-btn.is-popping svg {
+  animation: clipPinPop calc(220ms * var(--motion-duration-scale, 1))
+    var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+@keyframes clipPinPop {
+  0% {
+    transform: scale(0.84);
+  }
+  55% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.clip-hud-del-btn {
+  opacity: 0;
+}
+
+.clip-hud-card:hover .clip-hud-del-btn,
+.clip-hud-card.is-selected .clip-hud-del-btn,
+.clip-hud-card:focus-within .clip-hud-del-btn {
+  opacity: 1;
+}
+
+.clip-hud-del-btn:hover {
+  color: var(--danger-ink, #fca5a5);
+  background: rgba(217, 85, 85, 0.18);
+}
+
+/* Rich Card Bodies */
+.clip-hud-text-body {
+  font-size: max(11px, calc(12.5px * var(--font-scale, 1)));
+  line-height: 1.42;
+  color: var(--ink-primary, #f4f4f6);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.clip-hud-hex-body {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.clip-hud-swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs, 6px);
+  border: 1px solid rgba(244, 244, 246, 0.22);
+  flex-shrink: 0;
+}
+
+.clip-hud-hex-code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: max(11px, calc(13px * var(--font-scale, 1)));
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f6);
+}
+
+.clip-hud-hex-rgb {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  color: var(--ink-muted, #9494a3);
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-hud-code-body {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-rail, #121216);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  font-family: var(--font-mono);
+  font-size: max(11px, calc(11.5px * var(--font-scale, 1)));
+  line-height: 1.45;
+  color: var(--ink-primary, #f4f4f6);
+  overflow: hidden;
+}
+
+.clip-hud-code-clamp {
+  font-family: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.clip-hud-url-body,
+.clip-hud-path-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.clip-hud-inline-ic {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-rail, #121216);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  color: var(--ink-secondary, #a6a6b2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.clip-hud-url-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.clip-hud-url-host {
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-hud-url-text,
+.clip-hud-path-text {
+  font-family: var(--font-mono);
+  font-size: max(11px, calc(11.5px * var(--font-scale, 1)));
+  line-height: 1.38;
+  color: var(--ink-secondary, #a6a6b2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.clip-hud-path-text {
+  color: var(--ink-primary, #f4f4f6);
+}
+
+/* Lazy PNG Screenshot Thumbnail Card */
+.clip-hud-img-wrap {
+  position: relative;
+  height: 88px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg-rail, #121216);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.clip-hud-img-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.clip-hud-img-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-muted, #9494a3);
+  font-family: var(--font-mono);
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+}
+
+.clip-hud-img-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs, 6px);
+  background: rgba(14, 14, 17, 0.88);
+  border: 1px solid var(--border-strong, rgba(244, 244, 246, 0.155));
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-primary, #f4f4f6);
+}
+
+/* Empty State */
+.clip-hud-empty {
+  flex: 1;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+.clip-hud-empty-icon {
+  color: var(--ink-muted, #9494a3);
+  opacity: 0.85;
+  display: inline-flex;
+}
+
+.clip-hud-empty-title {
+  font-size: max(11px, calc(12.5px * var(--font-scale, 1)));
+  font-weight: 500;
+  color: var(--ink-secondary, #a6a6b2);
+}
+
+.clip-hud-empty-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--border-strong, rgba(244, 244, 246, 0.155));
+  background: var(--bg-surface-2, #1f1f26);
+  color: var(--ink-primary, #f4f4f6);
+  font-family: inherit;
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    border-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+}
+
+.clip-hud-empty-btn:hover {
+  border-color: var(--accent, #d95826);
+  background: var(--bg-surface-3, #282831);
+}
+
+/* Footer */
+.clip-hud-foot {
+  min-height: 40px;
+  padding: 7px 12px;
+  background: var(--bg-rail, #121216);
+  border-top: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.clip-hud-foot-hint {
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  color: var(--ink-muted, #9494a3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-hud-clear-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs, 6px);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  background: var(--bg-surface-2, #1f1f26);
+  color: var(--ink-secondary, #a6a6b2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    border-color calc(120ms * var(--motion-duration-scale, 1)) ease,
+    background-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+}
+
+.clip-hud-clear-btn:hover:not(:disabled) {
+  color: var(--ink-primary, #f4f4f6);
+  border-color: var(--accent, #d95826);
+}
+
+.clip-hud-clear-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+/* Accessible focus-visible rings */
+.clip-hud-top-btn:focus-visible,
+.clip-hud-icon-btn:focus-visible,
+.clip-hud-pin-btn:focus-visible,
+.clip-hud-del-btn:focus-visible,
+.clip-hud-clear-btn:focus-visible,
+.clip-hud-empty-btn:focus-visible {
+  outline: 2px solid var(--accent-focus, rgba(217, 88, 38, 0.64));
+  outline-offset: 1px;
+}
+
+/* Motion profiles, prefers-reduced-motion & hidden window pause (AD-9 §5, EXPERIENCE.md) */
+:root[data-motion="none"] .clip-hud,
+:root[data-motion="none"] .clip-hud-pin-btn svg,
+:root[data-motion="none"] .clip-hud-card {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clip-hud {
+    animation-name: clipHudReducedFade !important;
+    animation-duration: 80ms !important;
+    transform: none !important;
+  }
+
+  .clip-hud-pin-btn.is-popping svg,
+  .clip-hud-pin-btn:active svg {
+    animation: none !important;
+    transform: none !important;
+  }
+}
+
+@keyframes clipHudReducedFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+:root[data-window-hidden="true"] .clip-hud,
+:root[data-window-hidden="true"] .clip-hud * {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+/* Shared Start clipboard widget PNG tag parity */
+.clip-kind-tag.k-image {
+  color: var(--info-ink, #7dd3fc);
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+/* 4-column settings preset grid for Clipboard limits */
+.studio-seg-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}

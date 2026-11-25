@@ -263,6 +263,52 @@ export interface OsdPayload {
   position?: OsdPosition;
 }
 
+export type ClipboardAnchorMode = 'cursor' | 'center';
+
+export interface ClipboardSettings {
+  maxEntries: number;
+  maxMemoryMb: number;
+  anchorMode: ClipboardAnchorMode;
+  captureImages: boolean;
+}
+
+export interface ClipboardSettingsPatch {
+  maxEntries?: number;
+  maxMemoryMb?: number;
+  anchorMode?: ClipboardAnchorMode;
+  captureImages?: boolean;
+}
+
+export interface PinnedClipboardImageMeta {
+  id: string;
+  hash: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  createdAtMs: number;
+  label?: string | null;
+}
+
+export interface ClipboardVaultStats {
+  entryCount: number;
+  pinnedCount: number;
+  imageCount: number;
+  memoryBytes: number;
+  maxEntries: number;
+  maxMemoryBytes: number;
+  paused: boolean;
+  captureImages: boolean;
+}
+
+export interface ClipboardHudState {
+  entries: ClipboardEntry[];
+  paused: boolean;
+  stats: ClipboardVaultStats;
+  settings: ClipboardSettings;
+  openSeq: number;
+  visible?: boolean;
+}
+
 export interface AltTabWindowItem {
   hwnd: number;
   pid: number;
@@ -640,6 +686,7 @@ export interface TestBarConfig {
   hotkeys?: HotkeySettings;
   alttab?: AltTabSettings;
   osd?: OsdSettings;
+  clipboard?: ClipboardSettings;
   explorer?: ExplorerSessionConfig;
   taskManager?: TaskManagerSettings;
   taskbarPins: PinItem[];
@@ -655,6 +702,7 @@ export interface TestBarConfig {
   gameCombos: PinItem[];
   customSpaces: CustomSpace[];
   pinnedClipboard: string[];
+  pinnedClipboardImages?: PinnedClipboardImageMeta[];
 }
 
 export interface OpenWindowInfo {
@@ -827,7 +875,7 @@ export interface TelemetryState {
   disks?: DiskHeadroomInfo[];
 }
 
-export type ClipboardKind = 'url' | 'path' | 'hex' | 'code' | 'text';
+export type ClipboardKind = 'url' | 'path' | 'hex' | 'code' | 'text' | 'image';
 
 export interface ClipboardEntry {
   id: string;
@@ -839,6 +887,12 @@ export interface ClipboardEntry {
   kind?: ClipboardKind | string;
   color?: string | null;
   pinned: boolean;
+  createdAtMs?: number;
+  hasRichFormat?: boolean;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
+  imageBytes?: number | null;
+  imageHash?: string | null;
 }
 
 export interface BatterySubLevel {
@@ -2398,6 +2452,14 @@ export function deleteClipboardEntry(id: string): Promise<ClipboardEntry[]> {
   return ipc<ClipboardEntry[]>('delete_clipboard_entry', { id });
 }
 
+export function toggleClipPin(id: string): Promise<ClipboardEntry[]> {
+  return ipc<ClipboardEntry[]>('toggle_clip_pin', { id });
+}
+
+export function clearUnpinnedClips(): Promise<ClipboardEntry[]> {
+  return ipc<ClipboardEntry[]>('clear_unpinned_clips');
+}
+
 export function setClipboardPaused(paused: boolean): Promise<boolean> {
   return ipc<boolean>('set_clipboard_paused', { paused });
 }
@@ -2406,8 +2468,32 @@ export function getClipboardPaused(): Promise<boolean> {
   return ipc<boolean>('get_clipboard_paused');
 }
 
+export function getClipboardHudState(): Promise<ClipboardHudState> {
+  return ipc<ClipboardHudState>('get_clipboard_hud_state');
+}
+
+export function getClipboardImage(id: string): Promise<string | null> {
+  return ipc<string | null>('get_clipboard_image', { id });
+}
+
+export function copyClipboardItem(id: string, plainText = false): Promise<void> {
+  return ipc<void>('copy_clipboard_item', { id, plainText });
+}
+
 export function pasteClipboardEntry(text: string): Promise<void> {
   return ipc<void>('paste_clipboard_entry', { text });
+}
+
+export function pasteClipboardItem(id: string, plainText = false): Promise<void> {
+  return ipc<void>('paste_clipboard_item', { id, plainText });
+}
+
+export function closeClipboardHud(restoreFocus = true): Promise<void> {
+  return ipc<void>('close_clipboard_hud', { restoreFocus });
+}
+
+export function setClipboardSettings(patch: ClipboardSettingsPatch): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('set_clipboard_settings', { patch });
 }
 
 export function emptyRecycleBin(): Promise<void> {

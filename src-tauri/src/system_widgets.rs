@@ -1,6 +1,9 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,7 +16,10 @@ use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, BOOL, ERROR_SUCCESS, E_UNEXPECTED, FILETIME, HANDLE, HGLOBAL, HWND,
     LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
@@ -28,7 +34,8 @@ use windows::Win32::System::Wmi::{
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -44,9 +51,9 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, GetKeyboardLayoutList, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
-    VK_RETURN, VK_SPACE,
+    GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, INPUT, INPUT_0,
+    INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL,
+    VK_LSHIFT, VK_LWIN, VK_RETURN, VK_RSHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHGetKnownFolderPath, SHQueryRecycleBinW, ShellExecuteW,
@@ -63,6 +70,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_INPUTLANGCHANGEREQUEST, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
 
+use crate::config::{
+    self, ClipboardSettings, PinnedClipboardImageMeta, DEFAULT_CLIPBOARD_MAX_ENTRIES,
+    DEFAULT_CLIPBOARD_MAX_MEMORY_MB,
+};
 use crate::icon_cache::{self, IconCache};
 use crate::win_shell::wide;
 use crate::windows_tracker::{
@@ -71,10 +82,21 @@ use crate::windows_tracker::{
     resolve_uwp_core_window_hwnd, terminate_process_pids, AppWindowGroup,
 };
 
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
-pub const MAX_CLIPBOARD_ENTRIES: usize = 40;
+const CF_DIBV5: u32 = 17;
+pub const MAX_CLIPBOARD_ENTRIES: usize = DEFAULT_CLIPBOARD_MAX_ENTRIES;
+pub const DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES: usize =
+    DEFAULT_CLIPBOARD_MAX_MEMORY_MB * 1024 * 1024;
 pub const MAX_CLIPBOARD_CHARS: usize = 65_536;
+pub const MAX_RICH_FORMAT_BYTES: usize = 512 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
+pub const MAX_DECODED_IMAGE_BYTES: usize = 96 * 1024 * 1024;
+pub const CLIPBOARD_THUMB_MAX_W: u32 = 480;
+pub const CLIPBOARD_THUMB_MAX_H: u32 = 280;
 pub const CLIPBOARD_PREVIEW_MAX_CHARS: usize = 180;
+const NO_IGNORED_CLIP_SEQ: u64 = u64::MAX;
 const CLIPBOARD_OPEN_RETRY_ATTEMPTS: usize = 5;
 const CLIPBOARD_OPEN_RETRY_DELAY_MS: u64 = 10;
 const MAX_TRAY_APPS: usize = 48;
@@ -97,6 +119,48 @@ pub struct ClipboardEntry {
     pub char_count: usize,
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub has_rich_format: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardVaultStats {
+    pub entry_count: usize,
+    pub pinned_count: usize,
+    pub image_count: usize,
+    pub memory_bytes: usize,
+    pub max_entries: usize,
+    pub max_memory_bytes: usize,
+    pub paused: bool,
+    pub capture_images: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RichClipboardFormats {
+    pub html: Option<Vec<u8>>,
+    pub rtf: Option<Vec<u8>>,
+}
+
+impl RichClipboardFormats {
+    pub fn is_empty(&self) -> bool {
+        self.html.as_ref().is_none_or(|b| b.is_empty())
+            && self.rtf.as_ref().is_none_or(|b| b.is_empty())
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.html.as_ref().map_or(0, Vec::len) + self.rtf.as_ref().map_or(0, Vec::len)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,18 +197,23 @@ pub struct NetworkInfo {
     pub speed_label: String,
 }
 
-static CLIPBOARD_HISTORY: OnceLock<Mutex<Vec<ClipboardEntry>>> = OnceLock::new();
+static CLIPBOARD_VAULT: OnceLock<Mutex<ClipboardVault>> = OnceLock::new();
 static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLIPBOARD_PAUSED: AtomicBool = AtomicBool::new(false);
+static IGNORED_CLIP_SEQ: AtomicU64 = AtomicU64::new(NO_IGNORED_CLIP_SEQ);
 static CF_EXCLUDE_MONITOR_FMT: OnceLock<u32> = OnceLock::new();
+static CF_CLIPBOARD_VIEWER_IGNORE_FMT: OnceLock<u32> = OnceLock::new();
 static CF_CAN_INCLUDE_HISTORY_FMT: OnceLock<u32> = OnceLock::new();
+static CF_PNG_FMT: OnceLock<u32> = OnceLock::new();
+static CF_HTML_FMT: OnceLock<u32> = OnceLock::new();
+static CF_RTF_FMT: OnceLock<u32> = OnceLock::new();
 static LAST_EXTERNAL_FG: OnceLock<Mutex<isize>> = OnceLock::new();
 static SESSION_ALERTS: OnceLock<Mutex<Vec<SessionAlert>>> = OnceLock::new();
 static ALERT_SEQ: AtomicU64 = AtomicU64::new(1);
 static NATIVE_TRAY_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn clipboard_store() -> &'static Mutex<Vec<ClipboardEntry>> {
-    CLIPBOARD_HISTORY.get_or_init(|| Mutex::new(Vec::new()))
+fn clipboard_vault() -> &'static Mutex<ClipboardVault> {
+    CLIPBOARD_VAULT.get_or_init(|| Mutex::new(ClipboardVault::new()))
 }
 
 fn last_fg_store() -> &'static Mutex<isize> {
@@ -231,9 +300,37 @@ fn exclude_monitor_format_id() -> u32 {
     })
 }
 
+fn clipboard_viewer_ignore_format_id() -> u32 {
+    *CF_CLIPBOARD_VIEWER_IGNORE_FMT.get_or_init(|| unsafe {
+        let w = wide("Clipboard Viewer Ignore");
+        RegisterClipboardFormatW(PCWSTR(w.as_ptr()))
+    })
+}
+
 fn can_include_history_format_id() -> u32 {
     *CF_CAN_INCLUDE_HISTORY_FMT.get_or_init(|| unsafe {
         let w = wide("CanIncludeInClipboardHistory");
+        RegisterClipboardFormatW(PCWSTR(w.as_ptr()))
+    })
+}
+
+fn png_format_id() -> u32 {
+    *CF_PNG_FMT.get_or_init(|| unsafe {
+        let w = wide("PNG");
+        RegisterClipboardFormatW(PCWSTR(w.as_ptr()))
+    })
+}
+
+fn cf_html_format_id() -> u32 {
+    *CF_HTML_FMT.get_or_init(|| unsafe {
+        let w = wide("HTML Format");
+        RegisterClipboardFormatW(PCWSTR(w.as_ptr()))
+    })
+}
+
+fn cf_rtf_format_id() -> u32 {
+    *CF_RTF_FMT.get_or_init(|| unsafe {
+        let w = wide("Rich Text Format");
         RegisterClipboardFormatW(PCWSTR(w.as_ptr()))
     })
 }
@@ -250,6 +347,555 @@ pub fn should_skip_private_clipboard(
     matches!(can_include_history_dword, Some(0))
 }
 
+/// Pure self-recapture ignore-guard check (`AD-14` §1): compares OS `GetClipboardSequenceNumber()`
+/// against our internally recorded self-write sequence number.
+pub fn should_ignore_clipboard_sequence(current_seq: u32, ignored_seq: u64) -> bool {
+    ignored_seq != NO_IGNORED_CLIP_SEQ && (current_seq as u64) == ignored_seq
+}
+
+/// Computes lowercase hex SHA-256 digest used for lossless PNG screenshot deduplication.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Parses a present `CanIncludeInClipboardHistory` format buffer fail-closed:
+/// returns `Some(0)` if the format could not be read or is empty so malformed/unreadable
+/// private markers never fail open, while supporting both 4-byte DWORD and 1-byte BOOL payloads.
+pub fn parse_can_include_history_bytes(bytes: Option<&[u8]>) -> Option<u32> {
+    match bytes {
+        Some(b) if b.len() >= 4 => Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        Some(b) if !b.is_empty() => Some(b[0] as u32),
+        _ => Some(0),
+    }
+}
+
+/// Trims trailing `GlobalAlloc` heap slack past the first NUL byte on C-string clipboard formats
+/// (`HTML Format`, `Rich Text Format`) and guarantees a single trailing NUL terminator.
+pub fn normalize_cstr_clipboard_bytes(mut raw: Vec<u8>) -> Vec<u8> {
+    if let Some(nul_pos) = raw.iter().position(|&b| b == 0) {
+        raw.truncate(nul_pos);
+    }
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.push(0);
+    raw
+}
+
+/// Validates image dimensions against both axis limits and a hard decoded RGBA byte ceiling
+/// (`MAX_DECODED_IMAGE_BYTES`) so tiny crafted PNG headers cannot trigger multi-gigabyte OOM spikes.
+pub fn is_valid_image_dims(width: u32, height: u32) -> bool {
+    if width == 0
+        || height == 0
+        || width > MAX_CLIPBOARD_IMAGE_DIM
+        || height > MAX_CLIPBOARD_IMAGE_DIM
+    {
+        return false;
+    }
+    (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|px| px.checked_mul(4))
+        .is_some_and(|bytes| bytes <= MAX_DECODED_IMAGE_BYTES as u64)
+}
+
+/// Validates PNG header and returns `(width, height)` within safe dimension and memory bounds.
+pub fn parse_png_info(png_bytes: &[u8]) -> Option<(u32, u32)> {
+    if png_bytes.len() < 24 || !png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_limits(png::Limits {
+        bytes: MAX_DECODED_IMAGE_BYTES,
+    });
+    let reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if !is_valid_image_dims(info.width, info.height) {
+        return None;
+    }
+    Some((info.width, info.height))
+}
+
+/// Encodes tightly-packed 8-bit RGBA pixels into a compressed PNG byte buffer.
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if !is_valid_image_dims(width, height) {
+        return Err("Недопустимые размеры изображения".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Переполнение размера изображения".to_string())?;
+    if rgba.len() != expected {
+        return Err("Некорректный размер буфера пикселей".to_string());
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("Ошибка заголовка PNG: {e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("Ошибка кодирования PNG: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// Decodes a PNG buffer into `(width, height, rgba8)` with strict pre-allocation memory bounds.
+pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    decoder.set_limits(png::Limits {
+        bytes: MAX_DECODED_IMAGE_BYTES,
+    });
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("Не удалось прочитать PNG: {e}"))?;
+    let info_w = reader.info().width;
+    let info_h = reader.info().height;
+    if !is_valid_image_dims(info_w, info_h) {
+        return Err("Недопустимые размеры PNG".to_string());
+    }
+    let out_size = reader.output_buffer_size();
+    if out_size == 0 || out_size > MAX_DECODED_IMAGE_BYTES {
+        return Err("Изображение PNG превышает допустимый объём памяти".to_string());
+    }
+    let mut raw = vec![0u8; out_size];
+    let frame = reader
+        .next_frame(&mut raw)
+        .map_err(|e| format!("Не удалось декодировать PNG: {e}"))?;
+    let bytes = &raw[..frame.buffer_size()];
+    let px_count = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .ok_or_else(|| "Переполнение размеров PNG".to_string())?;
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for chunk in bytes.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for chunk in bytes.chunks_exact(2) {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Indexed => {
+            return Err("Неожиданный индексированный PNG после EXPAND".to_string());
+        }
+    };
+    if rgba.len() != px_count * 4 {
+        return Err("Неполный буфер пикселей PNG".to_string());
+    }
+    Ok((frame.width, frame.height, rgba))
+}
+
+fn extract_bitfield_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (pixel & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else {
+        ((raw as u64 * 255 + (max_val as u64 / 2)) / max_val as u64).min(255) as u8
+    }
+}
+
+struct ParsedDibHeader {
+    width: u32,
+    height: u32,
+    top_down: bool,
+    bpp: u16,
+    compression: u32,
+    r_mask: u32,
+    g_mask: u32,
+    b_mask: u32,
+    a_mask: u32,
+    pixel_offset: usize,
+    row_stride: usize,
+}
+
+fn parse_dib_header(dib: &[u8]) -> Result<ParsedDibHeader, String> {
+    if dib.len() < 40 {
+        return Err("Буфер DIB слишком мал".to_string());
+    }
+    let read_u16 = |off: usize| -> u16 { u16::from_le_bytes([dib[off], dib[off + 1]]) };
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([dib[off], dib[off + 1], dib[off + 2], dib[off + 3]])
+    };
+    let read_i32 = |off: usize| -> i32 {
+        i32::from_le_bytes([dib[off], dib[off + 1], dib[off + 2], dib[off + 3]])
+    };
+
+    let header_size = read_u32(0) as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return Err("Некорректный заголовок DIB".to_string());
+    }
+    let width_i = read_i32(4);
+    let height_i = read_i32(8);
+    if width_i <= 0 || height_i == 0 {
+        return Err("Некорректные размеры DIB".to_string());
+    }
+    let width = width_i as u32;
+    let height = height_i.unsigned_abs();
+    let top_down = height_i < 0;
+    if !is_valid_image_dims(width, height) {
+        return Err("Изображение DIB превышает лимит размеров".to_string());
+    }
+    let bpp = read_u16(14);
+    let compression = read_u32(16);
+    let clr_used = read_u32(32) as usize;
+
+    let (r_mask, g_mask, b_mask, a_mask, extra_mask_bytes) = if compression == 3 {
+        if header_size == 40 {
+            if dib.len() < 52 {
+                return Err("Неполные маски BI_BITFIELDS в DIB".to_string());
+            }
+            (read_u32(40), read_u32(44), read_u32(48), 0u32, 12usize)
+        } else if header_size >= 56 {
+            (read_u32(40), read_u32(44), read_u32(48), read_u32(52), 0usize)
+        } else if header_size >= 52 {
+            (read_u32(40), read_u32(44), read_u32(48), 0u32, 0usize)
+        } else {
+            return Err("Неподдерживаемый заголовок BI_BITFIELDS".to_string());
+        }
+    } else {
+        (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000, 0usize)
+    };
+
+    if !matches!((bpp, compression), (24, 0) | (32, 0) | (32, 3)) {
+        return Err(format!(
+            "Неподдерживаемый формат DIB ({bpp}bpp, compression={compression})"
+        ));
+    }
+
+    let palette_bytes = if bpp <= 8 {
+        (if clr_used == 0 { 1usize << bpp } else { clr_used }).saturating_mul(4)
+    } else {
+        clr_used.saturating_mul(4)
+    };
+    let pixel_offset = header_size
+        .checked_add(extra_mask_bytes)
+        .and_then(|v| v.checked_add(palette_bytes))
+        .ok_or_else(|| "Переполнение смещения DIB".to_string())?;
+    let row_stride = (((width as usize)
+        .checked_mul(bpp as usize)
+        .ok_or_else(|| "Переполнение строки DIB".to_string())?
+        + 31)
+        / 32)
+        * 4;
+    let needed = pixel_offset
+        .checked_add(
+            row_stride
+                .checked_mul(height as usize)
+                .ok_or_else(|| "Переполнение буфера DIB".to_string())?,
+        )
+        .ok_or_else(|| "Переполнение размера DIB".to_string())?;
+    if dib.len() < needed {
+        return Err("Усечённые пиксельные данные DIB".to_string());
+    }
+
+    Ok(ParsedDibHeader {
+        width,
+        height,
+        top_down,
+        bpp,
+        compression,
+        r_mask,
+        g_mask,
+        b_mask,
+        a_mask,
+        pixel_offset,
+        row_stride,
+    })
+}
+
+/// Fast header-only check used while the OS clipboard is open so unsupported DIB encodings
+/// (e.g. 16bpp, paletted 8/4/1bpp, RLE, `BI_ALPHABITFIELDS`) fall through cleanly to `CF_BITMAP`
+/// (`GetDIBits`) instead of dropping the screenshot after `CloseClipboard()`.
+pub fn can_decode_dib_header(dib: &[u8]) -> bool {
+    parse_dib_header(dib).is_ok()
+}
+
+/// Decodes Windows `CF_DIB` / `CF_DIBV5` bytes (`24bpp`/`32bpp` `BI_RGB` or `32bpp` `BI_BITFIELDS`,
+/// bottom-up or top-down) into `(width, height, rgba8)` while fixing legacy all-zero GDI alpha.
+pub fn dib_bytes_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let ParsedDibHeader {
+        width,
+        height,
+        top_down,
+        bpp,
+        compression,
+        r_mask,
+        g_mask,
+        b_mask,
+        a_mask,
+        pixel_offset,
+        row_stride,
+    } = parse_dib_header(dib)?;
+
+    let px_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "Переполнение пикселей DIB".to_string())?;
+    let mut rgba = vec![0u8; px_count * 4];
+    let mut any_nonzero_alpha = false;
+
+    for dst_y in 0..(height as usize) {
+        let src_y = if top_down {
+            dst_y
+        } else {
+            (height as usize) - 1 - dst_y
+        };
+        let src_row = &dib[pixel_offset + src_y * row_stride..pixel_offset + (src_y + 1) * row_stride];
+        let dst_row = &mut rgba[dst_y * (width as usize) * 4..(dst_y + 1) * (width as usize) * 4];
+        if bpp == 24 {
+            for x in 0..(width as usize) {
+                let b = src_row[x * 3];
+                let g = src_row[x * 3 + 1];
+                let r = src_row[x * 3 + 2];
+                dst_row[x * 4] = r;
+                dst_row[x * 4 + 1] = g;
+                dst_row[x * 4 + 2] = b;
+                dst_row[x * 4 + 3] = 255;
+            }
+            any_nonzero_alpha = true;
+        } else if compression == 0 {
+            for x in 0..(width as usize) {
+                let b = src_row[x * 4];
+                let g = src_row[x * 4 + 1];
+                let r = src_row[x * 4 + 2];
+                let a = src_row[x * 4 + 3];
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[x * 4] = r;
+                dst_row[x * 4 + 1] = g;
+                dst_row[x * 4 + 2] = b;
+                dst_row[x * 4 + 3] = a;
+            }
+        } else {
+            for x in 0..(width as usize) {
+                let px = u32::from_le_bytes([
+                    src_row[x * 4],
+                    src_row[x * 4 + 1],
+                    src_row[x * 4 + 2],
+                    src_row[x * 4 + 3],
+                ]);
+                let r = extract_bitfield_channel(px, r_mask);
+                let g = extract_bitfield_channel(px, g_mask);
+                let b = extract_bitfield_channel(px, b_mask);
+                let a = if a_mask == 0 {
+                    255
+                } else {
+                    extract_bitfield_channel(px, a_mask)
+                };
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst_row[x * 4] = r;
+                dst_row[x * 4 + 1] = g;
+                dst_row[x * 4 + 2] = b;
+                dst_row[x * 4 + 3] = a;
+            }
+        }
+    }
+
+    // Legacy GDI / Paint 32bpp BI_RGB bitmaps often leave the 4th byte zeroed for opaque images.
+    if !any_nonzero_alpha {
+        for chunk in rgba.chunks_exact_mut(4) {
+            chunk[3] = 255;
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+/// Builds a standard Windows `CF_DIB` (`BITMAPINFOHEADER` + bottom-up 32bpp BGRA) buffer from RGBA.
+pub fn rgba_to_dib_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if !is_valid_image_dims(width, height) {
+        return Err("Недопустимые размеры изображения для DIB".to_string());
+    }
+    let width_i32 = i32::try_from(width).map_err(|_| "Переполнение ширины DIB".to_string())?;
+    let height_i32 = i32::try_from(height).map_err(|_| "Переполнение высоты DIB".to_string())?;
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Переполнение буфера DIB".to_string())?;
+    if rgba.len() != pixel_bytes {
+        return Err("Некорректный размер RGBA буфера для DIB".to_string());
+    }
+    let size_image =
+        u32::try_from(pixel_bytes).map_err(|_| "Превышен размер biSizeImage DIB".to_string())?;
+    let mut out = Vec::with_capacity(40 + pixel_bytes);
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&width_i32.to_le_bytes()); // biWidth
+    out.extend_from_slice(&height_i32.to_le_bytes()); // biHeight (>0 bottom-up)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    out.extend_from_slice(&size_image.to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let row_bytes = (width as usize) * 4;
+    for y in (0..(height as usize)).rev() {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            out.extend_from_slice(&[px[2], px[1], px[0], px[3]]); // BGRA
+        }
+    }
+    Ok(out)
+}
+
+/// Builds a compact `data:image/png;base64,...` preview thumbnail for lazy IPC hydration (`AD-14` §1).
+/// Images already within `max_w × max_h` reuse their compressed PNG bytes directly without re-encoding.
+pub fn build_png_thumbnail_data_url(
+    png_bytes: &[u8],
+    max_w: u32,
+    max_h: u32,
+) -> Result<String, String> {
+    let (w, h) = parse_png_info(png_bytes)
+        .ok_or_else(|| "Повреждённый PNG в буфере обмена".to_string())?;
+    let max_w = max_w.max(1);
+    let max_h = max_h.max(1);
+    if w <= max_w && h <= max_h {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        return Ok(format!("data:image/png;base64,{b64}"));
+    }
+
+    let (src_w, src_h, src_rgba) = decode_png_to_rgba(png_bytes)?;
+    let scale = (max_w as f64 / src_w as f64).min(max_h as f64 / src_h as f64);
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+    let mut dst_rgba = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+
+    for dy in 0..(dst_h as usize) {
+        let sy0 = (dy * src_h as usize) / dst_h as usize;
+        let sy1 = (((dy + 1) * src_h as usize) / dst_h as usize)
+            .max(sy0 + 1)
+            .min(src_h as usize);
+        for dx in 0..(dst_w as usize) {
+            let sx0 = (dx * src_w as usize) / dst_w as usize;
+            let sx1 = (((dx + 1) * src_w as usize) / dst_w as usize)
+                .max(sx0 + 1)
+                .min(src_w as usize);
+            let mut r_sum = 0u64;
+            let mut g_sum = 0u64;
+            let mut b_sum = 0u64;
+            let mut a_sum = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row_off = sy * (src_w as usize) * 4;
+                for sx in sx0..sx1 {
+                    let off = row_off + sx * 4;
+                    r_sum += src_rgba[off] as u64;
+                    g_sum += src_rgba[off + 1] as u64;
+                    b_sum += src_rgba[off + 2] as u64;
+                    a_sum += src_rgba[off + 3] as u64;
+                    count += 1;
+                }
+            }
+            let d_off = (dy * (dst_w as usize) + dx) * 4;
+            let denom = count.max(1);
+            dst_rgba[d_off] = (r_sum / denom) as u8;
+            dst_rgba[d_off + 1] = (g_sum / denom) as u8;
+            dst_rgba[d_off + 2] = (b_sum / denom) as u8;
+            dst_rgba[d_off + 3] = (a_sum / denom) as u8;
+        }
+    }
+
+    let thumb_png = encode_rgba_to_png(dst_w, dst_h, &dst_rgba)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&thumb_png);
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
+/// Atomically writes a pinned PNG screenshot into `%LOCALAPPDATA%\PrismBar\clipboard-pins\<id>.png`.
+pub fn save_pinned_image_file_in(dir: &Path, id: &str, png_bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let final_path = config::clipboard_pin_file_path_in(dir, id)
+        .ok_or_else(|| "Недопустимый идентификатор изображения".to_string())?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Не удалось создать папку закреплённых скриншотов: {e}"))?;
+    let tmp_path = dir.join(format!("{id}.png.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Не удалось создать временный файл PNG: {e}"))?;
+        f.write_all(png_bytes)
+            .map_err(|e| format!("Не удалось записать PNG: {e}"))?;
+        let _ = f.sync_all();
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp_path, &final_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                let _ = std::fs::remove_file(&final_path);
+                if attempt + 1 < 4 {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(format!(
+        "Не удалось сохранить закреплённое изображение: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
+pub fn save_pinned_image_file(id: &str, png_bytes: &[u8]) -> Result<(), String> {
+    save_pinned_image_file_in(&config::clipboard_pins_dir(), id, png_bytes)
+}
+
+pub fn load_pinned_image_file_in(dir: &Path, id: &str) -> Result<Vec<u8>, String> {
+    let path = config::clipboard_pin_file_path_in(dir, id)
+        .ok_or_else(|| "Недопустимый идентификатор изображения".to_string())?;
+    std::fs::read(&path).map_err(|e| format!("Не удалось прочитать закреплённое изображение: {e}"))
+}
+
+pub fn load_pinned_image_file(id: &str) -> Result<Vec<u8>, String> {
+    load_pinned_image_file_in(&config::clipboard_pins_dir(), id)
+}
+
+pub fn delete_pinned_image_file_in(dir: &Path, id: &str) {
+    if let Some(path) = config::clipboard_pin_file_path_in(dir, id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub fn delete_pinned_image_file(id: &str) {
+    delete_pinned_image_file_in(&config::clipboard_pins_dir(), id);
+}
+
 unsafe fn open_clipboard_with_retry(attempts: usize, delay_ms: u64) -> bool {
     for attempt in 0..attempts.max(1) {
         if OpenClipboard(HWND::default()).is_ok() {
@@ -264,27 +910,32 @@ unsafe fn open_clipboard_with_retry(attempts: usize, delay_ms: u64) -> bool {
 
 unsafe fn is_open_clipboard_marked_private() -> bool {
     let exclude_fmt = exclude_monitor_format_id();
-    let has_exclude = exclude_fmt != 0 && IsClipboardFormatAvailable(exclude_fmt).is_ok();
+    let ignore_fmt = clipboard_viewer_ignore_format_id();
+    let has_exclude = (exclude_fmt != 0 && IsClipboardFormatAvailable(exclude_fmt).is_ok())
+        || (ignore_fmt != 0 && IsClipboardFormatAvailable(ignore_fmt).is_ok());
     if has_exclude {
         return true;
     }
 
     let history_fmt = can_include_history_format_id();
     let can_include_dword = if history_fmt != 0 && IsClipboardFormatAvailable(history_fmt).is_ok() {
-        GetClipboardData(history_fmt).ok().and_then(|handle| {
+        let raw_opt = GetClipboardData(history_fmt).ok().and_then(|handle| {
             let hglobal = HGLOBAL(handle.0);
             let byte_size = GlobalSize(hglobal);
-            if byte_size < std::mem::size_of::<u32>() {
+            if byte_size == 0 {
                 return None;
             }
-            let ptr = GlobalLock(hglobal);
+            let ptr = GlobalLock(hglobal) as *const u8;
             if ptr.is_null() {
                 return None;
             }
-            let val = std::ptr::read_unaligned(ptr as *const u32);
+            let take = byte_size.min(4);
+            let bytes = std::slice::from_raw_parts(ptr, take).to_vec();
             let _ = GlobalUnlock(hglobal);
-            Some(val)
-        })
+            Some(bytes)
+        });
+        // Fail-closed when `CanIncludeInClipboardHistory` is present but unreadable/empty.
+        parse_can_include_history_bytes(raw_opt.as_deref())
     } else {
         None
     };
@@ -292,41 +943,268 @@ unsafe fn is_open_clipboard_marked_private() -> bool {
     should_skip_private_clipboard(has_exclude, can_include_dword)
 }
 
-fn read_clipboard_text_attempts(attempts: usize, delay_ms: u64) -> Option<String> {
+unsafe fn read_open_clipboard_raw_bytes(format_id: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    if format_id == 0 || IsClipboardFormatAvailable(format_id).is_err() {
+        return None;
+    }
+    let handle = GetClipboardData(format_id).ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = GlobalSize(hglobal);
+    if size == 0 || size > max_bytes {
+        return None;
+    }
+    let ptr = GlobalLock(hglobal) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr, size);
+    let out = slice.to_vec();
+    let _ = GlobalUnlock(hglobal);
+    Some(out)
+}
+
+unsafe fn read_open_clipboard_bitmap_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    if IsClipboardFormatAvailable(CF_BITMAP).is_err() {
+        return None;
+    }
+    let handle = GetClipboardData(CF_BITMAP).ok()?;
+    let hbitmap = HBITMAP(handle.0);
+    if hbitmap.0.is_null() {
+        return None;
+    }
+    let mut bm = BITMAP::default();
+    let got = GetObjectW(
+        HGDIOBJ(hbitmap.0),
+        std::mem::size_of::<BITMAP>() as i32,
+        Some(&mut bm as *mut BITMAP as *mut _),
+    );
+    if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+    let width = bm.bmWidth as u32;
+    let height = bm.bmHeight as u32;
+    if !is_valid_image_dims(width, height) {
+        return None;
+    }
+    let px_count = (width as usize).checked_mul(height as usize)?;
+    let byte_len = px_count.checked_mul(4)?;
+    if byte_len > MAX_DECODED_IMAGE_BYTES {
+        return None;
+    }
+    let hdc = CreateCompatibleDC(HDC::default());
+    if hdc.0.is_null() {
+        return None;
+    }
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bgra = vec![0u8; byte_len];
+    let lines = GetDIBits(
+        hdc,
+        hbitmap,
+        0,
+        height,
+        Some(bgra.as_mut_ptr() as *mut _),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(hdc);
+    if lines == 0 {
+        return None;
+    }
+    let mut any_alpha = false;
+    let mut rgba = vec![0u8; byte_len];
+    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        if src[3] != 0 {
+            any_alpha = true;
+        }
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    if !any_alpha {
+        for dst in rgba.chunks_exact_mut(4) {
+            dst[3] = 255;
+        }
+    }
+    Some((width, height, rgba))
+}
+
+enum CapturedClipboardPayload {
+    Text {
+        text: String,
+        rich: Option<RichClipboardFormats>,
+    },
+    Image {
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+}
+
+fn read_clipboard_payload_attempts(
+    attempts: usize,
+    delay_ms: u64,
+    capture_images: bool,
+    max_image_bytes: usize,
+    respect_ignore_guard: bool,
+) -> Option<CapturedClipboardPayload> {
     unsafe {
         let exclude_fmt = exclude_monitor_format_id();
-        if exclude_fmt != 0 && IsClipboardFormatAvailable(exclude_fmt).is_ok() {
+        let ignore_fmt = clipboard_viewer_ignore_format_id();
+        if (exclude_fmt != 0 && IsClipboardFormatAvailable(exclude_fmt).is_ok())
+            || (ignore_fmt != 0 && IsClipboardFormatAvailable(ignore_fmt).is_ok())
+        {
             return None;
         }
-        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+        let png_fmt = png_format_id();
+        let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok();
+        let has_img = capture_images
+            && ((png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok())
+                || IsClipboardFormatAvailable(CF_DIBV5).is_ok()
+                || IsClipboardFormatAvailable(CF_DIB).is_ok()
+                || IsClipboardFormatAvailable(CF_BITMAP).is_ok());
+        if !has_text && !has_img {
             return None;
         }
         if !open_clipboard_with_retry(attempts, delay_ms) {
             return None;
         }
-        let mut out = None;
+        // Check `GetClipboardSequenceNumber()` WHILE holding the OS clipboard lock (`OpenClipboard`)
+        // so happens-before ordering with `write_clipboard_*`'s store-before-`CloseClipboard()` is
+        // race-free and never drops external copies or recaptures self-writes (`AD-14` §1).
+        if respect_ignore_guard {
+            let open_seq = GetClipboardSequenceNumber();
+            if should_ignore_clipboard_sequence(
+                open_seq,
+                IGNORED_CLIP_SEQ.load(Ordering::Acquire),
+            ) {
+                let _ = CloseClipboard();
+                return None;
+            }
+        }
+        let mut out: Option<CapturedClipboardPayload> = None;
         if !is_open_clipboard_marked_private() {
-            if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
-                let hglobal = HGLOBAL(handle.0);
-                let alloc_bytes = GlobalSize(hglobal);
-                let max_u16 = if alloc_bytes >= 2 {
-                    (alloc_bytes / 2).min(MAX_CLIPBOARD_CHARS + 1)
-                } else {
-                    MAX_CLIPBOARD_CHARS + 1
-                };
-                let ptr = GlobalLock(hglobal) as *const u16;
-                if !ptr.is_null() {
-                    let mut len = 0usize;
-                    while len < max_u16 && *ptr.add(len) != 0 {
-                        len += 1;
+            // 1. Primary path: Unicode text (+ optional bounded HTML/RTF for rich vs plain paste)
+            if has_text {
+                if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+                    let hglobal = HGLOBAL(handle.0);
+                    let alloc_bytes = GlobalSize(hglobal);
+                    let max_u16 = if alloc_bytes >= 2 {
+                        (alloc_bytes / 2).min(MAX_CLIPBOARD_CHARS + 1)
+                    } else {
+                        MAX_CLIPBOARD_CHARS + 1
+                    };
+                    let ptr = GlobalLock(hglobal) as *const u16;
+                    if !ptr.is_null() {
+                        let mut len = 0usize;
+                        while len < max_u16 && *ptr.add(len) != 0 {
+                            len += 1;
+                        }
+                        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                        let normalized = normalize_clipboard_text(&s);
+                        let _ = GlobalUnlock(hglobal);
+                        if !normalized.is_empty() {
+                            let html = read_open_clipboard_raw_bytes(
+                                cf_html_format_id(),
+                                MAX_RICH_FORMAT_BYTES,
+                            )
+                            .map(normalize_cstr_clipboard_bytes)
+                            .filter(|b| !b.is_empty());
+                            let rtf = read_open_clipboard_raw_bytes(
+                                cf_rtf_format_id(),
+                                MAX_RICH_FORMAT_BYTES,
+                            )
+                            .map(normalize_cstr_clipboard_bytes)
+                            .filter(|b| !b.is_empty());
+                            let rich = RichClipboardFormats { html, rtf };
+                            out = Some(CapturedClipboardPayload::Text {
+                                text: normalized,
+                                rich: if rich.is_empty() { None } else { Some(rich) },
+                            });
+                        }
                     }
-                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                    let normalized = normalize_clipboard_text(&s);
-                    if !normalized.is_empty() {
-                        out = Some(normalized);
-                    }
-                    let _ = GlobalUnlock(hglobal);
                 }
+            }
+
+            // 2. Image/screenshot capture path (validated PNG -> validated CF_DIBV5 -> validated CF_DIB -> CF_BITMAP)
+            if out.is_none() && has_img {
+                let raw_limit = max_image_bytes.max(16 * 1024 * 1024).min(MAX_DECODED_IMAGE_BYTES);
+                let mut raw_png: Option<(Vec<u8>, u32, u32)> = None;
+                let mut raw_dib: Option<Vec<u8>> = None;
+                let mut raw_bmp_rgba: Option<(u32, u32, Vec<u8>)> = None;
+
+                if png_fmt != 0 {
+                    if let Some(bytes) = read_open_clipboard_raw_bytes(png_fmt, max_image_bytes) {
+                        if let Some((width, height)) = parse_png_info(&bytes) {
+                            raw_png = Some((bytes, width, height));
+                        }
+                    }
+                }
+                if raw_png.is_none() {
+                    if let Some(bytes) = read_open_clipboard_raw_bytes(CF_DIBV5, raw_limit) {
+                        if can_decode_dib_header(&bytes) {
+                            raw_dib = Some(bytes);
+                        }
+                    }
+                    if raw_dib.is_none() {
+                        if let Some(bytes) = read_open_clipboard_raw_bytes(CF_DIB, raw_limit) {
+                            if can_decode_dib_header(&bytes) {
+                                raw_dib = Some(bytes);
+                            }
+                        }
+                    }
+                    if raw_dib.is_none() {
+                        raw_bmp_rgba = read_open_clipboard_bitmap_rgba();
+                    }
+                }
+                // Release the OS clipboard lock BEFORE running CPU PNG encoding!
+                let _ = CloseClipboard();
+
+                if let Some((png_bytes, width, height)) = raw_png {
+                    if png_bytes.len() <= max_image_bytes {
+                        return Some(CapturedClipboardPayload::Image {
+                            png_bytes,
+                            width,
+                            height,
+                        });
+                    }
+                }
+                if let Some(dib_bytes) = raw_dib {
+                    if let Ok((width, height, rgba)) = dib_bytes_to_rgba(&dib_bytes) {
+                        if let Ok(png_bytes) = encode_rgba_to_png(width, height, &rgba) {
+                            if png_bytes.len() <= max_image_bytes {
+                                return Some(CapturedClipboardPayload::Image {
+                                    png_bytes,
+                                    width,
+                                    height,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some((width, height, rgba)) = raw_bmp_rgba {
+                    if let Ok(png_bytes) = encode_rgba_to_png(width, height, &rgba) {
+                        if png_bytes.len() <= max_image_bytes {
+                            return Some(CapturedClipboardPayload::Image {
+                                png_bytes,
+                                width,
+                                height,
+                            });
+                        }
+                    }
+                }
+                return None;
             }
         }
         let _ = CloseClipboard();
@@ -335,13 +1213,52 @@ fn read_clipboard_text_attempts(attempts: usize, delay_ms: u64) -> Option<String
 }
 
 pub fn read_clipboard_text() -> Option<String> {
-    read_clipboard_text_attempts(CLIPBOARD_OPEN_RETRY_ATTEMPTS, CLIPBOARD_OPEN_RETRY_DELAY_MS)
+    match read_clipboard_payload_attempts(
+        CLIPBOARD_OPEN_RETRY_ATTEMPTS,
+        CLIPBOARD_OPEN_RETRY_DELAY_MS,
+        false,
+        0,
+        false,
+    ) {
+        Some(CapturedClipboardPayload::Text { text, .. }) => Some(text),
+        _ => None,
+    }
 }
 
-pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+unsafe fn set_open_clipboard_bytes(format_id: u32, bytes: &[u8]) -> Result<(), String> {
+    if format_id == 0 || bytes.is_empty() {
+        return Ok(());
+    }
+    let hmem = match GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+        Ok(h) if !h.0.is_null() => h,
+        Ok(_) => return Err("Не удалось выделить память для буфера обмена".to_string()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let dst = GlobalLock(hmem) as *mut u8;
+    if dst.is_null() {
+        let _ = GlobalFree(hmem);
+        return Err("Не удалось заблокировать память буфера обмена".to_string());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    let _ = GlobalUnlock(hmem);
+    if let Err(e) = SetClipboardData(format_id, HANDLE(hmem.0)) {
+        let _ = GlobalFree(hmem);
+        return Err(format!("Не удалось записать в буфер обмена: {e}"));
+    }
+    Ok(())
+}
+
+/// Writes text (and optional HTML/RTF rich formats) into the Windows clipboard.
+/// When `mark_ignore` is `true`, stores `GetClipboardSequenceNumber()` right BEFORE `CloseClipboard()`
+/// so the background clipboard listener skips self-recapture (`AD-14` §1).
+pub fn write_clipboard_text_ex(
+    text: &str,
+    rich: Option<&RichClipboardFormats>,
+    mark_ignore: bool,
+) -> Result<(), String> {
     unsafe {
         let w = wide(text);
-        let bytes = w.len() * 2;
+        let byte_slice = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
         if !open_clipboard_with_retry(CLIPBOARD_OPEN_RETRY_ATTEMPTS, CLIPBOARD_OPEN_RETRY_DELAY_MS) {
             return Err("Не удалось открыть буфер обмена".to_string());
         }
@@ -349,31 +1266,53 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
             let _ = CloseClipboard();
             return Err(format!("Не удалось очистить буфер обмена: {e}"));
         }
-        let hmem = match GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            Ok(h) if !h.0.is_null() => h,
-            Ok(_) => {
-                let _ = CloseClipboard();
-                return Err("Не удалось выделить память для буфера обмена".to_string());
-            }
-            Err(e) => {
-                let _ = CloseClipboard();
-                return Err(e.to_string());
-            }
-        };
-        let dst = GlobalLock(hmem) as *mut u16;
-        if dst.is_null() {
-            let _ = GlobalFree(hmem);
+        if let Err(e) = set_open_clipboard_bytes(CF_UNICODETEXT, byte_slice) {
             let _ = CloseClipboard();
-            return Err("Не удалось заблокировать память буфера обмена".to_string());
+            return Err(e);
         }
-        std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
-        let _ = GlobalUnlock(hmem);
-        // On SetClipboardData failure Windows does NOT assume ownership of hmem, so we must free it.
-        let set_res = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0));
-        if let Err(e) = set_res {
-            let _ = GlobalFree(hmem);
+        if let Some(rich_fmts) = rich {
+            if let Some(html) = &rich_fmts.html {
+                let _ = set_open_clipboard_bytes(cf_html_format_id(), html);
+            }
+            if let Some(rtf) = &rich_fmts.rtf {
+                let _ = set_open_clipboard_bytes(cf_rtf_format_id(), rtf);
+            }
+        }
+        if mark_ignore {
+            IGNORED_CLIP_SEQ.store(GetClipboardSequenceNumber() as u64, Ordering::Release);
+        }
+        let _ = CloseClipboard();
+        Ok(())
+    }
+}
+
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    write_clipboard_text_ex(text, None, false)
+}
+
+/// Writes a full-resolution PNG image into the Windows clipboard as both `CF_DIB` (universal Win32
+/// compatibility) and registered `"PNG"` (lossless alpha preservation) with sequence ignore guard.
+pub fn write_clipboard_image_png(png_bytes: &[u8], mark_ignore: bool) -> Result<(), String> {
+    let (width, height, rgba) = decode_png_to_rgba(png_bytes)?;
+    let dib_bytes = rgba_to_dib_bytes(width, height, &rgba)?;
+    let png_fmt = png_format_id();
+    unsafe {
+        if !open_clipboard_with_retry(CLIPBOARD_OPEN_RETRY_ATTEMPTS, CLIPBOARD_OPEN_RETRY_DELAY_MS) {
+            return Err("Не удалось открыть буфер обмена".to_string());
+        }
+        if let Err(e) = EmptyClipboard() {
             let _ = CloseClipboard();
-            return Err(format!("Не удалось записать в буфер обмена: {e}"));
+            return Err(format!("Не удалось очистить буфер обмена: {e}"));
+        }
+        if let Err(e) = set_open_clipboard_bytes(CF_DIB, &dib_bytes) {
+            let _ = CloseClipboard();
+            return Err(e);
+        }
+        if png_fmt != 0 {
+            let _ = set_open_clipboard_bytes(png_fmt, png_bytes);
+        }
+        if mark_ignore {
+            IGNORED_CLIP_SEQ.store(GetClipboardSequenceNumber() as u64, Ordering::Release);
         }
         let _ = CloseClipboard();
         Ok(())
@@ -536,7 +1475,13 @@ pub fn build_clipboard_preview(full_text: &str) -> String {
     }
 }
 
-fn build_clipboard_entry(id: String, text: String, pinned: bool) -> ClipboardEntry {
+fn build_clipboard_entry_at(
+    id: String,
+    text: String,
+    pinned: bool,
+    created_at_ms: u64,
+    has_rich_format: bool,
+) -> ClipboardEntry {
     let (kind, tag, color) = classify_clipboard_content(&text);
     let preview = build_clipboard_preview(&text);
     let line_count = if text.is_empty() {
@@ -555,6 +1500,61 @@ fn build_clipboard_entry(id: String, text: String, pinned: bool) -> ClipboardEnt
         line_count,
         char_count,
         kind,
+        created_at_ms,
+        has_rich_format,
+        image_width: None,
+        image_height: None,
+        image_bytes: None,
+        image_hash: None,
+    }
+}
+
+fn build_clipboard_entry(id: String, text: String, pinned: bool) -> ClipboardEntry {
+    build_clipboard_entry_at(id, text, pinned, now_epoch_ms(), false)
+}
+
+fn format_image_byte_label(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} Б")
+    } else if bytes < 1024 * 1024 {
+        format!("{} КБ", (bytes as f64 / 1024.0).round() as usize)
+    } else {
+        format!("{:.1} МБ", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn build_image_clipboard_entry(
+    id: String,
+    hash: String,
+    width: u32,
+    height: u32,
+    byte_size: usize,
+    pinned: bool,
+    created_at_ms: u64,
+    custom_label: Option<String>,
+) -> ClipboardEntry {
+    let size_label = format_image_byte_label(byte_size);
+    let label = custom_label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Скриншот {width} × {height} PNG"));
+    let preview = format!("{width} × {height} · {size_label}");
+    ClipboardEntry {
+        id,
+        tag: "PNG".to_string(),
+        text: label,
+        color: None,
+        pinned,
+        preview,
+        line_count: 1,
+        char_count: 0,
+        kind: "image".to_string(),
+        created_at_ms,
+        has_rich_format: false,
+        image_width: Some(width),
+        image_height: Some(height),
+        image_bytes: Some(byte_size),
+        image_hash: Some(hash),
     }
 }
 
@@ -563,17 +1563,484 @@ fn next_clip_id() -> String {
     format!("clip-{}-{seq}", now_epoch_ms())
 }
 
-fn trim_unpinned_overflow(list: &mut Vec<ClipboardEntry>) {
+fn next_image_clip_id(hash: &str) -> String {
+    let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prefix: String = hash
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(12)
+        .collect();
+    if prefix.is_empty() {
+        format!("img-{}-{seq}", now_epoch_ms())
+    } else {
+        format!("img-{prefix}-{seq}")
+    }
+}
+
+fn trim_unpinned_overflow_limit(list: &mut Vec<ClipboardEntry>, max_entries: usize) {
     list.sort_by_key(|c| !c.pinned);
     let pinned_count = list.iter().filter(|c| c.pinned).count();
-    let keep_len = MAX_CLIPBOARD_ENTRIES.max(pinned_count);
+    let keep_len = max_entries.max(pinned_count);
     if list.len() > keep_len {
         list.truncate(keep_len);
     }
 }
 
-/// Hydrates persisted pinned clipboard texts (from `config.pinned_clipboard`) into the
-/// live vault without duplicating existing entries.
+fn trim_unpinned_overflow(list: &mut Vec<ClipboardEntry>) {
+    trim_unpinned_overflow_limit(list, MAX_CLIPBOARD_ENTRIES);
+}
+
+/// Pure, unit-testable Clipboard Vault storing text, optional HTML/RTF rich formats, and
+/// PNG-compressed images with configurable entry ceiling (`50`) and RAM ceiling (`80 MiB`) (`AD-14` §1).
+#[derive(Debug, Clone)]
+pub struct ClipboardVault {
+    pub entries: Vec<ClipboardEntry>,
+    image_blobs: HashMap<String, Vec<u8>>,
+    thumb_cache: HashMap<String, String>,
+    rich_blobs: HashMap<String, RichClipboardFormats>,
+    persisted_pin_ids: HashSet<String>,
+    pub max_entries: usize,
+    pub max_memory_bytes: usize,
+    pub capture_images: bool,
+}
+
+impl Default for ClipboardVault {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardVault {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            image_blobs: HashMap::new(),
+            thumb_cache: HashMap::new(),
+            rich_blobs: HashMap::new(),
+            persisted_pin_ids: HashSet::new(),
+            max_entries: MAX_CLIPBOARD_ENTRIES,
+            max_memory_bytes: DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES,
+            capture_images: true,
+        }
+    }
+
+    pub fn configure(&mut self, settings: &ClipboardSettings) {
+        self.max_entries = settings
+            .max_entries
+            .clamp(config::MIN_CLIPBOARD_MAX_ENTRIES, config::MAX_CLIPBOARD_MAX_ENTRIES);
+        let mem_mb = settings
+            .max_memory_mb
+            .clamp(config::MIN_CLIPBOARD_MAX_MEMORY_MB, config::MAX_CLIPBOARD_MAX_MEMORY_MB);
+        self.max_memory_bytes = mem_mb * 1024 * 1024;
+        self.capture_images = settings.capture_images;
+        self.enforce_limits();
+    }
+
+    pub fn set_limits(&mut self, max_entries: usize, max_memory_bytes: usize, capture_images: bool) {
+        self.max_entries = max_entries.max(1);
+        self.max_memory_bytes = max_memory_bytes.max(1024);
+        self.capture_images = capture_images;
+        self.enforce_limits();
+    }
+
+    pub fn ram_usage_bytes(&self) -> usize {
+        let img_bytes: usize = self.image_blobs.values().map(Vec::len).sum();
+        let thumb_bytes: usize = self.thumb_cache.values().map(String::len).sum();
+        let rich_bytes: usize = self.rich_blobs.values().map(RichClipboardFormats::byte_len).sum();
+        let text_bytes: usize = self
+            .entries
+            .iter()
+            .map(|e| e.text.len() + e.preview.len())
+            .sum();
+        img_bytes
+            .saturating_add(thumb_bytes)
+            .saturating_add(rich_bytes)
+            .saturating_add(text_bytes)
+    }
+
+    pub fn stats(&self, paused: bool) -> ClipboardVaultStats {
+        ClipboardVaultStats {
+            entry_count: self.entries.len(),
+            pinned_count: self.entries.iter().filter(|e| e.pinned).count(),
+            image_count: self.entries.iter().filter(|e| e.kind == "image").count(),
+            memory_bytes: self.ram_usage_bytes(),
+            max_entries: self.max_entries,
+            max_memory_bytes: self.max_memory_bytes,
+            paused,
+            capture_images: self.capture_images,
+        }
+    }
+
+    fn purge_blobs_for(&mut self, id: &str) {
+        self.image_blobs.remove(id);
+        self.thumb_cache.remove(id);
+        self.rich_blobs.remove(id);
+        self.persisted_pin_ids.remove(id);
+    }
+
+    fn prune_orphan_blobs(&mut self) {
+        let active_ids: HashSet<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
+        self.image_blobs.retain(|k, _| active_ids.contains(k.as_str()));
+        self.thumb_cache.retain(|k, _| active_ids.contains(k.as_str()));
+        self.rich_blobs.retain(|k, _| active_ids.contains(k.as_str()));
+        self.persisted_pin_ids.retain(|k| active_ids.contains(k.as_str()));
+    }
+
+    pub fn enforce_limits(&mut self) {
+        // 1. Keep pinned items grouped cleanly at top, preserve recency order within groups,
+        //    and enforce entry ceiling without ever evicting pinned entries.
+        self.entries.sort_by_key(|c| !c.pinned);
+        let pinned_count = self.entries.iter().filter(|c| c.pinned).count();
+        let keep_len = self.max_entries.max(pinned_count);
+        if self.entries.len() > keep_len {
+            let dropped: Vec<String> = self
+                .entries
+                .drain(keep_len..)
+                .map(|e| e.id)
+                .collect();
+            for id in dropped {
+                self.purge_blobs_for(&id);
+            }
+        }
+        self.prune_orphan_blobs();
+
+        // 2. Enforce RAM ceiling (default 80 MiB):
+        //    (a) Evict regenerable thumbnail cache first.
+        if self.ram_usage_bytes() > self.max_memory_bytes && !self.thumb_cache.is_empty() {
+            self.thumb_cache.clear();
+        }
+        //    (b) Evict oldest unpinned heavy (image / rich) entries first so a few huge
+        //        screenshots don't wipe tiny recent text snippets.
+        while self.ram_usage_bytes() > self.max_memory_bytes {
+            let victim_idx = self
+                .entries
+                .iter()
+                .rposition(|e| {
+                    !e.pinned
+                        && (self.image_blobs.contains_key(&e.id)
+                            || self.rich_blobs.contains_key(&e.id))
+                })
+                .or_else(|| self.entries.iter().rposition(|e| !e.pinned));
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            let removed = self.entries.remove(idx);
+            self.purge_blobs_for(&removed.id);
+        }
+        //    (c) If RAM is still above cap due to pinned images already saved on disk,
+        //        release their in-RAM PNG bytes (they stay pinned and reload transparently from disk).
+        if self.ram_usage_bytes() > self.max_memory_bytes {
+            let evictable_pinned: Vec<String> = self
+                .entries
+                .iter()
+                .rev()
+                .filter(|e| {
+                    e.pinned
+                        && self.persisted_pin_ids.contains(&e.id)
+                        && self.image_blobs.contains_key(&e.id)
+                })
+                .map(|e| e.id.clone())
+                .collect();
+            for id in evictable_pinned {
+                if self.ram_usage_bytes() <= self.max_memory_bytes {
+                    break;
+                }
+                self.image_blobs.remove(&id);
+            }
+        }
+    }
+
+    pub fn hydrate_pinned_texts(&mut self, pinned_texts: &[String]) {
+        for raw in pinned_texts {
+            let normalized = normalize_clipboard_text(raw);
+            if normalized.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self
+                .entries
+                .iter_mut()
+                .find(|c| c.kind != "image" && c.text == normalized)
+            {
+                let has_rich = existing.has_rich_format;
+                let created = existing.created_at_ms;
+                *existing = build_clipboard_entry_at(
+                    existing.id.clone(),
+                    normalized,
+                    true,
+                    created,
+                    has_rich,
+                );
+            } else {
+                self.entries.push(build_clipboard_entry_at(
+                    next_clip_id(),
+                    normalized,
+                    true,
+                    now_epoch_ms(),
+                    false,
+                ));
+            }
+        }
+        self.enforce_limits();
+    }
+
+    /// Hydrates metadata-only pinned images (whose PNG files exist in `%LOCALAPPDATA%\PrismBar\clipboard-pins\`)
+    /// without eagerly reading binary PNGs into RAM at startup.
+    pub fn hydrate_pinned_images(&mut self, pinned_images: &[PinnedClipboardImageMeta]) {
+        for meta in pinned_images {
+            if !config::is_valid_clipboard_pin_id(&meta.id)
+                || meta.hash.trim().is_empty()
+                || meta.width == 0
+                || meta.height == 0
+            {
+                continue;
+            }
+            let existing = self.entries.iter_mut().find(|c| {
+                c.kind == "image"
+                    && (c.id == meta.id || c.image_hash.as_deref() == Some(meta.hash.as_str()))
+            });
+            if let Some(entry) = existing {
+                entry.pinned = true;
+                self.persisted_pin_ids.insert(entry.id.clone());
+            } else {
+                let created = if meta.created_at_ms > 0 {
+                    meta.created_at_ms
+                } else {
+                    now_epoch_ms()
+                };
+                self.entries.push(build_image_clipboard_entry(
+                    meta.id.clone(),
+                    meta.hash.clone(),
+                    meta.width,
+                    meta.height,
+                    meta.byte_size,
+                    true,
+                    created,
+                    meta.label.clone(),
+                ));
+                self.persisted_pin_ids.insert(meta.id.clone());
+            }
+        }
+        self.enforce_limits();
+    }
+
+    pub fn push_text(
+        &mut self,
+        text: &str,
+        rich: Option<RichClipboardFormats>,
+        created_at_ms: u64,
+    ) -> bool {
+        let normalized = normalize_clipboard_text(text);
+        if normalized.is_empty() {
+            return false;
+        }
+        let clean_rich = rich.filter(|r| !r.is_empty() && r.byte_len() <= MAX_RICH_FORMAT_BYTES * 2);
+        let has_rich = clean_rich.is_some();
+
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|c| c.kind != "image" && c.text == normalized)
+        {
+            let old = self.entries.remove(pos);
+            let id = old.id.clone();
+            if let Some(r) = clean_rich {
+                self.rich_blobs.insert(id.clone(), r);
+            }
+            let updated_has_rich = has_rich || self.rich_blobs.contains_key(&id);
+            let updated = build_clipboard_entry_at(
+                id,
+                normalized,
+                old.pinned,
+                created_at_ms,
+                updated_has_rich,
+            );
+            self.entries.insert(0, updated);
+        } else {
+            let id = next_clip_id();
+            if let Some(r) = clean_rich {
+                self.rich_blobs.insert(id.clone(), r);
+            }
+            self.entries.insert(
+                0,
+                build_clipboard_entry_at(id, normalized, false, created_at_ms, has_rich),
+            );
+        }
+        self.enforce_limits();
+        true
+    }
+
+    /// Captures a PNG-compressed image/screenshot into the vault, deduplicating by SHA-256 hash
+    /// and strictly enforcing the configurable `max_entries` and `max_memory_bytes` ceilings.
+    pub fn push_image(
+        &mut self,
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        created_at_ms: u64,
+    ) -> Option<ClipboardEntry> {
+        if !self.capture_images
+            || png_bytes.is_empty()
+            || width == 0
+            || height == 0
+            || png_bytes.len() > self.max_memory_bytes
+        {
+            return None;
+        }
+        let hash = sha256_hex(&png_bytes);
+        let byte_size = png_bytes.len();
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|c| c.kind == "image" && c.image_hash.as_deref() == Some(hash.as_str()))
+        {
+            let old = self.entries.remove(pos);
+            let id = old.id.clone();
+            let entry = build_image_clipboard_entry(
+                id.clone(),
+                hash,
+                width,
+                height,
+                byte_size,
+                old.pinned,
+                created_at_ms,
+                Some(old.text),
+            );
+            self.image_blobs.insert(id, png_bytes);
+            self.entries.insert(0, entry.clone());
+            self.enforce_limits();
+            return Some(entry);
+        }
+
+        let id = next_image_clip_id(&hash);
+        let entry = build_image_clipboard_entry(
+            id.clone(),
+            hash,
+            width,
+            height,
+            byte_size,
+            false,
+            created_at_ms,
+            None,
+        );
+        self.image_blobs.insert(id, png_bytes);
+        self.entries.insert(0, entry.clone());
+        self.enforce_limits();
+        // Verify the newly inserted entry survived limits
+        self.entries.iter().find(|e| e.id == entry.id).cloned()
+    }
+
+    pub fn toggle_pin(&mut self, id: &str) -> Option<ClipboardEntry> {
+        let next_pinned = !self.entries.iter().find(|c| c.id == id)?.pinned;
+        self.set_pin_state(id, next_pinned, None)
+    }
+
+    /// Atomically sets pin state for `id`. When unpinning a disk-backed image, clears
+    /// `persisted_pin_ids` and restores `restored_png` into `image_blobs` BEFORE calling
+    /// `enforce_limits()` so step (c) cannot evict its bytes out from under it — guaranteeing
+    /// the entry either stays intact in RAM or is cleanly evicted with zero orphaned 0-byte cards.
+    pub fn set_pin_state(
+        &mut self,
+        id: &str,
+        pinned: bool,
+        restored_png: Option<Vec<u8>>,
+    ) -> Option<ClipboardEntry> {
+        let pos = self.entries.iter().position(|c| c.id == id)?;
+        let is_image = self.entries[pos].kind == "image";
+        self.entries[pos].pinned = pinned;
+
+        if is_image && !pinned {
+            self.persisted_pin_ids.remove(id);
+            if !self.image_blobs.contains_key(id) {
+                if let Some(bytes) = restored_png.filter(|b| !b.is_empty()) {
+                    self.image_blobs.insert(id.to_string(), bytes);
+                } else {
+                    // Backing bytes are unavailable in both RAM and disk: remove the broken card
+                    // rather than leaving an unpinned 0-byte screenshot entry.
+                    let removed = self.entries.remove(pos);
+                    self.purge_blobs_for(id);
+                    self.enforce_limits();
+                    return Some(removed);
+                }
+            }
+        }
+
+        let updated = self.entries[pos].clone();
+        self.enforce_limits();
+        Some(updated)
+    }
+
+    pub fn set_image_persisted(&mut self, id: &str, persisted: bool) {
+        if persisted {
+            self.persisted_pin_ids.insert(id.to_string());
+        } else {
+            self.persisted_pin_ids.remove(id);
+        }
+    }
+
+    pub fn cache_image_blob(&mut self, id: &str, png_bytes: Vec<u8>) {
+        if self.entries.iter().any(|e| e.id == id && e.kind == "image") {
+            self.image_blobs.insert(id.to_string(), png_bytes);
+            self.enforce_limits();
+        }
+    }
+
+    pub fn get_image_blob(&self, id: &str) -> Option<&[u8]> {
+        self.image_blobs.get(id).map(Vec::as_slice)
+    }
+
+    pub fn get_rich_formats(&self, id: &str) -> Option<&RichClipboardFormats> {
+        self.rich_blobs.get(id)
+    }
+
+    pub fn get_cached_thumbnail(&self, id: &str) -> Option<&str> {
+        self.thumb_cache.get(id).map(String::as_str)
+    }
+
+    pub fn cache_thumbnail(&mut self, id: &str, data_url: String) {
+        if self.entries.iter().any(|e| e.id == id && e.kind == "image") {
+            self.thumb_cache.insert(id.to_string(), data_url);
+            if self.ram_usage_bytes() > self.max_memory_bytes {
+                // Keep at least the just-requested thumbnail if it fits; drop older cached thumbs.
+                let keep_id = id.to_string();
+                let stale_keys: Vec<String> = self
+                    .thumb_cache
+                    .keys()
+                    .filter(|k| k.as_str() != keep_id.as_str())
+                    .cloned()
+                    .collect();
+                for k in stale_keys {
+                    self.thumb_cache.remove(&k);
+                    if self.ram_usage_bytes() <= self.max_memory_bytes {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn delete_entry(&mut self, id: &str) -> Option<ClipboardEntry> {
+        let pos = self.entries.iter().position(|c| c.id == id)?;
+        let removed = self.entries.remove(pos);
+        self.purge_blobs_for(id);
+        Some(removed)
+    }
+
+    pub fn clear_unpinned(&mut self) {
+        let removed_ids: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|c| !c.pinned)
+            .map(|c| c.id.clone())
+            .collect();
+        self.entries.retain(|c| c.pinned);
+        for id in removed_ids {
+            self.purge_blobs_for(&id);
+        }
+    }
+}
+
+/// Hydrates persisted pinned clipboard texts (from `config.pinned_clipboard`) into a standalone
+/// vector without duplicating existing entries (pure helper preserved for unit tests).
 pub fn hydrate_pinned_clipboard_into(list: &mut Vec<ClipboardEntry>, pinned_texts: &[String]) {
     for raw in pinned_texts {
         let normalized = normalize_clipboard_text(raw);
@@ -623,44 +2090,142 @@ pub fn clear_unpinned_clipboard_in(list: &mut Vec<ClipboardEntry>) {
     list.retain(|c| c.pinned);
 }
 
-fn push_clipboard_text(text: String) {
-    if let Ok(mut list) = clipboard_store().lock() {
-        push_clipboard_text_into(&mut list, &text);
+pub fn configure_clipboard_vault(settings: &ClipboardSettings) -> Vec<ClipboardEntry> {
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        vault.configure(settings);
+        return vault.entries.clone();
     }
+    vec![]
+}
+
+pub fn get_clipboard_vault_stats() -> ClipboardVaultStats {
+    let paused = is_clipboard_paused();
+    clipboard_vault()
+        .lock()
+        .map(|v| v.stats(paused))
+        .unwrap_or(ClipboardVaultStats {
+            entry_count: 0,
+            pinned_count: 0,
+            image_count: 0,
+            memory_bytes: 0,
+            max_entries: MAX_CLIPBOARD_ENTRIES,
+            max_memory_bytes: DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES,
+            paused,
+            capture_images: true,
+        })
 }
 
 pub fn hydrate_pinned_clipboard(pinned_texts: &[String]) -> Vec<ClipboardEntry> {
-    if let Ok(mut list) = clipboard_store().lock() {
-        hydrate_pinned_clipboard_into(&mut list, pinned_texts);
-        return list.clone();
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        vault.hydrate_pinned_texts(pinned_texts);
+        return vault.entries.clone();
+    }
+    vec![]
+}
+
+pub fn hydrate_pinned_clipboard_images(
+    pinned_images: &[PinnedClipboardImageMeta],
+) -> Vec<ClipboardEntry> {
+    let existing: Vec<PinnedClipboardImageMeta> = pinned_images
+        .iter()
+        .filter(|meta| {
+            config::clipboard_pin_file_path(&meta.id).is_some_and(|p| p.is_file())
+        })
+        .cloned()
+        .collect();
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        vault.hydrate_pinned_images(&existing);
+        return vault.entries.clone();
     }
     vec![]
 }
 
 pub fn get_clipboard_history() -> Vec<ClipboardEntry> {
-    clipboard_store().lock().map(|v| v.clone()).unwrap_or_default()
+    clipboard_vault()
+        .lock()
+        .map(|v| v.entries.clone())
+        .unwrap_or_default()
+}
+
+pub fn get_clipboard_entry(id: &str) -> Option<ClipboardEntry> {
+    clipboard_vault()
+        .lock()
+        .ok()
+        .and_then(|v| v.entries.iter().find(|e| e.id == id).cloned())
+}
+
+pub fn get_clipboard_image_png_bytes(id: &str) -> Option<Vec<u8>> {
+    if let Ok(vault) = clipboard_vault().lock() {
+        if let Some(bytes) = vault.get_image_blob(id) {
+            return Some(bytes.to_vec());
+        }
+    }
+    load_pinned_image_file(id).ok()
+}
+
+/// Lazy IPC image thumbnail loader (`AD-14` §1 — NEVER uses `prismql`).
+pub fn get_clipboard_image_thumbnail(id: &str) -> Option<String> {
+    {
+        let vault = clipboard_vault().lock().ok()?;
+        if let Some(cached) = vault.get_cached_thumbnail(id) {
+            return Some(cached.to_string());
+        }
+        if !vault.entries.iter().any(|e| e.id == id && e.kind == "image") {
+            return None;
+        }
+    }
+    let png_bytes = get_clipboard_image_png_bytes(id)?;
+    let data_url =
+        build_png_thumbnail_data_url(&png_bytes, CLIPBOARD_THUMB_MAX_W, CLIPBOARD_THUMB_MAX_H)
+            .ok()?;
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        vault.cache_thumbnail(id, data_url.clone());
+    }
+    Some(data_url)
+}
+
+pub fn mark_clipboard_image_persisted(id: &str, persisted: bool) {
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        vault.set_image_persisted(id, persisted);
+    }
+}
+
+pub fn set_clipboard_pin_atomic(
+    id: &str,
+    pinned: bool,
+    restored_png: Option<Vec<u8>>,
+    mark_persisted_on_pin: bool,
+) -> (Option<ClipboardEntry>, Vec<ClipboardEntry>) {
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        let outcome = vault.set_pin_state(id, pinned, restored_png);
+        if pinned && mark_persisted_on_pin && outcome.is_some() {
+            vault.set_image_persisted(id, true);
+        }
+        return (outcome, vault.entries.clone());
+    }
+    (None, vec![])
 }
 
 pub fn toggle_clipboard_pin(id: &str) -> Vec<ClipboardEntry> {
-    if let Ok(mut list) = clipboard_store().lock() {
-        toggle_clipboard_pin_in(&mut list, id);
-        return list.clone();
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        let _ = vault.toggle_pin(id);
+        return vault.entries.clone();
     }
     vec![]
 }
 
 pub fn delete_clipboard_entry(id: &str) -> Vec<ClipboardEntry> {
-    if let Ok(mut list) = clipboard_store().lock() {
-        let _ = delete_clipboard_entry_in(&mut list, id);
-        return list.clone();
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        let _ = vault.delete_entry(id);
+        return vault.entries.clone();
     }
     vec![]
 }
 
 pub fn clear_unpinned_clipboard() -> Vec<ClipboardEntry> {
-    if let Ok(mut list) = clipboard_store().lock() {
-        clear_unpinned_clipboard_in(&mut list);
-        return list.clone();
+    if let Ok(mut vault) = clipboard_vault().lock() {
+        vault.clear_unpinned();
+        return vault.entries.clone();
     }
     vec![]
 }
@@ -722,6 +2287,59 @@ pub fn build_ctrl_v_inputs() -> [INPUT; 4] {
     ]
 }
 
+/// Builds a `Ctrl+V` `SendInput` batch that cleanly releases physically held `LShift`/`RShift`
+/// first so `Shift+Enter` plain-text paste never turns into `Ctrl+Shift+V` in the target app.
+pub fn build_ctrl_v_inputs_with_shift_release(
+    release_lshift: bool,
+    release_rshift: bool,
+) -> Vec<INPUT> {
+    let mut out = Vec::with_capacity(6);
+    if release_lshift {
+        out.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LSHIFT,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    dwExtraInfo: crate::win_shell::TESTBAR_INJECTED_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+    if release_rshift {
+        out.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_RSHIFT,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    dwExtraInfo: crate::win_shell::TESTBAR_INJECTED_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+    out.extend_from_slice(&build_ctrl_v_inputs());
+    out
+}
+
+fn send_ctrl_v_input(release_held_shift: bool) -> Result<(), String> {
+    let inputs = if release_held_shift {
+        let lshift_down = unsafe { (GetAsyncKeyState(VK_LSHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        let rshift_down = unsafe { (GetAsyncKeyState(VK_RSHIFT.0 as i32) as u16 & 0x8000) != 0 };
+        build_ctrl_v_inputs_with_shift_release(lshift_down, rshift_down)
+    } else {
+        build_ctrl_v_inputs().to_vec()
+    };
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err("Не удалось вставить (целевое окно заблокировало ввод)".to_string())
+    }
+}
+
 fn is_valid_external_hwnd(raw: isize, own_pid: u32) -> bool {
     if raw == 0 {
         return false;
@@ -735,6 +2353,14 @@ fn is_valid_external_hwnd(raw: isize, own_pid: u32) -> bool {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         pid != 0 && pid != own_pid
     }
+}
+
+fn is_valid_paste_target_hwnd(raw: isize, excluded_hwnds: &[isize]) -> bool {
+    if raw == 0 || excluded_hwnds.contains(&raw) {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
+    unsafe { IsWindow(hwnd).as_bool() }
 }
 
 /// Polls until an external (non-TestBar) foreground window owns input focus, up to
@@ -807,10 +2433,9 @@ where
     send_ctrl_v()
 }
 
-/// Writes `text` safely to the Windows clipboard, restores focus to `target_hwnd` (or last
-/// tracked external foreground window if `target_hwnd == 0`), verifies `GetForegroundWindow()`
-/// actually left TestBar, and injects `Ctrl+V` via `SendInput`. Never injects blind `Ctrl+V`
-/// if no valid external target window exists or focus never leaves TestBar.
+/// Writes `text` safely to the Windows clipboard (with self-recapture ignore guard), restores
+/// focus to `target_hwnd` (or last tracked external foreground window if `target_hwnd == 0`),
+/// verifies `GetForegroundWindow()` actually left TestBar, and injects `Ctrl+V` via `SendInput`.
 pub fn paste_clipboard_text(target_hwnd: isize, text: &str) -> Result<(), String> {
     let own_pid = unsafe { GetCurrentProcessId() };
     let fallback_hwnd = last_fg_store().lock().ok().map(|g| *g).unwrap_or(0);
@@ -818,7 +2443,7 @@ pub fn paste_clipboard_text(target_hwnd: isize, text: &str) -> Result<(), String
         target_hwnd,
         fallback_hwnd,
         text,
-        write_clipboard_text,
+        |t| write_clipboard_text_ex(t, None, true),
         |h| is_valid_external_hwnd(h, own_pid),
         |h| focus_or_toggle_window(h, false),
         || {
@@ -827,26 +2452,128 @@ pub fn paste_clipboard_text(target_hwnd: isize, text: &str) -> Result<(), String
                 is_valid_external_hwnd(fg.0 as isize, own_pid)
             })
         },
-        || {
-            let inputs = build_ctrl_v_inputs();
-            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-            if sent as usize == inputs.len() {
-                Ok(())
-            } else {
-                Err("Не удалось вставить текст (целевое окно заблокировало ввод)".to_string())
-            }
-        },
+        || send_ctrl_v_input(false),
     )
 }
 
-pub fn start_clipboard_listener<F>(initial_pinned: &[String], on_change: F)
-where
+/// Copies a vault item (text with optional rich formats, plain text only, or full-resolution PNG
+/// image) onto the Windows clipboard while advancing the `GetClipboardSequenceNumber()` ignore guard.
+pub fn copy_clipboard_item_by_id(id: &str, plain_text: bool) -> Result<(), String> {
+    let (entry, rich, png_opt) = {
+        let vault = clipboard_vault()
+            .lock()
+            .map_err(|_| "Не удалось получить доступ к буферу обмена".to_string())?;
+        let entry = vault
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| "Запись буфера обмена не найдена".to_string())?;
+        let rich = if plain_text || entry.kind == "image" {
+            None
+        } else {
+            vault.get_rich_formats(id).cloned()
+        };
+        let png_opt = if entry.kind == "image" {
+            vault.get_image_blob(id).map(|b| b.to_vec())
+        } else {
+            None
+        };
+        (entry, rich, png_opt)
+    };
+
+    if entry.kind == "image" {
+        let png_bytes = match png_opt {
+            Some(b) => b,
+            None => load_pinned_image_file(&entry.id)?,
+        };
+        write_clipboard_image_png(&png_bytes, true)
+    } else {
+        write_clipboard_text_ex(&entry.text, rich.as_ref(), true)
+    }
+}
+
+/// Writes vault item `id` to the Windows clipboard (`plain_text == true` strips HTML/RTF to pure
+/// `CF_UNICODETEXT`), restores `target_hwnd` (supporting both external apps and PrismBar desktop
+/// windows while excluding shell overlays), verifies focus, and injects `Ctrl+V` (`AD-14` §1).
+pub fn paste_clipboard_item_by_id(
+    target_hwnd: isize,
+    excluded_shell_hwnds: &[isize],
+    id: &str,
+    plain_text: bool,
+) -> Result<(), String> {
+    copy_clipboard_item_by_id(id, plain_text)?;
+
+    let fallback_hwnd = last_fg_store().lock().ok().map(|g| *g).unwrap_or(0);
+    let resolved_hwnd = if is_valid_paste_target_hwnd(target_hwnd, excluded_shell_hwnds) {
+        target_hwnd
+    } else if is_valid_paste_target_hwnd(fallback_hwnd, excluded_shell_hwnds) {
+        fallback_hwnd
+    } else {
+        0
+    };
+
+    if resolved_hwnd == 0 {
+        return Err(
+            "Скопировано в буфер, но нет целевого окна для автоматической вставки".to_string(),
+        );
+    }
+
+    focus_or_toggle_window(resolved_hwnd, false);
+    let fg_ok = wait_for_external_foreground(18, 10, || {
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_raw = fg.0 as isize;
+        fg_raw != 0
+            && is_valid_paste_target_hwnd(fg_raw, excluded_shell_hwnds)
+            && !crate::win_shell::is_hwnd_native_start_menu_raw(fg_raw)
+    });
+    if !fg_ok {
+        return Err(
+            "Скопировано в буфер, но не удалось вернуть фокус целевому окну".to_string(),
+        );
+    }
+
+    send_ctrl_v_input(plain_text)
+}
+
+pub fn start_clipboard_listener<F>(
+    initial_settings: &ClipboardSettings,
+    initial_pinned: &[String],
+    initial_pinned_images: &[PinnedClipboardImageMeta],
+    on_change: F,
+) where
     F: Fn(Vec<ClipboardEntry>) + Send + Sync + 'static,
 {
-    hydrate_pinned_clipboard(initial_pinned);
+    let _ = configure_clipboard_vault(initial_settings);
+    let _ = hydrate_pinned_clipboard(initial_pinned);
+    let _ = hydrate_pinned_clipboard_images(initial_pinned_images);
+
     if !is_clipboard_paused() {
-        if let Some(initial) = read_clipboard_text() {
-            push_clipboard_text(initial);
+        let (capture_images, max_mem) = clipboard_vault()
+            .lock()
+            .map(|v| (v.capture_images, v.max_memory_bytes))
+            .unwrap_or((true, DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES));
+        if let Some(initial) = read_clipboard_payload_attempts(
+            CLIPBOARD_OPEN_RETRY_ATTEMPTS,
+            CLIPBOARD_OPEN_RETRY_DELAY_MS,
+            capture_images,
+            max_mem,
+            true,
+        ) {
+            if let Ok(mut vault) = clipboard_vault().lock() {
+                match initial {
+                    CapturedClipboardPayload::Text { text, rich } => {
+                        let _ = vault.push_text(&text, rich, now_epoch_ms());
+                    }
+                    CapturedClipboardPayload::Image {
+                        png_bytes,
+                        width,
+                        height,
+                    } => {
+                        let _ = vault.push_image(png_bytes, width, height, now_epoch_ms());
+                    }
+                }
+            }
         }
     }
 
@@ -854,7 +2581,7 @@ where
     let (tx, rx) = mpsc::sync_channel::<()>(8);
     let _ = CLIP_NOTIFY_TX.set(tx);
 
-    // Dedicated worker thread performs retry-capable clipboard reads OFF the WndProc pump.
+    // Dedicated worker thread performs retry-capable text + PNG image reads OFF the WndProc pump.
     let _ = std::thread::Builder::new()
         .name("testbar-clip-worker".to_string())
         .spawn(move || {
@@ -864,9 +2591,43 @@ where
                 if is_clipboard_paused() {
                     continue;
                 }
-                if let Some(text) = read_clipboard_text() {
-                    push_clipboard_text(text);
-                    on_change(get_clipboard_history());
+                let cur_seq = unsafe { GetClipboardSequenceNumber() };
+                if should_ignore_clipboard_sequence(
+                    cur_seq,
+                    IGNORED_CLIP_SEQ.load(Ordering::Acquire),
+                ) {
+                    continue;
+                }
+                let (capture_images, max_mem) = clipboard_vault()
+                    .lock()
+                    .map(|v| (v.capture_images, v.max_memory_bytes))
+                    .unwrap_or((true, DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES));
+                if let Some(payload) = read_clipboard_payload_attempts(
+                    CLIPBOARD_OPEN_RETRY_ATTEMPTS,
+                    CLIPBOARD_OPEN_RETRY_DELAY_MS,
+                    capture_images,
+                    max_mem,
+                    true,
+                ) {
+                    let changed = if let Ok(mut vault) = clipboard_vault().lock() {
+                        match payload {
+                            CapturedClipboardPayload::Text { text, rich } => {
+                                vault.push_text(&text, rich, now_epoch_ms())
+                            }
+                            CapturedClipboardPayload::Image {
+                                png_bytes,
+                                width,
+                                height,
+                            } => vault
+                                .push_image(png_bytes, width, height, now_epoch_ms())
+                                .is_some(),
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        on_change(get_clipboard_history());
+                    }
                 }
             }
         });
@@ -4414,9 +6175,9 @@ mod tests {
         assert_eq!(vault.len(), 3);
         assert!(vault.iter().find(|c| c.text == "#38BDF8").unwrap().pinned);
 
-        // Copying 45 new unpinned entries fills vault to 40 and must NEVER evict pinned entries
-        assert_eq!(MAX_CLIPBOARD_ENTRIES, 40);
-        for i in 0..45 {
+        // Copying 55 new unpinned entries fills vault to 50 and must NEVER evict pinned entries
+        assert_eq!(MAX_CLIPBOARD_ENTRIES, 50);
+        for i in 0..55 {
             push_clipboard_text_into(&mut vault, &format!("unpinned snippet {i}"));
         }
         assert_eq!(vault.len(), MAX_CLIPBOARD_ENTRIES);
@@ -4425,7 +6186,7 @@ mod tests {
         assert!(vault.iter().any(|c| c.text == "#38BDF8" && c.pinned));
         assert!(vault.iter().any(|c| c.text == r"C:\Projects\testbar" && c.pinned));
         // Most recent unpinned sits directly after pinned entries
-        assert_eq!(vault[3].text, "unpinned snippet 44");
+        assert_eq!(vault[3].text, "unpinned snippet 54");
         assert!(!vault[3].pinned);
 
         // Unpin one entry, then clear unpinned -> only remaining 2 pins survive
@@ -4509,6 +6270,241 @@ mod tests {
             assert_eq!(ctrl_v[3].Anonymous.ki.wVk, VK_CONTROL);
             assert_eq!(ctrl_v[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
         }
+    }
+
+    #[test]
+    fn story43_clipboard_png_dib_vault_caps_disk_pins_and_ignore_guard() {
+        // 1. Sequence ignore guard prevents self-recapture without colliding with sentinel
+        assert!(!should_ignore_clipboard_sequence(0, NO_IGNORED_CLIP_SEQ));
+        assert!(should_ignore_clipboard_sequence(42, 42));
+        assert!(!should_ignore_clipboard_sequence(43, 42));
+
+        // 2. Shift-release Ctrl+V batch for Shift+Enter plain-text paste
+        let with_shift = build_ctrl_v_inputs_with_shift_release(true, false);
+        assert_eq!(with_shift.len(), 5);
+        unsafe {
+            assert_eq!(with_shift[0].Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(with_shift[0].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(with_shift[1].Anonymous.ki.wVk, VK_CONTROL);
+        }
+
+        // 3. PNG encode -> decode -> CF_DIB roundtrip (including opaque alpha repair on legacy 32bpp DIB)
+        let rgba: Vec<u8> = vec![
+            217, 88, 38, 255, // terracotta
+            14, 14, 17, 255, // obsidian
+            56, 189, 248, 255, // info
+            244, 244, 246, 255, // ink
+        ];
+        let png = encode_rgba_to_png(2, 2, &rgba).expect("encode 2x2 png");
+        assert_eq!(parse_png_info(&png), Some((2, 2)));
+        let (dw, dh, decoded) = decode_png_to_rgba(&png).expect("decode 2x2 png");
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(decoded, rgba);
+
+        let mut dib = rgba_to_dib_bytes(2, 2, &rgba).expect("encode 32bpp DIB");
+        assert!(can_decode_dib_header(&dib));
+        let (dib_w, dib_h, dib_rgba) = dib_bytes_to_rgba(&dib).expect("decode 32bpp DIB");
+        assert_eq!((dib_w, dib_h), (2, 2));
+        assert_eq!(dib_rgba, rgba);
+
+        // Zero all alpha bytes in 32bpp BI_RGB DIB -> decoder repairs opaque alpha to 255
+        for px in dib[40..].chunks_exact_mut(4) {
+            px[3] = 0;
+        }
+        let (_, _, repaired_rgba) = dib_bytes_to_rgba(&dib).expect("repair zero-alpha DIB");
+        assert!(repaired_rgba.chunks_exact(4).all(|px| px[3] == 255));
+
+        // 3b. Header precheck rejects 16bpp / 8bpp paletted / BI_ALPHABITFIELDS / truncated DIBs
+        //     so clipboard capture falls through to CF_BITMAP (GetDIBits).
+        let mut dib16 = dib.clone();
+        dib16[14..16].copy_from_slice(&16u16.to_le_bytes());
+        assert!(!can_decode_dib_header(&dib16));
+        let mut dib_alpha_bf = dib.clone();
+        dib_alpha_bf[16..20].copy_from_slice(&6u32.to_le_bytes()); // BI_ALPHABITFIELDS
+        assert!(!can_decode_dib_header(&dib_alpha_bf));
+        assert!(!can_decode_dib_header(&dib[..dib.len() - 4]));
+
+        // 3c. Pre-decode OOM guard rejects tiny crafted 16384x16384 PNG headers without allocating 1 GiB
+        let mut crafted_oom_png = Vec::new();
+        crafted_oom_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        // Minimal valid IHDR chunk declaring 16384x16384 RGBA (1 GiB decoded)
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&16_384u32.to_be_bytes());
+        ihdr.extend_from_slice(&16_384u32.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        let crc = crc32_ieee(&ihdr);
+        crafted_oom_png.extend_from_slice(&13u32.to_be_bytes());
+        crafted_oom_png.extend_from_slice(&ihdr);
+        crafted_oom_png.extend_from_slice(&crc.to_be_bytes());
+        assert_eq!(parse_png_info(&crafted_oom_png), None);
+        assert!(decode_png_to_rgba(&crafted_oom_png).is_err());
+        assert!(rgba_to_dib_bytes(2, 2, &[0u8; 4]).is_err());
+
+        // 3d. Fail-closed private clipboard history parsing & C-string rich format trimming
+        assert_eq!(parse_can_include_history_bytes(None), Some(0));
+        assert_eq!(parse_can_include_history_bytes(Some(&[])), Some(0));
+        assert_eq!(parse_can_include_history_bytes(Some(&[0u8])), Some(0));
+        assert_eq!(parse_can_include_history_bytes(Some(&[1u8])), Some(1));
+        assert_eq!(
+            parse_can_include_history_bytes(Some(&0u32.to_le_bytes())),
+            Some(0)
+        );
+        assert_eq!(
+            parse_can_include_history_bytes(Some(&1u32.to_le_bytes())),
+            Some(1)
+        );
+        assert_eq!(
+            normalize_cstr_clipboard_bytes(b"<b>hi</b>\0garbage_heap".to_vec()),
+            b"<b>hi</b>\0".to_vec()
+        );
+        assert_eq!(
+            normalize_cstr_clipboard_bytes(b"{\\rtf1}".to_vec()),
+            b"{\\rtf1}\0".to_vec()
+        );
+        assert!(normalize_cstr_clipboard_bytes(vec![0, 1, 2]).is_empty());
+
+        // 4. Thumbnail downscaler shrinks large PNG and keeps small PNG directly
+        let small_url = build_png_thumbnail_data_url(&png, 480, 280).expect("small thumb");
+        assert!(small_url.starts_with("data:image/png;base64,"));
+        let big_rgba = vec![120u8; 640 * 400 * 4];
+        let big_png = encode_rgba_to_png(640, 400, &big_rgba).expect("encode 640x400");
+        let thumb_url = build_png_thumbnail_data_url(&big_png, 160, 100).expect("downscale thumb");
+        let b64_part = thumb_url.strip_prefix("data:image/png;base64,").unwrap();
+        let thumb_bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64_part)
+            .unwrap();
+        let (tw, th) = parse_png_info(&thumb_bytes).unwrap();
+        assert!(tw <= 160 && th <= 100);
+        assert_eq!((tw, th), (160, 100));
+
+        // 5. Vault SHA-256 deduplication, 80 MiB (configurable) RAM eviction, and pinned protection
+        let mut vault = ClipboardVault::new();
+        vault.set_limits(50, 1600, true);
+        let img1 = vault
+            .push_image(vec![1u8; 600], 100, 100, 1000)
+            .expect("insert img1");
+        assert_eq!(img1.kind, "image");
+        assert_eq!(img1.tag, "PNG");
+        // Duplicate bytes deduplicate cleanly
+        let img1_dup = vault
+            .push_image(vec![1u8; 600], 100, 100, 2000)
+            .expect("dedup img1");
+        assert_eq!(img1_dup.id, img1.id);
+        assert_eq!(vault.entries.len(), 1);
+        // Pin img1 and mark disk-backed
+        assert!(vault.toggle_pin(&img1.id).unwrap().pinned);
+        vault.set_image_persisted(&img1.id, true);
+        // Push unpinned images exceeding 1600-byte RAM cap -> oldest unpinned evicted, pinned survives
+        let img2 = vault.push_image(vec![2u8; 600], 200, 100, 3000).unwrap();
+        let img3 = vault.push_image(vec![3u8; 600], 300, 100, 4000).unwrap();
+        assert!(vault.entries.iter().any(|e| e.id == img1.id && e.pinned));
+        assert!(vault.entries.iter().any(|e| e.id == img3.id));
+        assert!(
+            !vault.entries.iter().any(|e| e.id == img2.id),
+            "oldest unpinned image must evict under RAM ceiling"
+        );
+        assert!(vault.ram_usage_bytes() <= 1600);
+
+        // Rich text capture flags has_rich_format and survives Clear Unpinned when pinned
+        let rich = RichClipboardFormats {
+            html: Some(b"<b>bold</b>".to_vec()),
+            rtf: None,
+        };
+        assert!(vault.push_text("bold", Some(rich), 5000));
+        let rich_entry = vault.entries.iter().find(|e| e.text == "bold").unwrap().clone();
+        assert!(rich_entry.has_rich_format);
+        assert!(vault.get_rich_formats(&rich_entry.id).is_some());
+
+        vault.clear_unpinned();
+        assert_eq!(vault.entries.len(), 1);
+        assert_eq!(vault.entries[0].id, img1.id);
+
+        // 6. Atomic disk persistence for pinned PNGs outside config.json
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismbar-clip-pin-test-{}",
+            now_epoch_ms()
+        ));
+        save_pinned_image_file_in(&tmp_dir, &img1.id, &png).expect("save pinned png");
+        let loaded = load_pinned_image_file_in(&tmp_dir, &img1.id).expect("load pinned png");
+        assert_eq!(loaded, png);
+        delete_pinned_image_file_in(&tmp_dir, &img1.id);
+        assert!(load_pinned_image_file_in(&tmp_dir, &img1.id).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 7. Unpinning a disk-backed pinned image under tight RAM cap NEVER leaves a 0-byte card:
+        //    - If restored bytes fit under RAM cap -> entry stays unpinned WITH intact RAM bytes.
+        //    - If restored bytes exceed RAM cap -> entry is cleanly evicted (never 0-byte ghost).
+        let mut tight_vault = ClipboardVault::new();
+        tight_vault.set_limits(2, 1024, true);
+        let meta_big = PinnedClipboardImageMeta {
+            id: "img-pin-big".to_string(),
+            hash: "aaaa".to_string(),
+            width: 100,
+            height: 100,
+            byte_size: 1400,
+            created_at_ms: 1000,
+            label: None,
+        };
+        let meta_small = PinnedClipboardImageMeta {
+            id: "img-pin-small".to_string(),
+            hash: "bbbb".to_string(),
+            width: 10,
+            height: 10,
+            byte_size: 200,
+            created_at_ms: 2000,
+            label: None,
+        };
+        tight_vault.hydrate_pinned_images(&[meta_big, meta_small]);
+        // Unpin big image (1400 > 1024 cap): returns Some(outcome) AND evicts cleanly (no 0-byte ghost)
+        let big_out = tight_vault.set_pin_state("img-pin-big", false, Some(vec![7u8; 1400]));
+        assert!(big_out.is_some());
+        assert!(
+            !tight_vault.entries.iter().any(|e| e.id == "img-pin-big"),
+            "oversized unpinned image must evict instead of staying with 0 RAM bytes"
+        );
+        // Unpin small image (200 <= 1024 cap): stays unpinned WITH intact 200-byte blob in RAM
+        let small_out = tight_vault.set_pin_state("img-pin-small", false, Some(vec![9u8; 200]));
+        assert!(small_out.is_some());
+        assert!(tight_vault
+            .entries
+            .iter()
+            .any(|e| e.id == "img-pin-small" && !e.pinned));
+        assert_eq!(
+            tight_vault.get_image_blob("img-pin-small").map(|b| b.len()),
+            Some(200)
+        );
+        // Unpinning when pinned_count > max_entries evicts cleanly and still returns Some(entry)
+        let mut cap_vault = ClipboardVault::new();
+        cap_vault.set_limits(1, 1024 * 1024, true);
+        cap_vault.hydrate_pinned_texts(&["pin-a".to_string(), "pin-b".to_string()]);
+        let id_b = cap_vault
+            .entries
+            .iter()
+            .find(|e| e.text == "pin-b")
+            .unwrap()
+            .id
+            .clone();
+        let unpinned_b = cap_vault.set_pin_state(&id_b, false, None);
+        assert!(unpinned_b.is_some());
+        assert_eq!(cap_vault.entries.len(), 1);
+        assert_eq!(cap_vault.entries[0].text, "pin-a");
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
     }
 
     #[test]

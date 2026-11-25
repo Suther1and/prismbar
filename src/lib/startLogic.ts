@@ -1422,13 +1422,21 @@ export function resolveClipboardKind(
   entry: Pick<ClipboardEntry, 'kind' | 'tag' | 'color' | 'text'>,
 ): ClipboardKind {
   const k = (entry.kind ?? '').toString().trim().toLowerCase();
-  if (k === 'url' || k === 'path' || k === 'hex' || k === 'code' || k === 'text') {
+  if (
+    k === 'url' ||
+    k === 'path' ||
+    k === 'hex' ||
+    k === 'code' ||
+    k === 'text' ||
+    k === 'image'
+  ) {
     return k;
   }
   if (entry.color || hexColorToRgbString(entry.text)) {
     return 'hex';
   }
   const tagLow = (entry.tag ?? '').trim().toLowerCase();
+  if (tagLow === 'png' || tagLow === 'img' || tagLow === 'image') return 'image';
   if (tagLow === 'url') return 'url';
   if (tagLow === 'path') return 'path';
   if (tagLow === 'code') return 'code';
@@ -1446,6 +1454,8 @@ export function getClipboardKindLabel(kind: ClipboardKind): string {
       return 'HEX';
     case 'code':
       return 'CODE';
+    case 'image':
+      return 'PNG';
     default:
       return 'TXT';
   }

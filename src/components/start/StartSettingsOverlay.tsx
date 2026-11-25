@@ -17,12 +17,14 @@ import {
   searchWeatherCities,
   setAltTabSettings,
   setAppearanceSettings,
+  setClipboardSettings,
   setHotkeySettings,
   setMacSettings,
   setOsdSettings,
   setSpaceWidgets,
   setTaskbarWidgets,
   type AltTabSettingsPatch,
+  type ClipboardSettingsPatch,
   type ClockDateFormat,
   type ClockLayout,
   type HotkeySettingsPatch,
@@ -47,6 +49,12 @@ import {
 } from '../../lib/platform';
 import { resolveConfiguredSpaces } from '../../lib/startLogic';
 import { normalizeOsdSettings, OSD_POSITION_OPTIONS } from '../../lib/osdLogic';
+import {
+  CLIPBOARD_ANCHOR_OPTIONS,
+  CLIPBOARD_MAX_ENTRIES_PRESETS,
+  CLIPBOARD_MAX_MEMORY_PRESETS,
+  normalizeClipboardSettings,
+} from '../../lib/clipboardLogic';
 import { useAnimatedPresence } from '../../lib/useAnimatedPresence';
 import {
   AppsGridIcon,
@@ -82,6 +90,7 @@ export interface StartSettingsOverlayProps {
   onSetHotkeys?: (patch: HotkeySettingsPatch) => Promise<void>;
   onSetAltTabSettings?: (patch: AltTabSettingsPatch) => Promise<void>;
   onSetOsdSettings?: (patch: OsdSettingsPatch) => Promise<void>;
+  onSetClipboardSettings?: (patch: ClipboardSettingsPatch) => Promise<void>;
   onSetAppearance: (params: Parameters<typeof setAppearanceSettings>[0]) => Promise<void>;
   onSetTaskbarWidgets?: (params: Parameters<typeof setTaskbarWidgets>[0]) => Promise<void>;
   onOpenSpaceWidgets?: (spaceId: string) => void;
@@ -396,6 +405,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   onSetHotkeys = (patch) => setHotkeySettings(patch).then(() => {}),
   onSetAltTabSettings = (patch) => setAltTabSettings(patch).then(() => {}),
   onSetOsdSettings = (patch) => setOsdSettings(patch).then(() => {}),
+  onSetClipboardSettings = (patch) => setClipboardSettings(patch).then(() => {}),
   onSetAppearance,
   onSetTaskbarWidgets = (params) => setTaskbarWidgets(params).then(() => {}),
   onOpenSpaceWidgets,
@@ -1610,7 +1620,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           winE: config?.hotkeys?.winE ?? true,
           ctrlShiftEsc: config?.hotkeys?.ctrlShiftEsc ?? true,
           altTab: config?.hotkeys?.altTab ?? true,
-          winV: config?.hotkeys?.winV ?? false,
+          winV: config?.hotkeys?.winV ?? true,
         };
         const items: ReadonlyArray<{
           key: keyof typeof hk;
@@ -1912,6 +1922,145 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       },
     },
     {
+      id: 'system-clipboard',
+      section: 'system',
+      keywords:
+        'буфер обмена win+v история скриншоты картинки лимит записей память курсор центр clipboard png history memory limit anchor',
+      render: () => {
+        const clipCfg = normalizeClipboardSettings(config?.clipboard);
+        return (
+          <div className="set-group" key="system-clipboard">
+            <div>
+              <div className="set-group-title">Буфер обмена (Win+V)</div>
+              <div className="set-row-desc">
+                История текста и PNG-скриншотов, позиция окна и лимиты памяти.
+              </div>
+            </div>
+
+            <div className="set-toggle-list">
+              <div className="set-toggle-row">
+                <div>
+                  <div className="set-row-title">Сохранять скриншоты и картинки</div>
+                  <div className="set-row-desc">
+                    Сжатие в PNG в памяти, закреплённые снимки хранятся отдельно от config.json
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={clipCfg.captureImages}
+                  aria-label="Сохранять скриншоты и картинки в буфере обмена"
+                  disabled={busyKey === 'clipboard:captureImages'}
+                  className={`glass-switch ${clipCfg.captureImages ? 'on' : ''}`}
+                  onClick={() =>
+                    void runAction('clipboard:captureImages', () =>
+                      onSetClipboardSettings({ captureImages: !clipCfg.captureImages }),
+                    )
+                  }
+                >
+                  <span className="glass-switch-thumb" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className="studio-seg-2"
+              role="radiogroup"
+              aria-label="Позиция окна буфера обмена"
+            >
+              {CLIPBOARD_ANCHOR_OPTIONS.map((opt) => {
+                const active = clipCfg.anchorMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={busyKey === 'clipboard:anchorMode'}
+                    className={`set-seg-card ${active ? 'active' : ''}`}
+                    onClick={() =>
+                      void runAction('clipboard:anchorMode', () =>
+                        onSetClipboardSettings({ anchorMode: opt.id }),
+                      )
+                    }
+                  >
+                    <span className="set-seg-title">{opt.label}</span>
+                    <span className="set-seg-hint">{opt.hint}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div>
+              <div className="set-row-title" style={{ marginBottom: 6 }}>
+                Лимит записей истории
+              </div>
+              <div
+                className="studio-seg-4"
+                role="radiogroup"
+                aria-label="Максимальное число записей буфера обмена"
+              >
+                {CLIPBOARD_MAX_ENTRIES_PRESETS.map((limit) => {
+                  const active = clipCfg.maxEntries === limit;
+                  return (
+                    <button
+                      key={limit}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={busyKey === 'clipboard:maxEntries'}
+                      className={`set-seg-card ${active ? 'active' : ''}`}
+                      onClick={() =>
+                        void runAction('clipboard:maxEntries', () =>
+                          onSetClipboardSettings({ maxEntries: limit }),
+                        )
+                      }
+                    >
+                      <span className="set-seg-title">{limit}</span>
+                      <span className="set-seg-hint">записей</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <div className="set-row-title" style={{ marginBottom: 6 }}>
+                Лимит памяти для скриншотов
+              </div>
+              <div
+                className="studio-seg-4"
+                role="radiogroup"
+                aria-label="Лимит памяти буфера обмена"
+              >
+                {CLIPBOARD_MAX_MEMORY_PRESETS.map((mb) => {
+                  const active = clipCfg.maxMemoryMb === mb;
+                  return (
+                    <button
+                      key={mb}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={busyKey === 'clipboard:maxMemoryMb'}
+                      className={`set-seg-card ${active ? 'active' : ''}`}
+                      onClick={() =>
+                        void runAction('clipboard:maxMemoryMb', () =>
+                          onSetClipboardSettings({ maxMemoryMb: mb }),
+                        )
+                      }
+                    >
+                      <span className="set-seg-title">{mb} МБ</span>
+                      <span className="set-seg-hint">RAM</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        );
+      },
+    },
+    {
       id: 'system-recovery',
       section: 'system',
       keywords: isMac
@@ -1966,7 +2115,8 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           block.id !== 'devices-tray' &&
           block.id !== 'system-hotkeys' &&
           block.id !== 'system-alttab' &&
-          block.id !== 'system-osd',
+          block.id !== 'system-osd' &&
+          block.id !== 'system-clipboard',
       )
     : studioBlocks.filter((block) => block.id !== 'mac-command-key');
 

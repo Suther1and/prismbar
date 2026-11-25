@@ -769,7 +769,7 @@ pub struct HotkeySettings {
     pub ctrl_shift_esc: bool,
     #[serde(default = "default_hotkey_enabled_true")]
     pub alt_tab: bool,
-    #[serde(default)]
+    #[serde(default = "default_hotkey_enabled_true")]
     pub win_v: bool,
 }
 
@@ -781,7 +781,7 @@ impl Default for HotkeySettings {
             win_e: true,
             ctrl_shift_esc: true,
             alt_tab: true,
-            win_v: false,
+            win_v: true,
         }
     }
 }
@@ -874,6 +874,134 @@ pub fn normalize_osd_settings(settings: &mut OsdSettings) -> bool {
     } else {
         false
     }
+}
+
+pub const DEFAULT_CLIPBOARD_MAX_ENTRIES: usize = 50;
+pub const MIN_CLIPBOARD_MAX_ENTRIES: usize = 10;
+pub const MAX_CLIPBOARD_MAX_ENTRIES: usize = 200;
+pub const DEFAULT_CLIPBOARD_MAX_MEMORY_MB: usize = 80;
+pub const MIN_CLIPBOARD_MAX_MEMORY_MB: usize = 16;
+pub const MAX_CLIPBOARD_MAX_MEMORY_MB: usize = 512;
+
+fn default_clipboard_max_entries() -> usize {
+    DEFAULT_CLIPBOARD_MAX_ENTRIES
+}
+
+fn default_clipboard_max_memory_mb() -> usize {
+    DEFAULT_CLIPBOARD_MAX_MEMORY_MB
+}
+
+fn default_clipboard_anchor_mode() -> String {
+    "cursor".to_string()
+}
+
+fn default_clipboard_capture_images() -> bool {
+    true
+}
+
+pub fn normalize_clipboard_anchor_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "center" => "center".to_string(),
+        _ => "cursor".to_string(),
+    }
+}
+
+/// Persisted behavioral preferences for PrismBar's `Win+V` Clipboard HUD & PNG vault (`AD-4`, `AD-14`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardSettings {
+    #[serde(default = "default_clipboard_max_entries")]
+    pub max_entries: usize,
+    #[serde(default = "default_clipboard_max_memory_mb")]
+    pub max_memory_mb: usize,
+    #[serde(default = "default_clipboard_anchor_mode")]
+    pub anchor_mode: String, // "cursor" | "center"
+    #[serde(default = "default_clipboard_capture_images")]
+    pub capture_images: bool,
+}
+
+impl Default for ClipboardSettings {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_CLIPBOARD_MAX_ENTRIES,
+            max_memory_mb: DEFAULT_CLIPBOARD_MAX_MEMORY_MB,
+            anchor_mode: default_clipboard_anchor_mode(),
+            capture_images: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardSettingsPatch {
+    pub max_entries: Option<usize>,
+    pub max_memory_mb: Option<usize>,
+    pub anchor_mode: Option<String>,
+    pub capture_images: Option<bool>,
+}
+
+pub fn normalize_clipboard_settings(settings: &mut ClipboardSettings) -> bool {
+    let mut changed = false;
+    let clamped_entries = settings
+        .max_entries
+        .clamp(MIN_CLIPBOARD_MAX_ENTRIES, MAX_CLIPBOARD_MAX_ENTRIES);
+    if settings.max_entries != clamped_entries {
+        settings.max_entries = clamped_entries;
+        changed = true;
+    }
+    let clamped_mem = settings
+        .max_memory_mb
+        .clamp(MIN_CLIPBOARD_MAX_MEMORY_MB, MAX_CLIPBOARD_MAX_MEMORY_MB);
+    if settings.max_memory_mb != clamped_mem {
+        settings.max_memory_mb = clamped_mem;
+        changed = true;
+    }
+    let norm_anchor = normalize_clipboard_anchor_mode(&settings.anchor_mode);
+    if settings.anchor_mode != norm_anchor {
+        settings.anchor_mode = norm_anchor;
+        changed = true;
+    }
+    changed
+}
+
+/// Metadata-only reference to a pinned clipboard PNG stored outside `config.json` at
+/// `%LOCALAPPDATA%\PrismBar\clipboard-pins\<id>.png` (`AD-4`, `AD-14` §1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedClipboardImageMeta {
+    pub id: String,
+    pub hash: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: usize,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Validates a pinned clipboard image ID strictly as a safe single filename stem (`[A-Za-z0-9_-]{1,96}`).
+pub fn is_valid_clipboard_pin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn clipboard_pins_dir() -> PathBuf {
+    local_appdata().join("PrismBar").join("clipboard-pins")
+}
+
+pub fn clipboard_pin_file_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
+    if !is_valid_clipboard_pin_id(id) {
+        return None;
+    }
+    Some(dir.join(format!("{id}.png")))
+}
+
+pub fn clipboard_pin_file_path(id: &str) -> Option<PathBuf> {
+    clipboard_pin_file_path_in(&clipboard_pins_dir(), id)
 }
 
 pub const TM_POLL_INTERVAL_DEFAULT_MS: u32 = 1000;
@@ -1570,6 +1698,60 @@ pub fn set_osd_settings(cfg: &mut TestBarConfig, patch: OsdSettingsPatch) -> boo
     cfg.osd != before
 }
 
+pub fn set_clipboard_settings(cfg: &mut TestBarConfig, patch: ClipboardSettingsPatch) -> bool {
+    let before = cfg.clipboard.clone();
+    if let Some(v) = patch.max_entries {
+        cfg.clipboard.max_entries = v;
+    }
+    if let Some(v) = patch.max_memory_mb {
+        cfg.clipboard.max_memory_mb = v;
+    }
+    if let Some(v) = patch.anchor_mode {
+        cfg.clipboard.anchor_mode = normalize_clipboard_anchor_mode(&v);
+    }
+    if let Some(v) = patch.capture_images {
+        cfg.clipboard.capture_images = v;
+    }
+    normalize_clipboard_settings(&mut cfg.clipboard);
+    cfg.clipboard != before
+}
+
+pub fn set_pinned_clipboard_image(
+    cfg: &mut TestBarConfig,
+    meta: PinnedClipboardImageMeta,
+    pinned: bool,
+) -> bool {
+    if !is_valid_clipboard_pin_id(&meta.id) || meta.hash.trim().is_empty() {
+        return false;
+    }
+    if pinned {
+        if let Some(existing) = cfg
+            .pinned_clipboard_images
+            .iter_mut()
+            .find(|e| e.id == meta.id || e.hash == meta.hash)
+        {
+            if *existing == meta {
+                return false;
+            }
+            *existing = meta;
+            return true;
+        }
+        cfg.pinned_clipboard_images.push(meta);
+        true
+    } else {
+        let before = cfg.pinned_clipboard_images.len();
+        cfg.pinned_clipboard_images
+            .retain(|e| e.id != meta.id && e.hash != meta.hash);
+        cfg.pinned_clipboard_images.len() != before
+    }
+}
+
+pub fn remove_pinned_clipboard_image_by_id(cfg: &mut TestBarConfig, id: &str) -> bool {
+    let before = cfg.pinned_clipboard_images.len();
+    cfg.pinned_clipboard_images.retain(|e| e.id != id);
+    cfg.pinned_clipboard_images.len() != before
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TestBarConfig {
@@ -1629,6 +1811,8 @@ pub struct TestBarConfig {
     pub custom_spaces: Vec<CustomSpace>,
     #[serde(default)]
     pub pinned_clipboard: Vec<String>,
+    #[serde(default)]
+    pub pinned_clipboard_images: Vec<PinnedClipboardImageMeta>,
     #[serde(default = "default_mac_command_key")]
     pub mac_command_key: String, // "any" | "left" | "right" | "disabled"
     #[serde(default = "default_mac_window_position")]
@@ -1643,6 +1827,8 @@ pub struct TestBarConfig {
     pub alttab: AltTabSettings,
     #[serde(default)]
     pub osd: OsdSettings,
+    #[serde(default)]
+    pub clipboard: ClipboardSettings,
     #[serde(default)]
     pub explorer: ExplorerSessionConfig,
     #[serde(default)]
@@ -3231,6 +3417,37 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
     if normalize_osd_settings(&mut cfg.osd) {
         changed = true;
     }
+    if normalize_clipboard_settings(&mut cfg.clipboard) {
+        changed = true;
+    }
+    // Deduplicate and sanitize metadata-only pinned clipboard images (reject invalid IDs/hashes)
+    let mut seen_img_ids = HashSet::new();
+    let mut seen_img_hashes = HashSet::new();
+    let mut cleaned_imgs = Vec::with_capacity(cfg.pinned_clipboard_images.len());
+    for img in &cfg.pinned_clipboard_images {
+        let id = img.id.trim();
+        let hash = img.hash.trim();
+        if is_valid_clipboard_pin_id(id)
+            && !hash.is_empty()
+            && img.width > 0
+            && img.height > 0
+            && seen_img_ids.insert(id.to_string())
+            && seen_img_hashes.insert(hash.to_string())
+        {
+            let mut norm = img.clone();
+            norm.id = id.to_string();
+            norm.hash = hash.to_string();
+            norm.label = norm
+                .label
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            cleaned_imgs.push(norm);
+        }
+    }
+    if cleaned_imgs != cfg.pinned_clipboard_images {
+        cfg.pinned_clipboard_images = cleaned_imgs;
+        changed = true;
+    }
 
     changed
 }
@@ -3925,6 +4142,7 @@ impl Default for TestBarConfig {
             game_combos: vec![],
             custom_spaces: vec![],
             pinned_clipboard: vec![],
+            pinned_clipboard_images: vec![],
             mac_command_key: default_mac_command_key(),
             mac_window_position: default_mac_window_position(),
             mac_terminal_app: default_mac_terminal_app(),
@@ -3932,6 +4150,7 @@ impl Default for TestBarConfig {
             hotkeys: HotkeySettings::default(),
             alttab: AltTabSettings::default(),
             osd: OsdSettings::default(),
+            clipboard: ClipboardSettings::default(),
             explorer: ExplorerSessionConfig::default(),
             task_manager: TaskManagerSettings::default(),
         }
@@ -6438,7 +6657,7 @@ mod tests {
         assert!(cfg.hotkeys.win_e);
         assert!(cfg.hotkeys.ctrl_shift_esc);
         assert!(cfg.hotkeys.alt_tab);
-        assert!(!cfg.hotkeys.win_v);
+        assert!(cfg.hotkeys.win_v);
         assert!(!cfg.alttab.current_monitor_only);
         assert!(!cfg.alttab.compact_mode);
         assert!(cfg.shell_windows.is_empty());
@@ -6497,7 +6716,47 @@ mod tests {
         assert!(!cfg.hotkeys.win_e);
         assert!(!cfg.hotkeys.alt_tab);
         assert!(cfg.hotkeys.ctrl_shift_esc);
-        assert!(!cfg.hotkeys.win_v);
+        assert!(cfg.hotkeys.win_v);
+
+        // ClipboardSettings clamping, anchor validation & metadata-only pinned image sanitization
+        assert_eq!(cfg.clipboard.max_entries, DEFAULT_CLIPBOARD_MAX_ENTRIES);
+        assert_eq!(cfg.clipboard.max_memory_mb, DEFAULT_CLIPBOARD_MAX_MEMORY_MB);
+        assert_eq!(cfg.clipboard.anchor_mode, "cursor");
+        assert!(cfg.clipboard.capture_images);
+
+        assert!(set_clipboard_settings(
+            &mut cfg,
+            ClipboardSettingsPatch {
+                max_entries: Some(999),
+                max_memory_mb: Some(4),
+                anchor_mode: Some("CENTER".to_string()),
+                capture_images: Some(false),
+            }
+        ));
+        assert_eq!(cfg.clipboard.max_entries, MAX_CLIPBOARD_MAX_ENTRIES);
+        assert_eq!(cfg.clipboard.max_memory_mb, MIN_CLIPBOARD_MAX_MEMORY_MB);
+        assert_eq!(cfg.clipboard.anchor_mode, "center");
+        assert!(!cfg.clipboard.capture_images);
+
+        assert!(is_valid_clipboard_pin_id("clip-img_abc123"));
+        assert!(!is_valid_clipboard_pin_id("../escape"));
+        assert!(!is_valid_clipboard_pin_id("a/b"));
+        assert!(!is_valid_clipboard_pin_id(""));
+
+        let good_meta = PinnedClipboardImageMeta {
+            id: "img-aabbcc11".to_string(),
+            hash: "deadbeef".to_string(),
+            width: 1920,
+            height: 1080,
+            byte_size: 42_000,
+            created_at_ms: 1_700_000_000_000,
+            label: Some("Скриншот 1920 × 1080".to_string()),
+        };
+        assert!(set_pinned_clipboard_image(&mut cfg, good_meta.clone(), true));
+        assert!(!set_pinned_clipboard_image(&mut cfg, good_meta.clone(), true));
+        assert_eq!(cfg.pinned_clipboard_images.len(), 1);
+        assert!(remove_pinned_clipboard_image_by_id(&mut cfg, "img-aabbcc11"));
+        assert!(cfg.pinned_clipboard_images.is_empty());
 
         // AltTabSettings atomic patch & missing-field defaults
         assert!(set_alttab_settings(

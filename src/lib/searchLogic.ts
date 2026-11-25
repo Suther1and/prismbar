@@ -71,6 +71,8 @@ export interface SearchCorpusItem {
   commandId?: SystemCommandId | null;
   deviceId?: string | null;
   micMuted?: boolean;
+  clipId?: string | null;
+  clipKind?: ClipboardEntry['kind'] | null;
   clipText?: string | null;
   clipColor?: string | null;
   keywords?: string[];
@@ -868,7 +870,8 @@ export function buildSearchCorpus({
   for (const c of clips.slice(0, 40)) {
     const preview = (c.preview ?? c.text).replace(/\s+/g, ' ').trim();
     if (!preview) continue;
-    const lineMeta = (c.lineCount ?? 1) > 1 ? ` · ${c.lineCount} стр.` : '';
+    const isImage = c.kind === 'image';
+    const lineMeta = !isImage && (c.lineCount ?? 1) > 1 ? ` · ${c.lineCount} стр.` : '';
     pool.push({
       id: `clip:${c.id}`,
       name: preview,
@@ -883,9 +886,18 @@ export function buildSearchCorpus({
       cacheIconKey: null,
       pinned: c.pinned,
       badge: { text: 'Буфер', variant: 'clip' },
+      clipId: c.id,
+      clipKind: c.kind ?? null,
       clipText: c.text,
       clipColor: c.color ?? null,
-      keywords: [c.tag, String(c.kind ?? ''), 'буфер', 'clip', 'clipboard'],
+      keywords: [
+        c.tag,
+        String(c.kind ?? ''),
+        'буфер',
+        'clip',
+        'clipboard',
+        ...(isImage ? ['картинка', 'скриншот', 'png', 'image'] : []),
+      ],
       frecencyKey: `clip:${c.id}`,
     });
   }
@@ -1370,7 +1382,7 @@ export type SearchLaunchDispatch =
   | { command: 'power_action'; args: { action: 'lock' | 'sleep' | 'reboot' | 'shutdown' } }
   | { command: 'open_settings'; args: Record<string, never> }
   | { command: 'open_task_manager'; args: { section: 'processes'; subsystem: null } }
-  | { command: 'paste_clipboard_entry'; args: { text: string } };
+  | { command: 'paste_clipboard_entry'; args: { id?: string | null; text: string } };
 
 export function resolveSearchLaunchPayload(
   item: SearchCorpusItem,
@@ -1387,7 +1399,7 @@ export function resolveSearchLaunchPayload(
   if (item.source === 'clipboard') {
     return {
       command: 'paste_clipboard_entry',
-      args: { text: item.clipText ?? item.target },
+      args: { id: item.clipId ?? null, text: item.clipText ?? item.target },
     };
   }
 
@@ -1603,7 +1615,7 @@ export type SearchSecondaryAction =
   | { type: 'close_window'; hwnd: number; label: string }
   | { type: 'open_terminal'; path: string; label: string }
   | { type: 'open_location'; path: string; label: string }
-  | { type: 'copy_clipboard'; text: string; label: string };
+  | { type: 'copy_clipboard'; id?: string | null; text: string; label: string };
 
 export function resolveSearchSecondaryAction(
   item: SearchCorpusItem | undefined,
@@ -1614,7 +1626,12 @@ export function resolveSearchSecondaryAction(
     return { type: 'close_window', hwnd: item.hwnd, label: 'Закрыть окно' };
   }
   if (item.source === 'clipboard') {
-    return { type: 'copy_clipboard', text: item.clipText ?? item.target, label: 'Копировать' };
+    return {
+      type: 'copy_clipboard',
+      id: item.clipId ?? null,
+      text: item.clipText ?? item.target,
+      label: 'Копировать',
+    };
   }
   if (item.kind === 'folder' && canOpenFileLocation(item.target)) {
     return { type: 'open_terminal', path: item.target, label: 'Терминал' };

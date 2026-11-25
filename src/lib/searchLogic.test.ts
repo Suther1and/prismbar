@@ -478,11 +478,47 @@ describe('searchLogic corpus, Raycast ranking, open windows, commands, clipboard
     expect(filtered.items[0].source).toBe('clipboard');
     expect(resolveSearchLaunchPayload(filtered.items[0], false)).toEqual({
       command: 'paste_clipboard_entry',
-      args: { text: 'const secret = "obsidian";\nconsole.log(secret);' },
+      args: { id: 'c-2', text: 'const secret = "obsidian";\nconsole.log(secret);' },
     });
     expect(resolveSearchSecondaryAction(filtered.items[0])).toEqual({
       type: 'copy_clipboard',
+      id: 'c-2',
       text: 'const secret = "obsidian";\nconsole.log(secret);',
+      label: 'Копировать',
+    });
+
+    // PNG screenshot entries carry clipId so Start Search pastes/copies the real PNG via vault ID
+    const imageCorpus = buildSearchCorpus({
+      config: makeConfig(),
+      apps: sampleApps,
+      games: sampleGames,
+      files: sampleFiles,
+      iconMap: {},
+      clips: [
+        ...sampleClips,
+        {
+          id: 'img-99',
+          tag: 'PNG',
+          kind: 'image',
+          text: 'Скриншот 1920 × 1080 PNG',
+          preview: '1920 × 1080 · 312 КБ',
+          pinned: false,
+          imageWidth: 1920,
+          imageHeight: 1080,
+          imageBytes: 319488,
+        },
+      ],
+    });
+    const imgHit = rankSearchResults(imageCorpus, 'clip скриншот');
+    expect(imgHit.items[0]?.clipId).toBe('img-99');
+    expect(resolveSearchLaunchPayload(imgHit.items[0], false)).toEqual({
+      command: 'paste_clipboard_entry',
+      args: { id: 'img-99', text: 'Скриншот 1920 × 1080 PNG' },
+    });
+    expect(resolveSearchSecondaryAction(imgHit.items[0])).toEqual({
+      type: 'copy_clipboard',
+      id: 'img-99',
+      text: 'Скриншот 1920 × 1080 PNG',
       label: 'Копировать',
     });
   });
