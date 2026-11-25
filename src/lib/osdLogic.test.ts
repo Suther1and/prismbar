@@ -3,8 +3,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { OsdView } from '../components/overlays/OsdView';
+import osdViewSrc from '../components/overlays/OsdView.tsx?raw';
 import { StartSettingsOverlay } from '../components/start/StartSettingsOverlay';
 import startSettingsSrc from '../components/start/StartSettingsOverlay.tsx?raw';
+import mainSrc from '../main.tsx?raw';
 
 async function readTextAsset(relPath: string): Promise<string> {
   // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
@@ -18,6 +20,7 @@ import {
   formatOsdAriaLabel,
   formatOsdReadout,
   INITIAL_OSD_VIEW_STATE,
+  isBarOsdCategory,
   isTopOsdPosition,
   normalizeOsdPosition,
   normalizeOsdSettings,
@@ -233,7 +236,8 @@ describe('OsdView SSR across all 6+ states, Architectural Obsidian CSS & Setting
     for (const demo of demoStates) {
       const payload = createBrowserPreviewOsdPayload(`?view=osd&demo=${demo.key}`);
       const html = renderToStaticMarkup(createElement(OsdView, { initialPayload: payload }));
-      expect(html).toContain('osd-root shell-osd-root');
+      expect(html).toContain('class="osd-root"');
+      expect(html).not.toContain('shell-osd-root');
       expect(html).toContain(`data-category="${demo.expectCategory}"`);
       expect(html).toContain(demo.expectText);
       expect(html).not.toMatch(EMOJI_RE);
@@ -248,6 +252,7 @@ describe('OsdView SSR across all 6+ states, Architectural Obsidian CSS & Setting
       if (demo.key === 'muted') {
         expect(html).toContain('is-muted');
         expect(html).toContain('data-muted="true"');
+        expect(html).toContain('<line x1="22"');
       }
       if (demo.key === 'media') {
         expect(html).toContain('is-media');
@@ -259,6 +264,19 @@ describe('OsdView SSR across all 6+ states, Architectural Obsidian CSS & Setting
         expect(html).toContain('width="18" height="18"');
       }
     }
+
+    const zeroUnmutedHtml = renderToStaticMarkup(
+      createElement(OsdView, {
+        initialPayload: {
+          ...createBrowserPreviewOsdPayload('?view=osd&demo=volume'),
+          level: 0,
+          muted: false,
+        },
+      }),
+    );
+    expect(zeroUnmutedHtml).toContain('M15.54 8.46');
+    expect(zeroUnmutedHtml).toContain('opacity="0.35"');
+    expect(zeroUnmutedHtml).not.toContain('<line x1="22"');
   });
 
   it('enforces Architectural Obsidian OSD CSS invariants (dimensions, 16px gutter, GPU scaleX, click-through, >=11px floor)', async () => {
@@ -281,6 +299,34 @@ describe('OsdView SSR across all 6+ states, Architectural Obsidian CSS & Setting
     expect(osdCss).toContain('data-window-hidden="true"');
     // Progress bar MUST NEVER transition layout width/height
     expect(osdCss).not.toMatch(/\.osd-bar-fill[^}]*transition:[^;]*(width|height)/i);
+
+    // Every font-size declaration respects >= 11px floor and scales via --font-scale
+    const fontSizeLines = osdCss.match(/font-size\s*:[^;]+;/gi) ?? [];
+    expect(fontSizeLines.length).toBeGreaterThan(0);
+    for (const line of fontSizeLines) {
+      expect(line).toContain('var(--font-scale, 1)');
+      const pxMatches = [...line.matchAll(/(\d+(?:\.\d+)?)px/gi)];
+      for (const m of pxMatches) {
+        expect(Number(m[1]), `sub-11px font-size forbidden: ${line}`).toBeGreaterThanOrEqual(11);
+      }
+    }
+
+    // Shared category predicate + sole CSS entry point in main.tsx
+    expect(isBarOsdCategory('volume')).toBe(true);
+    expect(isBarOsdCategory('brightness')).toBe(true);
+    expect(isBarOsdCategory('layout')).toBe(false);
+    expect(isBarOsdCategory('lock_keys')).toBe(false);
+    expect(isBarOsdCategory('media')).toBe(false);
+    expect(osdViewSrc).not.toMatch(/import\s+['"][^'"]*\.css['"]/);
+    expect(mainSrc).toContain("import './styles/osd.css';");
+    const fontsPos = mainSrc.indexOf('./styles/fonts.css');
+    const tokensPos = mainSrc.indexOf('./styles/tokens.css');
+    const themesPos = mainSrc.indexOf('./styles/themes.css');
+    const osdCssPos = mainSrc.indexOf('./styles/osd.css');
+    expect(fontsPos).toBeGreaterThanOrEqual(0);
+    expect(fontsPos).toBeLessThan(tokensPos);
+    expect(tokensPos).toBeLessThan(themesPos);
+    expect(themesPos).toBeLessThan(osdCssPos);
   });
 
   it('renders «Системные плашки (OSD)» toggles and 4 screen placements in StartSettingsOverlay on Windows only', () => {

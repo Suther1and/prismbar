@@ -12,15 +12,11 @@ import {
   startFramelessResize,
   toggleMaximizeShellWindow,
   type DesktopWindowLabel,
-  type OverlayWindowLabel,
   type ResizeEdge,
   type ShellWindowState,
 } from '../lib/ipc';
 import { DESKTOP_HOST_META, RESIZE_HANDLES } from '../lib/shellHostLogic';
 import { CloseWindowIcon, PaletteIcon } from './Icons';
-import { AltTabView } from './overlays/AltTabView';
-import { OsdView } from './overlays/OsdView';
-import { ClipboardView } from './overlays/ClipboardView';
 
 export interface ShellHostFrameProps {
   label: DesktopWindowLabel;
@@ -353,15 +349,3 @@ export const ShellHostFrame: React.FC<ShellHostFrameProps> = ({
 export const DesktopHostView: React.FC<{ label: DesktopWindowLabel }> = ({ label }) => (
   <ShellHostFrame label={label} />
 );
-
-export const OverlayHostView: React.FC<{ label: OverlayWindowLabel }> = ({ label }) => {
-  if (label === 'alttab') {
-    return <AltTabView />;
-  }
-
-  if (label === 'osd') {
-    return <OsdView />;
-  }
-
-  return <ClipboardView />;
-};

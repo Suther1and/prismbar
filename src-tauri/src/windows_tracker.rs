@@ -5,6 +5,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::config::lock_unpoisoned;
 use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
@@ -212,16 +214,12 @@ pub fn remove_window_mru(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
-    lock_unpoisoned(mru_window_history()).retain(|&h| h != hwnd_raw);
+    crate::config::lock_unpoisoned(mru_window_history()).retain(|&h| h != hwnd_raw);
 }
 
 /// Returns a snapshot of the recorded MRU HWND order (`[most_recent, ...]`).
 pub fn snapshot_window_mru() -> Vec<isize> {
-    lock_unpoisoned(mru_window_history()).clone()
-}
-
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    crate::config::lock_unpoisoned(mru_window_history()).clone()
 }
 
 /// Decides whether `CoUninitialize` must be called for a `CoInitializeEx` result (AD-5).
@@ -2752,13 +2750,6 @@ pub fn list_alttab_windows_mru_with_sources(
     }
 
     (sort_windows_mru(mapped, &mru_snapshot, effective_fg), icon_sources)
-}
-
-pub fn list_alttab_windows_mru(
-    cache: &Mutex<IconCache>,
-    monitor_id_filter: Option<&str>,
-) -> Vec<AltTabWindowItem> {
-    list_alttab_windows_mru_with_sources(cache, monitor_id_filter).0
 }
 
 /// Pure, DWM-frame-compensated snap target geometry computation for `"left"`, `"right"`,

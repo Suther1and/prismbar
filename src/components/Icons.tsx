@@ -96,10 +96,28 @@ export const ShieldIcon: React.FC<{ className?: string }> = ({ className = 'ic14
   </svg>
 );
 
-export const PinIcon: React.FC<{ className?: string }> = ({ className = 'ic14' }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+export const PinIcon: React.FC<{ className?: string; size?: number; filled?: boolean }> = ({
+  className = 'ic14',
+  size,
+  filled = false,
+}) => (
+  <svg
+    className={size ? undefined : className}
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.65"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
     <path d="M12 17v5" />
-    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a1 1 0 0 0 0-2H8a1 1 0 0 0 0 2h1v4.76z" />
+    <path
+      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a1 1 0 0 0 0-2H8a1 1 0 0 0 0 2h1v4.76z"
+      fill={filled ? 'currentColor' : 'none'}
+    />
   </svg>
 );
 
@@ -147,16 +165,40 @@ export const SettingsGearIcon: React.FC<{ className?: string }> = ({ className =
   </svg>
 );
 
-export const VolIcon: React.FC<{ muted?: boolean; level?: number; className?: string }> = ({
+export const VolIcon: React.FC<{
+  muted?: boolean;
+  level?: number;
+  className?: string;
+  size?: number;
+  distinctZero?: boolean;
+}> = ({
   muted,
   level,
   className = 'ic14',
+  size,
+  distinctZero = false,
 }) => {
-  const isSilent = muted || (typeof level === 'number' && level <= 0);
-  const showOuterWave = typeof level === 'number' ? level > 50 : false;
+  const isSilent = distinctZero
+    ? Boolean(muted)
+    : Boolean(muted || (typeof level === 'number' && level <= 0));
+  const showOuterWave =
+    typeof level === 'number' ? (distinctZero ? level >= 50 : level > 50) : false;
+  const innerOpacity =
+    distinctZero && typeof level === 'number' && level <= 0 ? 0.35 : undefined;
   if (isSilent) {
     return (
-      <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <svg
+        className={size ? undefined : className}
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
         <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
         <line x1="22" y1="9" x2="16" y2="15" />
         <line x1="16" y1="9" x2="22" y2="15" />
@@ -164,9 +206,20 @@ export const VolIcon: React.FC<{ muted?: boolean; level?: number; className?: st
     );
   }
   return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <svg
+      className={size ? undefined : className}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" opacity={innerOpacity} />
       {showOuterWave && <path d="M18.8 5.2a9.5 9.5 0 0 1 0 13.6" opacity="0.72" />}
     </svg>
   );
@@ -287,8 +340,22 @@ export const CopyIcon: React.FC<{ className?: string }> = ({ className = 'ic14' 
   </svg>
 );
 
-export const PasteIcon: React.FC<{ className?: string }> = ({ className = 'ic14' }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+export const PasteIcon: React.FC<{ className?: string; size?: number }> = ({
+  className = 'ic14',
+  size,
+}) => (
+  <svg
+    className={size ? undefined : className}
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.65"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
     <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
     <rect x="9" y="3" width="6" height="4" rx="1.2" />
     <line x1="9" y1="12" x2="15" y2="12" />
@@ -345,8 +412,22 @@ export const NextTrackIcon: React.FC<{ className?: string }> = ({ className = 'i
   </svg>
 );
 
-export const MusicNoteIcon: React.FC<{ className?: string }> = ({ className = 'ic16' }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+export const MusicNoteIcon: React.FC<{ className?: string; size?: number }> = ({
+  className = 'ic16',
+  size,
+}) => (
+  <svg
+    className={size ? undefined : className}
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.65"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
     <path d="M9 18V6.2l11-2V16" />
     <circle cx="6.5" cy="18" r="2.5" />
     <circle cx="17.5" cy="16" r="2.5" />

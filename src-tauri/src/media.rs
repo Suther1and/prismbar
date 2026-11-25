@@ -23,6 +23,7 @@ use windows::Win32::System::Registry::{
     KEY_READ, REG_SZ, REG_VALUE_TYPE,
 };
 
+use crate::config::lock_unpoisoned;
 use crate::win_shell::wide;
 use crate::windows_tracker::ComGuard;
 
@@ -93,9 +94,6 @@ pub struct MediaState {
     #[serde(default)]
     pub active_session_id: String,
 }
-
-/// Alias matching Wave 1B / UI naming while preserving `MediaState` compatibility.
-pub type MediaInfo = MediaState;
 
 impl Default for MediaState {
     fn default() -> Self {
@@ -646,10 +644,6 @@ impl BoundedThumbnailCache {
     }
 }
 
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Awaits a WinRT `IAsyncOperation<T>` with a strict bounded timeout via `SetCompleted` +
 /// `mpsc::sync_channel` so a hung browser/player tab can NEVER wedge the MTA SMTC worker thread.
 fn await_async_op<T>(
@@ -717,7 +711,7 @@ impl MediaWorker {
         let pending_worker = Arc::clone(&poll_pending);
 
         let _ = std::thread::Builder::new()
-            .name("testbar-smtc-worker".to_string())
+            .name("prismbar-smtc-worker".to_string())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
                     if msg.coalesced_poll {
@@ -753,7 +747,7 @@ impl MediaWorker {
         let worker_tx = tx.clone();
 
         let _ = std::thread::Builder::new()
-            .name("testbar-smtc-mta".to_string())
+            .name("prismbar-smtc-mta".to_string())
             .spawn(move || {
                 // Dedicated MTA COM apartment held for the entire worker thread lifetime (AD-5).
                 // `_com` is declared BEFORE `backend` so WinRT event tokens unregister cleanly

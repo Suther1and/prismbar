@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 #[cfg(target_os = "windows")]
 use windows::core::{Interface, BSTR, HRESULT, PCWSTR, VARIANT};
@@ -28,6 +29,11 @@ use windows::Win32::System::TaskScheduler::{
 };
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+
+/// Locks a [`Mutex`] while recovering transparently from thread-panic poisoning.
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 pub const SECONDARY_TASKBAR_MODE_TESTBAR: &str = "testbar";
 pub const SECONDARY_TASKBAR_MODE_NATIVE: &str = "native";
 pub const SECONDARY_TASKBAR_MODE_HIDDEN: &str = "hidden";
@@ -1863,7 +1869,6 @@ fn local_appdata() -> PathBuf {
 }
 
 #[cfg(not(target_os = "windows"))]
-#[allow(dead_code)]
 fn local_appdata() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| user_home().join("Library").join("Application Support"))

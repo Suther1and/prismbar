@@ -7,7 +7,6 @@ import './styles/themes.css';
 import { TaskbarView } from './components/TaskbarView';
 import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';
-import { OverlayHostView } from './components/ShellHostFrame';
 import { ExplorerView } from './components/explorer/ExplorerView';
 import { TaskManagerView } from './components/taskmanager/TaskManagerView';
 import { AltTabView } from './components/overlays/AltTabView';

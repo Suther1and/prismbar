@@ -2114,9 +2114,9 @@ pub fn install_overlay_borderless_subclass(hwnd_raw: isize) {
     }
 }
 
-/// Subclasses the pre-warmed `flyout` window once so non-activating flyouts
-/// (`preview`, `osd`) return `MA_NOACTIVATE` on `WM_MOUSEACTIVATE` without
-/// flipping `GWL_EXSTYLE` + `SWP_FRAMECHANGED` per open, while also enforcing
+/// Subclasses the pre-warmed `flyout` window once so the non-activating `preview`
+/// flyout returns `MA_NOACTIVATE` on `WM_MOUSEACTIVATE` without flipping
+/// `GWL_EXSTYLE` + `SWP_FRAMECHANGED` per open, while also enforcing
 /// borderless non-client paint suppression (`WM_NCPAINT` / `WM_NCACTIVATE(..., -1)`).
 pub fn install_flyout_noactivate_subclass(hwnd_raw: isize) {
     if hwnd_raw == 0 {
@@ -3890,11 +3890,11 @@ fn is_ctrl_vk(vk: u16) -> bool {
     vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0
 }
 
-fn is_shift_vk(vk: u16) -> bool {
+pub(crate) fn is_shift_vk(vk: u16) -> bool {
     vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
 }
 
-fn is_alt_vk(vk: u16) -> bool {
+pub(crate) fn is_alt_vk(vk: u16) -> bool {
     vk == VK_MENU.0 || vk == VK_LMENU.0 || vk == VK_RMENU.0
 }
 

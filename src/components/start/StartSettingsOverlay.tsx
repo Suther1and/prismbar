@@ -48,6 +48,8 @@ import {
   type AppPlatform,
 } from '../../lib/platform';
 import { resolveConfiguredSpaces } from '../../lib/startLogic';
+import { normalizeAltTabSettings } from '../../lib/altTabLogic';
+import { normalizeHotkeySettings } from '../../lib/shellHostLogic';
 import { normalizeOsdSettings, OSD_POSITION_OPTIONS } from '../../lib/osdLogic';
 import {
   CLIPBOARD_ANCHOR_OPTIONS,
@@ -1614,14 +1616,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       keywords:
         'горячие клавиши hotkeys маршрутизатор win+e explorer проводник ctrl+shift+esc диспетчер задач task manager alt+tab переключатель win+v буфер обмена win+x',
       render: () => {
-        const hk = {
-          winStart: config?.hotkeys?.winStart ?? true,
-          winX: config?.hotkeys?.winX ?? true,
-          winE: config?.hotkeys?.winE ?? true,
-          ctrlShiftEsc: config?.hotkeys?.ctrlShiftEsc ?? true,
-          altTab: config?.hotkeys?.altTab ?? true,
-          winV: config?.hotkeys?.winV ?? true,
-        };
+        const hk = normalizeHotkeySettings(config?.hotkeys);
         const items: ReadonlyArray<{
           key: keyof typeof hk;
           chord: string;
@@ -1716,8 +1711,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       keywords:
         'переключатель окон alt+tab монитор текущий все мониторы компактный список сетка превью миниатюры alttab compact monitor',
       render: () => {
-        const currentMonitorOnly = config?.alttab?.currentMonitorOnly ?? false;
-        const compactMode = config?.alttab?.compactMode ?? false;
+        const { currentMonitorOnly, compactMode } = normalizeAltTabSettings(config?.alttab);
         return (
           <div className="set-group" key="system-alttab">
             <div>

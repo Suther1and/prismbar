@@ -1817,6 +1817,34 @@ export async function onEvent<T>(event: string, cb: (payload: T) => void): Promi
   return listen<T>(event, (e) => cb(e.payload));
 }
 
+export interface WindowEventSubscription {
+  event: string;
+  handler: (payload: unknown) => void;
+}
+
+/**
+ * Registers multiple window-scoped Tauri event listeners with shared unmount
+ * cancellation so async listener promises resolving after cleanup unlisten cleanly.
+ */
+export function subscribeWindowEvents(
+  subscriptions: ReadonlyArray<WindowEventSubscription>,
+): () => void {
+  let active = true;
+  const unlisteners: UnlistenFn[] = [];
+  for (const { event, handler } of subscriptions) {
+    void onEvent<unknown>(event, (payload) => {
+      if (active) handler(payload);
+    }).then((fn) => {
+      if (!active) fn();
+      else unlisteners.push(fn);
+    });
+  }
+  return () => {
+    active = false;
+    for (const unlisten of unlisteners) unlisten();
+  };
+}
+
 // ======================= TYPED IPC COMMAND WRAPPERS =======================
 
 export function surfaceCommitAck(

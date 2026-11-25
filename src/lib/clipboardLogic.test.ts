@@ -1,6 +1,11 @@
 /// <reference types="vite/client" />
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ClipboardEntry } from './ipc';
+import { ClipboardView } from '../components/overlays/ClipboardView';
+import clipViewSrc from '../components/overlays/ClipboardView.tsx?raw';
+import mainSrc from '../main.tsx?raw';
 
 async function readTextAsset(relPath: string): Promise<string> {
   // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
@@ -199,17 +204,38 @@ describe('clipboardLogic — Story 4.3 Clipboard HUD (Win+V)', () => {
     expect(searchEmpty.initialQuery.length).toBeGreaterThan(0);
   });
 
-  it('enforces Architectural Obsidian & anti-slop invariants in clipboard.css', async () => {
+  it('enforces Architectural Obsidian, focus, font-scale & CSS cascade invariants', async () => {
     const css = await readTextAsset('../styles/clipboard.css');
+    const tokensCss = await readTextAsset('../styles/tokens.css');
+    const settingsStudioCss = await readTextAsset('../styles/settings-studio.css');
 
     // Exact 364x488 HUD dimensions inside 16px gutter
     expect(css).toContain('width: 364px');
     expect(css).toContain('height: 488px');
     expect(css).toContain('padding: 16px');
-    // High-opacity elevated obsidian surface + dark scrollbar
+    // High-opacity elevated obsidian surface + dark scrollbar inherited from global ::-webkit-scrollbar
     expect(css).toContain('--bg-elevated');
     expect(css).toContain('color-scheme: dark');
-    expect(css).toContain('::-webkit-scrollbar');
+    expect(css).not.toContain('scrollbar-width:');
+    expect(css).not.toContain('scrollbar-color:');
+    expect(tokensCss).toContain('::-webkit-scrollbar');
+    // Single crisp focus-visible ring (suppress tokens.css shadow so zero double rings occur)
+    expect(css).toContain('box-shadow: none;');
+    // Shared segmented control & PNG tag tokens live in tokens.css; .studio-seg-4 stays solely in settings-studio.css
+    expect(tokensCss).toContain('.k-seg-control');
+    expect(tokensCss).toContain('.clip-kind-tag.k-image');
+    expect(css).not.toContain('.studio-seg-4');
+    expect(settingsStudioCss).toContain('.studio-seg-4');
+    // Every font-size declaration respects >= 11px floor and scales via --font-scale
+    const fontSizeLines = css.match(/font-size\s*:[^;]+;/gi) ?? [];
+    expect(fontSizeLines.length).toBeGreaterThan(0);
+    for (const line of fontSizeLines) {
+      expect(line).toContain('var(--font-scale, 1)');
+      const pxMatches = [...line.matchAll(/(\d+(?:\.\d+)?)px/gi)];
+      for (const m of pxMatches) {
+        expect(Number(m[1]), `sub-11px font-size forbidden: ${line}`).toBeGreaterThanOrEqual(11);
+      }
+    }
     // Inner SVG pop on Pin (never squishing outer button frame)
     expect(css).toContain('.clip-hud-pin-btn:active svg');
     expect(css).toContain('.clip-hud-pin-btn.is-popping svg');
@@ -219,5 +245,78 @@ describe('clipboardLogic — Story 4.3 Clipboard HUD (Win+V)', () => {
     expect(css).toContain(':root[data-window-hidden="true"]');
     // Zero vertical hover jump on clipboard cards
     expect(css).not.toMatch(/\.clip-hud-card:hover\s*\{[^}]*translateY/i);
+
+    // Sole CSS entry point, shared event helper, & outer-gutter click dismissal
+    expect(clipViewSrc).not.toMatch(/import\s+['"][^'"]*\.css['"]/);
+    expect(clipViewSrc).toContain('subscribeWindowEvents');
+    expect(clipViewSrc).toContain('e.target === e.currentTarget');
+    const fontsPos = mainSrc.indexOf('./styles/fonts.css');
+    const tokensPos = mainSrc.indexOf('./styles/tokens.css');
+    const themesPos = mainSrc.indexOf('./styles/themes.css');
+    const clipCssPos = mainSrc.indexOf('./styles/clipboard.css');
+    expect(fontsPos).toBeGreaterThanOrEqual(0);
+    expect(fontsPos).toBeLessThan(tokensPos);
+    expect(tokensPos).toBeLessThan(themesPos);
+    expect(themesPos).toBeLessThan(clipCssPos);
+  });
+
+  it('renders ClipboardView SSR states (populated, empty, paused, search-empty, images, pinned) cleanly', () => {
+    const emojiRe = /\p{Extended_Pictographic}/u;
+
+    const pop = createBrowserPreviewClipboardState('?view=clipboard', NOW_MS);
+    const popHtml = renderToStaticMarkup(
+      createElement(ClipboardView, {
+        initialState: pop.state,
+        initialThumbs: pop.thumbs,
+        initialFilter: pop.initialFilter,
+        initialQuery: pop.initialQuery,
+      }),
+    );
+    expect(popHtml).toContain('clip-hud-card');
+    expect(popHtml).toContain('data-pinned="true"');
+    expect(popHtml).toContain('aria-pressed="true"');
+    expect(popHtml).toContain('data-clip-kind="image"');
+    expect(popHtml).toContain('PNG');
+    expect(popHtml).toContain('HTML');
+    expect(popHtml).not.toMatch(emojiRe);
+    expect(popHtml).not.toContain('Подсказка');
+
+    const empty = createBrowserPreviewClipboardState('?view=clipboard&demo=empty', NOW_MS);
+    const emptyHtml = renderToStaticMarkup(
+      createElement(ClipboardView, { initialState: empty.state }),
+    );
+    expect(emptyHtml).toContain('История буфера пуста');
+    expect(emptyHtml).not.toMatch(emojiRe);
+
+    const paused = createBrowserPreviewClipboardState('?view=clipboard&demo=paused', NOW_MS);
+    const pausedHtml = renderToStaticMarkup(
+      createElement(ClipboardView, { initialState: paused.state }),
+    );
+    expect(pausedHtml).toContain('Запись буфера на паузе');
+    expect(pausedHtml).toContain('Возобновить');
+
+    const searchEmpty = createBrowserPreviewClipboardState(
+      '?view=clipboard&demo=search-empty',
+      NOW_MS,
+    );
+    const searchHtml = renderToStaticMarkup(
+      createElement(ClipboardView, {
+        initialState: searchEmpty.state,
+        initialQuery: searchEmpty.initialQuery,
+      }),
+    );
+    expect(searchHtml).toContain('Ничего не найдено');
+    expect(searchHtml).toContain('Сбросить поиск');
+
+    const images = createBrowserPreviewClipboardState('?view=clipboard&demo=images', NOW_MS);
+    const imagesHtml = renderToStaticMarkup(
+      createElement(ClipboardView, {
+        initialState: images.state,
+        initialThumbs: images.thumbs,
+        initialFilter: images.initialFilter,
+      }),
+    );
+    expect(imagesHtml).toContain('data-clip-kind="image"');
+    expect(imagesHtml).toContain('data:image/svg+xml');
   });
 });

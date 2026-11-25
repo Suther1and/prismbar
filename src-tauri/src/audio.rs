@@ -4,7 +4,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
     IAudioMeterInformation,
@@ -17,17 +17,14 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 use crate::icon_cache::{self, IconCache};
 use crate::win_shell::wide;
 use crate::windows_tracker::{
     extract_icon_for_path, extract_uwp_icon_by_aumid, friendly_exe_name, is_process_alive,
-    process_aumid, process_exe_path,
+    process_aumid, process_exe_path, ComGuard,
 };
 
 pub const AUDIO_SESSION_STATE_INACTIVE: i32 = 0;
@@ -64,7 +61,7 @@ pub struct AudioVolumePushEvent {
 
 /// Projects an in-worker WASAPI volume notification directly into an `AudioVolumePushEvent`
 /// (including `AudioMasterState`) so callbacks never re-enter `get_audio_master_state()` on the
-/// single-threaded `testbar-audio-mta` worker (`AD-5`, `AD-13`).
+/// single-threaded `prismbar-audio-mta` worker (`AD-5`, `AD-13`).
 pub fn build_volume_push_event(
     volume_pct: u32,
     muted: bool,
@@ -93,53 +90,6 @@ pub const POLICY_CONFIG_ROLES: [(&str, u32); 3] = [
     ("eMultimedia", eMultimedia.0 as u32),
     ("eCommunications", eCommunications.0 as u32),
 ];
-
-/// Decides whether `CoUninitialize` must be called for a `CoInitializeEx` result (AD-5).
-/// Only `S_OK` and `S_FALSE` incremented the thread's COM init count; `RPC_E_CHANGED_MODE`
-/// and failure HRESULTs MUST NEVER call `CoUninitialize`.
-pub fn should_uninitialize_com(hr: HRESULT) -> bool {
-    hr == S_OK || hr == S_FALSE
-}
-
-/// RAII COM apartment guard for WASAPI/IPolicyConfig honoring `CoInitializeEx` HRESULT semantics (AD-5).
-pub struct AudioComGuard {
-    should_uninit: bool,
-    usable: bool,
-}
-
-impl AudioComGuard {
-    pub fn init_mta() -> Self {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self::from_hresult(hr)
-    }
-
-    pub(crate) fn from_hresult(hr: HRESULT) -> Self {
-        let should_uninit = should_uninitialize_com(hr);
-        let usable = should_uninit || hr == RPC_E_CHANGED_MODE;
-        Self {
-            should_uninit,
-            usable,
-        }
-    }
-
-    pub fn is_usable(&self) -> bool {
-        self.usable
-    }
-
-    pub fn will_uninitialize(&self) -> bool {
-        self.should_uninit
-    }
-}
-
-impl Drop for AudioComGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
 
 /// RAII wrapper around a COM-allocated `PWSTR` guaranteeing `CoTaskMemFree` even on early `?`
 /// return or UTF-16 decode error (fixes COM string leak on `dev.GetId()` / `GetDisplayName()`).
@@ -769,7 +719,7 @@ fn audio_worker() -> &'static AudioWorker {
         let (tx, rx) = mpsc::sync_channel::<AudioCommand>(AUDIO_WORKER_CHANNEL_CAPACITY);
         let worker_tx = tx.clone();
         let _ = std::thread::Builder::new()
-            .name("testbar-audio-mta".to_string())
+            .name("prismbar-audio-mta".to_string())
             .spawn(move || audio_worker_main(worker_tx, rx));
         AudioWorker { tx }
     })
@@ -1557,8 +1507,8 @@ fn audio_worker_main(
 ) {
     // CRITICAL COM DROP ORDER: `_com` MUST be declared BEFORE `state` so that all cached COM
     // interfaces & registered WASAPI callbacks inside `state` unregister and drop cleanly BEFORE
-    // `AudioComGuard::drop` calls `CoUninitialize()`.
-    let _com = AudioComGuard::init_mta();
+    // `ComGuard::drop` calls `CoUninitialize()`.
+    let _com = ComGuard::init_mta();
     let com_ok = _com.is_usable();
     let mut state = AudioWorkerState::new(worker_tx);
 
@@ -2157,26 +2107,27 @@ mod tests {
 
     #[test]
     fn com_guard_hresult_matrix_and_rpc_e_changed_mode_safety() {
-        let ok = AudioComGuard::from_hresult(S_OK);
+        use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        use crate::windows_tracker::should_uninitialize_com;
+
+        let ok = ComGuard::from_hresult(S_OK);
         assert!(ok.is_usable());
         assert!(ok.will_uninitialize());
-        let mut ok_no_drop = ok;
-        ok_no_drop.should_uninit = false;
+        std::mem::forget(ok);
 
-        let already = AudioComGuard::from_hresult(S_FALSE);
+        let already = ComGuard::from_hresult(S_FALSE);
         assert!(already.is_usable());
         assert!(already.will_uninitialize());
-        let mut already_no_drop = already;
-        already_no_drop.should_uninit = false;
+        std::mem::forget(already);
 
         // RPC_E_CHANGED_MODE: usable, MUST NOT call CoUninitialize (AD-5)
-        let changed = AudioComGuard::from_hresult(RPC_E_CHANGED_MODE);
+        let changed = ComGuard::from_hresult(RPC_E_CHANGED_MODE);
         assert!(changed.is_usable());
         assert!(!changed.will_uninitialize());
         drop(changed);
 
         // Other error HRESULT: neither usable nor uninitialized
-        let failed = AudioComGuard::from_hresult(E_FAIL);
+        let failed = ComGuard::from_hresult(E_FAIL);
         assert!(!failed.is_usable());
         assert!(!failed.will_uninitialize());
         drop(failed);

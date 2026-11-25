@@ -18,7 +18,10 @@ import {
   SHELL_VIEW_KINDS,
   shouldApplyWindowVisibility,
 } from './shellHostLogic';
-import { DesktopHostView, OverlayHostView, ShellHostFrame } from '../components/ShellHostFrame';
+import { DesktopHostView, ShellHostFrame } from '../components/ShellHostFrame';
+import { AltTabView } from '../components/overlays/AltTabView';
+import { OsdView } from '../components/overlays/OsdView';
+import { ClipboardView } from '../components/overlays/ClipboardView';
 import { StartSettingsOverlay } from '../components/start/StartSettingsOverlay';
 
 async function readTextAsset(relPath: string): Promise<string> {
@@ -172,14 +175,14 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
     expect(mainSrc).not.toContain("'config-updated'");
   });
 
-  it('normalizes and merges hotkey settings with safe defaults (winStart/winX/winE/ctrlShiftEsc/altTab on, winV opt-in)', () => {
+  it('normalizes and merges hotkey settings with safe defaults (all chords enabled)', () => {
     expect(DEFAULT_HOTKEY_SETTINGS).toEqual({
       winStart: true,
       winX: true,
       winE: true,
       ctrlShiftEsc: true,
       altTab: true,
-      winV: false,
+      winV: true,
     });
     const norm = normalizeHotkeySettings({ winE: false });
     expect(norm.winStart).toBe(true);
@@ -232,21 +235,28 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
     expect(customChildHtml).toContain('Custom Explorer');
     expect(customChildHtml).toContain('Mounted');
 
-    const altTabHtml = renderToStaticMarkup(
-      React.createElement(OverlayHostView, { label: 'alttab' }),
-    );
+    const alttabCss = await readTextAsset('../styles/alttab.css');
+    const altTabHtml = renderToStaticMarkup(React.createElement(AltTabView));
     expect(altTabHtml).toContain('Переключатель окон');
     expect(altTabHtml).toContain('Alt+Tab');
     expect(altTabHtml).not.toMatch(emojiRe);
-    // AD-12: Alt+Tab surface stays solid matte with zero blur; canonical Architectural Obsidian tokens & fallbacks used everywhere
-    expect(shellHostCss).toContain('.shell-alttab-card');
-    expect(shellHostCss).toContain('backdrop-filter: none !important');
+    // AD-12: Alt+Tab surface stays solid matte with zero blur; dead overlay stubs removed from shell-host.css
+    expect(alttabCss).toContain('backdrop-filter: none !important');
+    expect(alttabCss).toContain('var(--font-ui)');
+    expect(alttabCss).toContain('var(--ink-primary, #f4f4f6)');
+    expect(alttabCss).toContain('var(--ink-secondary, #a6a6b2)');
+    expect(alttabCss).toContain('var(--border-hairline');
+    expect(alttabCss).toContain('var(--radius-lg, 12px)');
+    expect(shellHostCss).not.toContain('.shell-overlay-root');
+    expect(shellHostCss).not.toContain('.shell-alttab-card');
+    expect(shellHostCss).not.toContain('.shell-osd-root');
+    expect(shellHostCss).not.toContain('.shell-clipboard-card');
     expect(shellHostCss).toContain('var(--font-ui)');
     expect(shellHostCss).toContain('var(--border-hairline');
     expect(shellHostCss).toContain('var(--ink-primary, #f4f4f6)');
     expect(shellHostCss).toContain('var(--ink-secondary, #a6a6b2)');
     expect(shellHostCss).toContain('var(--radius-sm, 8px)');
-    expect(shellHostCss).toContain('var(--radius-lg, 12px)');
+    expect(shellHostCss).toContain('var(--radius-md, 10px)');
     expect(shellHostCss).toContain('var(--radius-chassis, 20px)');
     expect(shellHostCss).toContain('rgba(var(--danger-rgb, 217, 85, 85), 0.18)');
     expect(shellHostCss).toContain('var(--danger-ink, #fca5a5)');
@@ -260,14 +270,13 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
     expect(shellHostCss).not.toContain('229, 72, 77');
     expect(shellHostCss).not.toContain('#ff8c91');
 
-    const osdHtml = renderToStaticMarkup(React.createElement(OverlayHostView, { label: 'osd' }));
-    expect(osdHtml).toContain('shell-osd-root');
+    const osdHtml = renderToStaticMarkup(React.createElement(OsdView));
+    expect(osdHtml).toContain('class="osd-root"');
+    expect(osdHtml).not.toContain('shell-osd-root');
     expect(osdHtml).toContain('Громкость');
     expect(osdHtml).not.toMatch(emojiRe);
 
-    const clipHtml = renderToStaticMarkup(
-      React.createElement(OverlayHostView, { label: 'clipboard' }),
-    );
+    const clipHtml = renderToStaticMarkup(React.createElement(ClipboardView));
     expect(clipHtml).toContain('Буфер обмена');
     expect(clipHtml).toContain('Win+V');
     expect(clipHtml).not.toMatch(emojiRe);

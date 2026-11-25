@@ -86,7 +86,6 @@ const CF_BITMAP: u32 = 2;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
-pub const MAX_CLIPBOARD_ENTRIES: usize = DEFAULT_CLIPBOARD_MAX_ENTRIES;
 pub const DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES: usize =
     DEFAULT_CLIPBOARD_MAX_MEMORY_MB * 1024 * 1024;
 pub const MAX_CLIPBOARD_CHARS: usize = 65_536;
@@ -1509,10 +1508,6 @@ fn build_clipboard_entry_at(
     }
 }
 
-fn build_clipboard_entry(id: String, text: String, pinned: bool) -> ClipboardEntry {
-    build_clipboard_entry_at(id, text, pinned, now_epoch_ms(), false)
-}
-
 fn format_image_byte_label(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} Б")
@@ -1577,19 +1572,6 @@ fn next_image_clip_id(hash: &str) -> String {
     }
 }
 
-fn trim_unpinned_overflow_limit(list: &mut Vec<ClipboardEntry>, max_entries: usize) {
-    list.sort_by_key(|c| !c.pinned);
-    let pinned_count = list.iter().filter(|c| c.pinned).count();
-    let keep_len = max_entries.max(pinned_count);
-    if list.len() > keep_len {
-        list.truncate(keep_len);
-    }
-}
-
-fn trim_unpinned_overflow(list: &mut Vec<ClipboardEntry>) {
-    trim_unpinned_overflow_limit(list, MAX_CLIPBOARD_ENTRIES);
-}
-
 /// Pure, unit-testable Clipboard Vault storing text, optional HTML/RTF rich formats, and
 /// PNG-compressed images with configurable entry ceiling (`50`) and RAM ceiling (`80 MiB`) (`AD-14` §1).
 #[derive(Debug, Clone)]
@@ -1618,7 +1600,7 @@ impl ClipboardVault {
             thumb_cache: HashMap::new(),
             rich_blobs: HashMap::new(),
             persisted_pin_ids: HashSet::new(),
-            max_entries: MAX_CLIPBOARD_ENTRIES,
+            max_entries: DEFAULT_CLIPBOARD_MAX_ENTRIES,
             max_memory_bytes: DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES,
             capture_images: true,
         }
@@ -2039,88 +2021,22 @@ impl ClipboardVault {
     }
 }
 
-/// Hydrates persisted pinned clipboard texts (from `config.pinned_clipboard`) into a standalone
-/// vector without duplicating existing entries (pure helper preserved for unit tests).
-pub fn hydrate_pinned_clipboard_into(list: &mut Vec<ClipboardEntry>, pinned_texts: &[String]) {
-    for raw in pinned_texts {
-        let normalized = normalize_clipboard_text(raw);
-        if normalized.is_empty() {
-            continue;
-        }
-        if let Some(existing) = list.iter_mut().find(|c| c.text == normalized) {
-            let refreshed = build_clipboard_entry(existing.id.clone(), normalized, true);
-            *existing = refreshed;
-        } else {
-            list.push(build_clipboard_entry(next_clip_id(), normalized, true));
-        }
-    }
-    trim_unpinned_overflow(list);
-}
-
-pub fn push_clipboard_text_into(list: &mut Vec<ClipboardEntry>, text: &str) {
-    let normalized = normalize_clipboard_text(text);
-    if normalized.is_empty() {
-        return;
-    }
-
-    if let Some(pos) = list.iter().position(|c| c.text == normalized) {
-        let old = list.remove(pos);
-        let updated = build_clipboard_entry(old.id, normalized, old.pinned);
-        list.insert(0, updated);
-    } else {
-        list.insert(0, build_clipboard_entry(next_clip_id(), normalized, false));
-    }
-    trim_unpinned_overflow(list);
-}
-
-pub fn toggle_clipboard_pin_in(list: &mut Vec<ClipboardEntry>, id: &str) {
-    if let Some(c) = list.iter_mut().find(|c| c.id == id) {
-        c.pinned = !c.pinned;
-    }
-    trim_unpinned_overflow(list);
-}
-
-pub fn delete_clipboard_entry_in(list: &mut Vec<ClipboardEntry>, id: &str) -> bool {
-    let before = list.len();
-    list.retain(|c| c.id != id);
-    list.len() != before
-}
-
-pub fn clear_unpinned_clipboard_in(list: &mut Vec<ClipboardEntry>) {
-    list.retain(|c| c.pinned);
-}
-
 pub fn configure_clipboard_vault(settings: &ClipboardSettings) -> Vec<ClipboardEntry> {
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        vault.configure(settings);
-        return vault.entries.clone();
-    }
-    vec![]
+    let mut vault = config::lock_unpoisoned(clipboard_vault());
+    vault.configure(settings);
+    vault.entries.clone()
 }
 
 pub fn get_clipboard_vault_stats() -> ClipboardVaultStats {
     let paused = is_clipboard_paused();
-    clipboard_vault()
-        .lock()
-        .map(|v| v.stats(paused))
-        .unwrap_or(ClipboardVaultStats {
-            entry_count: 0,
-            pinned_count: 0,
-            image_count: 0,
-            memory_bytes: 0,
-            max_entries: MAX_CLIPBOARD_ENTRIES,
-            max_memory_bytes: DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES,
-            paused,
-            capture_images: true,
-        })
+    let vault = config::lock_unpoisoned(clipboard_vault());
+    vault.stats(paused)
 }
 
 pub fn hydrate_pinned_clipboard(pinned_texts: &[String]) -> Vec<ClipboardEntry> {
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        vault.hydrate_pinned_texts(pinned_texts);
-        return vault.entries.clone();
-    }
-    vec![]
+    let mut vault = config::lock_unpoisoned(clipboard_vault());
+    vault.hydrate_pinned_texts(pinned_texts);
+    vault.entries.clone()
 }
 
 pub fn hydrate_pinned_clipboard_images(
@@ -2133,32 +2049,26 @@ pub fn hydrate_pinned_clipboard_images(
         })
         .cloned()
         .collect();
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        vault.hydrate_pinned_images(&existing);
-        return vault.entries.clone();
-    }
-    vec![]
+    let mut vault = config::lock_unpoisoned(clipboard_vault());
+    vault.hydrate_pinned_images(&existing);
+    vault.entries.clone()
 }
 
 pub fn get_clipboard_history() -> Vec<ClipboardEntry> {
-    clipboard_vault()
-        .lock()
-        .map(|v| v.entries.clone())
-        .unwrap_or_default()
+    config::lock_unpoisoned(clipboard_vault()).entries.clone()
 }
 
 pub fn get_clipboard_entry(id: &str) -> Option<ClipboardEntry> {
-    clipboard_vault()
-        .lock()
-        .ok()
-        .and_then(|v| v.entries.iter().find(|e| e.id == id).cloned())
+    config::lock_unpoisoned(clipboard_vault())
+        .entries
+        .iter()
+        .find(|e| e.id == id)
+        .cloned()
 }
 
 pub fn get_clipboard_image_png_bytes(id: &str) -> Option<Vec<u8>> {
-    if let Ok(vault) = clipboard_vault().lock() {
-        if let Some(bytes) = vault.get_image_blob(id) {
-            return Some(bytes.to_vec());
-        }
+    if let Some(bytes) = config::lock_unpoisoned(clipboard_vault()).get_image_blob(id) {
+        return Some(bytes.to_vec());
     }
     load_pinned_image_file(id).ok()
 }
@@ -2166,7 +2076,7 @@ pub fn get_clipboard_image_png_bytes(id: &str) -> Option<Vec<u8>> {
 /// Lazy IPC image thumbnail loader (`AD-14` §1 — NEVER uses `prismql`).
 pub fn get_clipboard_image_thumbnail(id: &str) -> Option<String> {
     {
-        let vault = clipboard_vault().lock().ok()?;
+        let vault = config::lock_unpoisoned(clipboard_vault());
         if let Some(cached) = vault.get_cached_thumbnail(id) {
             return Some(cached.to_string());
         }
@@ -2178,16 +2088,8 @@ pub fn get_clipboard_image_thumbnail(id: &str) -> Option<String> {
     let data_url =
         build_png_thumbnail_data_url(&png_bytes, CLIPBOARD_THUMB_MAX_W, CLIPBOARD_THUMB_MAX_H)
             .ok()?;
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        vault.cache_thumbnail(id, data_url.clone());
-    }
+    config::lock_unpoisoned(clipboard_vault()).cache_thumbnail(id, data_url.clone());
     Some(data_url)
-}
-
-pub fn mark_clipboard_image_persisted(id: &str, persisted: bool) {
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        vault.set_image_persisted(id, persisted);
-    }
 }
 
 pub fn set_clipboard_pin_atomic(
@@ -2196,38 +2098,30 @@ pub fn set_clipboard_pin_atomic(
     restored_png: Option<Vec<u8>>,
     mark_persisted_on_pin: bool,
 ) -> (Option<ClipboardEntry>, Vec<ClipboardEntry>) {
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        let outcome = vault.set_pin_state(id, pinned, restored_png);
-        if pinned && mark_persisted_on_pin && outcome.is_some() {
-            vault.set_image_persisted(id, true);
-        }
-        return (outcome, vault.entries.clone());
+    let mut vault = config::lock_unpoisoned(clipboard_vault());
+    let outcome = vault.set_pin_state(id, pinned, restored_png);
+    if pinned && mark_persisted_on_pin && outcome.is_some() {
+        vault.set_image_persisted(id, true);
     }
-    (None, vec![])
+    (outcome, vault.entries.clone())
 }
 
 pub fn toggle_clipboard_pin(id: &str) -> Vec<ClipboardEntry> {
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        let _ = vault.toggle_pin(id);
-        return vault.entries.clone();
-    }
-    vec![]
+    let mut vault = config::lock_unpoisoned(clipboard_vault());
+    let _ = vault.toggle_pin(id);
+    vault.entries.clone()
 }
 
 pub fn delete_clipboard_entry(id: &str) -> Vec<ClipboardEntry> {
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        let _ = vault.delete_entry(id);
-        return vault.entries.clone();
-    }
-    vec![]
+    let mut vault = config::lock_unpoisoned(clipboard_vault());
+    let _ = vault.delete_entry(id);
+    vault.entries.clone()
 }
 
 pub fn clear_unpinned_clipboard() -> Vec<ClipboardEntry> {
-    if let Ok(mut vault) = clipboard_vault().lock() {
-        vault.clear_unpinned();
-        return vault.entries.clone();
-    }
-    vec![]
+    let mut vault = config::lock_unpoisoned(clipboard_vault());
+    vault.clear_unpinned();
+    vault.entries.clone()
 }
 
 pub fn set_clipboard_paused(paused: bool) -> bool {
@@ -2460,9 +2354,7 @@ pub fn paste_clipboard_text(target_hwnd: isize, text: &str) -> Result<(), String
 /// image) onto the Windows clipboard while advancing the `GetClipboardSequenceNumber()` ignore guard.
 pub fn copy_clipboard_item_by_id(id: &str, plain_text: bool) -> Result<(), String> {
     let (entry, rich, png_opt) = {
-        let vault = clipboard_vault()
-            .lock()
-            .map_err(|_| "Не удалось получить доступ к буферу обмена".to_string())?;
+        let vault = config::lock_unpoisoned(clipboard_vault());
         let entry = vault
             .entries
             .iter()
@@ -2549,10 +2441,10 @@ pub fn start_clipboard_listener<F>(
     let _ = hydrate_pinned_clipboard_images(initial_pinned_images);
 
     if !is_clipboard_paused() {
-        let (capture_images, max_mem) = clipboard_vault()
-            .lock()
-            .map(|v| (v.capture_images, v.max_memory_bytes))
-            .unwrap_or((true, DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES));
+        let (capture_images, max_mem) = {
+            let v = config::lock_unpoisoned(clipboard_vault());
+            (v.capture_images, v.max_memory_bytes)
+        };
         if let Some(initial) = read_clipboard_payload_attempts(
             CLIPBOARD_OPEN_RETRY_ATTEMPTS,
             CLIPBOARD_OPEN_RETRY_DELAY_MS,
@@ -2560,18 +2452,17 @@ pub fn start_clipboard_listener<F>(
             max_mem,
             true,
         ) {
-            if let Ok(mut vault) = clipboard_vault().lock() {
-                match initial {
-                    CapturedClipboardPayload::Text { text, rich } => {
-                        let _ = vault.push_text(&text, rich, now_epoch_ms());
-                    }
-                    CapturedClipboardPayload::Image {
-                        png_bytes,
-                        width,
-                        height,
-                    } => {
-                        let _ = vault.push_image(png_bytes, width, height, now_epoch_ms());
-                    }
+            let mut vault = config::lock_unpoisoned(clipboard_vault());
+            match initial {
+                CapturedClipboardPayload::Text { text, rich } => {
+                    let _ = vault.push_text(&text, rich, now_epoch_ms());
+                }
+                CapturedClipboardPayload::Image {
+                    png_bytes,
+                    width,
+                    height,
+                } => {
+                    let _ = vault.push_image(png_bytes, width, height, now_epoch_ms());
                 }
             }
         }
@@ -2583,7 +2474,7 @@ pub fn start_clipboard_listener<F>(
 
     // Dedicated worker thread performs retry-capable text + PNG image reads OFF the WndProc pump.
     let _ = std::thread::Builder::new()
-        .name("testbar-clip-worker".to_string())
+        .name("prismbar-clip-worker".to_string())
         .spawn(move || {
             while rx.recv().is_ok() {
                 // Drain coalesced bursts before reading
@@ -2598,10 +2489,10 @@ pub fn start_clipboard_listener<F>(
                 ) {
                     continue;
                 }
-                let (capture_images, max_mem) = clipboard_vault()
-                    .lock()
-                    .map(|v| (v.capture_images, v.max_memory_bytes))
-                    .unwrap_or((true, DEFAULT_CLIPBOARD_MAX_MEMORY_BYTES));
+                let (capture_images, max_mem) = {
+                    let v = config::lock_unpoisoned(clipboard_vault());
+                    (v.capture_images, v.max_memory_bytes)
+                };
                 if let Some(payload) = read_clipboard_payload_attempts(
                     CLIPBOARD_OPEN_RETRY_ATTEMPTS,
                     CLIPBOARD_OPEN_RETRY_DELAY_MS,
@@ -2609,7 +2500,8 @@ pub fn start_clipboard_listener<F>(
                     max_mem,
                     true,
                 ) {
-                    let changed = if let Ok(mut vault) = clipboard_vault().lock() {
+                    let changed = {
+                        let mut vault = config::lock_unpoisoned(clipboard_vault());
                         match payload {
                             CapturedClipboardPayload::Text { text, rich } => {
                                 vault.push_text(&text, rich, now_epoch_ms())
@@ -2622,8 +2514,6 @@ pub fn start_clipboard_listener<F>(
                                 .push_image(png_bytes, width, height, now_epoch_ms())
                                 .is_some(),
                         }
-                    } else {
-                        false
                     };
                     if changed {
                         on_change(get_clipboard_history());
@@ -2633,7 +2523,7 @@ pub fn start_clipboard_listener<F>(
         });
 
     let _ = std::thread::Builder::new()
-        .name("testbar-clip-pump".to_string())
+        .name("prismbar-clip-pump".to_string())
         .spawn(|| unsafe {
             extern "system" fn wnd_proc(
                 hwnd: HWND,
@@ -2870,7 +2760,7 @@ pub fn trigger_native_tray_overflow() -> Result<(), String> {
         let tray_raw = tray_hwnd.0 as isize;
         let gen = NATIVE_TRAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = std::thread::Builder::new()
-            .name("testbar-native-tray-watcher".to_string())
+            .name("prismbar-native-tray-watcher".to_string())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(80));
                 if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != gen {
@@ -5907,6 +5797,72 @@ mod tests {
     use super::*;
     use crate::windows_tracker::OpenWindowInfo;
 
+    fn build_clipboard_entry(id: String, text: String, pinned: bool) -> ClipboardEntry {
+        build_clipboard_entry_at(id, text, pinned, now_epoch_ms(), false)
+    }
+
+    fn trim_unpinned_overflow_limit(list: &mut Vec<ClipboardEntry>, max_entries: usize) {
+        list.sort_by_key(|c| !c.pinned);
+        let pinned_count = list.iter().filter(|c| c.pinned).count();
+        let keep_len = max_entries.max(pinned_count);
+        if list.len() > keep_len {
+            list.truncate(keep_len);
+        }
+    }
+
+    fn trim_unpinned_overflow(list: &mut Vec<ClipboardEntry>) {
+        trim_unpinned_overflow_limit(list, DEFAULT_CLIPBOARD_MAX_ENTRIES);
+    }
+
+    fn hydrate_pinned_clipboard_into(list: &mut Vec<ClipboardEntry>, pinned_texts: &[String]) {
+        for raw in pinned_texts {
+            let normalized = normalize_clipboard_text(raw);
+            if normalized.is_empty() {
+                continue;
+            }
+            if let Some(existing) = list.iter_mut().find(|c| c.text == normalized) {
+                let refreshed = build_clipboard_entry(existing.id.clone(), normalized, true);
+                *existing = refreshed;
+            } else {
+                list.push(build_clipboard_entry(next_clip_id(), normalized, true));
+            }
+        }
+        trim_unpinned_overflow(list);
+    }
+
+    fn push_clipboard_text_into(list: &mut Vec<ClipboardEntry>, text: &str) {
+        let normalized = normalize_clipboard_text(text);
+        if normalized.is_empty() {
+            return;
+        }
+
+        if let Some(pos) = list.iter().position(|c| c.text == normalized) {
+            let old = list.remove(pos);
+            let updated = build_clipboard_entry(old.id, normalized, old.pinned);
+            list.insert(0, updated);
+        } else {
+            list.insert(0, build_clipboard_entry(next_clip_id(), normalized, false));
+        }
+        trim_unpinned_overflow(list);
+    }
+
+    fn toggle_clipboard_pin_in(list: &mut Vec<ClipboardEntry>, id: &str) {
+        if let Some(c) = list.iter_mut().find(|c| c.id == id) {
+            c.pinned = !c.pinned;
+        }
+        trim_unpinned_overflow(list);
+    }
+
+    fn delete_clipboard_entry_in(list: &mut Vec<ClipboardEntry>, id: &str) -> bool {
+        let before = list.len();
+        list.retain(|c| c.id != id);
+        list.len() != before
+    }
+
+    fn clear_unpinned_clipboard_in(list: &mut Vec<ClipboardEntry>) {
+        list.retain(|c| c.pinned);
+    }
+
     fn make_open_group(exe_path: &str, pid: u32) -> AppWindowGroup {
         AppWindowGroup {
             key: exe_path.to_ascii_lowercase(),
@@ -6176,11 +6132,11 @@ mod tests {
         assert!(vault.iter().find(|c| c.text == "#38BDF8").unwrap().pinned);
 
         // Copying 55 new unpinned entries fills vault to 50 and must NEVER evict pinned entries
-        assert_eq!(MAX_CLIPBOARD_ENTRIES, 50);
+        assert_eq!(DEFAULT_CLIPBOARD_MAX_ENTRIES, 50);
         for i in 0..55 {
             push_clipboard_text_into(&mut vault, &format!("unpinned snippet {i}"));
         }
-        assert_eq!(vault.len(), MAX_CLIPBOARD_ENTRIES);
+        assert_eq!(vault.len(), DEFAULT_CLIPBOARD_MAX_ENTRIES);
         assert_eq!(vault.iter().filter(|c| c.pinned).count(), 3);
         assert!(vault.iter().any(|c| c.text == "https://github.com/testbar" && c.pinned));
         assert!(vault.iter().any(|c| c.text == "#38BDF8" && c.pinned));

@@ -20,6 +20,7 @@ import {
 } from './altTabLogic';
 import type { AltTabSessionPayload } from './ipc';
 import { AltTabView } from '../components/overlays/AltTabView';
+import altTabViewSrc from '../components/overlays/AltTabView.tsx?raw';
 import mainSrc from '../main.tsx?raw';
 import settingsSrc from '../components/start/StartSettingsOverlay.tsx?raw';
 
@@ -238,6 +239,8 @@ describe('PrismBar 2.0 Window Switcher (Alt+Tab) logic, SVG cutouts & Architectu
     expect(css).toContain('width: 24px');
     expect(css).toContain('height: 24px');
     expect(css).toContain('::-webkit-scrollbar');
+    expect(css).not.toContain('scrollbar-width:');
+    expect(css).not.toContain('scrollbar-color:');
     expect(css).toContain('prefers-reduced-motion: reduce');
     expect(css).toContain('data-window-hidden="true"');
     expect(css).toContain('var(--font-scale, 1)');
@@ -245,6 +248,7 @@ describe('PrismBar 2.0 Window Switcher (Alt+Tab) logic, SVG cutouts & Architectu
     const fontSizeLines = css.match(/font-size\s*:[^;]+;/gi) ?? [];
     expect(fontSizeLines.length).toBeGreaterThan(0);
     for (const line of fontSizeLines) {
+      expect(line).toContain('var(--font-scale, 1)');
       const pxMatches = [...line.matchAll(/(\d+(?:\.\d+)?)px/gi)];
       for (const m of pxMatches) {
         expect(Number(m[1]), `sub-11px font-size forbidden: ${line}`).toBeGreaterThanOrEqual(11);
@@ -255,7 +259,16 @@ describe('PrismBar 2.0 Window Switcher (Alt+Tab) logic, SVG cutouts & Architectu
     expect(css).not.toMatch(/\.alttab-compact-row:hover\s*\{[^}]*translateY/i);
     expect(css).not.toMatch(/translateY\s*\(/i);
 
-    // 5. main.tsx routes ?view=alttab directly to AltTabView and wakes/pauses on alttab-show/alttab-hide
+    // 5. main.tsx is sole CSS entry point & routes ?view=alttab directly to AltTabView
+    expect(altTabViewSrc).not.toMatch(/import\s+['"][^'"]*\.css['"]/);
+    const fontsPos = mainSrc.indexOf('./styles/fonts.css');
+    const tokensPos = mainSrc.indexOf('./styles/tokens.css');
+    const themesPos = mainSrc.indexOf('./styles/themes.css');
+    const alttabCssPos = mainSrc.indexOf('./styles/alttab.css');
+    expect(fontsPos).toBeGreaterThanOrEqual(0);
+    expect(fontsPos).toBeLessThan(tokensPos);
+    expect(tokensPos).toBeLessThan(themesPos);
+    expect(themesPos).toBeLessThan(alttabCssPos);
     expect(mainSrc).toContain("case 'alttab':");
     expect(mainSrc).toContain('<AltTabView />');
     expect(mainSrc).toContain("'alttab-show'");

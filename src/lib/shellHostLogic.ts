@@ -31,7 +31,7 @@ export const DEFAULT_HOTKEY_SETTINGS: HotkeySettings = {
   winE: true,
   ctrlShiftEsc: true,
   altTab: true,
-  winV: false,
+  winV: true,
 };
 
 export interface DesktopHostMeta {

@@ -102,6 +102,25 @@ pub struct MonitorWorkArea {
     pub dpi: u32,
 }
 
+impl MonitorWorkArea {
+    /// Returns this monitor's usable work area (`work_area` if non-empty, else `monitor_rect`).
+    pub fn own_effective_work_area(&self) -> Option<PixelRect> {
+        if self.work_area.width() > 0 && self.work_area.height() > 0 {
+            Some(self.work_area)
+        } else if self.monitor_rect.width() > 0 && self.monitor_rect.height() > 0 {
+            Some(self.monitor_rect)
+        } else {
+            None
+        }
+    }
+
+    /// Returns this monitor's effective work area, falling back to `1920 x fallback_height`.
+    pub fn effective_work_area(&self, fallback_height: i32) -> PixelRect {
+        self.own_effective_work_area()
+            .unwrap_or_else(|| PixelRect::new(0, 0, 1920, fallback_height))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedWindowBounds {
     pub monitor_id: String,
@@ -249,13 +268,9 @@ pub fn resolve_desktop_window_bounds(
         _ => (primary, false),
     };
 
-    let wa = if target_mon.work_area.width() > 0 && target_mon.work_area.height() > 0 {
-        target_mon.work_area
-    } else if target_mon.monitor_rect.width() > 0 && target_mon.monitor_rect.height() > 0 {
-        target_mon.monitor_rect
-    } else {
-        fallback_mon.work_area
-    };
+    let wa = target_mon
+        .own_effective_work_area()
+        .unwrap_or(fallback_mon.work_area);
 
     let sf = compute_effective_scale(target_mon.dpi, text_scale_factor);
     let max_w_px = wa.width().max(320);
@@ -333,11 +348,7 @@ pub fn capture_saved_window_bounds(
     always_on_top: bool,
 ) -> crate::config::SavedWindowBounds {
     let sf = compute_effective_scale(monitor.dpi, text_scale_factor).max(0.5);
-    let wa = if monitor.work_area.width() > 0 && monitor.work_area.height() > 0 {
-        monitor.work_area
-    } else {
-        monitor.monitor_rect
-    };
+    let wa = monitor.effective_work_area(1080);
     let offset_x_logical = ((rect_px.left - wa.left) as f64 / sf).round();
     let offset_y_logical = ((rect_px.top - wa.top) as f64 / sf).round();
     let width_logical = ((rect_px.width() as f64) / sf)
@@ -581,13 +592,7 @@ pub fn compute_osd_window_rect(
     text_scale: f64,
 ) -> (PixelRect, f64) {
     let sf = compute_effective_scale(mon.dpi, text_scale);
-    let wa = if mon.work_area.width() > 0 && mon.work_area.height() > 0 {
-        mon.work_area
-    } else if mon.monitor_rect.width() > 0 && mon.monitor_rect.height() > 0 {
-        mon.monitor_rect
-    } else {
-        PixelRect::new(0, 0, 1920, 1016)
-    };
+    let wa = mon.effective_work_area(1016);
     let wa_w = wa.width().max(160);
     let wa_h = wa.height().max(64);
     let (logical_w, logical_h) = if is_media {
@@ -650,13 +655,7 @@ pub fn compute_clipboard_window_rect(
     text_scale: f64,
 ) -> (PixelRect, f64) {
     let sf = compute_effective_scale(mon.dpi, text_scale);
-    let wa = if mon.work_area.width() > 0 && mon.work_area.height() > 0 {
-        mon.work_area
-    } else if mon.monitor_rect.width() > 0 && mon.monitor_rect.height() > 0 {
-        mon.monitor_rect
-    } else {
-        PixelRect::new(0, 0, 1920, 1016)
-    };
+    let wa = mon.effective_work_area(1016);
     let wa_w = wa.width().max(260);
     let wa_h = wa.height().max(260);
     let w = ((CLIPBOARD_WINDOW_WIDTH_LOGICAL * sf).round() as i32).clamp(260, wa_w);
@@ -2193,13 +2192,7 @@ pub fn compute_alttab_overlay_rect(
     text_scale: f64,
 ) -> (PixelRect, f64, usize) {
     let sf = compute_effective_scale(monitor.dpi, text_scale);
-    let wa = if monitor.work_area.width() > 0 && monitor.work_area.height() > 0 {
-        monitor.work_area
-    } else if monitor.monitor_rect.width() > 0 && monitor.monitor_rect.height() > 0 {
-        monitor.monitor_rect
-    } else {
-        PixelRect::new(0, 0, 1920, 1080)
-    };
+    let wa = monitor.effective_work_area(1080);
 
     let wa_w = wa.width().max(320);
     let wa_h = wa.height().max(220);
@@ -2636,7 +2629,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_and_osd_non_activating_and_preempted_by_click_flyout() {
+    fn preview_non_activating_and_preempted_by_click_flyout() {
         let mut coord = WindowCoordinator::new();
 
         let prev = coord.request_open_flyout(FlyoutKind::Preview, 500);
@@ -3150,7 +3143,7 @@ mod tests {
     fn flyout_open_start_interaction_debounce_and_fullscreen_block() {
         let mut coord = WindowCoordinator::new();
 
-        // While Start is open, Preview is suppressed but Osd is allowed without closing Start
+        // While Start is open, Preview flyout is suppressed; unrelated top-level OSD window is separate.
         let _ = coord.request_toggle_start(Some(true), 100);
         assert_eq!(
             coord.request_open_flyout(FlyoutKind::Preview, 150),

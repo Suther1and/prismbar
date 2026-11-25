@@ -68,7 +68,7 @@ use apps_indexer::{IndexedApp, IndexedFile, SteamGame};
 use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
 use backdrop::{BackdropInsets, BackdropStyle};
 use config::{
-    AltTabSettingsPatch, ClipboardSettings, ClipboardSettingsPatch, CustomSpace,
+    lock_unpoisoned, AltTabSettingsPatch, ClipboardSettings, ClipboardSettingsPatch, CustomSpace,
     HotkeySettingsPatch, OsdSettingsPatch, PinItem, PinnedClipboardImageMeta, SpaceHeaderWidget,
     TaskManagerSettingsPatch, TestBarConfig,
 };
@@ -679,7 +679,7 @@ fn sync_backdrop_for_theme(app: &AppHandle, profile: &ThemeProfile) {
             .get_webview_window(label)
             .and_then(|w| win_hwnd(&w))
             .and_then(win_shell::monitor_work_area_for_hwnd)
-            .map(|m| (m.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25))
+            .map(|m| coordinator::compute_effective_scale(m.dpi, text_scale))
             .unwrap_or_else(|| scale_factor(app));
         let radius = if is_max {
             0.0
@@ -697,7 +697,7 @@ fn sync_backdrop_for_theme(app: &AppHandle, profile: &ThemeProfile) {
             .get_webview_window(label)
             .and_then(|w| win_hwnd(&w))
             .and_then(win_shell::monitor_work_area_for_hwnd)
-            .map(|m| (m.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25))
+            .map(|m| coordinator::compute_effective_scale(m.dpi, text_scale))
             .unwrap_or_else(|| scale_factor(app));
         let radius = (tokens.radius_lg_px as f64 * sf) as f32;
         backdrop::update_surface_radius(label, radius);
@@ -1284,8 +1284,53 @@ fn win_hwnd(win: &WebviewWindow) -> Option<isize> {
     win.hwnd().ok().map(|h| h.0 as isize)
 }
 
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
+fn is_overlay_still_foreground(app: &AppHandle, label: &str) -> bool {
+    app.get_webview_window(label)
+        .and_then(|w| win_hwnd(&w))
+        .is_some_and(win_shell::is_foreground_window_or_child)
+}
+
+fn teardown_alttab_helper_and_thumbs(st: &AppState, dispatch_helper_sync: bool) {
+    dwm_thumbs::hide_and_clear();
+    lock_unpoisoned(&st.alttab_session).close();
+    let was_helper_owned = win_shell::take_alttab_helper_owns_session();
+    win_shell::clear_alttab_session_active();
+    if was_helper_owned {
+        let relay_gen = st.helper.mark_alttab_relay_active(false);
+        if dispatch_helper_sync {
+            let helper_clone = Arc::clone(&st.helper);
+            let mask = win_shell::hotkey_router_mask();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                helper_clone.sync_hotkey_relay_if_gen(mask, false, relay_gen);
+            });
+        }
+    }
+}
+
+/// Idempotent full shell teardown shared across exit, restart/update, AppBar abort, and emergency restore (`AD-2`, `AD-12`).
+fn shutdown_shell_subsystems(app: &AppHandle, wait_helper: bool) {
+    static SHELL_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+    if SHELL_SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let st = app.state::<AppState>();
+    st.tm_poller.stop();
+    if wait_helper {
+        // AD-11 §1: gracefully shut down Elevated Helper and wait <= 2s before binary replacement
+        let _ = st
+            .helper
+            .shutdown_helper_and_wait(std::time::Duration::from_secs(2));
+    } else {
+        st.helper.detach_and_stop_relay();
+    }
+    quick_toggles::shutdown();
+    system_widgets::stop_brightness_watcher();
+    dwm_thumbs::shutdown();
+    backdrop::shutdown();
+    win_shell::stop_shell_hook_thread();
+    if st.hide_native {
+        win_shell::restore_native_taskbar();
+    }
 }
 
 fn primary_taskbar_dpi(app: &AppHandle) -> u32 {
@@ -3621,21 +3666,16 @@ fn compute_overlay_window_rect(
             text_scale,
         );
     }
-    let ts = if text_scale.is_finite() && text_scale > 0.0 {
-        text_scale.clamp(1.0, 2.25)
-    } else {
-        1.0
-    };
-    let sf = (mon.dpi.max(96) as f64 / 96.0) * ts;
+    if label == "alttab" {
+        let (rect, sf, _) = coordinator::compute_alttab_overlay_rect(0, false, mon, text_scale);
+        return (rect, sf);
+    }
+    let sf = coordinator::compute_effective_scale(mon.dpi, text_scale);
     let wa = mon.work_area;
     let wa_w = wa.width().max(320);
     let wa_h = wa.height().max(240);
-    let (logical_w, logical_h) = match label {
-        "alttab" => (920.0, 380.0),
-        _ => (420.0, 320.0),
-    };
-    let w = ((logical_w * sf).round() as i32).clamp(160, (wa_w - 16).max(160));
-    let h = ((logical_h * sf).round() as i32).clamp(64, (wa_h - 16).max(64));
+    let w = ((420.0 * sf).round() as i32).clamp(160, (wa_w - 16).max(160));
+    let h = ((320.0 * sf).round() as i32).clamp(64, (wa_h - 16).max(64));
     let x = wa.left + (wa_w - w) / 2;
     let y = wa.top + (wa_h - h) / 2;
     (PixelRect::new(x, y, x + w, y + h), sf)
@@ -3658,12 +3698,14 @@ fn sync_shell_window_backdrop(
     let is_desktop = coordinator::is_desktop_window_label(label);
     let insets = if is_desktop {
         BackdropInsets::ZERO
-    } else if label == "osd" {
-        // Dedicated `osd` capsule uses a 16px logical shadow gutter (`OSD_ROOT_PAD_LOGICAL`).
-        BackdropInsets::uniform((OSD_ROOT_PAD_LOGICAL * sf).round() as i32)
-    } else if label == "clipboard" {
-        // Dedicated `clipboard` HUD (`364x488`) sits inside a 16px logical shadow gutter (`396x520`).
-        BackdropInsets::uniform((CLIPBOARD_ROOT_PAD_LOGICAL * sf).round() as i32)
+    } else if label == "osd" || label == "clipboard" {
+        // Dedicated `osd` and `clipboard` overlays sit inside matching 16px logical shadow gutters.
+        let pad = if label == "osd" {
+            OSD_ROOT_PAD_LOGICAL
+        } else {
+            CLIPBOARD_ROOT_PAD_LOGICAL
+        };
+        BackdropInsets::uniform((pad * sf).round() as i32)
     } else {
         BackdropInsets::uniform((6.0 * sf).round() as i32)
     };
@@ -3771,6 +3813,9 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     if !coordinator::is_desktop_window_label(label) && !coordinator::is_overlay_window_label(label) {
         return Err(format!("Unsupported managed shell window label: {label}"));
     }
+    if label == "clipboard" {
+        return open_clipboard_hud_internal(app);
+    }
     let Some(win) = app.get_webview_window(label) else {
         return Err(format!("Shell window `{label}` is not registered"));
     };
@@ -3783,9 +3828,6 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     let monitors = current_monitors_for_host();
     let latest_theme = st.current_theme_snapshot();
 
-    if label == "clipboard" {
-        return open_clipboard_hud_internal(app);
-    }
     if coordinator::is_desktop_window_label(label) {
         let saved = lock_unpoisoned(&st.config).shell_windows.get(label).cloned();
         let saved_aot = saved.as_ref().is_some_and(|s| s.always_on_top);
@@ -3924,23 +3966,13 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         st.frameless_resize_gen.fetch_add(1, Ordering::AcqRel);
     }
     if label == "alttab" {
-        dwm_thumbs::hide_and_clear();
-        lock_unpoisoned(&st.alttab_session).close();
-        let was_helper_owned = win_shell::take_alttab_helper_owns_session();
-        win_shell::clear_alttab_session_active();
-        let relay_gen = st.helper.mark_alttab_relay_active(false);
-        if was_helper_owned {
-            let helper_clone = Arc::clone(&st.helper);
-            let mask = win_shell::hotkey_router_mask();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                helper_clone.sync_hotkey_relay_if_gen(mask, false, relay_gen);
-            });
-        }
+        teardown_alttab_helper_and_thumbs(&st, true);
         let _ = app.emit_to("alttab", "alttab-hide", ());
     } else if label == "osd" {
         let gen = lock_unpoisoned(&st.osd_session).force_hide();
         let _ = app.emit_to("osd", "osd-hidden", OsdGenEvent { gen });
     } else if label == "clipboard" {
+        st.clipboard_prev_fg.store(0, Ordering::Release);
         *lock_unpoisoned(&st.clipboard_sent_sig) = None;
         let _ = app.emit_to("clipboard", "clipboard-hide", ());
     }
@@ -4053,6 +4085,7 @@ fn open_clipboard_hud_internal(app: &AppHandle) -> Result<ShellWindowState, Stri
         st.last_external_fg.load(Ordering::Acquire)
     };
     st.clipboard_prev_fg.store(captured_prev, Ordering::Release);
+    close_start_and_flyout_immediate(app);
 
     let monitors = current_monitors_for_host();
     let cursor_px = win_shell::current_cursor_pos();
@@ -4112,14 +4145,21 @@ fn open_clipboard_hud_internal(app: &AppHandle) -> Result<ShellWindowState, Stri
 
 fn close_clipboard_hud_internal(app: &AppHandle, restore_focus: bool) -> Result<(), String> {
     let st = app.state::<AppState>();
-    let prev_fg = st.clipboard_prev_fg.load(Ordering::Acquire);
-    let _ = hide_shell_window_internal(app, "clipboard")?;
+    let was_visible = lock_unpoisoned(&st.coordinator).is_window_visible("clipboard");
+    let prev_fg = st.clipboard_prev_fg.swap(0, Ordering::AcqRel);
+    if !was_visible {
+        return Ok(());
+    }
     if restore_focus && prev_fg != 0 {
         let excluded = excluded_shell_overlay_hwnds(app);
         if !excluded.contains(&prev_fg) {
+            // Grant foreground activation permission and hand focus back BEFORE hiding `clipboard`
+            // so PrismBar still owns foreground when `AllowSetForegroundWindow` + `SetForegroundWindow` run.
+            win_shell::allow_set_foreground_any();
             windows_tracker::focus_or_toggle_window(prev_fg, false);
         }
     }
+    let _ = hide_shell_window_internal(app, "clipboard")?;
     Ok(())
 }
 
@@ -4610,6 +4650,11 @@ fn handle_alttab_step(
         .then_some(active_mon.id.as_str());
     let (items, icon_sources) =
         windows_tracker::list_alttab_windows_mru_with_sources(&st.icon_cache, mon_filter);
+    if !settings.current_monitor_only {
+        let live_hwnds: std::collections::HashSet<isize> =
+            items.iter().map(|w| w.hwnd).collect();
+        dwm_thumbs::prune_fallback_thumbnails(&live_hwnds);
+    }
     st.register_icon_sources(icon_sources);
     let text_scale = win_shell::windows_text_scale_factor();
     let (rect, sf, columns) = coordinator::compute_alttab_overlay_rect(
@@ -4733,13 +4778,11 @@ fn handle_alttab_commit(
     // When Helper itself originated this commit, Helper's hook thread already cleared
     // `HELPER_RELAY_ALTTAB_ACTIVE = false` synchronously — consume helper ownership here so
     // `hide_shell_window_internal("alttab")` does not spawn a redundant `SetElevatedHookRelay(false)` RPC.
-    dwm_thumbs::hide_and_clear();
-    lock_unpoisoned(&st.alttab_session).close();
     lock_unpoisoned(&st.coordinator).clear_alttab_step_dedup();
-    if source == Some(HotkeyEventSource::ElevatedHelperRelay) {
-        let _ = win_shell::take_alttab_helper_owns_session();
-        let _ = st.helper.mark_alttab_relay_active(false);
-    }
+    teardown_alttab_helper_and_thumbs(
+        &st,
+        source != Some(HotkeyEventSource::ElevatedHelperRelay),
+    );
 
     if let Some(hwnd) = target_hwnd {
         let own_desktop = windows_tracker::lookup_own_desktop_window(hwnd);
@@ -4786,7 +4829,8 @@ fn handle_alttab_cancel(
     lock_unpoisoned(&st.coordinator).clear_alttab_step_dedup();
     // Helper-originated cancel already cleared `HELPER_RELAY_ALTTAB_ACTIVE = false` synchronously
     // on Helper's hook thread — consume helper ownership here to avoid a redundant teardown RPC.
-    if source == Some(HotkeyEventSource::ElevatedHelperRelay) {
+    let from_helper = source == Some(HotkeyEventSource::ElevatedHelperRelay);
+    if from_helper {
         let _ = win_shell::take_alttab_helper_owns_session();
         let _ = st.helper.mark_alttab_relay_active(false);
     }
@@ -4795,17 +4839,7 @@ fn handle_alttab_cancel(
     if active {
         let _ = hide_shell_window_internal(app, "alttab");
     } else {
-        dwm_thumbs::hide_and_clear();
-        let was_helper_owned = win_shell::take_alttab_helper_owns_session();
-        win_shell::clear_alttab_session_active();
-        let relay_gen = st.helper.mark_alttab_relay_active(false);
-        if was_helper_owned {
-            let helper_clone = Arc::clone(&st.helper);
-            let mask = win_shell::hotkey_router_mask();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                helper_clone.sync_hotkey_relay_if_gen(mask, false, relay_gen);
-            });
-        }
+        teardown_alttab_helper_and_thumbs(&st, !from_helper);
     }
 }
 
@@ -4899,6 +4933,35 @@ fn alttab_cancel(app: AppHandle) -> Result<(), String> {
     .map_err(|e| format!("failed to cancel alttab on main thread: {e}"))
 }
 
+fn helper_soft_close_window(st: &AppState, hwnd: isize) -> Option<Result<(), HelperError>> {
+    if !helper_ready_for_rpc(st) {
+        return None;
+    }
+    Some(
+        st.helper
+            .call(HelperRpcRequest::SoftCloseWindow { hwnd })
+            .map(|_| ()),
+    )
+}
+
+fn close_target_hwnd_with_helper_fallback(app: &AppHandle, hwnd: isize) -> Result<(), String> {
+    match windows_tracker::try_close_window(hwnd) {
+        Ok(()) => Ok(()),
+        Err(code) if code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 => {
+            let st = app.state::<AppState>();
+            match helper_soft_close_window(&st, hwnd) {
+                Some(Ok(())) => Ok(()),
+                Some(Err(err)) => Err(format_alttab_helper_error(err)),
+                None => Err(
+                    "Окно запущено от имени администратора — включите Привилегированный помощник"
+                        .to_string(),
+                ),
+            }
+        }
+        Err(_) => Err("Не удалось отправить запрос на закрытие окна".to_string()),
+    }
+}
+
 #[tauri::command]
 async fn alttab_close_window(app: AppHandle, hwnd: isize) -> Result<AltTabCloseResult, String> {
     if hwnd == 0 {
@@ -4943,28 +5006,12 @@ async fn alttab_close_window(app: AppHandle, hwnd: isize) -> Result<AltTabCloseR
     } else {
         // 2. Normal external window -> try `WM_CLOSE`; on UIPI `ERROR_ACCESS_DENIED` fall back to Helper
         let app_bg = app.clone();
-        let close_outcome: Result<(), String> = tauri::async_runtime::spawn_blocking(move || {
-            match windows_tracker::try_close_window(hwnd) {
-                Ok(()) => Ok(()),
-                Err(code) if code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.0 => {
-                    let st = app_bg.state::<AppState>();
-                    if helper_ready_for_rpc(&st) {
-                        st.helper
-                            .call(HelperRpcRequest::SoftCloseWindow { hwnd })
-                            .map(|_| ())
-                            .map_err(format_alttab_helper_error)
-                    } else {
-                        Err(
-                            "Окно запущено от имени администратора — включите Привилегированный помощник"
-                                .to_string(),
-                        )
-                    }
-                }
-                Err(_) => Err("Не удалось отправить запрос на закрытие окна".to_string()),
-            }
-        })
-        .await
-        .map_err(|e| format!("task join error: {e}"))?;
+        let close_outcome: Result<(), String> =
+            tauri::async_runtime::spawn_blocking(move || {
+                close_target_hwnd_with_helper_fallback(&app_bg, hwnd)
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))?;
 
         if let Err(err_msg) = close_outcome {
             let snap = lock_unpoisoned(&app.state::<AppState>().alttab_session).snapshot();
@@ -5142,7 +5189,7 @@ fn osd_category_allowed(settings: &config::OsdSettings, category: OsdCategory) -
     }
 }
 
-fn build_volume_osd_payload(level: u32, muted: bool, position: OsdPosition) -> OsdPayload {
+fn build_volume_osd_payload(level: u32, muted: bool) -> OsdPayload {
     OsdPayload {
         gen: 0,
         category: OsdCategory::Volume,
@@ -5154,11 +5201,11 @@ fn build_volume_osd_payload(level: u32, muted: bool, position: OsdPosition) -> O
         lock_key: None,
         thumbnail: None,
         source: None,
-        position,
+        position: OsdPosition::BottomCenter,
     }
 }
 
-fn build_brightness_osd_payload(level: u32, position: OsdPosition) -> OsdPayload {
+fn build_brightness_osd_payload(level: u32) -> OsdPayload {
     OsdPayload {
         gen: 0,
         category: OsdCategory::Brightness,
@@ -5170,11 +5217,11 @@ fn build_brightness_osd_payload(level: u32, position: OsdPosition) -> OsdPayload
         lock_key: None,
         thumbnail: None,
         source: None,
-        position,
+        position: OsdPosition::BottomCenter,
     }
 }
 
-fn build_layout_osd_payload(code: &str, position: OsdPosition) -> OsdPayload {
+fn build_layout_osd_payload(code: &str) -> OsdPayload {
     let trimmed = code.trim();
     let display = if trimmed.is_empty() {
         "EN".to_string()
@@ -5192,15 +5239,11 @@ fn build_layout_osd_payload(code: &str, position: OsdPosition) -> OsdPayload {
         lock_key: None,
         thumbnail: None,
         source: None,
-        position,
+        position: OsdPosition::BottomCenter,
     }
 }
 
-fn build_lock_key_osd_payload(
-    kind: OsdLockKeyKind,
-    active: bool,
-    position: OsdPosition,
-) -> OsdPayload {
+fn build_lock_key_osd_payload(kind: OsdLockKeyKind, active: bool) -> OsdPayload {
     let (label, key_id) = match kind {
         OsdLockKeyKind::CapsLock => ("Caps Lock", "caps"),
         OsdLockKeyKind::NumLock => ("Num Lock", "num"),
@@ -5216,11 +5259,11 @@ fn build_lock_key_osd_payload(
         lock_key: Some(key_id.to_string()),
         thumbnail: None,
         source: None,
-        position,
+        position: OsdPosition::BottomCenter,
     }
 }
 
-fn build_media_osd_payload(media_st: &MediaState, position: OsdPosition) -> OsdPayload {
+fn build_media_osd_payload(media_st: &MediaState) -> OsdPayload {
     let title = coordinator::normalize_media_osd_title(&media_st.title);
     let artist = (!media_st.artist.trim().is_empty()).then(|| media_st.artist.trim().to_string());
     let source = (!media_st.source.trim().is_empty()).then(|| media_st.source.trim().to_string());
@@ -5235,7 +5278,7 @@ fn build_media_osd_payload(media_st: &MediaState, position: OsdPosition) -> OsdP
         lock_key: None,
         thumbnail: media_st.thumbnail.clone(),
         source,
-        position,
+        position: OsdPosition::BottomCenter,
     }
 }
 
@@ -5429,11 +5472,7 @@ fn check_keyboard_layout_and_maybe_osd(app: &AppHandle, force_osd: bool) {
         let h = app.clone();
         let code_owned = cur_code;
         let _ = app.run_on_main_thread(move || {
-            trigger_osd_internal(
-                &h,
-                build_layout_osd_payload(&code_owned, OsdPosition::BottomCenter),
-                true,
-            );
+            trigger_osd_internal(&h, build_layout_osd_payload(&code_owned), true);
         });
     }
 }
@@ -5467,25 +5506,25 @@ async fn trigger_osd_preview(app: AppHandle, category: OsdCategory) -> Result<()
         OsdCategory::Volume => {
             let m = audio::get_audio_master_state();
             let lvl = if m.available { m.master_volume } else { 68 };
-            build_volume_osd_payload(lvl, m.available && m.master_muted, OsdPosition::BottomCenter)
+            build_volume_osd_payload(lvl, m.available && m.master_muted)
         }
         OsdCategory::Brightness => {
             let lvl = system_widgets::read_display_brightness_pct(win_shell::active_monitor_hmonitor())
                 .unwrap_or(80);
-            build_brightness_osd_payload(lvl, OsdPosition::BottomCenter)
+            build_brightness_osd_payload(lvl)
         }
         OsdCategory::Layout => {
             let code = system_widgets::get_keyboard_layout_code();
-            build_layout_osd_payload(&code, OsdPosition::BottomCenter)
+            build_layout_osd_payload(&code)
         }
         OsdCategory::LockKeys => {
             let active = win_shell::is_lock_key_active(win_shell::VK_CAPS_LOCK_CODE);
-            build_lock_key_osd_payload(OsdLockKeyKind::CapsLock, active, OsdPosition::BottomCenter)
+            build_lock_key_osd_payload(OsdLockKeyKind::CapsLock, active)
         }
         OsdCategory::Media => {
             let media_st = media::get_media_state();
             if media_st.has_session {
-                build_media_osd_payload(&media_st, OsdPosition::BottomCenter)
+                build_media_osd_payload(&media_st)
             } else {
                 OsdPayload {
                     gen: 0,
@@ -5912,19 +5951,13 @@ async fn tm_soft_close_process(
         if local.ok || local.error_code != Some(ProcessActionErrorCode::AccessDenied) {
             return local;
         }
-        if helper_ready_for_rpc(&state) {
-            match state
-                .helper
-                .call(HelperRpcRequest::SoftCloseWindow { hwnd: hwnd_val })
-            {
-                Ok(_) => ProcessActionResult::success(
-                    format!("Запрос мягкого закрытия отправлен (PID {pid})"),
-                    vec![pid],
-                ),
-                Err(err) => helper_error_to_action_result(err),
-            }
-        } else {
-            local
+        match helper_soft_close_window(&state, hwnd_val) {
+            Some(Ok(())) => ProcessActionResult::success(
+                format!("Запрос мягкого закрытия отправлен (PID {pid})"),
+                vec![pid],
+            ),
+            Some(Err(err)) => helper_error_to_action_result(err),
+            None => local,
         }
     })
     .await
@@ -9496,11 +9529,7 @@ async fn set_master_volume(
                 if lock_unpoisoned(&h.state::<AppState>().coordinator).active_flyout()
                     != Some(FlyoutKind::Sound)
                 {
-                    trigger_osd_internal(
-                        &h,
-                        build_volume_osd_payload(lvl, is_muted, OsdPosition::BottomCenter),
-                        true,
-                    );
+                    trigger_osd_internal(&h, build_volume_osd_payload(lvl, is_muted), true);
                 }
             });
         }
@@ -9708,6 +9737,87 @@ async fn copy_clipboard_item(id: String, plain_text: Option<bool>) -> Result<(),
         .map_err(|e| format!("task join error: {e}"))?
 }
 
+fn toggle_image_clip_pin(
+    app: &AppHandle,
+    state: &State<AppState>,
+    before_entry: &ClipboardEntry,
+    target_pinned: bool,
+) -> Vec<ClipboardEntry> {
+    let id = &before_entry.id;
+    if target_pinned {
+        let meta = PinnedClipboardImageMeta {
+            id: id.clone(),
+            hash: before_entry.image_hash.clone().unwrap_or_default(),
+            width: before_entry.image_width.unwrap_or(1),
+            height: before_entry.image_height.unwrap_or(1),
+            byte_size: before_entry.image_bytes.unwrap_or(0),
+            created_at_ms: before_entry.created_at_ms,
+            label: Some(before_entry.text.clone()),
+        };
+        let persist_ok = system_widgets::get_clipboard_image_png_bytes(id)
+            .ok_or_else(|| "PNG data unavailable".to_string())
+            .and_then(|png| system_widgets::save_pinned_image_file(id, &png))
+            .and_then(|()| {
+                mutate_config_and_emit(app, state, |cfg| {
+                    config::set_pinned_clipboard_image(cfg, meta.clone(), true)
+                })
+                .map(|_| ())
+            });
+        if persist_ok.is_ok() {
+            let (applied, list) = system_widgets::set_clipboard_pin_atomic(id, true, None, true);
+            if applied.is_none() {
+                // Entry vanished concurrently before vault commit — clean up persisted artifacts.
+                let _ = mutate_config_and_emit(app, state, |cfg| {
+                    config::remove_pinned_clipboard_image_by_id(cfg, id)
+                });
+                system_widgets::delete_pinned_image_file(id);
+            }
+            list
+        } else {
+            system_widgets::delete_pinned_image_file(id);
+            system_widgets::get_clipboard_history()
+        }
+    } else {
+        // Read PNG bytes from RAM or disk BEFORE removing disk file or mutating vault.
+        let restored_png = system_widgets::get_clipboard_image_png_bytes(id);
+        let unpin_ok = mutate_config_and_emit(app, state, |cfg| {
+            config::remove_pinned_clipboard_image_by_id(cfg, id)
+        });
+        if unpin_ok.is_ok() {
+            let (_, list) = system_widgets::set_clipboard_pin_atomic(id, false, restored_png, false);
+            system_widgets::delete_pinned_image_file(id);
+            list
+        } else {
+            system_widgets::get_clipboard_history()
+        }
+    }
+}
+
+fn toggle_text_clip_pin(
+    app: &AppHandle,
+    state: &State<AppState>,
+    before_entry: &ClipboardEntry,
+    target_pinned: bool,
+) -> Vec<ClipboardEntry> {
+    let text = before_entry.text.clone();
+    if mutate_config_and_emit(app, state, |cfg| {
+        config::set_pinned_clipboard(cfg, &text, target_pinned)
+    })
+    .is_ok()
+    {
+        let (applied, list) =
+            system_widgets::set_clipboard_pin_atomic(&before_entry.id, target_pinned, None, false);
+        if applied.is_none() && target_pinned {
+            let _ = mutate_config_and_emit(app, state, |cfg| {
+                config::set_pinned_clipboard(cfg, &text, false)
+            });
+        }
+        list
+    } else {
+        system_widgets::get_clipboard_history()
+    }
+}
+
 #[tauri::command]
 fn toggle_clip_pin(app: AppHandle, state: State<AppState>, id: String) -> Vec<ClipboardEntry> {
     let Some(before_entry) = system_widgets::get_clipboard_entry(&id) else {
@@ -9719,72 +9829,9 @@ fn toggle_clip_pin(app: AppHandle, state: State<AppState>, id: String) -> Vec<Cl
     // an entry that gets evicted by `enforce_limits()` (due to >max_entries pins or tight RAM cap)
     // still removes its persisted pin metadata and disk PNG without leaving zombie pins or 0-byte cards.
     let list = if before_entry.kind == "image" {
-        if target_pinned {
-            let meta = PinnedClipboardImageMeta {
-                id: before_entry.id.clone(),
-                hash: before_entry.image_hash.clone().unwrap_or_default(),
-                width: before_entry.image_width.unwrap_or(1),
-                height: before_entry.image_height.unwrap_or(1),
-                byte_size: before_entry.image_bytes.unwrap_or(0),
-                created_at_ms: before_entry.created_at_ms,
-                label: Some(before_entry.text.clone()),
-            };
-            let persist_ok = system_widgets::get_clipboard_image_png_bytes(&id)
-                .ok_or_else(|| "PNG data unavailable".to_string())
-                .and_then(|png| system_widgets::save_pinned_image_file(&id, &png))
-                .and_then(|()| {
-                    mutate_config_and_emit(&app, &state, |cfg| {
-                        config::set_pinned_clipboard_image(cfg, meta.clone(), true)
-                    })
-                    .map(|_| ())
-                });
-            if persist_ok.is_ok() {
-                let (applied, list) = system_widgets::set_clipboard_pin_atomic(&id, true, None, true);
-                if applied.is_none() {
-                    // Entry vanished concurrently before vault commit — clean up persisted artifacts.
-                    let _ = mutate_config_and_emit(&app, &state, |cfg| {
-                        config::remove_pinned_clipboard_image_by_id(cfg, &id)
-                    });
-                    system_widgets::delete_pinned_image_file(&id);
-                }
-                list
-            } else {
-                system_widgets::delete_pinned_image_file(&id);
-                system_widgets::get_clipboard_history()
-            }
-        } else {
-            // Read PNG bytes from RAM or disk BEFORE removing disk file or mutating vault.
-            let restored_png = system_widgets::get_clipboard_image_png_bytes(&id);
-            let unpin_ok = mutate_config_and_emit(&app, &state, |cfg| {
-                config::remove_pinned_clipboard_image_by_id(cfg, &id)
-            });
-            if unpin_ok.is_ok() {
-                let (_, list) =
-                    system_widgets::set_clipboard_pin_atomic(&id, false, restored_png, false);
-                system_widgets::delete_pinned_image_file(&id);
-                list
-            } else {
-                system_widgets::get_clipboard_history()
-            }
-        }
+        toggle_image_clip_pin(&app, &state, &before_entry, target_pinned)
     } else {
-        let text = before_entry.text.clone();
-        if mutate_config_and_emit(&app, &state, |cfg| {
-            config::set_pinned_clipboard(cfg, &text, target_pinned)
-        })
-        .is_ok()
-        {
-            let (applied, list) =
-                system_widgets::set_clipboard_pin_atomic(&id, target_pinned, None, false);
-            if applied.is_none() && target_pinned {
-                let _ = mutate_config_and_emit(&app, &state, |cfg| {
-                    config::set_pinned_clipboard(cfg, &text, false)
-                });
-            }
-            list
-        } else {
-            system_widgets::get_clipboard_history()
-        }
+        toggle_text_clip_pin(&app, &state, &before_entry, target_pinned)
     };
 
     emit_clipboard_updates_if_visible(&app, &state, &list);
@@ -9971,11 +10018,7 @@ async fn switch_keyboard_layout(app: AppHandle) -> Result<String, String> {
         let h = app.clone();
         let osd_code = final_code.clone();
         let _ = app.run_on_main_thread(move || {
-            trigger_osd_internal(
-                &h,
-                build_layout_osd_payload(&osd_code, OsdPosition::BottomCenter),
-                true,
-            );
+            trigger_osd_internal(&h, build_layout_osd_payload(&osd_code), true);
         });
         final_code
     })
@@ -10826,16 +10869,8 @@ async fn run_winx_action(app: AppHandle, action: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn restore_windows_taskbar_and_exit(app: AppHandle, state: State<AppState>) {
-    state.tm_poller.stop();
-    state.helper.detach_and_stop_relay();
-    system_widgets::stop_brightness_watcher();
-    dwm_thumbs::shutdown();
-    backdrop::shutdown();
-    win_shell::stop_shell_hook_thread();
-    if state.hide_native {
-        win_shell::restore_native_taskbar();
-    }
+fn restore_windows_taskbar_and_exit(app: AppHandle) {
+    shutdown_shell_subsystems(&app, false);
     app.exit(0);
 }
 
@@ -10863,21 +10898,7 @@ async fn check_for_updates(app: AppHandle) -> Result<updater::UpdateCheckResult,
 async fn install_update(app: AppHandle) -> Result<(), String> {
     let app_for_cleanup = app.clone();
     updater::download_and_install_update(&app, move || {
-        let st = app_for_cleanup.state::<AppState>();
-        let hide_native = st.hide_native;
-        st.tm_poller.stop();
-        // AD-11 §1: gracefully shut down Elevated Helper and wait <= 2s before binary replacement
-        let _ = st
-            .helper
-            .shutdown_helper_and_wait(std::time::Duration::from_secs(2));
-        quick_toggles::shutdown();
-        system_widgets::stop_brightness_watcher();
-        dwm_thumbs::shutdown();
-        backdrop::shutdown();
-        win_shell::stop_shell_hook_thread();
-        if hide_native {
-            win_shell::restore_native_taskbar();
-        }
+        shutdown_shell_subsystems(&app_for_cleanup, true);
     })
     .await
 }
@@ -11418,10 +11439,7 @@ pub fn run(hide_native: bool) {
                                 });
                             },
                         ) {
-                            system_widgets::stop_brightness_watcher();
-                            dwm_thumbs::shutdown();
-                            backdrop::shutdown();
-                            win_shell::restore_native_taskbar();
+                            shutdown_shell_subsystems(&handle, false);
                             return Err(err.into());
                         }
                     }
@@ -11632,11 +11650,7 @@ pub fn run(hide_native: bool) {
                                 // Skip only when foreground still belongs to `alttab` itself (or its
                                 // embedded WebView2 child HWND). Spurious blur during commit is already
                                 // skipped because `handle_alttab_commit` closes `alttab_session` first.
-                                let still_foreground = h
-                                    .get_webview_window("alttab")
-                                    .and_then(|w| win_hwnd(&w))
-                                    .is_some_and(win_shell::is_foreground_window_or_child);
-                                if still_foreground {
+                                if is_overlay_still_foreground(&h, "alttab") {
                                     return;
                                 }
                                 handle_alttab_cancel(&h, None, None);
@@ -11655,11 +11669,7 @@ pub fn run(hide_native: bool) {
                                 {
                                     return;
                                 }
-                                let still_foreground = h
-                                    .get_webview_window("clipboard")
-                                    .and_then(|w| win_hwnd(&w))
-                                    .is_some_and(win_shell::is_foreground_window_or_child);
-                                if still_foreground {
+                                if is_overlay_still_foreground(&h, "clipboard") {
                                     return;
                                 }
                                 let _ = hide_shell_window_internal(&h, "clipboard");
@@ -11796,7 +11806,6 @@ pub fn run(hide_native: bool) {
                                         build_volume_osd_payload(
                                             master.master_volume,
                                             master.master_muted,
-                                            OsdPosition::BottomCenter,
                                         ),
                                         true,
                                     );
@@ -11818,7 +11827,7 @@ pub fn run(hide_native: bool) {
                         let _ = h.run_on_main_thread(move || {
                             trigger_osd_internal(
                                 &h_main,
-                                build_lock_key_osd_payload(kind, active, OsdPosition::BottomCenter),
+                                build_lock_key_osd_payload(kind, active),
                                 true,
                             );
                         });
@@ -11919,16 +11928,7 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::EmergencyRestore => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        let st = h.state::<AppState>();
-                        st.tm_poller.stop();
-                        st.helper.detach_and_stop_relay();
-                        system_widgets::stop_brightness_watcher();
-                        dwm_thumbs::shutdown();
-                        backdrop::shutdown();
-                        win_shell::stop_shell_hook_thread();
-                        if st.hide_native {
-                            win_shell::restore_native_taskbar();
-                        }
+                        shutdown_shell_subsystems(&h, false);
                         h.exit(0);
                     });
                 }
@@ -12161,11 +12161,7 @@ pub fn run(hide_native: bool) {
                             {
                                 trigger_osd_internal(
                                     &h,
-                                    build_volume_osd_payload(
-                                        ev.volume_pct,
-                                        ev.muted,
-                                        OsdPosition::BottomCenter,
-                                    ),
+                                    build_volume_osd_payload(ev.volume_pct, ev.muted),
                                     true,
                                 );
                             }
@@ -12180,11 +12176,7 @@ pub fn run(hide_native: bool) {
             system_widgets::start_brightness_watcher(move |level_pct| {
                 let h = h_bright_osd.clone();
                 let _ = h_bright_osd.run_on_main_thread(move || {
-                    trigger_osd_internal(
-                        &h,
-                        build_brightness_osd_payload(level_pct, OsdPosition::BottomCenter),
-                        true,
-                    );
+                    trigger_osd_internal(&h, build_brightness_osd_payload(level_pct), true);
                 });
             });
 
@@ -12203,7 +12195,7 @@ pub fn run(hide_native: bool) {
                             {
                                 trigger_osd_internal(
                                     &h,
-                                    build_media_osd_payload(&next_owned, OsdPosition::BottomCenter),
+                                    build_media_osd_payload(&next_owned),
                                     true,
                                 );
                             }
@@ -12495,21 +12487,11 @@ pub fn run(hide_native: bool) {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error building TestBar");
+        .expect("error building PrismBar");
 
     app.run(move |app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            let st = app_handle.state::<AppState>();
-            st.tm_poller.stop();
-            st.helper.detach_and_stop_relay();
-            quick_toggles::shutdown();
-            system_widgets::stop_brightness_watcher();
-            dwm_thumbs::shutdown();
-            backdrop::shutdown();
-            win_shell::stop_shell_hook_thread();
-            if hide_native {
-                win_shell::restore_native_taskbar();
-            }
+            shutdown_shell_subsystems(app_handle, false);
         }
     });
 
@@ -14627,13 +14609,41 @@ mod integration_tests {
             );
         }
 
-        // Every `backdrop::shutdown()` teardown site must also invoke `dwm_thumbs::shutdown()` (AD-12)
-        let backdrop_shutdowns = src.matches("backdrop::shutdown();").count();
-        let dwm_shutdowns = src.matches("dwm_thumbs::shutdown();").count();
-        assert!(backdrop_shutdowns >= 5);
+        // All 5 production teardown paths (`restore_windows_taskbar_and_exit`, `install_update`,
+        // AppBar init failure, `EmergencyRestore`, and `RunEvent::Exit`) funnel through
+        // `shutdown_shell_subsystems()`, which tears down both `backdrop` and `dwm_thumbs` (AD-12).
+        let prod_src = src.split("mod integration_tests").next().unwrap_or(src);
+        let teardown_body = prod_src
+            .split("fn shutdown_shell_subsystems(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("shutdown_shell_subsystems must exist");
+        assert!(teardown_body.contains("SHELL_SHUTDOWN_DONE.swap(true"));
+        assert!(teardown_body.contains("backdrop::shutdown();"));
+        assert!(teardown_body.contains("dwm_thumbs::shutdown();"));
         assert_eq!(
-            dwm_shutdowns, backdrop_shutdowns,
-            "every backdrop::shutdown() path must also tear down alttab-thumbs via dwm_thumbs::shutdown()"
+            prod_src.matches("shutdown_shell_subsystems(").count(),
+            6,
+            "every production teardown site must call shutdown_shell_subsystems()"
+        );
+        assert!(
+            prod_src.contains("dwm_thumbs::prune_fallback_thumbnails(&live_hwnds);"),
+            "all-monitors Alt+Tab open must prune closed HWNDs from FallbackThumbCache"
+        );
+        let teardown_alttab_body = prod_src
+            .split("fn teardown_alttab_helper_and_thumbs(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("teardown_alttab_helper_and_thumbs must exist");
+        let helper_owned_guard = teardown_alttab_body
+            .find("if was_helper_owned")
+            .expect("teardown_alttab_helper_and_thumbs must guard relay gen advance on was_helper_owned");
+        let mark_inactive_pos = teardown_alttab_body
+            .find("mark_alttab_relay_active(false)")
+            .expect("teardown_alttab_helper_and_thumbs must mark helper relay inactive");
+        assert!(
+            helper_owned_guard < mark_inactive_pos,
+            "mark_alttab_relay_active(false) must run inside `if was_helper_owned`"
         );
 
         // `hotkeys.alt_tab` defaults to enabled and matches `HOTKEY_MASK_DEFAULT`
@@ -14667,16 +14677,19 @@ mod integration_tests {
             );
         }
 
-        // Every production teardown site must also stop the WMI brightness watcher
+        // Every production teardown site delegates to `shutdown_shell_subsystems`, which stops the WMI brightness watcher
         let prod_src = src.split("mod integration_tests").next().unwrap_or(src);
-        let dwm_shutdowns = prod_src.matches("dwm_thumbs::shutdown()").count();
-        let brightness_stops = prod_src
-            .matches("system_widgets::stop_brightness_watcher()")
-            .count();
-        assert!(dwm_shutdowns >= 5);
+        let teardown_body = prod_src
+            .split("fn shutdown_shell_subsystems(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("shutdown_shell_subsystems must exist");
+        assert!(teardown_body.contains("system_widgets::stop_brightness_watcher();"));
+        assert!(teardown_body.contains("dwm_thumbs::shutdown();"));
         assert_eq!(
-            brightness_stops, dwm_shutdowns,
-            "every production teardown site must also call system_widgets::stop_brightness_watcher()"
+            prod_src.matches("shutdown_shell_subsystems(").count(),
+            6,
+            "every production teardown site must call shutdown_shell_subsystems()"
         );
 
         // Enter & exit motion calculations cover all 3 branches: `none`, `reduced_motion`, and normal spring
@@ -14767,6 +14780,46 @@ mod integration_tests {
             win_shell::HOTKEY_MASK_DEFAULT
         );
         assert_eq!(win_shell::HOTKEY_MASK_DEFAULT, win_shell::HOTKEY_MASK_ALL);
+
+        // Focus hygiene & single open path invariants for Clipboard HUD (AD-14)
+        let prod_src = src.split("mod integration_tests").next().unwrap_or(src);
+        let open_body = prod_src
+            .split("fn open_clipboard_hud_internal(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("open_clipboard_hud_internal must exist");
+        let prev_fg_pos = open_body
+            .find("st.clipboard_prev_fg.store(")
+            .expect("open_clipboard_hud_internal must capture clipboard_prev_fg");
+        let dismiss_pos = open_body
+            .find("close_start_and_flyout_immediate(app);")
+            .expect("open_clipboard_hud_internal must dismiss Start/Flyout immediately");
+        assert!(
+            prev_fg_pos < dismiss_pos,
+            "clipboard_prev_fg must be captured before dismissing Start/Flyout"
+        );
+
+        let close_body = prod_src
+            .split("fn close_clipboard_hud_internal(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("close_clipboard_hud_internal must exist");
+        let vis_guard_pos = close_body
+            .find("is_window_visible(\"clipboard\")")
+            .expect("close_clipboard_hud_internal must verify clipboard visibility");
+        let swap_pos = close_body
+            .find("clipboard_prev_fg.swap(0")
+            .expect("close_clipboard_hud_internal must consume clipboard_prev_fg via swap(0");
+        let allow_fg_pos = close_body
+            .find("win_shell::allow_set_foreground_any();")
+            .expect("close_clipboard_hud_internal must grant foreground permission");
+        let hide_pos = close_body
+            .find("hide_shell_window_internal(app, \"clipboard\")")
+            .expect("close_clipboard_hud_internal must hide clipboard window");
+        assert!(
+            vis_guard_pos < allow_fg_pos && swap_pos < allow_fg_pos && allow_fg_pos < hide_pos,
+            "visibility guard, clipboard_prev_fg.swap(0), and focus restore must run before hiding clipboard HUD"
+        );
     }
 }
 }

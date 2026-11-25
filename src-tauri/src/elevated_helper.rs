@@ -1255,16 +1255,6 @@ static HELPER_RELAY_TX: OnceLock<Mutex<Option<mpsc::SyncSender<HelperRelayAction
     OnceLock::new();
 
 #[inline]
-fn is_alt_vk(vk: u16) -> bool {
-    vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0
-}
-
-#[inline]
-fn is_shift_vk(vk: u16) -> bool {
-    vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 || vk == VK_SHIFT.0
-}
-
-#[inline]
 fn modifier_bit_for_vk(vk: u16) -> u8 {
     match vk {
         x if x == VK_LMENU.0 => LATCHED_MOD_LALT,
@@ -1426,7 +1416,7 @@ pub fn evaluate_helper_ll_key_event(
 
     // Active Alt+Tab session over elevated window: relay navigation/commit/cancel even if focus shifted
     if *alttab_session_active && (relay_mask & HOTKEY_MASK_ALTTAB) != 0 {
-        if is_up && is_alt_vk(vk) {
+        if is_up && crate::win_shell::is_alt_vk(vk) {
             *alttab_session_active = false;
             return HelperHookDecision {
                 swallow: true,
@@ -1436,7 +1426,10 @@ pub fn evaluate_helper_ll_key_event(
             };
         }
         // Safety valve: if Alt UP was lost (e.g. UAC / Secure Desktop), auto-cancel without swallowing key
-        if !alt_down && !is_alt_vk(vk) && !is_shift_vk(vk) {
+        if !alt_down
+            && !crate::win_shell::is_alt_vk(vk)
+            && !crate::win_shell::is_shift_vk(vk)
+        {
             *alttab_session_active = false;
             return HelperHookDecision {
                 swallow: false,

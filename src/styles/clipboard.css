@@ -188,23 +188,6 @@
   scrollbar-gutter: stable;
 }
 
-.clip-hud-list::-webkit-scrollbar {
-  width: 6px;
-}
-
-.clip-hud-list::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.clip-hud-list::-webkit-scrollbar-thumb {
-  background: rgba(244, 244, 246, 0.14);
-  border-radius: 9999px;
-}
-
-.clip-hud-list::-webkit-scrollbar-thumb:hover {
-  background: rgba(244, 244, 246, 0.24);
-}
-
 /* Clipboard Card (`DESIGN.md` clipboard-card — ZERO hover vertical lift) */
 .clip-hud-card {
   padding: 9px 11px;
@@ -270,7 +253,7 @@
   background: var(--bg-surface-2, #1f1f26);
   border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
   font-weight: 500;
   line-height: 1.25;
   color: var(--ink-muted, #9494a3);
@@ -517,7 +500,7 @@
   border: 1px solid var(--border-strong, rgba(244, 244, 246, 0.155));
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
   font-weight: 500;
   color: var(--ink-primary, #f4f4f6);
 }
@@ -597,7 +580,7 @@
   background: var(--bg-surface-2, #1f1f26);
   color: var(--ink-secondary, #a6a6b2);
   font-family: inherit;
-  font-size: 11px;
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
@@ -617,7 +600,7 @@
   cursor: default;
 }
 
-/* Accessible focus-visible rings */
+/* Accessible focus-visible rings (suppress tokens.css shadow so only one crisp ring paints) */
 .clip-hud-top-btn:focus-visible,
 .clip-hud-icon-btn:focus-visible,
 .clip-hud-pin-btn:focus-visible,
@@ -626,6 +609,7 @@
 .clip-hud-empty-btn:focus-visible {
   outline: 2px solid var(--accent-focus, rgba(217, 88, 38, 0.64));
   outline-offset: 1px;
+  box-shadow: none;
 }
 
 /* Motion profiles, prefers-reduced-motion & hidden window pause (AD-9 §5, EXPERIENCE.md) */
@@ -664,18 +648,4 @@
 :root[data-window-hidden="true"] .clip-hud * {
   animation-play-state: paused !important;
   transition: none !important;
-}
-
-/* Shared Start clipboard widget PNG tag parity */
-.clip-kind-tag.k-image {
-  color: var(--info-ink, #7dd3fc);
-  background: rgba(56, 189, 248, 0.14);
-  border-color: rgba(56, 189, 248, 0.3);
-}
-
-/* 4-column settings preset grid for Clipboard limits */
-.studio-seg-4 {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
 }

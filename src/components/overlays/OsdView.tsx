@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import '../../styles/osd.css';
-import { getOsdState, isTauri, onEvent, type OsdPayload } from '../../lib/ipc';
+import { getOsdState, isTauri, subscribeWindowEvents, type OsdPayload } from '../../lib/ipc';
 import {
   clampOsdLevel,
   clampOsdRatio,
@@ -8,48 +7,19 @@ import {
   formatOsdAriaLabel,
   formatOsdReadout,
   INITIAL_OSD_VIEW_STATE,
+  isBarOsdCategory,
   isTopOsdPosition,
   reduceOsdHidden,
   reduceOsdHideStart,
   reduceOsdShow,
   type OsdViewState,
 } from '../../lib/osdLogic';
+import { MusicNoteIcon, PauseIcon, PlaySmallIcon, VolIcon } from '../Icons';
 
 export interface OsdViewProps {
   /** Optional deterministic payload override used in SSR/Vitest verification. */
   initialPayload?: OsdPayload;
 }
-
-const VolumeOsdGlyph: React.FC<{ level: number; muted: boolean }> = ({ level, muted }) => (
-  <svg
-    width="18"
-    height="18"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.75"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
-    {muted ? (
-      <>
-        <line x1="22" y1="9" x2="16" y2="15" />
-        <line x1="16" y1="9" x2="22" y2="15" />
-      </>
-    ) : level <= 0 ? (
-      <path d="M15 10.5a2.5 2.5 0 0 1 0 3" opacity="0.45" />
-    ) : level < 50 ? (
-      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-    ) : (
-      <>
-        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
-        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
-      </>
-    )}
-  </svg>
-);
 
 const BrightnessOsdGlyph: React.FC = () => (
   <svg
@@ -129,48 +99,6 @@ const LockKeyOsdGlyph: React.FC<{ lockKey?: string | null }> = ({ lockKey }) =>
     </svg>
   );
 
-const MediaFallbackGlyph: React.FC = () => (
-  <svg
-    width="18"
-    height="18"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.75"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M9 18V6l11-2v12" />
-    <circle cx="6.5" cy="18" r="2.5" />
-    <circle cx="17.5" cy="16" r="2.5" />
-  </svg>
-);
-
-const MediaPlaybackGlyph: React.FC<{ playing: boolean }> = ({ playing }) =>
-  playing ? (
-    <svg
-      width="12"
-      height="12"
-      viewBox="0 0 16 16"
-      fill="currentColor"
-      aria-hidden="true"
-    >
-      <path d="M4.2 2.8a.75.75 0 0 1 1.13-.65l8 5.2a.75.75 0 0 1 0 1.26l-8 5.2A.75.75 0 0 1 4.2 13.2V2.8Z" />
-    </svg>
-  ) : (
-    <svg
-      width="12"
-      height="12"
-      viewBox="0 0 16 16"
-      fill="currentColor"
-      aria-hidden="true"
-    >
-      <rect x="3.5" y="2.5" width="3" height="11" rx="0.9" />
-      <rect x="9.5" y="2.5" width="3" height="11" rx="0.9" />
-    </svg>
-  );
-
 export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
   const tauriEnv = isTauri();
   const [state, setState] = useState<OsdViewState>(() => {
@@ -188,7 +116,6 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
   useEffect(() => {
     if (!tauriEnv || initialPayload) return;
     let active = true;
-    const unlisteners: Array<() => void> = [];
 
     void getOsdState()
       .then((snap) => {
@@ -198,43 +125,43 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
       })
       .catch(() => {});
 
-    void onEvent<OsdPayload>('osd-show', (payload) => {
-      if (active && payload) {
-        setState((prev) => reduceOsdShow(prev, payload));
-      }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<{ gen?: number }>('osd-hide', (ev) => {
-      if (active && ev && typeof ev.gen === 'number') {
-        setState((prev) => reduceOsdHideStart(prev, ev.gen!));
-      }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<{ gen?: number }>('osd-hidden', (ev) => {
-      if (active) {
-        const gen = ev && typeof ev.gen === 'number' ? ev.gen : undefined;
-        setState((prev) => reduceOsdHidden(prev, gen));
-      }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
+    const unlistenAll = subscribeWindowEvents([
+      {
+        event: 'osd-show',
+        handler: (payload) => {
+          if (payload) {
+            setState((prev) => reduceOsdShow(prev, payload as OsdPayload));
+          }
+        },
+      },
+      {
+        event: 'osd-hide',
+        handler: (payload) => {
+          const ev = payload as { gen?: number } | null | undefined;
+          if (ev && typeof ev.gen === 'number') {
+            setState((prev) => reduceOsdHideStart(prev, ev.gen!));
+          }
+        },
+      },
+      {
+        event: 'osd-hidden',
+        handler: (payload) => {
+          const ev = payload as { gen?: number } | null | undefined;
+          const gen = ev && typeof ev.gen === 'number' ? ev.gen : undefined;
+          setState((prev) => reduceOsdHidden(prev, gen));
+        },
+      },
+    ]);
 
     return () => {
       active = false;
-      for (const unlisten of unlisteners) unlisten();
+      unlistenAll();
     };
   }, [tauriEnv, initialPayload]);
 
   const payload = state.payload;
   if (!payload || state.phase === 'hidden') {
-    return <div className="osd-root shell-osd-root" data-shell-window="osd" data-phase="hidden" />;
+    return <div className="osd-root" data-shell-window="osd" data-phase="hidden" />;
   }
 
   const isMedia = payload.category === 'media';
@@ -248,7 +175,7 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
 
   return (
     <div
-      className="osd-root shell-osd-root"
+      className="osd-root"
       data-shell-window="osd"
       data-phase={state.phase}
       data-edge={edge}
@@ -264,11 +191,11 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
         data-position={payload.position ?? 'bottom-center'}
         data-muted={isMuted ? 'true' : 'false'}
       >
-        {(payload.category === 'volume' || payload.category === 'brightness') && (
+        {isBarOsdCategory(payload.category) && (
           <>
             <span className="osd-icon">
               {payload.category === 'volume' ? (
-                <VolumeOsdGlyph level={clampOsdLevel(payload.level)} muted={isMuted} />
+                <VolIcon level={clampOsdLevel(payload.level)} muted={isMuted} size={18} distinctZero />
               ) : (
                 <BrightnessOsdGlyph />
               )}
@@ -318,7 +245,7 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
                 />
               ) : (
                 <span className="osd-media-art-fallback">
-                  <MediaFallbackGlyph />
+                  <MusicNoteIcon size={18} />
                 </span>
               )}
             </span>
@@ -330,7 +257,7 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
               className={`osd-media-state${payload.active ? ' is-playing' : ''}`}
               aria-hidden="true"
             >
-              <MediaPlaybackGlyph playing={Boolean(payload.active)} />
+              {payload.active ? <PlaySmallIcon size={12} /> : <PauseIcon size={12} />}
             </span>
           </>
         )}

@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import '../../styles/alttab.css';
 import {
   alttabCancel,
   alttabCloseWindow,
@@ -8,7 +7,7 @@ import {
   fetchIconsBatch,
   getAltTabState,
   isTauri,
-  onEvent,
+  subscribeWindowEvents,
   syncAltTabThumbnails,
   type AltTabSessionPayload,
   type AltTabThumbSlot,
@@ -209,7 +208,6 @@ export const AltTabView: React.FC<AltTabViewProps> = ({ initialSession }) => {
   useEffect(() => {
     if (!tauriEnv || initialSession) return;
     let active = true;
-    const unlisteners: Array<() => void> = [];
 
     const applyIncoming = (next: AltTabSessionPayload) => {
       if (!active || !next) return;
@@ -245,55 +243,51 @@ export const AltTabView: React.FC<AltTabViewProps> = ({ initialSession }) => {
       })
       .catch(() => {});
 
-    void onEvent<AltTabSessionPayload>('alttab-show', (payload) => {
-      applyIncoming(payload);
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<unknown>('alttab-hide', () => {
-      if (!active) return;
-      cancelScheduledMeasure();
-      syncSeqRef.current += 1;
-      pointerMovedRef.current = false;
-      lastPointerPosRef.current = null;
-      underPointerHwndRef.current = null;
-      activeSessionRef.current = {
-        active: false,
-        sessionId: activeSessionRef.current.sessionId,
-        selectedHwnd: null,
-      };
-      setHoveredHwnd(null);
-      setClosingHwnds({});
-      setErrorBanner(null);
-      setSyncState({ results: [], scrollTop: 0 });
-      setMeasuredScrollTop(0);
-      setSession((prev) => ({
-        ...prev,
-        active: false,
-        items: [],
-        selectedIndex: null,
-        selectedHwnd: null,
-      }));
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<unknown>('theme-updated', () => {
-      if (!active) return;
-      window.requestAnimationFrame(() => {
-        if (active) setRadii(readActiveRadii());
-      });
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
+    const unlistenAll = subscribeWindowEvents([
+      {
+        event: 'alttab-show',
+        handler: (payload) => applyIncoming(payload as AltTabSessionPayload),
+      },
+      {
+        event: 'alttab-hide',
+        handler: () => {
+          cancelScheduledMeasure();
+          syncSeqRef.current += 1;
+          pointerMovedRef.current = false;
+          lastPointerPosRef.current = null;
+          underPointerHwndRef.current = null;
+          activeSessionRef.current = {
+            active: false,
+            sessionId: activeSessionRef.current.sessionId,
+            selectedHwnd: null,
+          };
+          setHoveredHwnd(null);
+          setClosingHwnds({});
+          setErrorBanner(null);
+          setSyncState({ results: [], scrollTop: 0 });
+          setMeasuredScrollTop(0);
+          setSession((prev) => ({
+            ...prev,
+            active: false,
+            items: [],
+            selectedIndex: null,
+            selectedHwnd: null,
+          }));
+        },
+      },
+      {
+        event: 'theme-updated',
+        handler: () => {
+          window.requestAnimationFrame(() => {
+            if (active) setRadii(readActiveRadii());
+          });
+        },
+      },
+    ]);
 
     return () => {
       active = false;
-      for (const unlisten of unlisteners) unlisten();
+      unlistenAll();
     };
   }, [tauriEnv, initialSession, cancelScheduledMeasure]);
 

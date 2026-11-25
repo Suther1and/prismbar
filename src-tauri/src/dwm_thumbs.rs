@@ -36,7 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::config::lock_unpoisoned;
 use crate::coordinator::PixelRect;
+use crate::win_shell::wide;
 
 /// Window class name for the native DWM thumbnail backing HWND (`AD-12`).
 pub const ALTTAB_THUMBS_CLASS_NAME: &str = "PrismBarAltTabThumbsWnd";
@@ -83,6 +85,17 @@ pub struct AltTabThumbSlot {
     pub clip_rect: Option<AltTabCssRect>,
 }
 
+impl AltTabThumbSlot {
+    fn slot_rect(&self) -> AltTabCssRect {
+        AltTabCssRect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
 /// Result returned per slot after synchronizing DWM live thumbnails on `alttab-thumbs`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -101,9 +114,9 @@ pub const fn verify_alttab_thumbs_ex_style(ex_style: u32) -> bool {
     (ex_style & required) == required && (ex_style & forbidden) == 0
 }
 
-/// Maps a CSS viewport-relative slot rect into physical client pixels of `alttab-thumbs`,
-/// scaling accurately across `100%–225%` DPI and Windows Accessibility `TextScaleFactor`.
-pub fn css_slot_to_physical_rect(
+/// Maps an unclipped CSS viewport-relative slot rect into physical pixels without clamping
+/// overhangs so proportional `rcSource` cropping stays accurate during partial scrolling.
+fn css_slot_to_physical_rect_unclamped(
     slot: AltTabCssRect,
     viewport_width: f64,
     viewport_height: f64,
@@ -134,10 +147,30 @@ pub fn css_slot_to_physical_rect(
     let right = ((slot.x + slot.width) * scale_x).round() as i32;
     let bottom = ((slot.y + slot.height) * scale_y).round() as i32;
 
-    let clamped_left = left.clamp(0, client_width);
-    let clamped_top = top.clamp(0, client_height);
-    let clamped_right = right.clamp(clamped_left, client_width);
-    let clamped_bottom = bottom.clamp(clamped_top, client_height);
+    Some(PixelRect::new(left, top, right, bottom))
+}
+
+/// Maps a CSS viewport-relative slot rect into physical client pixels of `alttab-thumbs`,
+/// scaling accurately across `100%–225%` DPI and Windows Accessibility `TextScaleFactor`.
+pub fn css_slot_to_physical_rect(
+    slot: AltTabCssRect,
+    viewport_width: f64,
+    viewport_height: f64,
+    client_width: i32,
+    client_height: i32,
+) -> Option<PixelRect> {
+    let raw = css_slot_to_physical_rect_unclamped(
+        slot,
+        viewport_width,
+        viewport_height,
+        client_width,
+        client_height,
+    )?;
+
+    let clamped_left = raw.left.clamp(0, client_width);
+    let clamped_top = raw.top.clamp(0, client_height);
+    let clamped_right = raw.right.clamp(clamped_left, client_width);
+    let clamped_bottom = raw.bottom.clamp(clamped_top, client_height);
 
     if clamped_right - clamped_left < 2 || clamped_bottom - clamped_top < 2 {
         return None;
@@ -349,8 +382,13 @@ fn fallback_cache() -> &'static Mutex<FallbackThumbCache> {
     FALLBACK_CACHE.get_or_init(|| Mutex::new(FallbackThumbCache::default()))
 }
 
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+fn fallback_sync_result(hwnd: isize) -> AltTabThumbSyncResult {
+    AltTabThumbSyncResult {
+        hwnd,
+        dest_rect: None,
+        fallback: true,
+        fallback_image: get_cached_fallback_thumbnail(hwnd),
+    }
 }
 
 /// Records a `PrintWindow` thumbnail snapshot for `hwnd` into the bounded LRU fallback cache.
@@ -462,10 +500,6 @@ impl ThumbsHostHandle {
 
 static THUMBS_HOST: Mutex<Option<ThumbsHostHandle>> = Mutex::new(None);
 
-fn wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 unsafe extern "system" fn alttab_thumbs_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -539,8 +573,8 @@ impl ThumbsWorkerState {
 
         unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
-            let class_w = wide_null(ALTTAB_THUMBS_CLASS_NAME);
-            let title_w = wide_null(ALTTAB_THUMBS_WINDOW_TITLE);
+            let class_w = wide(ALTTAB_THUMBS_CLASS_NAME);
+            let title_w = wide(ALTTAB_THUMBS_WINDOW_TITLE);
 
             if !self.class_registered {
                 let wc = WNDCLASSEXW {
@@ -678,60 +712,26 @@ impl ThumbsWorkerState {
         self.visible = false;
     }
 
-    fn sync_slots(
-        &mut self,
-        owner_hwnd: isize,
-        expected_epoch: u64,
-        viewport_width: f64,
-        viewport_height: f64,
-        slots: &[AltTabThumbSlot],
-    ) -> Vec<AltTabThumbSyncResult> {
-        if THUMBS_EPOCH.load(Ordering::Acquire) != expected_epoch {
-            self.hide_and_clear();
-            return Vec::new();
-        }
-        if owner_hwnd == 0 || slots.is_empty() {
-            self.hide_and_clear();
-            return Vec::new();
-        }
-        if !self.ensure_window() {
-            return slots
-                .iter()
-                .map(|s| AltTabThumbSyncResult {
-                    hwnd: s.hwnd,
-                    dest_rect: None,
-                    fallback: true,
-                    fallback_image: get_cached_fallback_thumbnail(s.hwnd),
-                })
-                .collect();
-        }
-
-        // Read `alttab`'s live physical rect without showing `self.hwnd` upfront:
-        // reject immediately if `hide_and_clear()` bumped the epoch or `owner` is no longer visible.
-        let (owner, owner_rc, client_w, client_h) = unsafe {
+    fn read_live_owner_bounds(&self, owner_hwnd: isize, expected_epoch: u64) -> Option<(HWND, RECT, i32, i32)> {
+        unsafe {
             let owner = HWND(owner_hwnd as *mut _);
             if THUMBS_EPOCH.load(Ordering::Acquire) != expected_epoch
                 || !IsWindow(owner).as_bool()
                 || !IsWindowVisible(owner).as_bool()
             {
-                self.hide_and_clear();
-                return Vec::new();
+                return None;
             }
             let mut rc = RECT::default();
             if GetWindowRect(owner, &mut rc).is_err() {
-                self.hide_and_clear();
-                return Vec::new();
+                return None;
             }
             let w = (rc.right - rc.left).max(0);
             let h = (rc.bottom - rc.top).max(0);
-            if w <= 0 || h <= 0 {
-                self.hide_and_clear();
-                return Vec::new();
-            }
-            (owner, rc, w, h)
-        };
+            (w > 0 && h > 0).then_some((owner, rc, w, h))
+        }
+    }
 
-        // Unregister any previously bound thumbnails no longer present in the requested slots.
+    fn prune_stale_thumbnails(&mut self, slots: &[AltTabThumbSlot]) {
         let requested_hwnds: HashSet<isize> = slots.iter().map(|s| s.hwnd).collect();
         let stale_hwnds: Vec<isize> = self
             .thumbs
@@ -742,221 +742,163 @@ impl ThumbsWorkerState {
         for stale in stale_hwnds {
             self.unregister_target(stale);
         }
+    }
 
-        let mut results = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let target_hwnd = slot.hwnd;
-            if target_hwnd == 0
-                || target_hwnd == owner_hwnd
-                || target_hwnd == self.hwnd.0 as isize
-            {
-                self.unregister_target(target_hwnd);
-                results.push(AltTabThumbSyncResult {
-                    hwnd: target_hwnd,
-                    dest_rect: None,
-                    fallback: true,
-                    fallback_image: get_cached_fallback_thumbnail(target_hwnd),
-                });
-                continue;
-            }
+    fn sync_single_slot(
+        &mut self,
+        owner_hwnd: isize,
+        viewport_width: f64,
+        viewport_height: f64,
+        client_w: i32,
+        client_h: i32,
+        slot: &AltTabThumbSlot,
+    ) -> AltTabThumbSyncResult {
+        let target_hwnd = slot.hwnd;
+        if target_hwnd == 0 || target_hwnd == owner_hwnd || target_hwnd == self.hwnd.0 as isize {
+            self.unregister_target(target_hwnd);
+            return fallback_sync_result(target_hwnd);
+        }
 
-            let target = HWND(target_hwnd as *mut _);
-            let is_valid_live =
-                unsafe { IsWindow(target).as_bool() && !IsIconic(target).as_bool() };
-            if !is_valid_live {
-                self.unregister_target(target_hwnd);
-                results.push(AltTabThumbSyncResult {
-                    hwnd: target_hwnd,
-                    dest_rect: None,
-                    fallback: true,
-                    fallback_image: get_cached_fallback_thumbnail(target_hwnd),
-                });
-                continue;
-            }
+        let target = HWND(target_hwnd as *mut _);
+        let is_valid_live = unsafe { IsWindow(target).as_bool() && !IsIconic(target).as_bool() };
+        if !is_valid_live {
+            self.unregister_target(target_hwnd);
+            return fallback_sync_result(target_hwnd);
+        }
 
-            // Convert full unclipped slot to physical coordinates without clamping away off-viewport
-            // overhangs so proportional `rcSource` cropping stays accurate during partial scrolling.
-            let phys_slot = if viewport_width.is_finite()
-                && viewport_height.is_finite()
-                && viewport_width > 0.0
-                && viewport_height > 0.0
-                && slot.x.is_finite()
-                && slot.y.is_finite()
-                && slot.width.is_finite()
-                && slot.height.is_finite()
-                && slot.width >= 2.0
-                && slot.height >= 2.0
-            {
-                let sx = (client_w as f64) / viewport_width;
-                let sy = (client_h as f64) / viewport_height;
-                let l = (slot.x * sx).round() as i32;
-                let t = (slot.y * sy).round() as i32;
-                let r = ((slot.x + slot.width) * sx).round() as i32;
-                let b = ((slot.y + slot.height) * sy).round() as i32;
-                if r - l >= 2 && b - t >= 2 {
-                    Some(PixelRect::new(l, t, r, b))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let Some(phys_slot) = phys_slot else {
-                self.unregister_target(target_hwnd);
-                results.push(AltTabThumbSyncResult {
-                    hwnd: target_hwnd,
-                    dest_rect: None,
-                    fallback: true,
-                    fallback_image: get_cached_fallback_thumbnail(target_hwnd),
-                });
-                continue;
-            };
-
-            let phys_clip = match slot.clip_rect {
-                Some(clip) => match css_slot_to_physical_rect(
-                    clip,
+        let phys_slot = (slot.width >= 2.0 && slot.height >= 2.0)
+            .then(|| {
+                css_slot_to_physical_rect_unclamped(
+                    slot.slot_rect(),
                     viewport_width,
                     viewport_height,
                     client_w,
                     client_h,
-                ) {
-                    Some(r) => Some(r),
-                    None => {
-                        self.unregister_target(target_hwnd);
-                        results.push(AltTabThumbSyncResult {
-                            hwnd: target_hwnd,
-                            dest_rect: None,
-                            fallback: false,
-                            fallback_image: None,
-                        });
-                        continue;
-                    }
-                },
-                None => Some(PixelRect::new(0, 0, client_w, client_h)),
-            };
+                )
+                .filter(|r| r.width() >= 2 && r.height() >= 2)
+            })
+            .flatten();
+        let Some(phys_slot) = phys_slot else {
+            self.unregister_target(target_hwnd);
+            return fallback_sync_result(target_hwnd);
+        };
 
-            let hthumb = if let Some(&existing) = self.thumbs.get(&target_hwnd) {
-                existing
-            } else {
-                match unsafe { DwmRegisterThumbnail(self.hwnd, target) } {
-                    Ok(h) if h != 0 => {
-                        self.thumbs.insert(target_hwnd, h);
-                        h
-                    }
-                    _ => {
-                        results.push(AltTabThumbSyncResult {
-                            hwnd: target_hwnd,
-                            dest_rect: None,
-                            fallback: true,
-                            fallback_image: get_cached_fallback_thumbnail(target_hwnd),
-                        });
-                        continue;
-                    }
-                }
-            };
-
-            // Query client-area dimensions first (matching `fSourceClientAreaOnly: TRUE`),
-            // falling back to `DwmQueryThumbnailSourceSize` for windows with unusual client rects.
-            let (src_w, src_h) = unsafe {
-                let mut src_client = RECT::default();
-                let client_ok = GetClientRect(target, &mut src_client).is_ok()
-                    && (src_client.right - src_client.left) > 1
-                    && (src_client.bottom - src_client.top) > 1;
-                if client_ok {
-                    (
-                        src_client.right - src_client.left,
-                        src_client.bottom - src_client.top,
-                    )
-                } else {
-                    match DwmQueryThumbnailSourceSize(hthumb) {
-                        Ok(SIZE { cx, cy }) => (cx, cy),
-                        Err(_) => (0, 0),
-                    }
-                }
-            };
-
-            let Some((dest_px, src_crop_opt)) =
-                compute_clipped_thumbnail_rects(phys_slot, phys_clip, src_w, src_h)
-            else {
-                self.unregister_target(target_hwnd);
-                results.push(AltTabThumbSyncResult {
-                    hwnd: target_hwnd,
-                    dest_rect: None,
-                    fallback: src_w <= 0 || src_h <= 0,
-                    fallback_image: if src_w <= 0 || src_h <= 0 {
-                        get_cached_fallback_thumbnail(target_hwnd)
-                    } else {
-                        None
-                    },
-                });
-                continue;
-            };
-
-            // Always pass `DWM_TNP_RECTSOURCE` so reused `HTHUMBNAIL` handles explicitly reset
-            // `rcSource` back to `(0, 0, src_w, src_h)` when a scrolled card returns to full view.
-            let dw_flags = DWM_TNP_RECTDESTINATION
-                | DWM_TNP_RECTSOURCE
-                | DWM_TNP_VISIBLE
-                | DWM_TNP_SOURCECLIENTAREAONLY
-                | DWM_TNP_OPACITY;
-            let src_rect = resolve_dwm_source_rect(src_crop_opt, src_w, src_h);
-            let rc_source = RECT {
-                left: src_rect.left,
-                top: src_rect.top,
-                right: src_rect.right,
-                bottom: src_rect.bottom,
-            };
-
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: dw_flags,
-                rcDestination: RECT {
-                    left: dest_px.left,
-                    top: dest_px.top,
-                    right: dest_px.right,
-                    bottom: dest_px.bottom,
-                },
-                rcSource: rc_source,
-                opacity: 255,
-                fVisible: BOOL(1),
-                fSourceClientAreaOnly: BOOL(1),
-            };
-
-            let updated = unsafe { DwmUpdateThumbnailProperties(hthumb, &props).is_ok() };
-            if !updated {
-                self.unregister_target(target_hwnd);
-                results.push(AltTabThumbSyncResult {
-                    hwnd: target_hwnd,
-                    dest_rect: None,
-                    fallback: true,
-                    fallback_image: get_cached_fallback_thumbnail(target_hwnd),
-                });
-                continue;
-            }
-
-            let dest_css = physical_rect_to_css(
-                dest_px,
+        let phys_clip = match slot.clip_rect {
+            Some(clip) => match css_slot_to_physical_rect(
+                clip,
                 viewport_width,
                 viewport_height,
                 client_w,
                 client_h,
-            );
-            results.push(AltTabThumbSyncResult {
+            ) {
+                Some(r) => Some(r),
+                None => {
+                    self.unregister_target(target_hwnd);
+                    return AltTabThumbSyncResult {
+                        hwnd: target_hwnd,
+                        dest_rect: None,
+                        fallback: false,
+                        fallback_image: None,
+                    };
+                }
+            },
+            None => Some(PixelRect::new(0, 0, client_w, client_h)),
+        };
+
+        let hthumb = if let Some(&existing) = self.thumbs.get(&target_hwnd) {
+            existing
+        } else {
+            match unsafe { DwmRegisterThumbnail(self.hwnd, target) } {
+                Ok(h) if h != 0 => {
+                    self.thumbs.insert(target_hwnd, h);
+                    h
+                }
+                _ => return fallback_sync_result(target_hwnd),
+            }
+        };
+
+        // Query client-area dimensions first (matching `fSourceClientAreaOnly: TRUE`),
+        // falling back to `DwmQueryThumbnailSourceSize` for windows with unusual client rects.
+        let (src_w, src_h) = unsafe {
+            let mut src_client = RECT::default();
+            let client_ok = GetClientRect(target, &mut src_client).is_ok()
+                && (src_client.right - src_client.left) > 1
+                && (src_client.bottom - src_client.top) > 1;
+            if client_ok {
+                (
+                    src_client.right - src_client.left,
+                    src_client.bottom - src_client.top,
+                )
+            } else {
+                match DwmQueryThumbnailSourceSize(hthumb) {
+                    Ok(SIZE { cx, cy }) => (cx, cy),
+                    Err(_) => (0, 0),
+                }
+            }
+        };
+
+        let Some((dest_px, src_crop_opt)) =
+            compute_clipped_thumbnail_rects(phys_slot, phys_clip, src_w, src_h)
+        else {
+            self.unregister_target(target_hwnd);
+            let missing_source = src_w <= 0 || src_h <= 0;
+            return AltTabThumbSyncResult {
                 hwnd: target_hwnd,
-                dest_rect: dest_css,
-                fallback: dest_css.is_none(),
-                fallback_image: None,
-            });
+                dest_rect: None,
+                fallback: missing_source,
+                fallback_image: missing_source
+                    .then(|| get_cached_fallback_thumbnail(target_hwnd))
+                    .flatten(),
+            };
+        };
+
+        // Always pass `DWM_TNP_RECTSOURCE` so reused `HTHUMBNAIL` handles explicitly reset
+        // `rcSource` back to `(0, 0, src_w, src_h)` when a scrolled card returns to full view.
+        let src_rect = resolve_dwm_source_rect(src_crop_opt, src_w, src_h);
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_RECTSOURCE
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_SOURCECLIENTAREAONLY
+                | DWM_TNP_OPACITY,
+            rcDestination: RECT {
+                left: dest_px.left,
+                top: dest_px.top,
+                right: dest_px.right,
+                bottom: dest_px.bottom,
+            },
+            rcSource: RECT {
+                left: src_rect.left,
+                top: src_rect.top,
+                right: src_rect.right,
+                bottom: src_rect.bottom,
+            },
+            opacity: 255,
+            fVisible: BOOL(1),
+            fSourceClientAreaOnly: BOOL(1),
+        };
+
+        if unsafe { DwmUpdateThumbnailProperties(hthumb, &props).is_err() } {
+            self.unregister_target(target_hwnd);
+            return fallback_sync_result(target_hwnd);
         }
 
-        // Re-check epoch and owner visibility right before showing `alttab-thumbs` so a concurrent
-        // `hide_and_clear()` during thumbnail binding cannot leave leaked `HTHUMBNAIL`s or re-show.
-        let still_valid = THUMBS_EPOCH.load(Ordering::Acquire) == expected_epoch
-            && unsafe { IsWindow(owner).as_bool() && IsWindowVisible(owner).as_bool() };
-        if !still_valid {
-            self.hide_and_clear();
-            return Vec::new();
+        let dest_css = physical_rect_to_css(
+            dest_px,
+            viewport_width,
+            viewport_height,
+            client_w,
+            client_h,
+        );
+        AltTabThumbSyncResult {
+            hwnd: target_hwnd,
+            dest_rect: dest_css,
+            fallback: dest_css.is_none(),
+            fallback_image: None,
         }
+    }
 
+    fn apply_host_visibility(&mut self, owner: HWND, owner_rc: RECT, client_w: i32, client_h: i32) {
         // Only show `alttab-thumbs` strictly below `owner` when at least one live thumbnail is bound;
         // otherwise hide `alttab-thumbs` immediately so minimized-only sessions show zero backing HWND.
         if self.thumbs.is_empty() {
@@ -968,21 +910,75 @@ impl ThumbsWorkerState {
                 }
                 self.visible = false;
             }
-        } else {
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    owner,
-                    owner_rc.left,
-                    owner_rc.top,
-                    client_w,
-                    client_h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
-                );
-            }
-            self.visible = true;
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                owner,
+                owner_rc.left,
+                owner_rc.top,
+                client_w,
+                client_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
+            );
+        }
+        self.visible = true;
+    }
+
+    fn sync_slots(
+        &mut self,
+        owner_hwnd: isize,
+        expected_epoch: u64,
+        viewport_width: f64,
+        viewport_height: f64,
+        slots: &[AltTabThumbSlot],
+    ) -> Vec<AltTabThumbSyncResult> {
+        if THUMBS_EPOCH.load(Ordering::Acquire) != expected_epoch
+            || owner_hwnd == 0
+            || slots.is_empty()
+        {
+            self.hide_and_clear();
+            return Vec::new();
+        }
+        if !self.ensure_window() {
+            return slots.iter().map(|s| fallback_sync_result(s.hwnd)).collect();
         }
 
+        // Read `alttab`'s live physical rect without showing `self.hwnd` upfront:
+        // reject immediately if `hide_and_clear()` bumped the epoch or `owner` is no longer visible.
+        let Some((owner, owner_rc, client_w, client_h)) =
+            self.read_live_owner_bounds(owner_hwnd, expected_epoch)
+        else {
+            self.hide_and_clear();
+            return Vec::new();
+        };
+
+        self.prune_stale_thumbnails(slots);
+        let results: Vec<AltTabThumbSyncResult> = slots
+            .iter()
+            .map(|slot| {
+                self.sync_single_slot(
+                    owner_hwnd,
+                    viewport_width,
+                    viewport_height,
+                    client_w,
+                    client_h,
+                    slot,
+                )
+            })
+            .collect();
+
+        // Re-check epoch and owner visibility right before showing `alttab-thumbs` so a concurrent
+        // `hide_and_clear()` during thumbnail binding cannot leave leaked `HTHUMBNAIL`s or re-show.
+        let still_valid = THUMBS_EPOCH.load(Ordering::Acquire) == expected_epoch
+            && unsafe { IsWindow(owner).as_bool() && IsWindowVisible(owner).as_bool() };
+        if !still_valid {
+            self.hide_and_clear();
+            return Vec::new();
+        }
+
+        self.apply_host_visibility(owner, owner_rc, client_w, client_h);
         results
     }
 
@@ -998,7 +994,7 @@ impl ThumbsWorkerState {
             }
             if self.class_registered {
                 let hinstance = GetModuleHandleW(None).unwrap_or_default();
-                let class_w = wide_null(ALTTAB_THUMBS_CLASS_NAME);
+                let class_w = wide(ALTTAB_THUMBS_CLASS_NAME);
                 let _ = UnregisterClassW(PCWSTR(class_w.as_ptr()), hinstance);
                 self.class_registered = false;
             }
@@ -1184,15 +1180,7 @@ pub fn sync_slots(
         return Vec::new();
     }
     if !ensure_host_started() {
-        return slots
-            .iter()
-            .map(|s| AltTabThumbSyncResult {
-                hwnd: s.hwnd,
-                dest_rect: None,
-                fallback: true,
-                fallback_image: get_cached_fallback_thumbnail(s.hwnd),
-            })
-            .collect();
+        return slots.iter().map(|s| fallback_sync_result(s.hwnd)).collect();
     }
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let sent = {
@@ -1238,10 +1226,7 @@ pub fn unregister_target(target_hwnd: isize) {
 /// synchronously bumping `THUMBS_EPOCH` first so any in-flight `sync_slots` / `show_behind` is rejected.
 pub fn hide_and_clear() {
     THUMBS_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let guard = lock_unpoisoned(&THUMBS_HOST);
-    if let Some(ref h) = *guard {
-        let _ = h.send(ThumbCmd::HideAndClear);
-    }
+    hide_and_clear_thumbs_only();
 }
 
 /// Tears down every thumbnail, destroys `alttab-thumbs`, and joins the dedicated worker thread cleanly.
@@ -1341,6 +1326,35 @@ mod tests {
         assert!((back.y - 52.0).abs() < 0.01);
         assert!((back.width - 204.0).abs() < 0.01);
         assert!((back.height - 100.0).abs() < 0.01);
+
+        // Unclamped conversion preserves negative/overhanging scrolled coordinates so
+        // `compute_clipped_thumbnail_rects` crops proportionally instead of shrinking.
+        let overhang_slot = AltTabCssRect {
+            x: 20.0,
+            y: -40.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let unclamped = css_slot_to_physical_rect_unclamped(
+            overhang_slot,
+            viewport_w,
+            viewport_h,
+            client_w,
+            client_h,
+        )
+        .expect("valid overhanging slot");
+        assert!(unclamped.top < 0, "unclamped top must preserve negative scroll overhang");
+        assert_eq!(unclamped.height(), 225); // 100 * 2.25
+        let clamped = css_slot_to_physical_rect(
+            overhang_slot,
+            viewport_w,
+            viewport_h,
+            client_w,
+            client_h,
+        )
+        .expect("clamped visible portion");
+        assert_eq!(clamped.top, 0);
+        assert_eq!(clamped.bottom, unclamped.bottom);
 
         // Rejects invalid / offscreen / zero dimensions cleanly
         assert!(css_slot_to_physical_rect(slot, 0.0, viewport_h, client_w, client_h).is_none());

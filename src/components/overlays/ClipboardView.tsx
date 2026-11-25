@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import '../../styles/clipboard.css';
 import {
   clearUnpinnedClips,
   closeClipboardHud,
@@ -7,12 +6,13 @@ import {
   getClipboardHudState,
   getClipboardImage,
   isTauri,
-  onEvent,
   pasteClipboardItem,
   setClipboardPaused,
+  subscribeWindowEvents,
   toggleClipPin,
   type ClipboardEntry,
   type ClipboardHudState,
+  type WindowVisibilityEvent,
 } from '../../lib/ipc';
 import {
   CLIPBOARD_FILTER_OPTIONS,
@@ -28,12 +28,16 @@ import {
   type ClipboardFilterTab,
 } from '../../lib/clipboardLogic';
 import { formatIpcError } from '../../lib/flyoutLogic';
+import { shouldApplyWindowVisibility } from '../../lib/shellHostLogic';
 import { resolveClipboardKind } from '../../lib/startLogic';
+import { resolveSurfaceMotion } from '../../lib/useReducedMotion';
 import { SegmentedControl } from '../SegmentedControl';
 import {
   CloseWindowIcon,
   FolderSvg,
+  PasteIcon,
   PauseIcon,
+  PinIcon,
   PlaySmallIcon,
   SearchIcon,
   TrashIcon,
@@ -83,42 +87,6 @@ const ImagePlaceholderGlyph: React.FC = () => (
   </svg>
 );
 
-const ClipboardEmptyGlyph: React.FC = () => (
-  <svg
-    width="26"
-    height="26"
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.5"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <rect x="8" y="2.5" width="8" height="4" rx="1" />
-    <path d="M16 4.5h2a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2h2" />
-    <line x1="9" y1="11.5" x2="15" y2="11.5" />
-    <line x1="9" y1="15.5" x2="13" y2="15.5" />
-  </svg>
-);
-
-const PinThumbGlyph: React.FC<{ pinned: boolean }> = ({ pinned }) => (
-  <svg
-    width="14"
-    height="14"
-    viewBox="0 0 24 24"
-    fill={pinned ? 'currentColor' : 'none'}
-    stroke="currentColor"
-    strokeWidth="1.8"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M12 17v5" />
-    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-  </svg>
-);
-
 export const ClipboardView: React.FC<ClipboardViewProps> = ({
   initialState,
   initialThumbs,
@@ -158,7 +126,7 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
   const [toast, setToast] = useState<string | null>(null);
   const [openSeq, setOpenSeq] = useState<number>(initialState?.openSeq ?? 1);
   const [hudVisible, setHudVisible] = useState<boolean>(
-    () => !tauriEnv || Boolean(initialState) || Boolean(initialState?.visible),
+    () => !tauriEnv || Boolean(initialState?.visible ?? initialState),
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -226,7 +194,7 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
     if (!tauriEnv || initialState) return;
     let active = true;
     let receivedLiveEvent = false;
-    const unlisteners: Array<() => void> = [];
+    let focusRafId: number | null = null;
 
     const applyHudState = (hud: ClipboardHudState, resetUi: boolean) => {
       if (!active || !hud) return;
@@ -240,7 +208,12 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
         setFilter('all');
         setSelectedId(hud.entries?.[0]?.id ?? null);
         setOpenSeq(hud.openSeq ?? 1);
-        requestAnimationFrame(() => {
+        if (focusRafId !== null) {
+          window.cancelAnimationFrame(focusRafId);
+        }
+        focusRafId = window.requestAnimationFrame(() => {
+          focusRafId = null;
+          if (!active) return;
           searchInputRef.current?.focus();
           searchInputRef.current?.select();
         });
@@ -257,60 +230,60 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
       })
       .catch(() => {});
 
-    void onEvent<ClipboardHudState>('clipboard-show', (payload) => {
-      receivedLiveEvent = true;
-      applyHudState(payload, true);
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<unknown>('clipboard-hide', () => {
-      if (active) {
-        receivedLiveEvent = true;
-        pastingRef.current = false;
-        setHudVisible(false);
-      }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<{ label?: string; visible?: boolean }>('window-visibility', (payload) => {
-      if (active && payload?.label === 'clipboard' && typeof payload.visible === 'boolean') {
-        receivedLiveEvent = true;
-        if (!payload.visible) pastingRef.current = false;
-        setHudVisible(payload.visible);
-      }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<ClipboardEntry[]>('clipboard-updated', (next) => {
-      if (active && Array.isArray(next)) {
-        receivedLiveEvent = true;
-        setEntries(next);
-        setNowMs(Date.now());
-      }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
-
-    void onEvent<boolean>('clipboard-paused-updated', (next) => {
-      if (active && typeof next === 'boolean') {
-        receivedLiveEvent = true;
-        setPaused(next);
-      }
-    }).then((fn) => {
-      if (!active) fn();
-      else unlisteners.push(fn);
-    });
+    const unlistenAll = subscribeWindowEvents([
+      {
+        event: 'clipboard-show',
+        handler: (payload) => {
+          receivedLiveEvent = true;
+          applyHudState(payload as ClipboardHudState, true);
+        },
+      },
+      {
+        event: 'clipboard-hide',
+        handler: () => {
+          receivedLiveEvent = true;
+          pastingRef.current = false;
+          setHudVisible(false);
+        },
+      },
+      {
+        event: 'window-visibility',
+        handler: (payload) => {
+          const vis = payload as WindowVisibilityEvent | null | undefined;
+          if (shouldApplyWindowVisibility('clipboard', vis) && typeof vis?.visible === 'boolean') {
+            receivedLiveEvent = true;
+            if (!vis.visible) pastingRef.current = false;
+            setHudVisible(vis.visible);
+          }
+        },
+      },
+      {
+        event: 'clipboard-updated',
+        handler: (next) => {
+          if (Array.isArray(next)) {
+            receivedLiveEvent = true;
+            setEntries(next as ClipboardEntry[]);
+            setNowMs(Date.now());
+          }
+        },
+      },
+      {
+        event: 'clipboard-paused-updated',
+        handler: (next) => {
+          if (typeof next === 'boolean') {
+            receivedLiveEvent = true;
+            setPaused(next);
+          }
+        },
+      },
+    ]);
 
     return () => {
       active = false;
-      for (const unlisten of unlisteners) unlisten();
+      if (focusRafId !== null) {
+        window.cancelAnimationFrame(focusRafId);
+      }
+      unlistenAll();
     };
   }, [tauriEnv, initialState]);
 
@@ -319,20 +292,12 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
     if (!hudVisible || openSeq <= 1) return;
     const el = hudRef.current;
     if (!el || typeof el.animate !== 'function') return;
-    if (document.documentElement.dataset.motion === 'none') return;
-    const reduced =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const rawScale = Number.parseFloat(
-      getComputedStyle(document.documentElement).getPropertyValue('--motion-duration-scale') || '1',
-    );
-    const scale = Number.isFinite(rawScale) && rawScale >= 0 ? rawScale : 1;
-    if (scale === 0) return;
+    const motion = resolveSurfaceMotion(170);
+    if (motion.durationMs <= 0) return;
 
-    const anim = reduced
+    const anim = motion.opacityOnly
       ? el.animate([{ opacity: 0 }, { opacity: 1 }], {
-          duration: 80,
+          duration: motion.durationMs,
           easing: 'ease-out',
           fill: 'both',
         })
@@ -342,7 +307,7 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
             { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
           ],
           {
-            duration: Math.max(1, Math.round(170 * scale)),
+            duration: motion.durationMs,
             easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
             fill: 'both',
           },
@@ -610,7 +575,14 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
   }, [query, filter, paused]);
 
   return (
-    <div className="clip-hud-root" data-shell-window="clipboard" data-open-seq={openSeq}>
+    <div
+      className="clip-hud-root"
+      data-shell-window="clipboard"
+      data-open-seq={openSeq}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) handleClose();
+      }}
+    >
       <aside ref={hudRef} className="clip-hud" role="dialog" aria-label="Буфер обмена">
         <header className="clip-hud-head">
           <div className="clip-hud-top-row">
@@ -684,7 +656,7 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
           {filteredEntries.length === 0 ? (
             <div className="clip-hud-empty">
               <span className="clip-hud-empty-icon">
-                <ClipboardEmptyGlyph />
+                <PasteIcon size={26} />
               </span>
               <span className="clip-hud-empty-title">{emptyMessage}</span>
               {query.trim().length > 0 ? (
@@ -760,7 +732,7 @@ export const ClipboardView: React.FC<ClipboardViewProps> = ({
                           void handleTogglePin(entry.id);
                         }}
                       >
-                        <PinThumbGlyph pinned={entry.pinned} />
+                        <PinIcon size={14} filled={entry.pinned} />
                       </button>
 
                       <button
