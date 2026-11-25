@@ -361,6 +361,41 @@ function formatScaledUnit(value: number): string {
   return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
+export interface FolderSizeSummary {
+  sizeBytes: number;
+  itemCount: number;
+  truncated: boolean;
+}
+
+export function formatRussianCount(
+  count: number,
+  one: string,
+  few: string,
+  many: string,
+): string {
+  const safe = sanitizeNonNegInt(count, 0);
+  const mod100 = safe % 100;
+  const mod10 = mod100 % 10;
+  if (mod100 >= 11 && mod100 <= 19) return `${safe} ${many}`;
+  if (mod10 === 1) return `${safe} ${one}`;
+  if (mod10 >= 2 && mod10 <= 4) return `${safe} ${few}`;
+  return `${safe} ${many}`;
+}
+
+export function formatItemCountRu(count: number): string {
+  return formatRussianCount(count, 'элемент', 'элемента', 'элементов');
+}
+
+export function formatObjectCountRu(count: number): string {
+  return formatRussianCount(count, 'объект', 'объекта', 'объектов');
+}
+
+export function formatFolderSizeLabel(summary: FolderSizeSummary): string {
+  const base = formatFileSize(summary.sizeBytes, false);
+  const prefix = summary.truncated ? '> ' : '';
+  return `${prefix}${base} · ${formatItemCountRu(summary.itemCount)}`;
+}
+
 export function formatFileSize(bytes: number, isDir = false): string {
   if (isDir) return '—';
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 Б';

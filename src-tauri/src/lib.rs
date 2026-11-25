@@ -6768,28 +6768,48 @@ async fn fs_set_attributes(
     .map_err(|e| format!("task join error: {e}"))?
 }
 
-#[tauri::command]
-async fn fs_open_native_properties(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+async fn run_on_sta_main_thread<T, F>(
+    app: &AppHandle,
+    modal_guard: bool,
+    interrupted_msg: &'static str,
+    work: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let h = app.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let res = file_explorer::open_native_properties_on_sta(paths);
+        let st = h.state::<AppState>();
+        let _modal_guard = modal_guard.then(|| ModalPickerGuard::acquire(&st.coordinator));
+        let res = work();
         let _ = tx.send(res);
     })
     .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
-    rx.await
-        .map_err(|_| "Запрос системных свойств прерван".to_string())?
+    rx.await.map_err(|_| interrupted_msg.to_string())?
+}
+
+#[tauri::command]
+async fn fs_open_native_properties(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+    run_on_sta_main_thread(
+        &app,
+        false,
+        "Запрос системных свойств прерван",
+        move || file_explorer::open_native_properties_on_sta(paths),
+    )
+    .await
 }
 
 #[tauri::command]
 async fn fs_start_outbound_drag(app: AppHandle, paths: Vec<String>) -> Result<String, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.run_on_main_thread(move || {
-        let res = file_explorer::start_outbound_ole_drag_on_sta(paths);
-        let _ = tx.send(res);
-    })
-    .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
-    rx.await
-        .map_err(|_| "Системное перетаскивание прервано".to_string())?
+    run_on_sta_main_thread(
+        &app,
+        false,
+        "Системное перетаскивание прервано",
+        move || file_explorer::start_outbound_ole_drag_on_sta(paths),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -6855,39 +6875,34 @@ async fn fs_open_with_app(
 #[tauri::command]
 async fn fs_open_with_dialog(
     app: AppHandle,
-    window: tauri::WebviewWindow,
+    window: WebviewWindow,
     path: String,
 ) -> Result<(), String> {
     let owner_hwnd = win_hwnd(&window).unwrap_or(0);
-    let h = app.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.run_on_main_thread(move || {
-        let st = h.state::<AppState>();
-        let _modal_guard = ModalPickerGuard::acquire(&st.coordinator);
-        let res = file_explorer::open_with_dialog_on_sta(owner_hwnd, path);
-        let _ = tx.send(res);
-    })
-    .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
-    rx.await
-        .map_err(|_| "Диалог «Открыть с помощью» прерван".to_string())?
+    run_on_sta_main_thread(
+        &app,
+        true,
+        "Диалог «Открыть с помощью» прерван",
+        move || file_explorer::open_with_dialog_on_sta(owner_hwnd, path),
+    )
+    .await
 }
 
 #[tauri::command]
 async fn fs_invoke_shell_verb(
     app: AppHandle,
-    window: tauri::WebviewWindow,
+    window: WebviewWindow,
     request: file_explorer::InvokeShellVerbRequest,
 ) -> Result<(), String> {
     if request.source == "shell" {
         let owner_hwnd = win_hwnd(&window).unwrap_or(0);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let res = file_explorer::invoke_shell_verb_on_sta(owner_hwnd, request);
-            let _ = tx.send(res);
-        })
-        .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
-        rx.await
-            .map_err(|_| "Команда расширения Windows прервана".to_string())?
+        run_on_sta_main_thread(
+            &app,
+            false,
+            "Команда расширения Windows прервана",
+            move || file_explorer::invoke_shell_verb_on_sta(owner_hwnd, request),
+        )
+        .await
     } else {
         tauri::async_runtime::spawn_blocking(move || {
             file_explorer::fs_invoke_non_com_shell_verb(request)
@@ -6900,21 +6915,17 @@ async fn fs_invoke_shell_verb(
 #[tauri::command]
 async fn fs_show_native_context_menu(
     app: AppHandle,
-    window: tauri::WebviewWindow,
+    window: WebviewWindow,
     request: file_explorer::NativeMenuRequest,
 ) -> Result<file_explorer::NativeMenuResult, String> {
     let owner_hwnd = win_hwnd(&window).unwrap_or(0);
-    let h = app.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.run_on_main_thread(move || {
-        let st = h.state::<AppState>();
-        let _modal_guard = ModalPickerGuard::acquire(&st.coordinator);
-        let res = file_explorer::show_native_context_menu_on_sta(owner_hwnd, request);
-        let _ = tx.send(res);
-    })
-    .map_err(|e| format!("Не удалось переключиться на главный STA-поток: {e}"))?;
-    rx.await
-        .map_err(|_| "Системное меню Windows прервано".to_string())?
+    run_on_sta_main_thread(
+        &app,
+        true,
+        "Системное меню Windows прервано",
+        move || file_explorer::show_native_context_menu_on_sta(owner_hwnd, request),
+    )
+    .await
 }
 
 #[tauri::command]

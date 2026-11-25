@@ -13,19 +13,8 @@ import {
 } from '../../lib/explorerFileOpsLogic';
 import type { MillerTrailState } from '../../lib/explorerSearchLogic';
 import type { FolderSizeUpdate, ItemInspectorDetails, Sha256Result } from '../../lib/ipc';
-import {
-  ChevronRightIcon,
-  FileArchiveIcon,
-  FileAudioIcon,
-  FileCodeIcon,
-  FileDocIcon,
-  FileExeIcon,
-  FileImageIcon,
-  FileSvg,
-  FileVideoIcon,
-  FolderSvg,
-  RefreshIcon,
-} from '../Icons';
+import { ChevronRightIcon, RefreshIcon } from '../Icons';
+import { renderFileCategoryIcon } from './explorerIcons';
 import { FileInspector } from './FileInspector';
 
 export interface MillerColumnRecord {
@@ -92,30 +81,6 @@ export interface MillerColumnsViewProps {
 
 const MILLER_OVERSCAN = 6;
 const MILLER_ROW_PAD = 12;
-
-function renderSmallEntryIcon(entry: FileEntry): React.ReactNode {
-  if (entry.isDir || entry.category === 'folder') {
-    return <FolderSvg className="ic14" />;
-  }
-  switch (entry.category) {
-    case 'image':
-      return <FileImageIcon className="ic14" />;
-    case 'video':
-      return <FileVideoIcon className="ic14" />;
-    case 'audio':
-      return <FileAudioIcon className="ic14" />;
-    case 'code':
-      return <FileCodeIcon className="ic14" />;
-    case 'archive':
-      return <FileArchiveIcon className="ic14" />;
-    case 'document':
-      return <FileDocIcon className="ic14" />;
-    case 'app':
-      return <FileExeIcon className="ic14" />;
-    default:
-      return <FileSvg className="ic14" />;
-  }
-}
 
 interface MillerColumnPaneProps {
   colIndex: number;
@@ -421,7 +386,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                         <img src={thumbUri} alt="" className="exp-row-thumb" draggable={false} />
                       ) : (
                         <span className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}`} aria-hidden="true">
-                          {renderSmallEntryIcon(entry)}
+                          {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14')}
                         </span>
                       )}
                       <MillerInlineRenameInput
@@ -462,7 +427,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                       <img src={thumbUri} alt="" className="exp-row-thumb" draggable={false} />
                     ) : (
                       <span className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}`} aria-hidden="true">
-                        {renderSmallEntryIcon(entry)}
+                        {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14')}
                       </span>
                     )}
                     <span className="exp-miller-item-name">{entry.name}</span>

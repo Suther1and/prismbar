@@ -1,5 +1,10 @@
 import React, { useEffect, useRef } from 'react';
-import { formatFileDate, formatFileSize, getEntryTypeLabel } from '../../lib/fileExplorerLogic';
+import {
+  formatFileDate,
+  formatFileSize,
+  formatFolderSizeLabel,
+  getEntryTypeLabel,
+} from '../../lib/fileExplorerLogic';
 import type { FolderSizeUpdate, ItemPropertiesDetails, Sha256Result } from '../../lib/ipc';
 import { CloseWindowIcon, CopyIcon, ExternalWindowIcon, FileSvg, FolderSvg } from '../Icons';
 
@@ -174,9 +179,7 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                           </button>
                         </span>
                       ) : resolvedFolderSize && !resolvedFolderSize.error ? (
-                        <span>
-                          {`${resolvedFolderSize.truncated ? '> ' : ''}${formatFileSize(resolvedFolderSize.sizeBytes, false)} · ${resolvedFolderSize.itemCount} элем.`}
-                        </span>
+                        <span>{formatFolderSizeLabel(resolvedFolderSize)}</span>
                       ) : (
                         <button
                           type="button"

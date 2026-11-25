@@ -20,10 +20,13 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, '/');
-          // Keep all stylesheets and view components in the entry chunk so Rollup
+          // Keep all stylesheets in the entry chunk (`cssCodeSplit: false`) so Rollup
           // preserves exact `fonts.css -> tokens.css -> themes.css -> view CSS` cascade order.
           if (normalized.endsWith('.css')) {
             return undefined;
+          }
+          if (normalized.includes('/src/components/explorer/')) {
+            return 'view-explorer';
           }
           if (normalized.includes('/node_modules/pdfjs-dist/')) {
             return 'vendor-pdfjs';

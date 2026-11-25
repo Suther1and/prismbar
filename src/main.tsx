@@ -9,6 +9,7 @@ import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';
 import { DesktopHostView, OverlayHostView } from './components/ShellHostFrame';
 import { ExplorerView } from './components/explorer/ExplorerView';
+import './styles/obsidian-explorer.css';
 import {
   applyThemeProfileToDocument,
   DEFAULT_THEME_PROFILE,

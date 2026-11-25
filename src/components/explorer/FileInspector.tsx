@@ -2,24 +2,15 @@ import React from 'react';
 import {
   formatFileDate,
   formatFileSize,
+  formatFolderSizeLabel,
+  formatItemCountRu,
   getEntryTypeLabel,
   type FileEntry,
 } from '../../lib/fileExplorerLogic';
 import { isVirtualLocation, normalizeLocationKey } from '../../lib/explorerSessionLogic';
 import type { FolderSizeUpdate, ItemInspectorDetails, Sha256Result } from '../../lib/ipc';
-import {
-  CloseWindowIcon,
-  CopyIcon,
-  FileArchiveIcon,
-  FileAudioIcon,
-  FileCodeIcon,
-  FileDocIcon,
-  FileExeIcon,
-  FileImageIcon,
-  FileSvg,
-  FileVideoIcon,
-  FolderSvg,
-} from '../Icons';
+import { CloseWindowIcon, CopyIcon, FileSvg, FolderSvg } from '../Icons';
+import { renderFileCategoryIcon } from './explorerIcons';
 
 export interface FileInspectorProps {
   variant?: 'sidebar' | 'miller';
@@ -41,47 +32,10 @@ export interface FileInspectorProps {
   onCancelFolderSize: () => void;
   onOpenEntry: (entry: FileEntry) => void;
   onClose?: () => void;
-  /** Optional future extension slot (Story 2.5 QuickLook) — omitted in Story 2.2 so zero dead buttons render. */
+  /** Optional QuickLook trigger slot (wired by ExplorerView; omitted when QuickLook is unavailable). */
   onOpenQuickLook?: (entry: FileEntry) => void;
-  /** Optional future extension slot (Story 3.4 Lock Inspector) — omitted in Story 2.2 so zero dead buttons render. */
+  /** Optional Lock Inspector handoff slot (wired in Epic 3 Story 3.4; omitted until active so zero dead buttons render). */
   onInspectLock?: (path: string) => void;
-}
-
-function renderLargeCategoryGlyph(category: string, isDir: boolean): React.ReactNode {
-  if (isDir || category === 'folder') return <FolderSvg className="ic24" />;
-  switch (category) {
-    case 'image':
-      return <FileImageIcon className="ic24" />;
-    case 'video':
-      return <FileVideoIcon className="ic24" />;
-    case 'audio':
-      return <FileAudioIcon className="ic24" />;
-    case 'code':
-      return <FileCodeIcon className="ic24" />;
-    case 'archive':
-      return <FileArchiveIcon className="ic24" />;
-    case 'document':
-      return <FileDocIcon className="ic24" />;
-    case 'app':
-      return <FileExeIcon className="ic24" />;
-    default:
-      return <FileSvg className="ic24" />;
-  }
-}
-
-function formatItemCountShort(count: number): string {
-  const abs = Math.abs(count) % 100;
-  const last = abs % 10;
-  if (abs > 10 && abs < 20) return `${count} элементов`;
-  if (last === 1) return `${count} элемент`;
-  if (last >= 2 && last <= 4) return `${count} элемента`;
-  return `${count} элементов`;
-}
-
-function formatFolderSizeLabel(update: FolderSizeUpdate): string {
-  const base = formatFileSize(update.sizeBytes, false);
-  const prefix = update.truncated ? '> ' : '';
-  return `${prefix}${base} · ${formatItemCountShort(update.itemCount)}`;
 }
 
 export const FileInspector: React.FC<FileInspectorProps> = ({
@@ -290,7 +244,7 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
         ) : (
           <div className="exp-insp-glyph-wrap">
             <div className={`exp-insp-glyph${effectiveIsDir ? ' is-folder' : ''}`} aria-hidden="true">
-              {renderLargeCategoryGlyph(effectiveCategory, effectiveIsDir)}
+              {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
             </div>
             <span className="exp-insp-ext-badge exp-mono">
               {effectiveIsDir
@@ -367,7 +321,7 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
                 <div className="exp-kv-row">
                   <span className="exp-kv-k">Содержимое</span>
                   <span className="exp-kv-v">
-                    {formatItemCountShort(matchedDetails.directChildCount)}
+                    {formatItemCountRu(matchedDetails.directChildCount)}
                   </span>
                 </div>
               )}

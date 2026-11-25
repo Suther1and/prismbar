@@ -3,6 +3,8 @@ import {
   computeVirtualListRange,
   formatFileDate,
   formatFileSize,
+  formatFolderSizeLabel,
+  formatItemCountRu,
   getEntryTypeLabel,
   type FileEntry,
 } from '../../lib/fileExplorerLogic';
@@ -35,19 +37,15 @@ import {
   CloseWindowIcon,
   CopyIcon,
   ExternalWindowIcon,
-  FileArchiveIcon,
   FileAudioIcon,
-  FileCodeIcon,
   FileDocIcon,
-  FileExeIcon,
   FileImageIcon,
-  FileSvg,
   FileVideoIcon,
-  FolderSvg,
   PauseIcon,
   PlaySmallIcon,
   VolIcon,
 } from '../Icons';
+import { renderFileCategoryIcon } from './explorerIcons';
 
 export interface QuickLookModalProps {
   entry: FileEntry;
@@ -109,43 +107,6 @@ function decodeBase64PdfDataUri(uri: string): Uint8Array | null {
   } catch {
     return null;
   }
-}
-
-function renderCategoryIcon(category: string, isDir: boolean, className = 'ic16'): React.ReactNode {
-  if (isDir || category === 'folder') return <FolderSvg className={className} />;
-  switch (category) {
-    case 'image':
-      return <FileImageIcon className={className} />;
-    case 'video':
-      return <FileVideoIcon className={className} />;
-    case 'audio':
-      return <FileAudioIcon className={className} />;
-    case 'code':
-      return <FileCodeIcon className={className} />;
-    case 'archive':
-      return <FileArchiveIcon className={className} />;
-    case 'document':
-      return <FileDocIcon className={className} />;
-    case 'app':
-      return <FileExeIcon className={className} />;
-    default:
-      return <FileSvg className={className} />;
-  }
-}
-
-function formatItemCountShort(count: number): string {
-  const abs = Math.abs(count) % 100;
-  const last = abs % 10;
-  if (abs > 10 && abs < 20) return `${count} элементов`;
-  if (last === 1) return `${count} элемент`;
-  if (last >= 2 && last <= 4) return `${count} элемента`;
-  return `${count} элементов`;
-}
-
-function formatFolderSizeLabel(update: FolderSizeUpdate): string {
-  const base = formatFileSize(update.sizeBytes, false);
-  const prefix = update.truncated ? '> ' : '';
-  return `${prefix}${base} · ${formatItemCountShort(update.itemCount)}`;
 }
 
 // ======================= PDF STAGE (LAZY BUNDLED PDFJS-DIST CANVAS) =======================
@@ -1190,7 +1151,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     matchedSession?.directChildCount !== null &&
     matchedSession?.directChildCount !== undefined
   ) {
-    metaParts.push(formatItemCountShort(matchedSession.directChildCount));
+    metaParts.push(formatItemCountRu(matchedSession.directChildCount));
   }
 
   return (
@@ -1231,7 +1192,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 className={`exp-ql-head-icon${effectiveIsDir ? ' is-folder' : ''}`}
                 aria-hidden="true"
               >
-                {renderCategoryIcon(effectiveCategory, effectiveIsDir, 'ic16')}
+                {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic16')}
               </span>
               <div className="exp-ql-head-titles">
                 <div className="exp-ql-title" title={effectiveName}>
@@ -1269,7 +1230,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
             {error && !matchedSession ? (
               <div className="exp-ql-fallback" role="alert">
                 <div className="exp-ql-fallback-icon" aria-hidden="true">
-                  {renderCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
+                  {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
                 </div>
                 <div className="exp-ql-fallback-title">Не удалось открыть предпросмотр</div>
                 <div className="exp-ql-fallback-sub">{error}</div>
@@ -1293,7 +1254,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                   />
                 ) : (
                   <div className="exp-ql-fallback-icon" aria-hidden="true">
-                    {renderCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
+                    {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
                   </div>
                 )}
                 <div className="exp-ql-loading-note">Подготовка просмотра…</div>
@@ -1493,7 +1454,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                     className={`exp-ql-summary-glyph${effectiveIsDir ? ' is-folder' : ''}`}
                     aria-hidden="true"
                   >
-                    {renderCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
+                    {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
                   </div>
                   <div className="exp-ql-summary-id">
                     <div className="exp-ql-summary-name">{effectiveName}</div>
@@ -1522,7 +1483,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                           <div className="exp-kv-row">
                             <span className="exp-kv-k">Содержимое</span>
                             <span className="exp-kv-v exp-mono">
-                              {formatItemCountShort(matchedSession.directChildCount)}
+                              {formatItemCountRu(matchedSession.directChildCount)}
                             </span>
                           </div>
                         )}

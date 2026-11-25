@@ -1434,7 +1434,7 @@ pub fn eject_drive(path: &str) -> Result<(), String> {
             break;
         }
         if attempt + 1 < EJECT_LOCK_RETRIES {
-            std::thread::sleep(Duration::from_millis(EJECT_LOCK_RETRY_MS));
+            thread::sleep(Duration::from_millis(EJECT_LOCK_RETRY_MS));
         }
     }
     if !locked {
@@ -1469,7 +1469,7 @@ pub fn eject_drive(path: &str) -> Result<(), String> {
             handle_guard.raw(),
             IOCTL_STORAGE_MEDIA_REMOVAL,
             Some(&allow_removal as *const PREVENT_MEDIA_REMOVAL as *const std::ffi::c_void),
-            std::mem::size_of::<PREVENT_MEDIA_REMOVAL>() as u32,
+            size_of::<PREVENT_MEDIA_REMOVAL>() as u32,
             None,
             0,
             Some(&mut bytes_returned),
@@ -1520,7 +1520,7 @@ fn hbitmap_to_png_data_url(hbm: HBITMAP, opaque_if_no_alpha: bool) -> Option<Str
         let mut bm = BITMAP::default();
         let got = GetObjectW(
             hbm,
-            std::mem::size_of::<BITMAP>() as i32,
+            size_of::<BITMAP>() as i32,
             Some(&mut bm as *mut BITMAP as *mut std::ffi::c_void),
         );
         if got == 0 {
@@ -1533,7 +1533,7 @@ fn hbitmap_to_png_data_url(hbm: HBITMAP, opaque_if_no_alpha: bool) -> Option<Str
         }
 
         let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = w;
         bmi.bmiHeader.biHeight = -h; // top-down
         bmi.bmiHeader.biPlanes = 1;
@@ -2021,14 +2021,14 @@ pub fn build_cf_hdrop_payload_bytes(paths: &[String]) -> Result<Vec<u8>, String>
     }
 
     let dropfiles = DROPFILES {
-        pFiles: std::mem::size_of::<DROPFILES>() as u32,
+        pFiles: size_of::<DROPFILES>() as u32,
         pt: POINT { x: 0, y: 0 },
         fNC: BOOL(0),
         fWide: BOOL(1),
     };
     let wide_chars = encode_double_null_utf16(&normalized);
 
-    let header_size = std::mem::size_of::<DROPFILES>();
+    let header_size = size_of::<DROPFILES>();
     let total_bytes = header_size + wide_chars.len() * 2;
     let mut bytes = vec![0u8; total_bytes];
 
@@ -2054,7 +2054,7 @@ unsafe fn open_clipboard_with_retry(attempts: usize, delay_ms: u64) -> bool {
             return true;
         }
         if attempt + 1 < attempts && delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
+            thread::sleep(Duration::from_millis(delay_ms));
         }
     }
     false
@@ -2079,7 +2079,7 @@ pub fn build_drop_effect_bytes(operation: &str) -> Result<[u8; 4], String> {
 
 /// Parses a Windows `CF_HDROP` memory payload (`DROPFILES` + UTF-16LE/ANSI double-null list).
 pub fn parse_cf_hdrop_payload_bytes(bytes: &[u8]) -> Vec<String> {
-    let header_size = std::mem::size_of::<DROPFILES>();
+    let header_size = size_of::<DROPFILES>();
     if bytes.len() < header_size {
         return Vec::new();
     }
@@ -5797,15 +5797,17 @@ impl ExplorerTransferManager {
                 };
 
                 run_transfer_job(
-                    job_id_thread,
-                    operation,
-                    sources,
-                    source_dir,
-                    target_dir,
-                    ctrl,
-                    undo_arc,
-                    folder_sizes_arc,
-                    vis_threshold,
+                    TransferJobParams {
+                        job_id: job_id_thread,
+                        operation,
+                        sources,
+                        source_dir,
+                        target_dir,
+                        ctrl,
+                        undo: undo_arc,
+                        folder_sizes: folder_sizes_arc,
+                        visibility_threshold: vis_threshold,
+                    },
                     emit,
                 );
             })
@@ -5852,8 +5854,7 @@ fn measure_source_bytes(path: &Path) -> u64 {
     total
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_transfer_job<F>(
+struct TransferJobParams {
     job_id: String,
     operation: String,
     sources: Vec<String>,
@@ -5863,10 +5864,61 @@ fn run_transfer_job<F>(
     undo: Arc<ExplorerUndoStack>,
     folder_sizes: Arc<ExplorerFolderSizeManager>,
     visibility_threshold: Duration,
-    emit: F,
-) where
+}
+
+struct ZipCompressJobParams {
+    job_id: String,
+    sources: Vec<String>,
+    target_dir: String,
+    archive_name: String,
+    final_archive_path: String,
+    ctrl: Arc<TransferJobControl>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+    visibility_threshold: Duration,
+}
+
+struct ZipExtractJobParams {
+    job_id: String,
+    archive_norm: String,
+    target_dir: String,
+    ctrl: Arc<TransferJobControl>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+    visibility_threshold: Duration,
+}
+
+fn compute_transfer_speed_eta(
+    transferred: u64,
+    total_bytes: u64,
+    active_dur: Duration,
+) -> (u64, Option<u64>) {
+    let secs = active_dur.as_secs_f64();
+    if secs <= 0.005 || transferred == 0 {
+        return (0, None);
+    }
+    let speed = (transferred as f64 / secs) as u64;
+    if speed == 0 {
+        return (0, None);
+    }
+    let rem = total_bytes.saturating_sub(transferred);
+    let eta = Some(rem.saturating_add(speed - 1) / speed);
+    (speed, eta)
+}
+
+fn run_transfer_job<F>(params: TransferJobParams, emit: F)
+where
     F: Fn(TransferProgressEvent) + Send + Sync + 'static,
 {
+    let TransferJobParams {
+        job_id,
+        operation,
+        sources,
+        source_dir,
+        target_dir,
+        ctrl,
+        undo,
+        folder_sizes,
+        visibility_threshold,
+    } = params;
     let total_items = sources.len();
     let total_bytes: u64 = sources
         .iter()
@@ -5886,20 +5938,6 @@ fn run_transfer_job<F>(
     let mut affected_dirs: HashSet<String> = HashSet::new();
     affected_dirs.insert(target_dir.clone());
     let mut apply_all_decision: Option<ConflictDecision> = None;
-
-    let compute_speed_eta = |transferred: u64, active_dur: Duration| -> (u64, Option<u64>) {
-        let secs = active_dur.as_secs_f64();
-        if secs <= 0.005 || transferred == 0 {
-            return (0, None);
-        }
-        let speed = (transferred as f64 / secs) as u64;
-        if speed == 0 {
-            return (0, None);
-        }
-        let rem = total_bytes.saturating_sub(transferred);
-        let eta = Some(rem.saturating_add(speed - 1) / speed);
-        (speed, eta)
-    };
 
     let mut emit_state = |status: &str,
                           force: bool,
@@ -5926,7 +5964,7 @@ fn run_transfer_job<F>(
             return;
         }
         last_emit = Instant::now();
-        let (speed, eta) = compute_speed_eta(xfer_bytes, active_dur);
+        let (speed, eta) = compute_transfer_speed_eta(xfer_bytes, total_bytes, active_dur);
         let mut dirs_vec: Vec<String> = aff_dirs.iter().cloned().collect();
         dirs_vec.sort_by(|a, b| natural_cmp(a, b));
         emit(TransferProgressEvent {
@@ -7760,14 +7798,16 @@ impl ExplorerTransferManager {
                 };
 
                 run_zip_compress_job(
-                    job_id_thread,
-                    sources,
-                    target_dir,
-                    archive_name,
-                    final_archive_path,
-                    ctrl,
-                    folder_sizes_arc,
-                    vis_threshold,
+                    ZipCompressJobParams {
+                        job_id: job_id_thread,
+                        sources,
+                        target_dir,
+                        archive_name,
+                        final_archive_path,
+                        ctrl,
+                        folder_sizes: folder_sizes_arc,
+                        visibility_threshold: vis_threshold,
+                    },
                     emit,
                 );
             })
@@ -7864,12 +7904,14 @@ impl ExplorerTransferManager {
                 };
 
                 run_zip_extract_job(
-                    job_id_thread,
-                    archive_norm,
-                    target_dir,
-                    ctrl,
-                    folder_sizes_arc,
-                    vis_threshold,
+                    ZipExtractJobParams {
+                        job_id: job_id_thread,
+                        archive_norm,
+                        target_dir,
+                        ctrl,
+                        folder_sizes: folder_sizes_arc,
+                        visibility_threshold: vis_threshold,
+                    },
                     emit,
                 );
             })
@@ -7879,20 +7921,20 @@ impl ExplorerTransferManager {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_zip_compress_job<F>(
-    job_id: String,
-    sources: Vec<String>,
-    target_dir: String,
-    archive_name: String,
-    final_archive_path: String,
-    ctrl: Arc<TransferJobControl>,
-    folder_sizes: Arc<ExplorerFolderSizeManager>,
-    visibility_threshold: Duration,
-    emit: F,
-) where
+fn run_zip_compress_job<F>(params: ZipCompressJobParams, emit: F)
+where
     F: Fn(TransferProgressEvent) + Send + Sync + 'static,
 {
+    let ZipCompressJobParams {
+        job_id,
+        sources,
+        target_dir,
+        archive_name,
+        final_archive_path,
+        ctrl,
+        folder_sizes,
+        visibility_threshold,
+    } = params;
     let pid = std::process::id();
     let temp_name = format!(".__prismbar_zip_{pid}_{job_id}.tmp");
     let temp_path = join_windows_child(&target_dir, &temp_name);
@@ -7957,18 +7999,7 @@ fn run_zip_compress_job<F>(
             return;
         }
         last_emit = Instant::now();
-        let secs = active_dur.as_secs_f64();
-        let (speed, eta) = if secs > 0.005 && xfer_bytes > 0 {
-            let sp = (xfer_bytes as f64 / secs) as u64;
-            if sp > 0 {
-                let rem = total_bytes.saturating_sub(xfer_bytes);
-                (sp, Some(rem.saturating_add(sp - 1) / sp))
-            } else {
-                (0, None)
-            }
-        } else {
-            (0, None)
-        };
+        let (speed, eta) = compute_transfer_speed_eta(xfer_bytes, total_bytes, active_dur);
         emit(TransferProgressEvent {
             job_id: job_id.clone(),
             operation: "zip".to_string(),
@@ -8253,18 +8284,18 @@ fn run_zip_compress_job<F>(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_zip_extract_job<F>(
-    job_id: String,
-    archive_norm: String,
-    target_dir: String,
-    ctrl: Arc<TransferJobControl>,
-    folder_sizes: Arc<ExplorerFolderSizeManager>,
-    visibility_threshold: Duration,
-    emit: F,
-) where
+fn run_zip_extract_job<F>(params: ZipExtractJobParams, emit: F)
+where
     F: Fn(TransferProgressEvent) + Send + Sync + 'static,
 {
+    let ZipExtractJobParams {
+        job_id,
+        archive_norm,
+        target_dir,
+        ctrl,
+        folder_sizes,
+        visibility_threshold,
+    } = params;
     let started_at = Instant::now();
     let mut active_duration = Duration::ZERO;
     let mut last_tick = Instant::now();
@@ -8393,18 +8424,7 @@ fn run_zip_extract_job<F>(
             return;
         }
         last_emit = Instant::now();
-        let secs = active_dur.as_secs_f64();
-        let (speed, eta) = if secs > 0.005 && xfer_bytes > 0 {
-            let sp = (xfer_bytes as f64 / secs) as u64;
-            if sp > 0 {
-                let rem = total_bytes.saturating_sub(xfer_bytes);
-                (sp, Some(rem.saturating_add(sp - 1) / sp))
-            } else {
-                (0, None)
-            }
-        } else {
-            (0, None)
-        };
+        let (speed, eta) = compute_transfer_speed_eta(xfer_bytes, total_bytes, active_dur);
         emit(TransferProgressEvent {
             job_id: job_id.clone(),
             operation: "unzip".to_string(),
@@ -9440,7 +9460,7 @@ fn probe_dynamic_icontextmenu_verbs_with_timeout(
                 }
                 let mut text_buf = [0u16; 256];
                 let mut mii = MENUITEMINFOW {
-                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
                     fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
                     dwTypeData: PWSTR(text_buf.as_mut_ptr()),
                     cch: text_buf.len() as u32,
@@ -10068,7 +10088,7 @@ pub fn invoke_shell_verb_on_sta(
     for pos in 0..count.max(0) {
         let mut text_buf = [0u16; 256];
         let mut mii = MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
             fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU,
             dwTypeData: PWSTR(text_buf.as_mut_ptr()),
             cch: text_buf.len() as u32,
@@ -10108,7 +10128,7 @@ pub fn invoke_shell_verb_on_sta(
 
     let dir_w = dir_norm.as_deref().map(wide);
     let ici = CMINVOKECOMMANDINFOEX {
-        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: SEE_MASK_UNICODE,
         hwnd: owner_hwnd,
         lpVerb: PCSTR(offset as usize as *const u8),
@@ -10171,7 +10191,7 @@ fn ensure_native_ctx_host_class(hinstance: HINSTANCE) -> Result<Vec<u16>, String
     let class_name = wide("PrismBarNativeCtxHost");
     let ok = *NATIVE_CTX_CLASS_REGISTERED.get_or_init(|| unsafe {
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(native_ctx_host_wnd_proc),
             hInstance: hinstance,
             lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -10341,7 +10361,7 @@ pub fn show_native_context_menu_on_sta(
     let verb = query_icontextmenu_canonical_verb(&cm, offset);
     let dir_w = wide(&dir_norm);
     let ici = CMINVOKECOMMANDINFOEX {
-        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
         hwnd: if owner_hwnd.0.is_null() {
             helper_hwnd
@@ -11597,7 +11617,7 @@ mod tests {
     #[test]
     fn cf_hdrop_payload_and_explorer_args_format_cleanly() {
         let bytes = build_cf_hdrop_payload_bytes(&[r"C:\Temp\a.txt".to_string()]).unwrap();
-        assert_eq!(std::mem::size_of::<DROPFILES>(), 20);
+        assert_eq!(size_of::<DROPFILES>(), 20);
         let p_files = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         let f_wide = i32::from_le_bytes(bytes[16..20].try_into().unwrap());
         assert_eq!(p_files, 20);
@@ -13384,5 +13404,40 @@ mod tests {
         assert!(virt_sess.cached_sha256.is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story26_compute_transfer_speed_eta_handles_zero_tiny_normal_and_done() {
+        // Zero or <= 5ms active duration or zero transferred bytes yield (0, None)
+        assert_eq!(compute_transfer_speed_eta(0, 10_000, Duration::from_secs(2)), (0, None));
+        assert_eq!(compute_transfer_speed_eta(1024, 10_000, Duration::ZERO), (0, None));
+        assert_eq!(
+            compute_transfer_speed_eta(1024, 10_000, Duration::from_millis(5)),
+            (0, None)
+        );
+        // Sub-1 byte/sec truncates to 0 speed -> (0, None) without divide-by-zero
+        assert_eq!(
+            compute_transfer_speed_eta(1, 10_000, Duration::from_secs(10)),
+            (0, None)
+        );
+        // Exact division: 500 B in 1s with 500 B remaining -> 500 B/s, ETA 1s
+        assert_eq!(
+            compute_transfer_speed_eta(500, 1000, Duration::from_secs(1)),
+            (500, Some(1))
+        );
+        // Ceiling division: 500 B in 1s with 501 B remaining -> 500 B/s, ETA 2s
+        assert_eq!(
+            compute_transfer_speed_eta(500, 1001, Duration::from_secs(1)),
+            (500, Some(2))
+        );
+        // Completed or over-transferred bytes saturate remaining to 0 -> ETA 0s
+        assert_eq!(
+            compute_transfer_speed_eta(2048, 2048, Duration::from_secs(2)),
+            (1024, Some(0))
+        );
+        assert_eq!(
+            compute_transfer_speed_eta(4096, 2048, Duration::from_secs(2)),
+            (2048, Some(0))
+        );
     }
 }

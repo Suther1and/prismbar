@@ -7,9 +7,6 @@ import React, {
   useState,
 } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import '../../styles/shell-host.css';
-import '../../styles/style-studio.css';
-import '../../styles/obsidian-explorer.css';
 import {
   canGoBack,
   canGoForward,
@@ -20,6 +17,7 @@ import {
   defaultSortDirForField,
   formatFileDate,
   formatFileSize,
+  formatObjectCountRu,
   getEntryTypeLabel,
   navigateHistoryBack,
   navigateHistoryForward,
@@ -220,11 +218,8 @@ import {
   DriveIcon,
   ExternalWindowIcon,
   EyeIcon,
-  FileArchiveIcon,
-  FileAudioIcon,
   FileCodeIcon,
   FileDocIcon,
-  FileExeIcon,
   FileImageIcon,
   FileSvg,
   FileVideoIcon,
@@ -240,6 +235,7 @@ import {
   SearchIcon,
   TrashIcon,
 } from '../Icons';
+import { renderFileCategoryIcon } from './explorerIcons';
 import { BatchRenameModal } from './BatchRenameModal';
 import { ExplorerContextMenu } from './ExplorerContextMenu';
 import { FileInspector } from './FileInspector';
@@ -501,15 +497,6 @@ function formatGigabytes(bytes: number): string {
   return `${gb >= 100 ? Math.round(gb) : gb.toFixed(1)} ГБ`;
 }
 
-function formatCountRu(count: number): string {
-  const abs = Math.abs(count) % 100;
-  const last = abs % 10;
-  if (abs > 10 && abs < 20) return `${count} объектов`;
-  if (last === 1) return `${count} объект`;
-  if (last >= 2 && last <= 4) return `${count} объекта`;
-  return `${count} объектов`;
-}
-
 function driveUsageStats(drive: DriveEntry): {
   ratio: number;
   usedBytes: number;
@@ -522,30 +509,6 @@ function driveUsageStats(drive: DriveEntry): {
   const ratio = Math.min(1, Math.max(0, usedBytes / drive.totalBytes));
   const levelClass = ratio >= 0.92 ? 'is-danger' : ratio >= 0.8 ? 'is-warn' : '';
   return { ratio, usedBytes, levelClass };
-}
-
-function renderEntryIcon(entry: FileEntry, className: string): React.ReactNode {
-  if (entry.isDir || entry.category === 'folder') {
-    return <FolderSvg className={className} />;
-  }
-  switch (entry.category) {
-    case 'image':
-      return <FileImageIcon className={className} />;
-    case 'video':
-      return <FileVideoIcon className={className} />;
-    case 'audio':
-      return <FileAudioIcon className={className} />;
-    case 'code':
-      return <FileCodeIcon className={className} />;
-    case 'archive':
-      return <FileArchiveIcon className={className} />;
-    case 'document':
-      return <FileDocIcon className={className} />;
-    case 'app':
-      return <FileExeIcon className={className} />;
-    default:
-      return <FileSvg className={className} />;
-  }
 }
 
 function renderQuickRootGlyph(kind: string): React.ReactNode {
@@ -1253,7 +1216,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                       <img src={thumbUri} alt="" className="exp-row-thumb" draggable={false} />
                     ) : (
                       <span className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}`} aria-hidden="true">
-                        {renderEntryIcon(entry, 'ic16')}
+                        {renderFileCategoryIcon(entry.category, entry.isDir, 'ic16')}
                       </span>
                     )}
                     {isRenaming ? (
@@ -1363,7 +1326,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                           draggable={false}
                         />
                       ) : (
-                        renderEntryIcon(entry, 'ic24')
+                        renderFileCategoryIcon(entry.category, entry.isDir, 'ic24')
                       )}
                     </div>
                     {isRenaming ? (
@@ -4810,10 +4773,10 @@ export const ExplorerView: React.FC = () => {
               const name = ev.completedPaths[0]?.split('\\').pop() || 'архив';
               showToast(`Архив создан: ${name}`);
             } else if (ev.operation === 'unzip') {
-              showToast(`Архив распакован: ${formatCountRu(ev.completedPaths.length)}`);
+              showToast(`Архив распакован: ${formatObjectCountRu(ev.completedPaths.length)}`);
             } else {
               const verb = ev.operation === 'move' ? 'Перемещено' : 'Скопировано';
-              showToast(`${verb}: ${formatCountRu(ev.completedPaths.length)}`);
+              showToast(`${verb}: ${formatObjectCountRu(ev.completedPaths.length)}`);
             }
           }
         }
@@ -4928,10 +4891,10 @@ export const ExplorerView: React.FC = () => {
           clipboardHasFilesRef.current = true;
           if (operation === 'cut') {
             setCutPathSet(new Set(paths.map(normalizeLocationKey)));
-            showToast(`Вырезано: ${formatCountRu(paths.length)}`);
+            showToast(`Вырезано: ${formatObjectCountRu(paths.length)}`);
           } else {
             setCutPathSet(new Set());
-            showToast(`Скопировано в буфер: ${formatCountRu(paths.length)}`);
+            showToast(`Скопировано в буфер: ${formatObjectCountRu(paths.length)}`);
           }
         } catch (err) {
           showToast(formatIpcError(err));
@@ -4990,7 +4953,7 @@ export const ExplorerView: React.FC = () => {
             return next.size === prev.size ? prev : next;
           });
           await refreshDirectoriesAfterMutation(Array.from(parentDirs));
-          showToast(`Перемещено в корзину: ${formatCountRu(count)} (Ctrl+Z — отменить)`);
+          showToast(`Перемещено в корзину: ${formatObjectCountRu(count)} (Ctrl+Z — отменить)`);
         } catch (err) {
           showToast(formatIpcError(err));
         }
@@ -5037,7 +5000,7 @@ export const ExplorerView: React.FC = () => {
           if (par) parentDirs.add(par);
         }
         await refreshDirectoriesAfterMutation(Array.from(parentDirs));
-        showToast(`Удалено безвозвратно: ${formatCountRu(count)}`);
+        showToast(`Удалено безвозвратно: ${formatObjectCountRu(count)}`);
       } catch (err) {
         if (!mountedRef.current) return;
         setPermanentDeleteSubmitting(false);
@@ -5794,10 +5757,10 @@ export const ExplorerView: React.FC = () => {
               clipboardHasFilesRef.current = true;
               if (op === 'cut') {
                 setCutPathSet(new Set(clean.map(normalizeLocationKey)));
-                showToast(`Вырезано: ${formatCountRu(clean.length)}`);
+                showToast(`Вырезано: ${formatObjectCountRu(clean.length)}`);
               } else {
                 setCutPathSet(new Set());
-                showToast(`Скопировано в буфер: ${formatCountRu(clean.length)}`);
+                showToast(`Скопировано в буфер: ${formatObjectCountRu(clean.length)}`);
               }
             } catch (err) {
               showToast(formatIpcError(err));
@@ -7228,16 +7191,16 @@ export const ExplorerView: React.FC = () => {
       }
       const deepKey = normalizeLocationKey(getMillerDeepestDir(millerTrail, leftActiveTab.path));
       const deepEntries = millerRecords[deepKey]?.listing?.entries ?? activeRawEntries;
-      return formatCountRu(deepEntries.length);
+      return formatObjectCountRu(deepEntries.length);
     }
     if (activeTab.selectedPaths.length === 0) {
       if (isSubfolderSearchMode) {
-        return `Найдено: ${formatCountRu(activeDisplayEntries.length)}`;
+        return `Найдено: ${formatObjectCountRu(activeDisplayEntries.length)}`;
       }
       if (searchOrFilterActive && activeDisplayEntries.length !== activeRawEntries.length) {
         return `Показано: ${activeDisplayEntries.length} из ${activeRawEntries.length}`;
       }
-      return formatCountRu(activeDisplayEntries.length);
+      return formatObjectCountRu(activeDisplayEntries.length);
     }
     const selSet = new Set(activeTab.selectedPaths);
     let totalBytes = 0;
@@ -8583,7 +8546,7 @@ export const ExplorerView: React.FC = () => {
         >
           <span className="exp-drag-ghost-name">
             {fileDrag.sourcePaths.length > 1
-              ? formatCountRu(fileDrag.sourcePaths.length)
+              ? formatObjectCountRu(fileDrag.sourcePaths.length)
               : fileDrag.primaryName}
           </span>
           {fileDrag.target.valid && (

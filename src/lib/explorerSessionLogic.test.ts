@@ -43,6 +43,7 @@ import {
 } from './explorerSessionLogic';
 import { RESIZE_HANDLES } from './shellHostLogic';
 import { ExplorerView } from '../components/explorer/ExplorerView';
+import { renderFileCategoryIcon } from '../components/explorer/explorerIcons';
 
 async function readTextAsset(relPath: string): Promise<string> {
   // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
@@ -422,5 +423,103 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(backToCols.dualPane).toBe(false);
     expect(backToCols.activePane).toBe('left');
     expect(backToCols.left.tabs[0].viewMode).toBe('columns');
+  });
+
+  it('locks vite.config.ts view-explorer chunking, shared category icon rendering, and obsidian-explorer.css DESIGN.md hygiene', async () => {
+    const viteCfg = await readTextAsset('../../vite.config.ts');
+    const explorerCss = await readTextAsset('../styles/obsidian-explorer.css');
+
+    // Vite chunking preserves cssCodeSplit: false and keeps .css guard before view-explorer split
+    expect(viteCfg).toContain('cssCodeSplit: false');
+    const cssGuardIdx = viteCfg.indexOf("normalized.endsWith('.css')");
+    const explorerChunkIdx = viteCfg.indexOf("normalized.includes('/src/components/explorer/')");
+    expect(cssGuardIdx).toBeGreaterThan(-1);
+    expect(explorerChunkIdx).toBeGreaterThan(cssGuardIdx);
+    expect(viteCfg).toContain("return 'view-explorer'");
+    expect(viteCfg).toContain("return 'vendor-pdfjs'");
+
+    // Cascade order: main.tsx imports fonts -> tokens -> themes -> obsidian-explorer.css
+    // (and ExplorerView in split view-explorer chunk does not pull CSS ahead of base sheets)
+    const fontsIdx = mainSrc.indexOf("import './styles/fonts.css'");
+    const tokensIdx = mainSrc.indexOf("import './styles/tokens.css'");
+    const themesIdx = mainSrc.indexOf("import './styles/themes.css'");
+    const expCssIdx = mainSrc.indexOf("import './styles/obsidian-explorer.css'");
+    expect(fontsIdx).toBeGreaterThan(-1);
+    expect(tokensIdx).toBeGreaterThan(fontsIdx);
+    expect(themesIdx).toBeGreaterThan(tokensIdx);
+    expect(expCssIdx).toBeGreaterThan(themesIdx);
+    const explorerViewSrc = await readTextAsset('../components/explorer/ExplorerView.tsx');
+    expect(explorerViewSrc).not.toMatch(/import\s+['"][^'"]+\.css['"]/);
+
+    // Shared renderFileCategoryIcon renders crisp SVG across all 9 categories and directory override
+    const categories = [
+      'folder',
+      'image',
+      'video',
+      'audio',
+      'code',
+      'archive',
+      'document',
+      'app',
+      'file',
+    ] as const;
+    for (const cat of categories) {
+      const svg = renderToStaticMarkup(
+        React.createElement(React.Fragment, null, renderFileCategoryIcon(cat, cat === 'folder', 'ic16')),
+      );
+      expect(svg).toContain('<svg');
+      expect(svg).toContain('class="ic16"');
+    }
+    const dirOverrideSvg = renderToStaticMarkup(
+      React.createElement(React.Fragment, null, renderFileCategoryIcon('file', true, 'ic24')),
+    );
+    const folderSvg = renderToStaticMarkup(
+      React.createElement(React.Fragment, null, renderFileCategoryIcon('folder', true, 'ic24')),
+    );
+    expect(dirOverrideSvg).toBe(folderSvg);
+
+    // obsidian-explorer.css enforces >= 11px typography floor
+    const fontSizes = [...explorerCss.matchAll(/font-size:\s*([0-9.]+)px/g)].map((m) =>
+      Number(m[1]),
+    );
+    expect(fontSizes.length).toBeGreaterThan(0);
+    for (const px of fontSizes) {
+      expect(px).toBeGreaterThanOrEqual(11);
+    }
+
+    // Canonical DESIGN.md fallback tokens (zero drifted fallbacks)
+    const canonicalFallbacks: Record<string, string> = {
+      '--border-hairline': 'rgba(244, 244, 246, 0.075)',
+      '--border-strong': 'rgba(244, 244, 246, 0.155)',
+      '--accent-soft': 'rgba(217, 88, 38, 0.14)',
+      '--accent-border': 'rgba(217, 88, 38, 0.36)',
+      '--accent-focus': 'rgba(217, 88, 38, 0.64)',
+      '--bg-elevated': 'rgba(24, 24, 30, 0.97)',
+      '--bg-surface-2': '#1f1f26',
+      '--radius-xs': '6px',
+      '--radius-sm': '8px',
+      '--k-ease-out': 'cubic-bezier(0.23, 1, 0.32, 1)',
+    };
+    for (const [token, expectedFallback] of Object.entries(canonicalFallbacks)) {
+      const re = new RegExp(`var\\(${token},\\s*((?:[^()]|\\([^()]*\\))+)\\)`, 'g');
+      const matches = [...explorerCss.matchAll(re)];
+      expect(matches.length).toBeGreaterThan(0);
+      for (const m of matches) {
+        expect(m[1].trim()).toBe(expectedFallback);
+      }
+    }
+
+    // Drop-target rules use .exp-chassis specificity with zero !important hacks
+    const dropTargetBlock = explorerCss.match(
+      /\.exp-chassis \.exp-file-row\.is-drop-target[\s\S]*?\}/,
+    );
+    expect(dropTargetBlock).not.toBeNull();
+    expect(dropTargetBlock?.[0]).not.toContain('!important');
+    expect(explorerCss).not.toMatch(/is-drop-target[\s\S]{0,300}!important/);
+
+    // Context menu back-link uses WCAG AA --accent-hover (#e56c3c, >= 4.5:1 on --bg-elevated)
+    const subheadBack = explorerCss.match(/\.exp-ctx-subhead-back\s*\{([^}]*)\}/);
+    expect(subheadBack).not.toBeNull();
+    expect(subheadBack?.[1]).toContain('color: var(--accent-hover, #e56c3c)');
   });
 });

@@ -11,6 +11,10 @@ import {
   filterDirectoryEntries,
   formatFileDate,
   formatFileSize,
+  formatFolderSizeLabel,
+  formatItemCountRu,
+  formatObjectCountRu,
+  formatRussianCount,
   getEntryTypeLabel,
   navigateHistoryBack,
   navigateHistoryForward,
@@ -314,5 +318,88 @@ describe('POSIX history normalization and navigation', () => {
     expect(computeScrollTopForGridIndex(25, 5, 0, 420, 140)).toBe(840 - 420);
     // Already visible grid row stays unchanged
     expect(computeScrollTopForGridIndex(5, 5, 100, 420, 140)).toBe(100);
+  });
+});
+
+describe('Russian count & folder-size formatters and Start explorer.css invariants', () => {
+  it('pluralizes Russian counts cleanly across 0..111 edge cases and sanitizes NaN/negative inputs', () => {
+    const itemCases: Array<[number, string]> = [
+      [0, '0 элементов'],
+      [1, '1 элемент'],
+      [2, '2 элемента'],
+      [4, '4 элемента'],
+      [5, '5 элементов'],
+      [11, '11 элементов'],
+      [14, '14 элементов'],
+      [21, '21 элемент'],
+      [22, '22 элемента'],
+      [25, '25 элементов'],
+      [111, '111 элементов'],
+    ];
+    for (const [count, expected] of itemCases) {
+      expect(formatItemCountRu(count)).toBe(expected);
+    }
+
+    const objectCases: Array<[number, string]> = [
+      [0, '0 объектов'],
+      [1, '1 объект'],
+      [2, '2 объекта'],
+      [4, '4 объекта'],
+      [5, '5 объектов'],
+      [11, '11 объектов'],
+      [14, '14 объектов'],
+      [21, '21 объект'],
+      [22, '22 объекта'],
+      [25, '25 объектов'],
+      [111, '111 объектов'],
+    ];
+    for (const [count, expected] of objectCases) {
+      expect(formatObjectCountRu(count)).toBe(expected);
+    }
+
+    expect(formatRussianCount(Number.NaN, 'файл', 'файла', 'файлов')).toBe('0 файлов');
+    expect(formatRussianCount(-7, 'файл', 'файла', 'файлов')).toBe('0 файлов');
+    expect(formatRussianCount(Number.POSITIVE_INFINITY, 'файл', 'файла', 'файлов')).toBe(
+      '0 файлов',
+    );
+    expect(formatRussianCount(3.9, 'файл', 'файла', 'файлов')).toBe('3 файла');
+  });
+
+  it('formats folder size summaries for both truncated and complete scans', () => {
+    expect(
+      formatFolderSizeLabel({
+        sizeBytes: 2 * 1024 * 1024,
+        itemCount: 21,
+        truncated: false,
+      }),
+    ).toBe('2 МБ · 21 элемент');
+
+    expect(
+      formatFolderSizeLabel({
+        sizeBytes: 1536,
+        itemCount: 111,
+        truncated: true,
+      }),
+    ).toBe('> 1.5 КБ · 111 элементов');
+  });
+
+  it('enforces >= 11px typography floor and readable var(--t3) breadcrumb separators in explorer.css', async () => {
+    // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
+    const fsMod = await import('node:fs');
+    const css: string = fsMod.readFileSync(
+      new URL('../styles/explorer.css', import.meta.url),
+      'utf8',
+    );
+
+    const fontSizes = [...css.matchAll(/font-size:\s*([0-9.]+)px/g)].map((m) => Number(m[1]));
+    expect(fontSizes.length).toBeGreaterThan(0);
+    for (const px of fontSizes) {
+      expect(px).toBeGreaterThanOrEqual(11);
+    }
+
+    const sepMatch = css.match(/\.fx-crumb-sep\s*\{([^}]*)\}/);
+    expect(sepMatch).not.toBeNull();
+    expect(sepMatch?.[1]).toContain('color: var(--t3)');
+    expect(sepMatch?.[1]).not.toContain('var(--t4)');
   });
 });
