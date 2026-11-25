@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { TaskManagerView } from '../components/taskmanager/TaskManagerView';
 import { LockInspectorWorkspace } from '../components/taskmanager/LockInspectorWorkspace';
+import { StartupWorkspace } from '../components/taskmanager/StartupWorkspace';
 import {
   PerformanceWorkspace,
   Tier3OptInModal,
@@ -12,16 +13,19 @@ import {
   buildProcessRows,
   buildTelemetryStripCells,
   buildTopConsumersForSubsystem,
+  computeStartupFilterCounts,
   createMockHelperStatus,
   createMockLockScanState,
   createMockPerformanceHistory,
   createMockProcessesSnapshot,
   createMockSensorLayer,
+  createMockStartupSnapshot,
   createMockUnifiedTelemetry,
   cycleTaskManagerSection,
   deriveHelperViewModel,
   deriveLockStatusMessage,
   deriveSensorTierSummary,
+  filterAndSortStartupEntries,
   filterTopProcesses,
   formatBytesTotalRu,
   formatClockMhzRu,
@@ -41,6 +45,9 @@ import {
   formatProcessNetRu,
   formatRamPairRu,
   formatScanPhaseRu,
+  formatStartupImpactRu,
+  formatStartupSourceBadgeRu,
+  formatStartupSourceDetailTitleRu,
   formatTempHonest,
   formatUptimeRu,
   formatWattsRu,
@@ -60,7 +67,9 @@ import {
   resolveTaskManagerShortcut,
   SAFE_PROCESS_PRIORITIES,
   selectPrimaryGpuIndex,
+  STARTUP_FILTER_OPTIONS,
   TASK_MANAGER_SECTIONS,
+  validateDroppedStartupPaths,
 } from './taskManagerLogic';
 import { buildExplorerContextMenuItems } from './explorerContextMenuLogic';
 import {
@@ -1252,5 +1261,238 @@ describe('Story 3.4 — Lock & Port Inspector parser, status model, shortcuts, S
         realEntryInVirtualDir.some((it) => it.kind === 'action' && it.id === 'inspect-lock'),
       ).toBe(false);
     }
+  });
+});
+
+describe('Story 3.5 — Startup Manager pure logic, 4 sources, filters, badges & SSR rendering', () => {
+  it('computes accurate filter counts, verbatim Russian source labels, and honest impact/delay readouts', () => {
+    const snap = createMockStartupSnapshot(true, 'populated');
+    expect(STARTUP_FILTER_OPTIONS.map((o) => o.value)).toEqual([
+      'all',
+      'folder',
+      'registry',
+      'task',
+      'system',
+    ]);
+
+    const counts = computeStartupFilterCounts(snap.entries);
+    expect(counts.all).toBe(7);
+    expect(counts.folder).toBe(3);
+    expect(counts.registry).toBe(3);
+    expect(counts.task).toBe(1);
+    expect(counts.system).toBe(4);
+    expect(counts.newCount).toBe(1);
+    expect(counts.brokenCount).toBe(2);
+
+    // Verbatim Russian source labels across all 4 sources
+    const byId = new Map(snap.entries.map((e) => [e.id, e]));
+    expect(formatStartupSourceBadgeRu(byId.get('folder:user:ObsidianSync.lnk')!)).toBe(
+      'Папка · Пользователь',
+    );
+    expect(formatStartupSourceBadgeRu(byId.get('folder:system:OldCapturePlugin.lnk')!)).toBe(
+      'Папка · Система',
+    );
+    expect(formatStartupSourceBadgeRu(byId.get('reg:hkcu:KapsulaHelper')!)).toBe(
+      'Реестр · Пользователь',
+    );
+    expect(formatStartupSourceBadgeRu(byId.get('reg:hklm:SecurityHealth')!)).toBe(
+      'Реестр · Система',
+    );
+    expect(formatStartupSourceBadgeRu(byId.get('reg:hklm32:LegacyAudioPanel')!)).toBe(
+      'Реестр · Система',
+    );
+    expect(formatStartupSourceDetailTitleRu(byId.get('reg:hklm32:LegacyAudioPanel')!)).toContain(
+      'WOW6432Node',
+    );
+    expect(formatStartupSourceBadgeRu(byId.get('task:\\PrismBar\\ElevatedHelper')!)).toBe(
+      'Планировщик',
+    );
+
+    // Honest impact/delay readout (real task delay vs honest `—`, never fake numbers)
+    expect(formatStartupImpactRu(byId.get('task:\\PrismBar\\ElevatedHelper')!)).toBe('Задержка 15 с');
+    expect(formatStartupImpactRu(byId.get('reg:hkcu:KapsulaHelper')!)).toBe('—');
+  });
+
+  it('filters by SegmentedControl tab and search query, sorting New and Broken entries prominently first', () => {
+    const snap = createMockStartupSnapshot(true, 'populated');
+
+    const allSorted = filterAndSortStartupEntries(snap.entries, 'all', '');
+    expect(allSorted[0].isNew).toBe(true);
+    expect(allSorted[1].isBroken).toBe(true);
+    expect(allSorted[2].isBroken).toBe(true);
+
+    const foldersOnly = filterAndSortStartupEntries(snap.entries, 'folder', '');
+    expect(foldersOnly.every((e) => e.sourceKind === 'folder')).toBe(true);
+    expect(foldersOnly.length).toBe(3);
+
+    const regOnly = filterAndSortStartupEntries(snap.entries, 'registry', '');
+    expect(regOnly.every((e) => e.sourceKind === 'registry')).toBe(true);
+    expect(regOnly.length).toBe(3);
+
+    const taskOnly = filterAndSortStartupEntries(snap.entries, 'task', '');
+    expect(taskOnly.length).toBe(1);
+    expect(taskOnly[0].id).toBe('task:\\PrismBar\\ElevatedHelper');
+
+    const sysOnly = filterAndSortStartupEntries(snap.entries, 'system', '');
+    expect(sysOnly.every((e) => e.scope === 'system')).toBe(true);
+    expect(sysOnly.length).toBe(4);
+
+    // Search matches name, path, args, and Russian source badge
+    expect(filterAndSortStartupEntries(snap.entries, 'all', 'wow6432node').length).toBe(1);
+    expect(filterAndSortStartupEntries(snap.entries, 'all', '--tray').length).toBe(1);
+    expect(filterAndSortStartupEntries(snap.entries, 'all', 'Планировщик').length).toBe(1);
+    expect(filterAndSortStartupEntries(snap.entries, 'all', 'nonexistent_xyz_123').length).toBe(0);
+  });
+
+  it('validates dropped Startup files strictly (.exe and .lnk only; rejects folders and other extensions)', () => {
+    const valid = validateDroppedStartupPaths([
+      'C:\\Tools\\MyApp.exe',
+      'C:\\Users\\loki2\\Desktop\\Tool.LNK',
+    ]);
+    expect(valid.validPaths).toEqual([
+      'C:\\Tools\\MyApp.exe',
+      'C:\\Users\\loki2\\Desktop\\Tool.LNK',
+    ]);
+    expect(valid.invalidPaths).toEqual([]);
+    expect(valid.errorMessage).toBeNull();
+
+    const mixed = validateDroppedStartupPaths([
+      'C:\\Tools\\MyApp.exe',
+      'C:\\Users\\loki2\\notes.txt',
+      'C:\\Folder\\',
+    ]);
+    expect(mixed.validPaths).toEqual(['C:\\Tools\\MyApp.exe']);
+    expect(mixed.invalidPaths.length).toBe(2);
+    expect(mixed.errorMessage).toContain('Пропущено');
+
+    const rejected = validateDroppedStartupPaths(['C:\\Docs\\readme.pdf', 'D:\\Games\\']);
+    expect(rejected.validPaths).toEqual([]);
+    expect(rejected.errorMessage).toBe('Поддерживаются только файлы .exe и ярлыки .lnk');
+  });
+
+  it('renders StartupWorkspace across populated, empty, drag-over, context menu, and modals with zero emoji', () => {
+    const noop = () => {};
+    const noopAsync = async () => true;
+    const snap = createMockStartupSnapshot(true, 'populated');
+
+    const populatedHtml = renderToStaticMarkup(
+      React.createElement(StartupWorkspace, {
+        snapshot: snap,
+        loading: false,
+        searchQuery: '',
+        onClearSearch: noop,
+        dragOverActive: false,
+        busyEntryIds: new Set<string>(),
+        cleaningBroken: false,
+        addingProgram: false,
+        iconMap: {},
+        onRefresh: noop,
+        onToggleEntry: noop,
+        onEditEntryArgs: noopAsync,
+        onDeleteEntry: noopAsync,
+        onCleanBrokenEntries: noop,
+        onAcknowledgeNew: noop,
+        onOpenStartupFolder: noop,
+        onOpenEntryLocation: noop,
+        onOpenEntrySource: noop,
+        onPickProgram: noop,
+        onCopyText: noop,
+      }),
+    );
+
+    expect(populatedHtml).toContain('Папка · Пользователь');
+    expect(populatedHtml).toContain('Папка · Система');
+    expect(populatedHtml).toContain('Реестр · Пользователь');
+    expect(populatedHtml).toContain('Реестр · Система');
+    expect(populatedHtml).toContain('Планировщик');
+    expect(populatedHtml).toContain('Новая запись');
+    expect(populatedHtml).toContain('Битая запись');
+    expect(populatedHtml).toContain('Очистить битые (2)');
+    expect(populatedHtml).toContain('Открыть папку автозагрузки');
+    expect(populatedHtml).toContain('Добавить программу');
+    expect(populatedHtml).toContain('Задержка 15 с');
+    expect(populatedHtml).toContain('obs-scrim-surface');
+    // Zero emoji policy
+    expect(populatedHtml).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
+
+    const dragHtml = renderToStaticMarkup(
+      React.createElement(StartupWorkspace, {
+        snapshot: snap,
+        loading: false,
+        searchQuery: '',
+        onClearSearch: noop,
+        dragOverActive: true,
+        busyEntryIds: new Set<string>(),
+        cleaningBroken: false,
+        addingProgram: false,
+        iconMap: {},
+        onRefresh: noop,
+        onToggleEntry: noop,
+        onEditEntryArgs: noopAsync,
+        onDeleteEntry: noopAsync,
+        onCleanBrokenEntries: noop,
+        onAcknowledgeNew: noop,
+        onOpenStartupFolder: noop,
+        onOpenEntryLocation: noop,
+        onOpenEntrySource: noop,
+        onPickProgram: noop,
+        onCopyText: noop,
+      }),
+    );
+    expect(dragHtml).toContain('Отпустите файл .exe или ярлык .lnk');
+
+    const ctxAndEditHtml = renderToStaticMarkup(
+      React.createElement(StartupWorkspace, {
+        snapshot: snap,
+        loading: false,
+        searchQuery: '',
+        onClearSearch: noop,
+        dragOverActive: false,
+        busyEntryIds: new Set<string>(),
+        cleaningBroken: false,
+        addingProgram: false,
+        iconMap: {},
+        previewOverlay: 'edit',
+        onRefresh: noop,
+        onToggleEntry: noop,
+        onEditEntryArgs: noopAsync,
+        onDeleteEntry: noopAsync,
+        onCleanBrokenEntries: noop,
+        onAcknowledgeNew: noop,
+        onOpenStartupFolder: noop,
+        onOpenEntryLocation: noop,
+        onOpenEntrySource: noop,
+        onPickProgram: noop,
+        onCopyText: noop,
+      }),
+    );
+    expect(ctxAndEditHtml).toContain('Аргументы запуска');
+    expect(ctxAndEditHtml).toContain('Итоговая команда');
+
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(StartupWorkspace, {
+        snapshot: createMockStartupSnapshot(true, 'empty'),
+        loading: false,
+        searchQuery: '',
+        onClearSearch: noop,
+        dragOverActive: false,
+        busyEntryIds: new Set<string>(),
+        cleaningBroken: false,
+        addingProgram: false,
+        iconMap: {},
+        onRefresh: noop,
+        onToggleEntry: noop,
+        onEditEntryArgs: noopAsync,
+        onDeleteEntry: noopAsync,
+        onCleanBrokenEntries: noop,
+        onAcknowledgeNew: noop,
+        onOpenStartupFolder: noop,
+        onOpenEntryLocation: noop,
+        onOpenEntrySource: noop,
+        onPickProgram: noop,
+        onCopyText: noop,
+      }),
+    );
+    expect(emptyHtml).toContain('Записей автозагрузки нет');
   });
 });

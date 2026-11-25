@@ -1525,6 +1525,56 @@ fn tm_pick_lock_target(_kind: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+fn tm_list_startup_entries() -> Result<serde_json::Value, String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_toggle_startup_entry(_id: String, _enabled: bool) -> Result<serde_json::Value, String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_add_startup_program(_path: String) -> Result<serde_json::Value, String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_pick_startup_program() -> Result<Option<String>, String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_edit_startup_args(_id: String, _args: String) -> Result<serde_json::Value, String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_delete_startup_entry(_id: String) -> Result<serde_json::Value, String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_clean_broken_startup_entries(_ids: Vec<String>) -> Result<serde_json::Value, String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_acknowledge_startup_new(_ids: Option<Vec<String>>) -> Result<usize, String> {
+    Ok(0)
+}
+
+#[tauri::command]
+fn tm_open_startup_source(_id: String) -> Result<(), String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_open_startup_folder(_scope: String) -> Result<(), String> {
+    Err("Менеджер автозагрузки доступен только на Windows".to_string())
+}
+
+#[tauri::command]
 fn surface_commit_ack(_surface: String, _gen: u64, _measured_height: Option<f64>) {}
 
 #[tauri::command]
@@ -3418,6 +3468,16 @@ pub fn run() {
             tm_start_lock_scan,
             tm_cancel_lock_scan,
             tm_pick_lock_target,
+            tm_list_startup_entries,
+            tm_toggle_startup_entry,
+            tm_add_startup_program,
+            tm_pick_startup_program,
+            tm_edit_startup_args,
+            tm_delete_startup_entry,
+            tm_clean_broken_startup_entries,
+            tm_acknowledge_startup_new,
+            tm_open_startup_source,
+            tm_open_startup_folder,
             surface_commit_ack,
             surface_exit_ack,
             get_backdrop_mode,

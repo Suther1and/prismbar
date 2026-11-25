@@ -15,6 +15,8 @@ import type {
   ProcessesViewMode,
   SensorLayerSnapshot,
   SensorTierMode,
+  StartupEntry,
+  StartupListSnapshot,
   TaskManagerPollIntervalMs,
   TaskManagerProcessesSnapshot,
   TaskManagerSection,
@@ -3771,4 +3773,404 @@ export function createMockLockScanState(
         holders: [],
       };
   }
+}
+
+// ======================= STORY 3.5: 4-SOURCE STARTUP MANAGER PURE LOGIC =======================
+
+export type StartupFilterTab = 'all' | 'folder' | 'registry' | 'task' | 'system';
+
+export const STARTUP_FILTER_OPTIONS: ReadonlyArray<{
+  value: StartupFilterTab;
+  label: string;
+}> = [
+  { value: 'all', label: 'Все' },
+  { value: 'folder', label: 'Папки' },
+  { value: 'registry', label: 'Реестр' },
+  { value: 'task', label: 'Планировщик' },
+  { value: 'system', label: 'Система' },
+];
+
+export interface StartupFilterCounts {
+  all: number;
+  folder: number;
+  registry: number;
+  task: number;
+  system: number;
+  newCount: number;
+  brokenCount: number;
+  enabledCount: number;
+}
+
+export function computeStartupFilterCounts(
+  entries: readonly StartupEntry[],
+): StartupFilterCounts {
+  let folder = 0;
+  let registry = 0;
+  let task = 0;
+  let system = 0;
+  let newCount = 0;
+  let brokenCount = 0;
+  let enabledCount = 0;
+
+  for (const entry of entries) {
+    if (entry.sourceKind === 'folder') folder += 1;
+    else if (entry.sourceKind === 'registry') registry += 1;
+    else if (entry.sourceKind === 'task') task += 1;
+
+    if (entry.scope === 'system') system += 1;
+    if (entry.isNew) newCount += 1;
+    if (entry.isBroken) brokenCount += 1;
+    if (entry.enabled) enabledCount += 1;
+  }
+
+  return {
+    all: entries.length,
+    folder,
+    registry,
+    task,
+    system,
+    newCount,
+    brokenCount,
+    enabledCount,
+  };
+}
+
+/**
+ * Concise verbatim Russian source/scope labels matching `DESIGN.md` & Story 3.5 contract.
+ */
+export function formatStartupSourceBadgeRu(
+  entry: Pick<StartupEntry, 'sourceKind' | 'scope' | 'sourceDetail'>,
+): string {
+  if (entry.sourceKind === 'folder') {
+    return entry.scope === 'system' ? 'Папка · Система' : 'Папка · Пользователь';
+  }
+  if (entry.sourceKind === 'registry') {
+    return entry.scope === 'system' ? 'Реестр · Система' : 'Реестр · Пользователь';
+  }
+  return 'Планировщик';
+}
+
+export function formatStartupSourceDetailTitleRu(
+  entry: Pick<StartupEntry, 'sourceDetail' | 'sourceLocation'>,
+): string {
+  if (entry.sourceDetail === 'hklm_run32') {
+    return `${entry.sourceLocation} (32-bit WOW6432Node)`;
+  }
+  return entry.sourceLocation;
+}
+
+/**
+ * Honest impact/delay readout: real `ILogonTrigger::Delay` when present,
+ * measured impact level if explicitly provided, or honest `—` (never fabricated numbers).
+ */
+export function formatStartupImpactRu(
+  entry: Pick<StartupEntry, 'delayLabel' | 'delaySecs' | 'impactLevel'>,
+): string {
+  const delay = entry.delayLabel?.trim();
+  if (delay) {
+    return `Задержка ${delay}`;
+  }
+  if (typeof entry.delaySecs === 'number' && Number.isFinite(entry.delaySecs) && entry.delaySecs > 0) {
+    return `Задержка ${Math.round(entry.delaySecs)} с`;
+  }
+  switch (entry.impactLevel) {
+    case 'high':
+      return 'Высокое';
+    case 'medium':
+      return 'Среднее';
+    case 'low':
+      return 'Низкое';
+    default:
+      return '—';
+  }
+}
+
+export function filterAndSortStartupEntries(
+  entries: readonly StartupEntry[],
+  filterTab: StartupFilterTab,
+  searchQuery: string,
+): StartupEntry[] {
+  const q = searchQuery.trim().toLowerCase();
+
+  const filtered = entries.filter((entry) => {
+    if (filterTab === 'folder' && entry.sourceKind !== 'folder') return false;
+    if (filterTab === 'registry' && entry.sourceKind !== 'registry') return false;
+    if (filterTab === 'task' && entry.sourceKind !== 'task') return false;
+    if (filterTab === 'system' && entry.scope !== 'system') return false;
+
+    if (!q) return true;
+    const badge = formatStartupSourceBadgeRu(entry).toLowerCase();
+    return (
+      entry.name.toLowerCase().includes(q) ||
+      entry.targetPath.toLowerCase().includes(q) ||
+      entry.args.toLowerCase().includes(q) ||
+      entry.rawCommand.toLowerCase().includes(q) ||
+      entry.sourceLocation.toLowerCase().includes(q) ||
+      badge.includes(q)
+    );
+  });
+
+  return [...filtered].sort((a, b) => {
+    if (a.isNew !== b.isNew) return a.isNew ? -1 : 1;
+    if (a.isBroken !== b.isBroken) return a.isBroken ? -1 : 1;
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    const byName = a.name.toLowerCase().localeCompare(b.name.toLowerCase(), 'ru');
+    if (byName !== 0) return byName;
+    return a.id.toLowerCase().localeCompare(b.id.toLowerCase());
+  });
+}
+
+export interface DroppedStartupValidation {
+  validPaths: string[];
+  invalidPaths: string[];
+  errorMessage: string | null;
+}
+
+/**
+ * Pure validator for OS drag-and-drop paths dropped onto the `Автозагрузка` workspace:
+ * accepts `.exe` and `.lnk` files only; rejects directories and unsupported extensions cleanly.
+ */
+export function validateDroppedStartupPaths(
+  paths: readonly string[],
+): DroppedStartupValidation {
+  const validPaths: string[] = [];
+  const invalidPaths: string[] = [];
+
+  for (const raw of paths) {
+    const cleaned = raw.trim().replace(/^["']|["']$/g, '').trim();
+    if (!cleaned) continue;
+    if (cleaned.endsWith('\\') || cleaned.endsWith('/')) {
+      invalidPaths.push(cleaned);
+      continue;
+    }
+    const lower = cleaned.toLowerCase();
+    if (lower.endsWith('.exe') || lower.endsWith('.lnk')) {
+      validPaths.push(cleaned);
+    } else {
+      invalidPaths.push(cleaned);
+    }
+  }
+
+  let errorMessage: string | null = null;
+  if (validPaths.length === 0) {
+    errorMessage =
+      invalidPaths.length > 0
+        ? 'Поддерживаются только файлы .exe и ярлыки .lnk'
+        : 'Не удалось получить путь к перетаскиваемому файлу';
+  } else if (invalidPaths.length > 0) {
+    errorMessage = `Пропущено неподдерживаемых объектов: ${invalidPaths.length} (только .exe и .lnk)`;
+  }
+
+  return { validPaths, invalidPaths, errorMessage };
+}
+
+export type MockStartupPreviewPreset =
+  | 'populated'
+  | 'empty'
+  | 'drag'
+  | 'clean'
+  | 'ctx'
+  | 'edit'
+  | 'delete';
+
+export function createMockStartupSnapshot(
+  elevatedReady: boolean,
+  preset: MockStartupPreviewPreset = 'populated',
+): StartupListSnapshot {
+  const userStartupFolder =
+    'C:\\Users\\loki2\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup';
+  const commonStartupFolder =
+    'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp';
+
+  if (preset === 'empty') {
+    return {
+      entries: [],
+      userStartupFolder,
+      commonStartupFolder,
+      newCount: 0,
+      brokenCount: 0,
+      baselineInitialized: true,
+      elevatedReady,
+      collectedAtMs: Date.now(),
+    };
+  }
+
+  const allEntries: StartupEntry[] = [
+    {
+      id: 'reg:hkcu:KapsulaHelper',
+      name: 'Kapsula Helper',
+      sourceKind: 'registry',
+      scope: 'user',
+      sourceDetail: 'hkcu_run',
+      sourceLocation: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+      targetPath: 'C:\\Program Files\\Kapsula\\Kapsula.exe',
+      args: '--tray --silent',
+      rawCommand: '"C:\\Program Files\\Kapsula\\Kapsula.exe" --tray --silent',
+      entryFilePath: null,
+      enabled: true,
+      isNew: preset !== 'clean',
+      isBroken: false,
+      brokenReason: null,
+      impactLevel: 'none',
+      delaySecs: null,
+      delayLabel: null,
+      requiresElevation: false,
+      canEditArgs: true,
+      canOpenLocation: true,
+      iconKey: null,
+    },
+    {
+      id: 'task:\\PrismBar\\ElevatedHelper',
+      name: 'PrismBar ElevatedHelper',
+      sourceKind: 'task',
+      scope: 'system',
+      sourceDetail: 'task_scheduler',
+      sourceLocation: '\\PrismBar\\ElevatedHelper',
+      targetPath: 'C:\\Program Files\\PrismBar\\prismbar.exe',
+      args: '--elevated-helper',
+      rawCommand: '"C:\\Program Files\\PrismBar\\prismbar.exe" --elevated-helper',
+      entryFilePath: null,
+      enabled: true,
+      isNew: false,
+      isBroken: false,
+      brokenReason: null,
+      impactLevel: 'none',
+      delaySecs: 15,
+      delayLabel: '15 с',
+      requiresElevation: true,
+      canEditArgs: true,
+      canOpenLocation: true,
+      iconKey: null,
+    },
+    {
+      id: 'reg:hklm:SecurityHealth',
+      name: 'Windows Security Health',
+      sourceKind: 'registry',
+      scope: 'system',
+      sourceDetail: 'hklm_run',
+      sourceLocation: 'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+      targetPath: 'C:\\Windows\\System32\\SecurityHealthSystray.exe',
+      args: '',
+      rawCommand: 'C:\\Windows\\System32\\SecurityHealthSystray.exe',
+      entryFilePath: null,
+      enabled: true,
+      isNew: false,
+      isBroken: false,
+      brokenReason: null,
+      impactLevel: 'none',
+      delaySecs: null,
+      delayLabel: null,
+      requiresElevation: true,
+      canEditArgs: true,
+      canOpenLocation: true,
+      iconKey: null,
+    },
+    {
+      id: 'reg:hklm32:LegacyAudioPanel',
+      name: 'Realtek Audio Panel (32-bit)',
+      sourceKind: 'registry',
+      scope: 'system',
+      sourceDetail: 'hklm_run32',
+      sourceLocation: 'HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run',
+      targetPath: 'C:\\Program Files (x86)\\Realtek\\Audio\\RAVCpl32.exe',
+      args: '-s',
+      rawCommand: '"C:\\Program Files (x86)\\Realtek\\Audio\\RAVCpl32.exe" -s',
+      entryFilePath: null,
+      enabled: true,
+      isNew: false,
+      isBroken: false,
+      brokenReason: null,
+      impactLevel: 'none',
+      delaySecs: null,
+      delayLabel: null,
+      requiresElevation: true,
+      canEditArgs: true,
+      canOpenLocation: true,
+      iconKey: null,
+    },
+    {
+      id: 'folder:user:ObsidianSync.lnk',
+      name: 'Obsidian Sync Tool',
+      sourceKind: 'folder',
+      scope: 'user',
+      sourceDetail: 'user_folder',
+      sourceLocation: userStartupFolder,
+      targetPath: 'C:\\Users\\loki2\\AppData\\Local\\Programs\\ObsidianSync\\sync.exe',
+      args: '--background',
+      rawCommand: '"C:\\Users\\loki2\\AppData\\Local\\Programs\\ObsidianSync\\sync.exe" --background',
+      entryFilePath: `${userStartupFolder}\\ObsidianSync.lnk`,
+      enabled: false,
+      isNew: false,
+      isBroken: false,
+      brokenReason: null,
+      impactLevel: 'none',
+      delaySecs: null,
+      delayLabel: null,
+      requiresElevation: false,
+      canEditArgs: true,
+      canOpenLocation: true,
+      iconKey: null,
+    },
+    {
+      id: 'folder:system:OldCapturePlugin.lnk',
+      name: 'Old Capture Plugin',
+      sourceKind: 'folder',
+      scope: 'system',
+      sourceDetail: 'common_folder',
+      sourceLocation: commonStartupFolder,
+      targetPath: 'C:\\Old\\CapturePlugin\\capture.exe',
+      args: '--autostart',
+      rawCommand: 'C:\\Old\\CapturePlugin\\capture.exe --autostart',
+      entryFilePath: `${commonStartupFolder}\\OldCapturePlugin.lnk`,
+      enabled: false,
+      isNew: false,
+      isBroken: true,
+      brokenReason: 'Файл не найден на диске',
+      impactLevel: 'none',
+      delaySecs: null,
+      delayLabel: null,
+      requiresElevation: true,
+      canEditArgs: false,
+      canOpenLocation: false,
+      iconKey: null,
+    },
+    {
+      id: 'folder:user:RemovedScreenshotter.lnk',
+      name: 'Legacy Screen Recorder',
+      sourceKind: 'folder',
+      scope: 'user',
+      sourceDetail: 'user_folder',
+      sourceLocation: userStartupFolder,
+      targetPath: 'D:\\Tools\\OldRecorder\\rec.exe',
+      args: '',
+      rawCommand: 'D:\\Tools\\OldRecorder\\rec.exe',
+      entryFilePath: `${userStartupFolder}\\RemovedScreenshotter.lnk`,
+      enabled: true,
+      isNew: false,
+      isBroken: true,
+      brokenReason: 'Файл не найден на диске',
+      impactLevel: 'none',
+      delaySecs: null,
+      delayLabel: null,
+      requiresElevation: false,
+      canEditArgs: false,
+      canOpenLocation: false,
+      iconKey: null,
+    },
+  ];
+
+  const entries =
+    preset === 'clean' ? allEntries.filter((e) => !e.isBroken) : allEntries;
+  const counts = computeStartupFilterCounts(entries);
+
+  return {
+    entries,
+    userStartupFolder,
+    commonStartupFolder,
+    newCount: counts.newCount,
+    brokenCount: counts.brokenCount,
+    baselineInitialized: true,
+    elevatedReady,
+    collectedAtMs: Date.now(),
+  };
 }

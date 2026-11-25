@@ -5286,6 +5286,639 @@ async fn tm_pick_lock_target(app: AppHandle, kind: String) -> Result<Option<Stri
     .map_err(|e| format!("task join error: {e}"))
 }
 
+// ======================= STORY 3.5: 4-SOURCE STARTUP MANAGER IPC =======================
+
+const STARTUP_SYSTEM_ACCESS_DENIED_MSG: &str =
+    "Отказано в доступе системой (объект защищён правами SYSTEM / TrustedInstaller)";
+
+fn map_helper_err_to_startup_result(
+    err: elevated_helper::HelperError,
+    entry_id: Option<String>,
+) -> locks_startup::StartupActionResult {
+    let elevation_required = matches!(
+        err,
+        elevated_helper::HelperError::HelperUnavailable(_)
+            | elevated_helper::HelperError::VersionMismatch { .. }
+    );
+    let (error_code, message) = match &err {
+        elevated_helper::HelperError::AccessDenied(_) => (
+            "access_denied",
+            STARTUP_SYSTEM_ACCESS_DENIED_MSG.to_string(),
+        ),
+        elevated_helper::HelperError::HelperUnavailable(_)
+        | elevated_helper::HelperError::VersionMismatch { .. } => {
+            ("helper_unavailable", err.to_russian_message())
+        }
+        elevated_helper::HelperError::InvalidRequest(_) => {
+            ("invalid_request", err.to_russian_message())
+        }
+        _ => ("io_error", err.to_russian_message()),
+    };
+    locks_startup::StartupActionResult {
+        ok: false,
+        elevation_required,
+        error_code: Some(error_code.to_string()),
+        message,
+        entry_id,
+    }
+}
+
+fn map_local_startup_err(
+    err: locks_startup::StartupOpError,
+    entry_id: Option<String>,
+    is_elevated: bool,
+) -> locks_startup::StartupActionResult {
+    let mut res = err.into_action_result(entry_id);
+    if is_elevated && res.elevation_required {
+        res.elevation_required = false;
+        res.message = STARTUP_SYSTEM_ACCESS_DENIED_MSG.to_string();
+    }
+    res
+}
+
+fn summarize_clean_broken_startup_results(
+    cleaned_ids: Vec<String>,
+    remaining_system_ids: Vec<String>,
+    failed_count: usize,
+    first_error: Option<String>,
+    elevation_required: bool,
+) -> locks_startup::StartupCleanBrokenResult {
+    let cleaned_count = cleaned_ids.len();
+    let remaining_count = remaining_system_ids.len();
+
+    let message = if cleaned_count > 0 && failed_count > 0 && remaining_count > 0 {
+        format!(
+            "Очищено записей: {cleaned_count} · не удалось удалить: {failed_count} · ещё {remaining_count} требуют прав администратора"
+        )
+    } else if cleaned_count > 0 && failed_count > 0 {
+        match first_error.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(err) => format!(
+                "Очищено записей: {cleaned_count} · не удалось удалить: {failed_count} ({err})"
+            ),
+            None => format!("Очищено записей: {cleaned_count} · не удалось удалить: {failed_count}"),
+        }
+    } else if cleaned_count > 0 && remaining_count > 0 {
+        format!(
+            "Очищено записей: {cleaned_count} · ещё {remaining_count} требуют прав администратора"
+        )
+    } else if cleaned_count > 0 {
+        format!("Очищено битых записей: {cleaned_count}")
+    } else if elevation_required && remaining_count > 0 {
+        if failed_count > 0 {
+            format!(
+                "Для очистки системных битых записей ({remaining_count}) требуются права администратора · не удалось удалить: {failed_count}"
+            )
+        } else {
+            format!(
+                "Для очистки системных битых записей ({remaining_count}) требуются права администратора"
+            )
+        }
+    } else if failed_count > 0 {
+        let detail = first_error
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("неизвестная ошибка");
+        format!("Не удалось очистить битые записи ({failed_count}): {detail}")
+    } else {
+        "Битых записей для очистки не найдено".to_string()
+    };
+
+    let ok = cleaned_count > 0 || (!elevation_required && failed_count == 0);
+
+    locks_startup::StartupCleanBrokenResult {
+        ok,
+        cleaned_count,
+        cleaned_ids,
+        remaining_system_ids,
+        elevation_required,
+        message,
+    }
+}
+
+fn dispatch_startup_toggle_blocking(
+    helper: &elevated_helper::HelperRuntime,
+    id: &str,
+    enabled: bool,
+) -> locks_startup::StartupActionResult {
+    let parsed = match locks_startup::parse_startup_entry_id(id) {
+        Ok(p) => p,
+        Err(msg) => {
+            return locks_startup::StartupActionResult {
+                ok: false,
+                elevation_required: false,
+                error_code: Some("invalid_request".to_string()),
+                message: msg,
+                entry_id: Some(id.to_string()),
+            };
+        }
+    };
+    let helper_status = helper.status();
+    let helper_ready = helper_status.connected && !helper_status.version_mismatch;
+    let is_elevated = locks_startup::is_current_process_elevated();
+
+    let action_ok_msg = if enabled {
+        "Запись автозагрузки включена"
+    } else {
+        "Запись автозагрузки отключена (обратимо)"
+    };
+
+    if parsed.is_system_scope() {
+        if helper_ready {
+            return match helper.toggle_system_startup(id.to_string(), enabled) {
+                Ok(()) => locks_startup::StartupActionResult {
+                    ok: true,
+                    elevation_required: false,
+                    error_code: None,
+                    message: action_ok_msg.to_string(),
+                    entry_id: Some(id.to_string()),
+                },
+                Err(err) => map_helper_err_to_startup_result(err, Some(id.to_string())),
+            };
+        }
+        if is_elevated {
+            return match locks_startup::execute_startup_toggle_local(&parsed, enabled) {
+                Ok(()) => locks_startup::StartupActionResult {
+                    ok: true,
+                    elevation_required: false,
+                    error_code: None,
+                    message: action_ok_msg.to_string(),
+                    entry_id: Some(id.to_string()),
+                },
+                Err(err) => map_local_startup_err(err, Some(id.to_string()), true),
+            };
+        }
+        return locks_startup::StartupActionResult {
+            ok: false,
+            elevation_required: true,
+            error_code: Some("access_denied".to_string()),
+            message: "Требуются права администратора для изменения системной автозагрузки"
+                .to_string(),
+            entry_id: Some(id.to_string()),
+        };
+    }
+
+    if matches!(parsed, locks_startup::StartupEntryId::Task(_)) {
+        if helper_ready {
+            return match helper.toggle_system_startup(id.to_string(), enabled) {
+                Ok(()) => locks_startup::StartupActionResult {
+                    ok: true,
+                    elevation_required: false,
+                    error_code: None,
+                    message: action_ok_msg.to_string(),
+                    entry_id: Some(id.to_string()),
+                },
+                Err(err) => map_helper_err_to_startup_result(err, Some(id.to_string())),
+            };
+        }
+        return match locks_startup::execute_startup_toggle_local(&parsed, enabled) {
+            Ok(()) => locks_startup::StartupActionResult {
+                ok: true,
+                elevation_required: false,
+                error_code: None,
+                message: action_ok_msg.to_string(),
+                entry_id: Some(id.to_string()),
+            },
+            Err(err) => map_local_startup_err(err, Some(id.to_string()), is_elevated),
+        };
+    }
+
+    match locks_startup::execute_startup_toggle_local(&parsed, enabled) {
+        Ok(()) => locks_startup::StartupActionResult {
+            ok: true,
+            elevation_required: false,
+            error_code: None,
+            message: action_ok_msg.to_string(),
+            entry_id: Some(id.to_string()),
+        },
+        Err(err) => map_local_startup_err(err, Some(id.to_string()), is_elevated),
+    }
+}
+
+fn dispatch_startup_manage_blocking(
+    helper: &elevated_helper::HelperRuntime,
+    id: &str,
+    action: elevated_helper::SystemStartupManageAction,
+    args: Option<String>,
+) -> locks_startup::StartupActionResult {
+    let parsed = match locks_startup::parse_startup_entry_id(id) {
+        Ok(p) => p,
+        Err(msg) => {
+            return locks_startup::StartupActionResult {
+                ok: false,
+                elevation_required: false,
+                error_code: Some("invalid_request".to_string()),
+                message: msg,
+                entry_id: Some(id.to_string()),
+            };
+        }
+    };
+    let helper_status = helper.status();
+    let helper_ready = helper_status.connected && !helper_status.version_mismatch;
+    let is_elevated = locks_startup::is_current_process_elevated();
+
+    let ok_msg = match action {
+        elevated_helper::SystemStartupManageAction::Delete => "Запись автозагрузки удалена",
+        elevated_helper::SystemStartupManageAction::EditArgs => "Аргументы запуска обновлены",
+    };
+
+    if parsed.is_system_scope() {
+        if helper_ready {
+            return match helper.manage_system_startup(id.to_string(), action, args) {
+                Ok(()) => locks_startup::StartupActionResult {
+                    ok: true,
+                    elevation_required: false,
+                    error_code: None,
+                    message: ok_msg.to_string(),
+                    entry_id: Some(id.to_string()),
+                },
+                Err(err) => map_helper_err_to_startup_result(err, Some(id.to_string())),
+            };
+        }
+        if is_elevated {
+            return match locks_startup::execute_startup_manage_local(&parsed, action, args.as_deref()) {
+                Ok(()) => locks_startup::StartupActionResult {
+                    ok: true,
+                    elevation_required: false,
+                    error_code: None,
+                    message: ok_msg.to_string(),
+                    entry_id: Some(id.to_string()),
+                },
+                Err(err) => map_local_startup_err(err, Some(id.to_string()), true),
+            };
+        }
+        return locks_startup::StartupActionResult {
+            ok: false,
+            elevation_required: true,
+            error_code: Some("access_denied".to_string()),
+            message: "Требуются права администратора для изменения системной автозагрузки"
+                .to_string(),
+            entry_id: Some(id.to_string()),
+        };
+    }
+
+    if matches!(parsed, locks_startup::StartupEntryId::Task(_)) && helper_ready {
+        return match helper.manage_system_startup(id.to_string(), action, args) {
+            Ok(()) => locks_startup::StartupActionResult {
+                ok: true,
+                elevation_required: false,
+                error_code: None,
+                message: ok_msg.to_string(),
+                entry_id: Some(id.to_string()),
+            },
+            Err(err) => map_helper_err_to_startup_result(err, Some(id.to_string())),
+        };
+    }
+
+    match locks_startup::execute_startup_manage_local(&parsed, action, args.as_deref()) {
+        Ok(()) => locks_startup::StartupActionResult {
+            ok: true,
+            elevation_required: false,
+            error_code: None,
+            message: ok_msg.to_string(),
+            entry_id: Some(id.to_string()),
+        },
+        Err(err) => map_local_startup_err(err, Some(id.to_string()), is_elevated),
+    }
+}
+
+#[tauri::command]
+async fn tm_list_startup_entries(
+    app: AppHandle,
+) -> Result<locks_startup::StartupListSnapshot, String> {
+    let (mut entries, user_startup_folder, common_startup_folder) =
+        tauri::async_runtime::spawn_blocking(locks_startup::collect_startup_entries_raw)
+            .await
+            .map_err(|e| format!("task join error: {e}"))?;
+
+    let current_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let st = app.state::<AppState>();
+
+    let mut new_ids_set = std::collections::HashSet::new();
+    let mut baseline_initialized = true;
+    let _ = mutate_config_and_emit(&app, &st, |cfg| {
+        let (new_ids, changed) = config::reconcile_startup_baseline(
+            &mut cfg.task_manager.startup_baseline,
+            &current_ids,
+        );
+        baseline_initialized = cfg.task_manager.startup_baseline.initialized;
+        new_ids_set = new_ids;
+        changed
+    });
+
+    let mut icon_sources: Vec<(String, String)> = Vec::new();
+    let mut new_count = 0usize;
+    let mut broken_count = 0usize;
+    for entry in &mut entries {
+        if new_ids_set.contains(&entry.id.to_lowercase()) {
+            entry.is_new = true;
+            new_count += 1;
+        }
+        if entry.is_broken {
+            broken_count += 1;
+        }
+        if let Some(ref key) = entry.icon_key {
+            let src = if entry.can_open_location && !entry.target_path.is_empty() {
+                Some(entry.target_path.clone())
+            } else {
+                entry.entry_file_path.clone()
+            };
+            if let Some(src_path) = src {
+                icon_sources.push((key.clone(), src_path));
+            }
+        }
+    }
+    st.register_icon_sources(icon_sources);
+
+    let helper_status = st.helper.status();
+    let elevated_ready = (helper_status.connected && !helper_status.version_mismatch)
+        || locks_startup::is_current_process_elevated();
+    let collected_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    Ok(locks_startup::StartupListSnapshot {
+        entries,
+        user_startup_folder,
+        common_startup_folder,
+        new_count,
+        broken_count,
+        baseline_initialized,
+        elevated_ready,
+        collected_at_ms,
+    })
+}
+
+#[tauri::command]
+async fn tm_toggle_startup_entry(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<locks_startup::StartupActionResult, String> {
+    let helper = Arc::clone(&app.state::<AppState>().helper);
+    tauri::async_runtime::spawn_blocking(move || {
+        dispatch_startup_toggle_blocking(&helper, &id, enabled)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn tm_add_startup_program(
+    app: AppHandle,
+    path: String,
+) -> Result<locks_startup::StartupActionResult, String> {
+    let add_res = tauri::async_runtime::spawn_blocking(move || {
+        locks_startup::add_startup_program_to_user_folder(&path)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?;
+
+    match add_res {
+        Ok((new_id, display_name)) => {
+            let st = app.state::<AppState>();
+            let id_for_cfg = new_id.clone();
+            let _ = mutate_config_and_emit(&app, &st, |cfg| {
+                config::record_known_startup_id(&mut cfg.task_manager.startup_baseline, &id_for_cfg)
+            });
+            Ok(locks_startup::StartupActionResult {
+                ok: true,
+                elevation_required: false,
+                error_code: None,
+                message: format!("Добавлено в автозагрузку: {display_name}"),
+                entry_id: Some(new_id),
+            })
+        }
+        Err(msg) => Ok(locks_startup::StartupActionResult {
+            ok: false,
+            elevation_required: false,
+            error_code: Some("invalid_request".to_string()),
+            message: msg,
+            entry_id: None,
+        }),
+    }
+}
+
+#[tauri::command]
+async fn tm_pick_startup_program(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _modal_guard = ModalPickerGuard::acquire(&state.coordinator);
+        let picked = locks_startup::pick_startup_program_dialog();
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                .is_window_visible("task_manager");
+            if visible {
+                if let Some(win) = h.get_webview_window("task_manager") {
+                    let _ = win.set_focus();
+                }
+            }
+        });
+        picked
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn tm_edit_startup_args(
+    app: AppHandle,
+    id: String,
+    args: String,
+) -> Result<locks_startup::StartupActionResult, String> {
+    let helper = Arc::clone(&app.state::<AppState>().helper);
+    tauri::async_runtime::spawn_blocking(move || {
+        dispatch_startup_manage_blocking(
+            &helper,
+            &id,
+            elevated_helper::SystemStartupManageAction::EditArgs,
+            Some(args),
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn tm_delete_startup_entry(
+    app: AppHandle,
+    id: String,
+) -> Result<locks_startup::StartupActionResult, String> {
+    let helper = Arc::clone(&app.state::<AppState>().helper);
+    let id_exec = id.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        dispatch_startup_manage_blocking(
+            &helper,
+            &id_exec,
+            elevated_helper::SystemStartupManageAction::Delete,
+            None,
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?;
+
+    if res.ok {
+        let st = app.state::<AppState>();
+        let _ = mutate_config_and_emit(&app, &st, |cfg| {
+            config::remove_known_startup_id(&mut cfg.task_manager.startup_baseline, &id)
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn tm_clean_broken_startup_entries(
+    app: AppHandle,
+    ids: Vec<String>,
+) -> Result<locks_startup::StartupCleanBrokenResult, String> {
+    let helper = Arc::clone(&app.state::<AppState>().helper);
+    let (cleaned_ids, remaining_system_ids, failed_count, first_error, elevation_required) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut cleaned = Vec::new();
+            let mut remaining_sys = Vec::new();
+            let mut failed_count = 0usize;
+            let mut first_error: Option<String> = None;
+            let mut elev_needed = false;
+            for id in ids {
+                let res = dispatch_startup_manage_blocking(
+                    &helper,
+                    &id,
+                    elevated_helper::SystemStartupManageAction::Delete,
+                    None,
+                );
+                if res.ok {
+                    cleaned.push(id);
+                } else if res.elevation_required {
+                    elev_needed = true;
+                    remaining_sys.push(id);
+                } else {
+                    failed_count += 1;
+                    if first_error.is_none() && !res.message.trim().is_empty() {
+                        first_error = Some(res.message);
+                    }
+                }
+            }
+            (cleaned, remaining_sys, failed_count, first_error, elev_needed)
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?;
+
+    if !cleaned_ids.is_empty() {
+        let st = app.state::<AppState>();
+        let to_prune = cleaned_ids.clone();
+        let _ = mutate_config_and_emit(&app, &st, |cfg| {
+            let mut changed = false;
+            for id in &to_prune {
+                if config::remove_known_startup_id(&mut cfg.task_manager.startup_baseline, id) {
+                    changed = true;
+                }
+            }
+            changed
+        });
+    }
+
+    Ok(summarize_clean_broken_startup_results(
+        cleaned_ids,
+        remaining_system_ids,
+        failed_count,
+        first_error,
+        elevation_required,
+    ))
+}
+
+#[tauri::command]
+fn tm_acknowledge_startup_new(
+    app: AppHandle,
+    state: State<AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<usize, String> {
+    let mut remaining = 0usize;
+    let _ = mutate_config_and_emit(&app, &state, |cfg| {
+        let changed = config::acknowledge_startup_new_ids(
+            &mut cfg.task_manager.startup_baseline,
+            ids.as_deref(),
+        );
+        remaining = cfg.task_manager.startup_baseline.pending_new_ids.len();
+        changed
+    })?;
+    Ok(remaining)
+}
+
+#[tauri::command]
+async fn tm_open_startup_source(app: AppHandle, id: String) -> Result<(), String> {
+    let parsed = locks_startup::parse_startup_entry_id(&id)?;
+    match parsed {
+        locks_startup::StartupEntryId::FolderUser(file_name) => {
+            let folder = tauri::async_runtime::spawn_blocking(|| {
+                locks_startup::get_startup_folder_path(false)
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
+            let file_path = std::path::PathBuf::from(&folder)
+                .join(&file_name)
+                .to_string_lossy()
+                .to_string();
+            open_location(app, folder, Some(file_path)).await
+        }
+        locks_startup::StartupEntryId::FolderSystem(file_name) => {
+            let folder = tauri::async_runtime::spawn_blocking(|| {
+                locks_startup::get_startup_folder_path(true)
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
+            let file_path = std::path::PathBuf::from(&folder)
+                .join(&file_name)
+                .to_string_lossy()
+                .to_string();
+            open_location(app, folder, Some(file_path)).await
+        }
+        locks_startup::StartupEntryId::RegHkcu(_) => {
+            tauri::async_runtime::spawn_blocking(|| {
+                locks_startup::open_registry_key_in_regedit(
+                    r"Computer\HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run",
+                )
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+        }
+        locks_startup::StartupEntryId::RegHklm(_) => {
+            tauri::async_runtime::spawn_blocking(|| {
+                locks_startup::open_registry_key_in_regedit(
+                    r"Computer\HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Run",
+                )
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+        }
+        locks_startup::StartupEntryId::RegHklm32(_) => {
+            tauri::async_runtime::spawn_blocking(|| {
+                locks_startup::open_registry_key_in_regedit(
+                    r"Computer\HKEY_LOCAL_MACHINE\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+                )
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+        }
+        locks_startup::StartupEntryId::Task(_) => {
+            tauri::async_runtime::spawn_blocking(locks_startup::open_task_scheduler_mmc)
+                .await
+                .map_err(|e| format!("task join error: {e}"))?
+        }
+    }
+}
+
+#[tauri::command]
+async fn tm_open_startup_folder(app: AppHandle, scope: String) -> Result<(), String> {
+    let system_scope = scope.trim().eq_ignore_ascii_case("system");
+    let folder = tauri::async_runtime::spawn_blocking(move || {
+        locks_startup::get_startup_folder_path(system_scope)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))??;
+    open_location(app, folder, None).await
+}
+
 #[tauri::command]
 fn open_flyout(app: AppHandle, mut req: FlyoutRequest) {
     req.no_activate = req.kind.is_non_activating();
@@ -9008,6 +9641,16 @@ pub fn run(hide_native: bool) {
             tm_start_lock_scan,
             tm_cancel_lock_scan,
             tm_pick_lock_target,
+            tm_list_startup_entries,
+            tm_toggle_startup_entry,
+            tm_add_startup_program,
+            tm_pick_startup_program,
+            tm_edit_startup_args,
+            tm_delete_startup_entry,
+            tm_clean_broken_startup_entries,
+            tm_acknowledge_startup_new,
+            tm_open_startup_source,
+            tm_open_startup_folder,
             open_flyout,
             surface_commit_ack,
             surface_exit_ack,
@@ -12138,6 +12781,131 @@ mod integration_tests {
                 "macos/app.rs must mirror Story 3.4 command `{cmd}`"
             );
         }
+    }
+
+    #[test]
+    fn story35_startup_manager_invariants() {
+        let src = include_str!("lib.rs");
+        let mac_src = include_str!("macos/app.rs");
+        let startup_cmds = [
+            "tm_list_startup_entries",
+            "tm_toggle_startup_entry",
+            "tm_add_startup_program",
+            "tm_pick_startup_program",
+            "tm_edit_startup_args",
+            "tm_delete_startup_entry",
+            "tm_clean_broken_startup_entries",
+            "tm_acknowledge_startup_new",
+            "tm_open_startup_source",
+            "tm_open_startup_folder",
+        ];
+        for cmd in startup_cmds {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 3.5 command `{cmd}`"
+            );
+            assert!(
+                mac_src.contains(cmd),
+                "macos/app.rs must mirror Story 3.5 command `{cmd}`"
+            );
+        }
+        assert!(src.contains("reconcile_startup_baseline"));
+        assert!(src.contains("acknowledge_startup_new_ids"));
+        assert!(src.contains("record_known_startup_id"));
+        assert!(src.contains("remove_known_startup_id"));
+        assert!(src.contains("open_location(app, folder"));
+        assert!(src.contains("ModalPickerGuard::acquire"));
+    }
+
+    #[test]
+    fn story35_map_helper_err_access_denied_does_not_loop_elevation() {
+        let denied = map_helper_err_to_startup_result(
+            elevated_helper::HelperError::AccessDenied("Protected by SYSTEM".to_string()),
+            Some("reg:hklm:ProtectedApp".to_string()),
+        );
+        assert!(!denied.ok);
+        assert!(!denied.elevation_required);
+        assert_eq!(denied.error_code.as_deref(), Some("access_denied"));
+        assert!(denied.message.contains("SYSTEM"));
+
+        let unavailable = map_helper_err_to_startup_result(
+            elevated_helper::HelperError::HelperUnavailable("pipe missing".to_string()),
+            Some("reg:hklm:App".to_string()),
+        );
+        assert!(!unavailable.ok);
+        assert!(unavailable.elevation_required);
+        assert_eq!(unavailable.error_code.as_deref(), Some("helper_unavailable"));
+
+        let mismatch = map_helper_err_to_startup_result(
+            elevated_helper::HelperError::VersionMismatch {
+                helper_version: "1.0.0".to_string(),
+                app_version: "2.0.0".to_string(),
+            },
+            Some("reg:hklm:App".to_string()),
+        );
+        assert!(!mismatch.ok);
+        assert!(mismatch.elevation_required);
+        assert_eq!(mismatch.error_code.as_deref(), Some("helper_unavailable"));
+
+        let local_elevated = map_local_startup_err(
+            locks_startup::StartupOpError::AccessDenied("raw".to_string()),
+            Some("reg:hklm:ProtectedApp".to_string()),
+            true,
+        );
+        assert!(!local_elevated.ok);
+        assert!(!local_elevated.elevation_required);
+        assert!(local_elevated.message.contains("SYSTEM"));
+
+        let local_standard = map_local_startup_err(
+            locks_startup::StartupOpError::AccessDenied("raw".to_string()),
+            Some("reg:hklm:ProtectedApp".to_string()),
+            false,
+        );
+        assert!(!local_standard.ok);
+        assert!(local_standard.elevation_required);
+    }
+
+    #[test]
+    fn story35_summarize_clean_broken_startup_results_reports_failures() {
+        let all_failed = summarize_clean_broken_startup_results(
+            vec![],
+            vec![],
+            2,
+            Some("Файл занят другим процессом".to_string()),
+            false,
+        );
+        assert!(!all_failed.ok);
+        assert_eq!(all_failed.cleaned_count, 0);
+        assert!(all_failed.message.contains("2"));
+        assert!(all_failed.message.contains("Файл занят другим процессом"));
+
+        let partial = summarize_clean_broken_startup_results(
+            vec!["folder:user:a.lnk".to_string()],
+            vec![],
+            1,
+            Some("Отказано в доступе".to_string()),
+            false,
+        );
+        assert!(partial.ok);
+        assert_eq!(partial.cleaned_count, 1);
+        assert!(partial.message.contains("1"));
+        assert!(partial.message.contains("не удалось удалить: 1"));
+
+        let elev_only = summarize_clean_broken_startup_results(
+            vec![],
+            vec!["reg:hklm:Ghost".to_string()],
+            0,
+            None,
+            true,
+        );
+        assert!(!elev_only.ok);
+        assert!(elev_only.elevation_required);
+        assert!(elev_only.message.contains("требуются права администратора"));
+
+        let empty = summarize_clean_broken_startup_results(vec![], vec![], 0, None, false);
+        assert!(empty.ok);
+        assert_eq!(empty.cleaned_count, 0);
+        assert_eq!(empty.message, "Битых записей для очистки не найдено");
     }
 }
 }

@@ -30,15 +30,25 @@ import {
   setShellWindowAlwaysOnTop,
   setTaskManagerSettings,
   startFramelessResize,
+  tmAcknowledgeStartupNew,
+  tmAddStartupProgram,
   tmCancelLockScan,
+  tmCleanBrokenStartupEntries,
+  tmDeleteStartupEntry,
+  tmEditStartupArgs,
   tmKillProcess,
   tmKillProcessTree,
+  tmListStartupEntries,
+  tmOpenStartupFolder,
+  tmOpenStartupSource,
   tmPickLockTarget,
+  tmPickStartupProgram,
   tmRestartProcess,
   tmSetProcessPriority,
   tmSoftCloseProcess,
   tmStartLockScan,
   tmSuspendResumeProcess,
+  tmToggleStartupEntry,
   toggleMaximizeShellWindow,
   uninstallTier3Sensor,
   unregisterElevatedHelper,
@@ -55,6 +65,9 @@ import {
   type ResizeEdge,
   type SensorTierMode,
   type ShellWindowState,
+  type StartupEntry,
+  type StartupListSnapshot,
+  type StartupScope,
   type TaskManagerPollIntervalMs,
   type TaskManagerProcessesSnapshot,
   type TaskManagerSection,
@@ -78,6 +91,7 @@ import {
   createMockProcessDetails,
   createMockProcessesSnapshot,
   createMockSensorLayer,
+  createMockStartupSnapshot,
   DEFAULT_TASK_MANAGER_SETTINGS,
   defaultProcessSortDir,
   deriveHelperViewModel,
@@ -87,6 +101,7 @@ import {
   formatProcessActionErrorRu,
   formatProcessDiskRu,
   formatProcessNetRu,
+  formatStartupSourceBadgeRu,
   formatVramShortRu,
   getRowPrimaryPid,
   isCriticalOsProcess,
@@ -106,8 +121,10 @@ import {
   resolveTaskManagerShortcut,
   TASK_MANAGER_POLL_OPTIONS,
   TASK_MANAGER_SECTIONS,
+  validateDroppedStartupPaths,
   type MockLockPreviewPreset,
   type MockSensorPreset,
+  type MockStartupPreviewPreset,
   type ProcessFilterChip,
   type ProcessSortColumn,
   type ProcessSortDir,
@@ -130,6 +147,7 @@ import {
   ProcessDetailsDrawer,
   type ProcessSparkSample,
 } from './ProcessDetailsDrawer';
+import { StartupWorkspace } from './StartupWorkspace';
 
 const HISTORY_CAPACITY = 60;
 const SPARK_HISTORY_CAPACITY = 30;
@@ -154,6 +172,7 @@ interface BrowserPreviewParams {
   viewMode: ProcessesViewMode;
   search: string;
   lockState: MockLockPreviewPreset | null;
+  startupState: MockStartupPreviewPreset | null;
 }
 
 function readBrowserPreviewParams(): BrowserPreviewParams {
@@ -175,6 +194,7 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
       viewMode: 'grouped',
       search: '',
       lockState: null,
+      startupState: null,
     };
   }
   const sp = new URLSearchParams(window.location.search);
@@ -188,6 +208,17 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
     rawLockState === 'timeout' ||
     rawLockState === 'nonadmin'
       ? rawLockState
+      : null;
+  const rawStartupState = sp.get('mockStartupState');
+  const startupState: MockStartupPreviewPreset | null =
+    rawStartupState === 'populated' ||
+    rawStartupState === 'empty' ||
+    rawStartupState === 'drag' ||
+    rawStartupState === 'clean' ||
+    rawStartupState === 'ctx' ||
+    rawStartupState === 'edit' ||
+    rawStartupState === 'delete'
+      ? rawStartupState
       : null;
   const rawHelper = sp.get('mockHelper');
   const helperPreset: MockHelperPreset =
@@ -242,8 +273,15 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
     viewMode,
     search,
     lockState,
+    startupState,
   };
 }
+
+type PendingStartupOperation =
+  | { kind: 'toggle'; entry: StartupEntry; nextEnabled: boolean }
+  | { kind: 'edit_args'; entry: StartupEntry; nextArgs: string }
+  | { kind: 'delete'; entry: StartupEntry }
+  | { kind: 'clean_broken'; entries: StartupEntry[] };
 
 interface PendingProcessOperation {
   kind: 'soft_kill' | 'force_kill' | 'kill_tree' | 'suspend_resume' | 'set_priority' | 'restart';
@@ -475,6 +513,39 @@ export const TaskManagerView: React.FC = () => {
   >(async () => {});
   const stopActiveLockScanRef = useRef<(silent?: boolean) => void>(() => {});
 
+  // 4-Source Startup Manager state (Story 3.5)
+  const [startupSnapshot, setStartupSnapshot] = useState<StartupListSnapshot | null>(() =>
+    tauriEnv
+      ? null
+      : createMockStartupSnapshot(
+          initialMockElevated,
+          previewDefaults.startupState ?? 'populated',
+        ),
+  );
+  const [startupLoading, setStartupLoading] = useState(false);
+  const [startupBusyIds, setStartupBusyIds] = useState<Set<string>>(() => new Set());
+  const [startupCleaningBroken, setStartupCleaningBroken] = useState(false);
+  const [startupAdding, setStartupAdding] = useState(false);
+  const [startupDragOver, setStartupDragOver] = useState<boolean>(
+    () => !tauriEnv && previewDefaults.startupState === 'drag',
+  );
+  const [startupModalOpen, setStartupModalOpen] = useState(false);
+  const [startupContextMenuOpen, setStartupContextMenuOpen] = useState(false);
+  const [startupOverlayResetSeq, setStartupOverlayResetSeq] = useState(0);
+  const [startupForceResetSeq, setStartupForceResetSeq] = useState(0);
+  const startupModalOpenRef = useRef(false);
+  const startupNewCountRef = useRef<number>(0);
+  const startupLoadGenRef = useRef<number>(0);
+  const startupInFlightLoadsRef = useRef<number>(0);
+  const helperElevatedRef = useRef<boolean>(initialMockElevated);
+  const pendingStartupOpRef = useRef<PendingStartupOperation | null>(null);
+  const prevSectionRef = useRef<TaskManagerSection>(nav.section);
+  const acknowledgeStartupNewSilentlyRef = useRef<() => void>(() => {});
+  const handleStartupDropRef = useRef<(paths: string[]) => Promise<void>>(async () => {});
+
+  startupModalOpenRef.current = startupModalOpen;
+  startupNewCountRef.current = startupSnapshot?.newCount ?? 0;
+
   const [helperStatus, setHelperStatus] = useState<HelperStatusSnapshot>(() =>
     createMockHelperStatus(tauriEnv ? 'non_admin' : previewDefaults.helperPreset),
   );
@@ -581,6 +652,15 @@ export const TaskManagerView: React.FC = () => {
         actionLabel: 'Снять дерево процессов',
       };
     }
+    if (previewDefaults.section === 'startup') {
+      return {
+        kind: 'elevation_required',
+        processName: 'Windows Security Health',
+        pid: null,
+        subjectSub: 'Реестр · Система',
+        actionLabel: 'Отключить в автозагрузке',
+      };
+    }
     return {
       kind: 'elevation_required',
       processName: 'Adobe Premiere Pro',
@@ -629,10 +709,15 @@ export const TaskManagerView: React.FC = () => {
   contextMenuOpenRef.current = contextMenu !== null;
 
   useEffect(() => {
-    if (nav.section !== 'locks' || modalState !== null || tier3ModalOpen) {
+    if (nav.section !== 'locks' || modalState !== null || tier3ModalOpen || startupModalOpen) {
       setLockDragOver(false);
     }
-  }, [modalState, nav.section, tier3ModalOpen]);
+    if (nav.section !== 'startup' || modalState !== null || tier3ModalOpen || startupModalOpen) {
+      if (tauriEnv || previewDefaults.startupState !== 'drag') {
+        setStartupDragOver(false);
+      }
+    }
+  }, [modalState, nav.section, previewDefaults.startupState, startupModalOpen, tauriEnv, tier3ModalOpen]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1085,12 +1170,19 @@ export const TaskManagerView: React.FC = () => {
   const clearTransientOverlays = useCallback(() => {
     contextMenuOpenRef.current = false;
     modalOpenRef.current = false;
+    startupModalOpenRef.current = false;
     setContextMenu(null);
     setDetailsOpen(false);
     setModalState(null);
     setTier3ModalOpen(false);
     setTier3Error(null);
+    setStartupModalOpen(false);
+    setStartupContextMenuOpen(false);
+    setStartupOverlayResetSeq((n) => n + 1);
+    setStartupForceResetSeq((n) => n + 1);
     pendingOpRef.current = null;
+    pendingStartupOpRef.current = null;
+    setStartupDragOver(false);
     setHelperPanelOpen(false);
     setPointerOverTable(false);
     setSoftCloseFallback(null);
@@ -1207,13 +1299,21 @@ export const TaskManagerView: React.FC = () => {
     });
     sub<{ label: string; visible: boolean }>('window-visibility', (payload) => {
       if (payload?.label !== 'task_manager') return;
+      setWinState((prev) =>
+        prev.visible === payload.visible ? prev : { ...prev, visible: payload.visible },
+      );
       if (!payload.visible) {
+        if (activeSectionRef.current === 'startup' && startupNewCountRef.current > 0) {
+          acknowledgeStartupNewSilentlyRef.current();
+        }
         clearTransientOverlays();
         stopActiveLockScanRef.current(true);
         setHistory([]);
         return;
       }
-      focusProcessList();
+      if (activeSectionRef.current !== 'startup') {
+        focusProcessList();
+      }
       void consumePendingHandoff('task_manager')
         .then((handoff) => {
           if (active && handoff) applyHandoff(handoff);
@@ -1274,30 +1374,50 @@ export const TaskManagerView: React.FC = () => {
       }
     });
 
-    // Inbound OS drag-and-drop into Lock Inspector (`AD-9` §4, `onDragDropEvent`)
+    // Inbound OS drag-and-drop scoped cleanly between Lock Inspector and Startup Manager (`AD-9` §4)
     void (async () => {
       try {
         const unlistenDrop = await getCurrentWebviewWindow().onDragDropEvent((event) => {
           if (!active) return;
           if (
-            activeSectionRef.current !== 'locks' ||
             modalOpenRef.current ||
-            tier3ModalOpenRef.current
+            tier3ModalOpenRef.current ||
+            startupModalOpenRef.current
           ) {
             setLockDragOver(false);
+            setStartupDragOver(false);
             return;
           }
+          const section = activeSectionRef.current;
           const p = event.payload;
-          if (p.type === 'enter' || p.type === 'over') {
-            setLockDragOver(true);
-          } else if (p.type === 'drop') {
+          if (section === 'locks') {
+            setStartupDragOver(false);
+            if (p.type === 'enter' || p.type === 'over') {
+              setLockDragOver(true);
+            } else if (p.type === 'drop') {
+              setLockDragOver(false);
+              const firstPath = p.paths?.[0]?.trim();
+              if (firstPath) {
+                void startLockScanRef.current({ targetKind: 'path', value: firstPath });
+              }
+            } else {
+              setLockDragOver(false);
+            }
+          } else if (section === 'startup') {
             setLockDragOver(false);
-            const firstPath = p.paths?.[0]?.trim();
-            if (firstPath) {
-              void startLockScanRef.current({ targetKind: 'path', value: firstPath });
+            if (p.type === 'enter' || p.type === 'over') {
+              setStartupDragOver(true);
+            } else if (p.type === 'drop') {
+              setStartupDragOver(false);
+              if (p.paths && p.paths.length > 0) {
+                void handleStartupDropRef.current(p.paths);
+              }
+            } else {
+              setStartupDragOver(false);
             }
           } else {
             setLockDragOver(false);
+            setStartupDragOver(false);
           }
         });
         if (!active) {
@@ -1567,6 +1687,7 @@ export const TaskManagerView: React.FC = () => {
 
   // On-demand `get_process_details(pid)` strictly for the selected PID when Details drawer is open
   const helperVm = useMemo(() => deriveHelperViewModel(helperStatus), [helperStatus]);
+  helperElevatedRef.current = helperVm.elevatedReady;
 
   // Clear stale details immediately whenever the inspected PID changes
   useEffect(() => {
@@ -2187,8 +2308,8 @@ export const TaskManagerView: React.FC = () => {
           activeSection: nav.section,
           searchQuery: nav.searchQuery,
           hasOpenPopover: helperPanelOpen,
-          hasOpenModal: modalState !== null || tier3ModalOpen,
-          hasOpenContextMenu: contextMenu !== null,
+          hasOpenModal: modalState !== null || tier3ModalOpen || startupModalOpen,
+          hasOpenContextMenu: contextMenu !== null || startupContextMenuOpen,
           hasOpenDetails: detailsOpen,
         },
       );
@@ -2291,17 +2412,29 @@ export const TaskManagerView: React.FC = () => {
               setTier3ModalOpen(false);
               setTier3Error(null);
             }
-          } else if (!helperBusy) {
-            modalOpenRef.current = false;
-            setModalState(null);
-            pendingOpRef.current = null;
-            focusProcessList();
+          } else if (modalState !== null) {
+            if (!helperBusy) {
+              modalOpenRef.current = false;
+              setModalState(null);
+              pendingOpRef.current = null;
+              pendingStartupOpRef.current = null;
+              if (nav.section === 'processes') {
+                focusProcessList();
+              }
+            }
+          } else if (startupModalOpen) {
+            setStartupOverlayResetSeq((n) => n + 1);
           }
           break;
         case 'close_context_menu':
-          contextMenuOpenRef.current = false;
-          setContextMenu(null);
-          focusProcessList();
+          if (contextMenu !== null) {
+            contextMenuOpenRef.current = false;
+            setContextMenu(null);
+            focusProcessList();
+          }
+          if (startupContextMenuOpen) {
+            setStartupOverlayResetSeq((n) => n + 1);
+          }
           break;
         case 'close_popover':
           setHelperPanelOpen(false);
@@ -2342,6 +2475,8 @@ export const TaskManagerView: React.FC = () => {
     selectedRow,
     selectedRowId,
     sensorBusy,
+    startupContextMenuOpen,
+    startupModalOpen,
     tier3ModalOpen,
     toggleGroupExpanded,
     toggleManualFreeze,
@@ -2793,6 +2928,621 @@ export const TaskManagerView: React.FC = () => {
     [updateTmSettings],
   );
 
+  // ==================== STORY 3.5: 4-SOURCE STARTUP MANAGER HANDLERS ====================
+
+  const loadStartupEntries = useCallback(async () => {
+    const gen = ++startupLoadGenRef.current;
+    if (!tauriEnv) {
+      setStartupSnapshot((prev) =>
+        prev ??
+        createMockStartupSnapshot(
+          helperElevatedRef.current,
+          previewDefaults.startupState ?? 'populated',
+        ),
+      );
+      return;
+    }
+    startupInFlightLoadsRef.current += 1;
+    setStartupLoading(true);
+    try {
+      const snap = await tmListStartupEntries();
+      if (mountedRef.current && startupLoadGenRef.current === gen && snap) {
+        setStartupSnapshot(snap);
+      }
+    } catch (err) {
+      if (mountedRef.current && startupLoadGenRef.current === gen) {
+        showToast(formatIpcError(err));
+      }
+    } finally {
+      startupInFlightLoadsRef.current = Math.max(0, startupInFlightLoadsRef.current - 1);
+      if (mountedRef.current && startupInFlightLoadsRef.current === 0) {
+        setStartupLoading(false);
+      }
+    }
+  }, [previewDefaults.startupState, showToast, tauriEnv]);
+
+  const acknowledgeStartupNewSilently = useCallback(() => {
+    startupLoadGenRef.current += 1;
+    if (!tauriEnv) {
+      setStartupSnapshot((prev) =>
+        prev && prev.newCount > 0
+          ? {
+              ...prev,
+              newCount: 0,
+              entries: prev.entries.map((e) => (e.isNew ? { ...e, isNew: false } : e)),
+            }
+          : prev,
+      );
+      return;
+    }
+    void tmAcknowledgeStartupNew(null)
+      .then(() => {
+        if (!mountedRef.current) return;
+        startupLoadGenRef.current += 1;
+        setStartupSnapshot((prev) =>
+          prev && prev.newCount > 0
+            ? {
+                ...prev,
+                newCount: 0,
+                entries: prev.entries.map((e) => (e.isNew ? { ...e, isNew: false } : e)),
+              }
+            : prev,
+        );
+      })
+      .catch(() => {});
+  }, [tauriEnv]);
+  acknowledgeStartupNewSilentlyRef.current = acknowledgeStartupNewSilently;
+
+  const handleAcknowledgeStartupNew = useCallback(() => {
+    acknowledgeStartupNewSilently();
+    showToast('Метки новых записей сброшены');
+  }, [acknowledgeStartupNewSilently, showToast]);
+
+  // Load Startup entries on-demand when entering `Автозагрузка`; acknowledge `Новая запись` on leaving
+  useEffect(() => {
+    const prev = prevSectionRef.current;
+    prevSectionRef.current = nav.section;
+    if (prev === 'startup' && nav.section !== 'startup' && startupNewCountRef.current > 0) {
+      acknowledgeStartupNewSilently();
+    }
+    if (nav.section === 'startup' && winState.visible && tauriEnv) {
+      void loadStartupEntries();
+    }
+  }, [acknowledgeStartupNewSilently, loadStartupEntries, nav.section, tauriEnv, winState.visible]);
+
+  // Lazy native icon loading for Startup Manager rows
+  useEffect(() => {
+    if (!tauriEnv || !startupSnapshot?.entries?.length) return;
+    const missing: string[] = [];
+    for (const entry of startupSnapshot.entries) {
+      if (entry.iconKey && !iconMap[entry.iconKey] && !iconRequestedRef.current.has(entry.iconKey)) {
+        iconRequestedRef.current.add(entry.iconKey);
+        missing.push(entry.iconKey);
+      }
+    }
+    if (missing.length === 0) return;
+    void fetchIconsBatch(missing)
+      .then((fetched) => {
+        if (!mountedRef.current || !fetched) return;
+        if (Object.keys(fetched).length > 0) {
+          setIconMap((prev) => ({ ...prev, ...fetched }));
+        }
+      })
+      .catch(() => {
+        for (const key of missing) {
+          iconRequestedRef.current.delete(key);
+        }
+      });
+  }, [iconMap, startupSnapshot?.entries, tauriEnv]);
+
+  const setStartupEntryBusy = useCallback((id: string, busy: boolean) => {
+    setStartupBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const promptStartupElevation = useCallback(
+    (op: PendingStartupOperation, title: string, subjectSub: string, actionLabel: string) => {
+      pendingOpRef.current = null;
+      pendingStartupOpRef.current = op;
+      modalOpenRef.current = true;
+      setModalState({
+        kind: 'elevation_required',
+        processName: title,
+        pid: null,
+        subjectSub,
+        actionLabel,
+      });
+    },
+    [],
+  );
+
+  const handleToggleStartupEntry = useCallback(
+    async (entry: StartupEntry, nextEnabled: boolean, elevatedOverride = false) => {
+      const isElevatedNow = elevatedOverride || helperVm.elevatedReady;
+      if (!tauriEnv) {
+        if (entry.requiresElevation && !isElevatedNow) {
+          promptStartupElevation(
+            { kind: 'toggle', entry, nextEnabled },
+            entry.name,
+            formatStartupSourceBadgeRu(entry),
+            nextEnabled ? 'Включить в автозагрузке' : 'Отключить в автозагрузке',
+          );
+          return;
+        }
+        startupLoadGenRef.current += 1;
+        setStartupSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                entries: prev.entries.map((e) =>
+                  e.id === entry.id ? { ...e, enabled: nextEnabled } : e,
+                ),
+              }
+            : prev,
+        );
+        showToast(
+          nextEnabled
+            ? `${entry.name}: включено в автозагрузке`
+            : `${entry.name}: отключено (обратимо)`,
+        );
+        return;
+      }
+
+      startupLoadGenRef.current += 1;
+      setStartupEntryBusy(entry.id, true);
+      try {
+        const res = await tmToggleStartupEntry(entry.id, nextEnabled);
+        if (res.elevationRequired && !isElevatedNow) {
+          promptStartupElevation(
+            { kind: 'toggle', entry, nextEnabled },
+            entry.name,
+            formatStartupSourceBadgeRu(entry),
+            nextEnabled ? 'Включить в автозагрузке' : 'Отключить в автозагрузке',
+          );
+          return;
+        }
+        if (res.ok) {
+          startupLoadGenRef.current += 1;
+          setStartupSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  entries: prev.entries.map((e) =>
+                    e.id === entry.id ? { ...e, enabled: nextEnabled } : e,
+                  ),
+                }
+              : prev,
+          );
+          showToast(
+            nextEnabled
+              ? `${entry.name}: включено в автозагрузке`
+              : `${entry.name}: отключено (обратимо)`,
+          );
+        } else {
+          showToast(res.message || 'Не удалось изменить состояние автозагрузки');
+        }
+      } catch (err) {
+        showToast(formatIpcError(err));
+      } finally {
+        if (mountedRef.current) {
+          setStartupEntryBusy(entry.id, false);
+        }
+      }
+    },
+    [helperVm.elevatedReady, promptStartupElevation, setStartupEntryBusy, showToast, tauriEnv],
+  );
+
+  const handleEditStartupArgs = useCallback(
+    async (entry: StartupEntry, nextArgs: string, elevatedOverride = false): Promise<boolean> => {
+      const isElevatedNow = elevatedOverride || helperVm.elevatedReady;
+      if (!tauriEnv) {
+        if (entry.requiresElevation && !isElevatedNow) {
+          promptStartupElevation(
+            { kind: 'edit_args', entry, nextArgs },
+            entry.name,
+            formatStartupSourceBadgeRu(entry),
+            'Изменить аргументы запуска',
+          );
+          return false;
+        }
+        startupLoadGenRef.current += 1;
+        const quotedTarget = entry.targetPath.includes(' ')
+          ? `"${entry.targetPath}"`
+          : entry.targetPath;
+        const nextRaw = nextArgs ? `${quotedTarget} ${nextArgs}` : quotedTarget;
+        setStartupSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                entries: prev.entries.map((e) =>
+                  e.id === entry.id ? { ...e, args: nextArgs, rawCommand: nextRaw } : e,
+                ),
+              }
+            : prev,
+        );
+        showToast(`Аргументы обновлены: ${entry.name}`);
+        return true;
+      }
+
+      startupLoadGenRef.current += 1;
+      setStartupEntryBusy(entry.id, true);
+      try {
+        const res = await tmEditStartupArgs(entry.id, nextArgs);
+        if (res.elevationRequired && !isElevatedNow) {
+          promptStartupElevation(
+            { kind: 'edit_args', entry, nextArgs },
+            entry.name,
+            formatStartupSourceBadgeRu(entry),
+            'Изменить аргументы запуска',
+          );
+          return false;
+        }
+        if (res.ok) {
+          showToast(res.message || 'Аргументы запуска обновлены');
+          void loadStartupEntries();
+          return true;
+        }
+        showToast(res.message || 'Не удалось обновить аргументы запуска');
+        return false;
+      } catch (err) {
+        showToast(formatIpcError(err));
+        return false;
+      } finally {
+        if (mountedRef.current) {
+          setStartupEntryBusy(entry.id, false);
+        }
+      }
+    },
+    [
+      helperVm.elevatedReady,
+      loadStartupEntries,
+      promptStartupElevation,
+      setStartupEntryBusy,
+      showToast,
+      tauriEnv,
+    ],
+  );
+
+  const handleDeleteStartupEntry = useCallback(
+    async (entry: StartupEntry, elevatedOverride = false): Promise<boolean> => {
+      const isElevatedNow = elevatedOverride || helperVm.elevatedReady;
+      if (!tauriEnv) {
+        if (entry.requiresElevation && !isElevatedNow) {
+          promptStartupElevation(
+            { kind: 'delete', entry },
+            entry.name,
+            formatStartupSourceBadgeRu(entry),
+            entry.isBroken ? 'Очистить битую запись' : 'Удалить запись автозагрузки',
+          );
+          return false;
+        }
+        startupLoadGenRef.current += 1;
+        setStartupSnapshot((prev) => {
+          if (!prev) return prev;
+          const nextEntries = prev.entries.filter((e) => e.id !== entry.id);
+          return {
+            ...prev,
+            entries: nextEntries,
+            newCount: nextEntries.filter((e) => e.isNew).length,
+            brokenCount: nextEntries.filter((e) => e.isBroken).length,
+          };
+        });
+        showToast(entry.isBroken ? `Битая запись очищена: ${entry.name}` : `Удалено: ${entry.name}`);
+        return true;
+      }
+
+      startupLoadGenRef.current += 1;
+      setStartupEntryBusy(entry.id, true);
+      try {
+        const res = await tmDeleteStartupEntry(entry.id);
+        if (res.elevationRequired && !isElevatedNow) {
+          promptStartupElevation(
+            { kind: 'delete', entry },
+            entry.name,
+            formatStartupSourceBadgeRu(entry),
+            entry.isBroken ? 'Очистить битую запись' : 'Удалить запись автозагрузки',
+          );
+          return false;
+        }
+        if (res.ok) {
+          startupLoadGenRef.current += 1;
+          setStartupSnapshot((prev) => {
+            if (!prev) return prev;
+            const nextEntries = prev.entries.filter((e) => e.id !== entry.id);
+            return {
+              ...prev,
+              entries: nextEntries,
+              newCount: nextEntries.filter((e) => e.isNew).length,
+              brokenCount: nextEntries.filter((e) => e.isBroken).length,
+            };
+          });
+          showToast(entry.isBroken ? `Битая запись очищена: ${entry.name}` : res.message);
+          return true;
+        }
+        showToast(res.message || 'Не удалось удалить запись автозагрузки');
+        return false;
+      } catch (err) {
+        showToast(formatIpcError(err));
+        return false;
+      } finally {
+        if (mountedRef.current) {
+          setStartupEntryBusy(entry.id, false);
+        }
+      }
+    },
+    [helperVm.elevatedReady, promptStartupElevation, setStartupEntryBusy, showToast, tauriEnv],
+  );
+
+  const handleCleanBrokenStartupEntries = useCallback(
+    async (brokenList: StartupEntry[], elevatedOverride = false) => {
+      if (brokenList.length === 0) return;
+      const isElevatedNow = elevatedOverride || helperVm.elevatedReady;
+
+      if (!tauriEnv) {
+        const accessible = brokenList.filter((e) => !e.requiresElevation || isElevatedNow);
+        const remainingSys = brokenList.filter((e) => e.requiresElevation && !isElevatedNow);
+        const removeIds = new Set(accessible.map((e) => e.id));
+        if (removeIds.size > 0) {
+          startupLoadGenRef.current += 1;
+          setStartupSnapshot((prev) => {
+            if (!prev) return prev;
+            const nextEntries = prev.entries.filter((e) => !removeIds.has(e.id));
+            return {
+              ...prev,
+              entries: nextEntries,
+              newCount: nextEntries.filter((e) => e.isNew).length,
+              brokenCount: nextEntries.filter((e) => e.isBroken).length,
+            };
+          });
+        }
+        if (remainingSys.length > 0) {
+          if (removeIds.size > 0) {
+            showToast(`Очищено: ${removeIds.size} · системные записи требуют прав администратора`);
+          }
+          promptStartupElevation(
+            { kind: 'clean_broken', entries: remainingSys },
+            remainingSys.length === 1
+              ? remainingSys[0].name
+              : `Системные битые записи (${remainingSys.length})`,
+            'Системные источники автозагрузки',
+            'Очистить битые записи',
+          );
+          return;
+        }
+        showToast(`Очищено битых записей: ${removeIds.size}`);
+        return;
+      }
+
+      startupLoadGenRef.current += 1;
+      setStartupCleaningBroken(true);
+      try {
+        const res = await tmCleanBrokenStartupEntries(brokenList.map((e) => e.id));
+        if (res.cleanedIds.length > 0) {
+          startupLoadGenRef.current += 1;
+          const cleanedSet = new Set(res.cleanedIds);
+          setStartupSnapshot((prev) => {
+            if (!prev) return prev;
+            const nextEntries = prev.entries.filter((e) => !cleanedSet.has(e.id));
+            return {
+              ...prev,
+              entries: nextEntries,
+              newCount: nextEntries.filter((e) => e.isNew).length,
+              brokenCount: nextEntries.filter((e) => e.isBroken).length,
+            };
+          });
+        }
+        if (res.elevationRequired && res.remainingSystemIds.length > 0 && !isElevatedNow) {
+          const remainingEntries = brokenList.filter((e) =>
+            res.remainingSystemIds.includes(e.id),
+          );
+          if (res.cleanedCount > 0) {
+            showToast(res.message);
+          }
+          promptStartupElevation(
+            { kind: 'clean_broken', entries: remainingEntries },
+            remainingEntries.length === 1
+              ? remainingEntries[0].name
+              : `Системные битые записи (${remainingEntries.length})`,
+            'Системные источники автозагрузки',
+            'Очистить битые записи',
+          );
+          return;
+        }
+        showToast(res.message);
+      } catch (err) {
+        showToast(formatIpcError(err));
+      } finally {
+        if (mountedRef.current) {
+          setStartupCleaningBroken(false);
+        }
+      }
+    },
+    [helperVm.elevatedReady, promptStartupElevation, showToast, tauriEnv],
+  );
+
+  const executePendingStartupOp = useCallback(
+    async (op: PendingStartupOperation) => {
+      switch (op.kind) {
+        case 'toggle':
+          await handleToggleStartupEntry(op.entry, op.nextEnabled, true);
+          break;
+        case 'edit_args':
+          await handleEditStartupArgs(op.entry, op.nextArgs, true);
+          break;
+        case 'delete':
+          await handleDeleteStartupEntry(op.entry, true);
+          break;
+        case 'clean_broken':
+          await handleCleanBrokenStartupEntries(op.entries, true);
+          break;
+      }
+    },
+    [
+      handleCleanBrokenStartupEntries,
+      handleDeleteStartupEntry,
+      handleEditStartupArgs,
+      handleToggleStartupEntry,
+    ],
+  );
+
+  const handleOpenStartupFolder = useCallback(
+    async (scope: StartupScope) => {
+      if (!tauriEnv) {
+        showToast(
+          scope === 'system'
+            ? 'Общая папка автозагрузки открыта в Obsidian Explorer'
+            : 'Папка автозагрузки открыта в Obsidian Explorer',
+        );
+        return;
+      }
+      try {
+        await tmOpenStartupFolder(scope);
+      } catch (err) {
+        showToast(formatIpcError(err));
+      }
+    },
+    [showToast, tauriEnv],
+  );
+
+  const handleOpenStartupLocation = useCallback(
+    (entry: StartupEntry) => {
+      if (!entry.canOpenLocation || !entry.targetPath) {
+        showToast('Целевой файл не найден на диске');
+        return;
+      }
+      handleOpenLocation(entry.targetPath);
+    },
+    [handleOpenLocation, showToast],
+  );
+
+  const handleOpenStartupSource = useCallback(
+    async (entry: StartupEntry) => {
+      if (!tauriEnv) {
+        showToast(`Открытие источника: ${formatStartupSourceBadgeRu(entry)}`);
+        return;
+      }
+      try {
+        await tmOpenStartupSource(entry.id);
+      } catch (err) {
+        showToast(formatIpcError(err));
+      }
+    },
+    [showToast, tauriEnv],
+  );
+
+  const addStartupProgramsFromPaths = useCallback(
+    async (paths: readonly string[]) => {
+      const validation = validateDroppedStartupPaths(paths);
+      if (validation.validPaths.length === 0) {
+        showToast(validation.errorMessage ?? 'Поддерживаются только файлы .exe и ярлыки .lnk');
+        return;
+      }
+
+      if (!tauriEnv) {
+        startupLoadGenRef.current += 1;
+        const addedNames: string[] = [];
+        setStartupSnapshot((prev) => {
+          if (!prev) return prev;
+          const nextEntries = [...prev.entries];
+          for (const p of validation.validPaths) {
+            const base = p.split(/[\\/]/).pop() ?? 'Program.exe';
+            const stem = base.replace(/\.(exe|lnk)$/i, '');
+            const id = `folder:user:${stem}.lnk`;
+            addedNames.push(stem);
+            if (!nextEntries.some((e) => e.id === id)) {
+              nextEntries.push({
+                id,
+                name: stem,
+                sourceKind: 'folder',
+                scope: 'user',
+                sourceDetail: 'user_folder',
+                sourceLocation: prev.userStartupFolder ?? 'Startup',
+                targetPath: p,
+                args: '',
+                rawCommand: p,
+                entryFilePath: `${prev.userStartupFolder ?? 'Startup'}\\${stem}.lnk`,
+                enabled: true,
+                isNew: false,
+                isBroken: false,
+                brokenReason: null,
+                impactLevel: 'none',
+                delaySecs: null,
+                delayLabel: null,
+                requiresElevation: false,
+                canEditArgs: true,
+                canOpenLocation: true,
+                iconKey: null,
+              });
+            }
+          }
+          return { ...prev, entries: nextEntries };
+        });
+        showToast(
+          addedNames.length === 1
+            ? `Добавлено в автозагрузку: ${addedNames[0]}`
+            : `Добавлено программ в автозагрузку: ${addedNames.length}`,
+        );
+        return;
+      }
+
+      startupLoadGenRef.current += 1;
+      setStartupAdding(true);
+      try {
+        let addedCount = 0;
+        let lastSuccessMsg = '';
+        let lastErrMsg = '';
+        for (const p of validation.validPaths) {
+          const res = await tmAddStartupProgram(p);
+          if (res.ok) {
+            addedCount += 1;
+            lastSuccessMsg = res.message;
+          } else {
+            lastErrMsg = res.message;
+          }
+        }
+        if (addedCount > 0) {
+          await loadStartupEntries();
+          if (validation.errorMessage) {
+            showToast(`${lastSuccessMsg} · ${validation.errorMessage}`);
+          } else if (addedCount === 1) {
+            showToast(lastSuccessMsg || 'Программа добавлена в автозагрузку');
+          } else {
+            showToast(`Добавлено программ в автозагрузку: ${addedCount}`);
+          }
+        } else if (lastErrMsg) {
+          showToast(lastErrMsg);
+        }
+      } catch (err) {
+        showToast(formatIpcError(err));
+      } finally {
+        if (mountedRef.current) {
+          setStartupAdding(false);
+        }
+      }
+    },
+    [loadStartupEntries, showToast, tauriEnv],
+  );
+  handleStartupDropRef.current = addStartupProgramsFromPaths;
+
+  const handlePickStartupProgram = useCallback(async () => {
+    if (!tauriEnv) {
+      showToast('Выбор файла .exe / .lnk доступен в настольном приложении');
+      return;
+    }
+    try {
+      const picked = await tmPickStartupProgram();
+      if (picked) {
+        await addStartupProgramsFromPaths([picked]);
+      }
+    } catch (err) {
+      showToast(formatIpcError(err));
+    }
+  }, [addStartupProgramsFromPaths, showToast, tauriEnv]);
+
   const navBadgeFor = (section: TaskManagerSection): string => {
     if (section === 'processes') {
       const count = procSnapshot?.totalCount ?? telemetry?.totalProcessCount;
@@ -2800,6 +3550,9 @@ export const TaskManagerView: React.FC = () => {
     }
     if (section === 'performance') {
       return telemetry ? `${telemetry.cpuPct}%` : '—';
+    }
+    if (section === 'startup') {
+      return startupSnapshot ? String(startupSnapshot.entries.length) : '—';
     }
     if (section === 'locks') return 'Ctrl+L';
     return '—';
@@ -3179,8 +3932,16 @@ export const TaskManagerView: React.FC = () => {
                 className="tm-search-input"
                 value={nav.searchQuery}
                 onChange={(e) => setNav((prev) => ({ ...prev, searchQuery: e.target.value }))}
-                placeholder="Имя, PID, путь или :порт (Ctrl+F)…"
-                aria-label="Поиск процессов или портов"
+                placeholder={
+                  nav.section === 'startup'
+                    ? 'Поиск по имени, пути или источнику (Ctrl+F)…'
+                    : 'Имя, PID, путь или :порт (Ctrl+F)…'
+                }
+                aria-label={
+                  nav.section === 'startup'
+                    ? 'Поиск программ автозагрузки'
+                    : 'Поиск процессов или портов'
+                }
               />
               {nav.searchQuery && (
                 <button
@@ -3189,7 +3950,9 @@ export const TaskManagerView: React.FC = () => {
                   aria-label="Очистить поиск"
                   onClick={() => {
                     setNav((prev) => ({ ...prev, searchQuery: '' }));
-                    focusProcessList();
+                    if (nav.section === 'processes') {
+                      focusProcessList();
+                    }
                   }}
                 >
                   <CloseWindowIcon className="ic12" />
@@ -3567,73 +4330,44 @@ export const TaskManagerView: React.FC = () => {
               />
             )}
 
-            {/* VIEW 3: STARTUP SHELL */}
+            {/* VIEW 3: 4-SOURCE STARTUP MANAGER WORKSPACE (Story 3.5) */}
             {nav.section === 'startup' && (
-              <div className="tm-scroll">
-                <div className="tm-stack">
-                  <div className="tm-card">
-                    <div className="tm-card-head">
-                      <span className="tm-card-title">Источники автозагрузки</span>
-                      <span className="tm-card-sub">
-                        {helperVm.elevatedReady
-                          ? 'Доступны пользовательские и системные источники'
-                          : 'Системные источники требуют помощника'}
-                      </span>
-                    </div>
-
-                    <div className="tm-source-grid">
-                      <div className="tm-source-item">
-                        <span className="tm-card-title">Реестр (HKCU / HKLM)</span>
-                        <span className="tm-card-sub">
-                          {helperVm.elevatedReady ? 'Чтение и переключение' : 'HKCU · HKLM требует админ'}
-                        </span>
-                      </div>
-                      <div className="tm-source-item">
-                        <span className="tm-card-title">Папка автозагрузки</span>
-                        <span className="tm-card-sub">Пользовательская и общая папки</span>
-                      </div>
-                      <div className="tm-source-item">
-                        <span className="tm-card-title">Планировщик заданий</span>
-                        <span className="tm-card-sub">Задачи при входе в систему</span>
-                      </div>
-                      <div className="tm-source-item">
-                        <span className="tm-card-title">Службы и системный запуск</span>
-                        <span className="tm-card-sub">
-                          {helperVm.elevatedReady ? 'Помощник подключён' : 'Требуется режим администратора'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {!helperVm.elevatedReady && (
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="tm-btn tm-btn-primary"
-                          disabled={helperBusy}
-                          onClick={() =>
-                            void runHelperAction(
-                              'register',
-                              'Привилегированный помощник установлен и активен',
-                            )
-                          }
-                        >
-                          Включить режим администратора (один раз)
-                        </button>
-                        <button
-                          type="button"
-                          className="tm-btn"
-                          disabled={helperBusy}
-                          onClick={() =>
-                            void runHelperAction('once', 'Разовый режим администратора активен')
-                          }
-                        >
-                          Запустить один раз (UAC)
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
+              <StartupWorkspace
+                snapshot={startupSnapshot}
+                loading={startupLoading}
+                searchQuery={nav.searchQuery}
+                onClearSearch={() => setNav((prev) => ({ ...prev, searchQuery: '' }))}
+                dragOverActive={startupDragOver}
+                busyEntryIds={startupBusyIds}
+                cleaningBroken={startupCleaningBroken}
+                addingProgram={startupAdding}
+                iconMap={iconMap}
+                previewOverlay={
+                  !tauriEnv &&
+                  (previewDefaults.startupState === 'ctx' ||
+                    previewDefaults.startupState === 'edit' ||
+                    previewDefaults.startupState === 'delete')
+                    ? previewDefaults.startupState
+                    : null
+                }
+                onRefresh={() => void loadStartupEntries()}
+                onToggleEntry={(entry, nextEnabled) =>
+                  void handleToggleStartupEntry(entry, nextEnabled)
+                }
+                onEditEntryArgs={(entry, nextArgs) => handleEditStartupArgs(entry, nextArgs)}
+                onDeleteEntry={(entry) => handleDeleteStartupEntry(entry)}
+                onCleanBrokenEntries={(list) => void handleCleanBrokenStartupEntries(list)}
+                onAcknowledgeNew={handleAcknowledgeStartupNew}
+                onOpenStartupFolder={(scope) => void handleOpenStartupFolder(scope)}
+                onOpenEntryLocation={handleOpenStartupLocation}
+                onOpenEntrySource={(entry) => void handleOpenStartupSource(entry)}
+                onPickProgram={() => void handlePickStartupProgram()}
+                onCopyText={handleCopyText}
+                onModalStateChange={setStartupModalOpen}
+                onContextMenuStateChange={setStartupContextMenuOpen}
+                resetOverlaySignal={startupOverlayResetSeq}
+                forceResetOverlaySignal={startupForceResetSeq}
+              />
             )}
 
             {/* VIEW 4: LOCK & PORT INSPECTOR WORKSPACE (Story 3.4, Ctrl+L) */}
@@ -3963,7 +4697,10 @@ export const TaskManagerView: React.FC = () => {
             modalOpenRef.current = false;
             setModalState(null);
             pendingOpRef.current = null;
-            focusProcessList();
+            pendingStartupOpRef.current = null;
+            if (activeSectionRef.current === 'processes') {
+              focusProcessList();
+            }
           }}
           onConfirmCritical={() => {
             const pending = pendingOpRef.current;
@@ -3979,6 +4716,7 @@ export const TaskManagerView: React.FC = () => {
           }}
           onEnableAdminPermanent={() => {
             const pending = pendingOpRef.current;
+            const pendingStartup = pendingStartupOpRef.current;
             void runHelperAction(
               'register',
               'Режим администратора включён без повторных окон UAC',
@@ -3986,24 +4724,31 @@ export const TaskManagerView: React.FC = () => {
               modalOpenRef.current = false;
               setModalState(null);
               pendingOpRef.current = null;
+              pendingStartupOpRef.current = null;
               if (ok && pending) {
                 void executeProcessOp(pending);
+              } else if (ok && pendingStartup) {
+                void executePendingStartupOp(pendingStartup);
               }
-              if (!modalOpenRef.current) {
+              if (!modalOpenRef.current && activeSectionRef.current === 'processes') {
                 focusProcessList();
               }
             });
           }}
           onRunAdminOnce={() => {
             const pending = pendingOpRef.current;
+            const pendingStartup = pendingStartupOpRef.current;
             void runHelperAction('once', 'Разовый сеанс администратора запущен').then((ok) => {
               modalOpenRef.current = false;
               setModalState(null);
               pendingOpRef.current = null;
+              pendingStartupOpRef.current = null;
               if (ok && pending) {
                 void executeProcessOp(pending);
+              } else if (ok && pendingStartup) {
+                void executePendingStartupOp(pendingStartup);
               }
-              if (!modalOpenRef.current) {
+              if (!modalOpenRef.current && activeSectionRef.current === 'processes') {
                 focusProcessList();
               }
             });

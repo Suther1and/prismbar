@@ -12,7 +12,8 @@ export type ProcessModalState =
   | {
       kind: 'elevation_required';
       processName: string;
-      pid: number;
+      pid?: number | null;
+      subjectSub?: string;
       actionLabel: string;
     };
 
@@ -79,7 +80,9 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
                 : 'Требуются права администратора'}
             </h2>
             <span className="tm-mono tm-modal-sub">
-              {modal.processName} · PID {modal.pid}
+              {modal.kind === 'critical_os' || modal.pid != null
+                ? `${modal.processName} · PID ${modal.pid}`
+                : modal.subjectSub ?? modal.processName}
             </span>
           </div>
           <button
@@ -108,9 +111,18 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
           ) : (
             <>
               <p className="tm-modal-copy">
-                Недостаточно прав для действия «{modal.actionLabel}» над процессом{' '}
-                <strong>{modal.processName}</strong> (PID{' '}
-                <span className="tm-mono">{modal.pid}</span>).
+                {modal.pid != null ? (
+                  <>
+                    Недостаточно прав для действия «{modal.actionLabel}» над процессом{' '}
+                    <strong>{modal.processName}</strong> (PID{' '}
+                    <span className="tm-mono">{modal.pid}</span>).
+                  </>
+                ) : (
+                  <>
+                    Недостаточно прав для действия «{modal.actionLabel}» (
+                    <strong>{modal.processName}</strong>).
+                  </>
+                )}
               </p>
               <p className="tm-modal-copy-muted">
                 Включите Привилегированный помощник один раз, чтобы выполнять административные

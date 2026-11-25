@@ -1837,6 +1837,62 @@ export interface LockScanStartResult {
   elevatedScan: boolean;
 }
 
+export type StartupSourceKind = 'folder' | 'registry' | 'task';
+export type StartupScope = 'user' | 'system';
+export type StartupImpactLevel = 'none' | 'low' | 'medium' | 'high';
+
+export interface StartupEntry {
+  id: string;
+  name: string;
+  sourceKind: StartupSourceKind | string;
+  scope: StartupScope | string;
+  sourceDetail: string;
+  sourceLocation: string;
+  targetPath: string;
+  args: string;
+  rawCommand: string;
+  entryFilePath?: string | null;
+  enabled: boolean;
+  isNew: boolean;
+  isBroken: boolean;
+  brokenReason?: string | null;
+  impactLevel: StartupImpactLevel | string;
+  delaySecs?: number | null;
+  delayLabel?: string | null;
+  requiresElevation: boolean;
+  canEditArgs: boolean;
+  canOpenLocation: boolean;
+  iconKey?: string | null;
+}
+
+export interface StartupListSnapshot {
+  entries: StartupEntry[];
+  userStartupFolder?: string | null;
+  commonStartupFolder?: string | null;
+  newCount: number;
+  brokenCount: number;
+  baselineInitialized: boolean;
+  elevatedReady: boolean;
+  collectedAtMs: number;
+}
+
+export interface StartupActionResult {
+  ok: boolean;
+  elevationRequired: boolean;
+  errorCode?: string | null;
+  message: string;
+  entryId?: string | null;
+}
+
+export interface StartupCleanBrokenResult {
+  ok: boolean;
+  cleanedCount: number;
+  cleanedIds: string[];
+  remainingSystemIds: string[];
+  elevationRequired: boolean;
+  message: string;
+}
+
 export interface InspectLockHandoff {
   kind: 'inspect_lock';
   target: LockTarget;
@@ -2044,6 +2100,54 @@ export function tmCancelLockScan(scanId?: number | null): Promise<void> {
 
 export function tmPickLockTarget(kind: 'file' | 'folder'): Promise<string | null> {
   return ipc<string | null>('tm_pick_lock_target', { kind });
+}
+
+export function tmListStartupEntries(): Promise<StartupListSnapshot> {
+  return ipc<StartupListSnapshot>('tm_list_startup_entries');
+}
+
+export function tmToggleStartupEntry(
+  id: string,
+  enabled: boolean,
+): Promise<StartupActionResult> {
+  return ipc<StartupActionResult>('tm_toggle_startup_entry', { id, enabled });
+}
+
+export function tmAddStartupProgram(path: string): Promise<StartupActionResult> {
+  return ipc<StartupActionResult>('tm_add_startup_program', { path });
+}
+
+export function tmPickStartupProgram(): Promise<string | null> {
+  return ipc<string | null>('tm_pick_startup_program');
+}
+
+export function tmEditStartupArgs(
+  id: string,
+  args: string,
+): Promise<StartupActionResult> {
+  return ipc<StartupActionResult>('tm_edit_startup_args', { id, args });
+}
+
+export function tmDeleteStartupEntry(id: string): Promise<StartupActionResult> {
+  return ipc<StartupActionResult>('tm_delete_startup_entry', { id });
+}
+
+export function tmCleanBrokenStartupEntries(
+  ids: string[],
+): Promise<StartupCleanBrokenResult> {
+  return ipc<StartupCleanBrokenResult>('tm_clean_broken_startup_entries', { ids });
+}
+
+export function tmAcknowledgeStartupNew(ids?: string[] | null): Promise<number> {
+  return ipc<number>('tm_acknowledge_startup_new', { ids: ids ?? null });
+}
+
+export function tmOpenStartupSource(id: string): Promise<void> {
+  return ipc<void>('tm_open_startup_source', { id });
+}
+
+export function tmOpenStartupFolder(scope: StartupScope): Promise<void> {
+  return ipc<void>('tm_open_startup_folder', { scope });
 }
 
 export function consumeThemeRecoveryNotice(): Promise<ThemeRecoveryNotice | null> {

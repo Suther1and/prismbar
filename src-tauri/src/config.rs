@@ -805,6 +805,163 @@ fn default_tm_sensor_tier() -> String {
     "tier2".to_string()
 }
 
+pub const MAX_STARTUP_BASELINE_IDS: usize = 2048;
+
+/// Persisted Startup Manager baseline snapshot (`AD-4`, Story 3.5).
+/// Captures initial canonical entry IDs on first run so existing apps never flood `Новая запись`,
+/// tracks unacknowledged external additions in `pending_new_ids`, and prunes deleted IDs cleanly.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupBaselineState {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub known_ids: Vec<String>,
+    #[serde(default)]
+    pub pending_new_ids: Vec<String>,
+}
+
+fn normalize_startup_id_list(ids: &[String]) -> Vec<String> {
+    let mut set = HashSet::with_capacity(ids.len().min(MAX_STARTUP_BASELINE_IDS));
+    for raw in ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains('\0') {
+            continue;
+        }
+        set.insert(trimmed.to_lowercase());
+    }
+    let mut out: Vec<String> = set.into_iter().collect();
+    out.sort();
+    out.truncate(MAX_STARTUP_BASELINE_IDS);
+    out
+}
+
+pub fn normalize_startup_baseline(baseline: &mut StartupBaselineState) -> bool {
+    let before = baseline.clone();
+    baseline.known_ids = normalize_startup_id_list(&baseline.known_ids);
+    if !baseline.initialized {
+        baseline.pending_new_ids.clear();
+    } else {
+        let known_set: HashSet<&str> = baseline.known_ids.iter().map(String::as_str).collect();
+        let mut pending = normalize_startup_id_list(&baseline.pending_new_ids);
+        pending.retain(|id| known_set.contains(id.as_str()));
+        baseline.pending_new_ids = pending;
+    }
+    *baseline != before
+}
+
+/// Reconciles live Startup Manager entry IDs against persisted baseline.
+/// Returns `(new_entry_ids_lowercase, baseline_changed)`.
+/// - First run (`initialized == false`): captures all current IDs, sets `initialized = true`,
+///   and returns an empty `new_entry_ids` set (zero false `Новая запись` flood).
+/// - Subsequent runs: any current ID absent from `known_ids` is added to both `known_ids` and
+///   `pending_new_ids`; previously unacknowledged IDs still present remain flagged until acknowledged.
+pub fn reconcile_startup_baseline(
+    baseline: &mut StartupBaselineState,
+    current_ids: &[String],
+) -> (HashSet<String>, bool) {
+    let before = baseline.clone();
+    let current_norm = normalize_startup_id_list(current_ids);
+    let current_set: HashSet<&str> = current_norm.iter().map(String::as_str).collect();
+
+    if !baseline.initialized {
+        baseline.initialized = true;
+        baseline.known_ids = current_norm;
+        baseline.pending_new_ids.clear();
+        return (HashSet::new(), *baseline != before);
+    }
+
+    let mut known_set: HashSet<String> = normalize_startup_id_list(&baseline.known_ids)
+        .into_iter()
+        .collect();
+    let mut pending_set: HashSet<String> = normalize_startup_id_list(&baseline.pending_new_ids)
+        .into_iter()
+        .filter(|id| current_set.contains(id.as_str()))
+        .collect();
+
+    for id in &current_norm {
+        if known_set.insert(id.clone()) {
+            pending_set.insert(id.clone());
+        }
+    }
+
+    let mut known_vec: Vec<String> = known_set.into_iter().collect();
+    known_vec.sort();
+    known_vec.truncate(MAX_STARTUP_BASELINE_IDS);
+
+    let known_kept: HashSet<&str> = known_vec.iter().map(String::as_str).collect();
+    let mut pending_vec: Vec<String> = pending_set
+        .into_iter()
+        .filter(|id| known_kept.contains(id.as_str()))
+        .collect();
+    pending_vec.sort();
+    pending_vec.truncate(MAX_STARTUP_BASELINE_IDS);
+
+    baseline.known_ids = known_vec;
+    baseline.pending_new_ids = pending_vec;
+
+    let new_ids: HashSet<String> = baseline.pending_new_ids.iter().cloned().collect();
+    (new_ids, *baseline != before)
+}
+
+/// Clears `Новая запись` badges for all pending IDs (`ids == None`) or specific IDs (`Some`).
+pub fn acknowledge_startup_new_ids(
+    baseline: &mut StartupBaselineState,
+    ids: Option<&[String]>,
+) -> bool {
+    let before = baseline.clone();
+    match ids {
+        None => {
+            baseline.pending_new_ids.clear();
+        }
+        Some(list) => {
+            let to_clear: HashSet<String> = normalize_startup_id_list(list).into_iter().collect();
+            if !to_clear.is_empty() {
+                baseline
+                    .pending_new_ids
+                    .retain(|id| !to_clear.contains(&id.to_lowercase()));
+            }
+        }
+    }
+    normalize_startup_baseline(baseline);
+    *baseline != before
+}
+
+/// Registers an entry intentionally created by the user via PrismBar (`Добавить программу` / DnD)
+/// so it is known to the baseline immediately without surfacing a false external `Новая запись` badge.
+pub fn record_known_startup_id(baseline: &mut StartupBaselineState, id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains('\0') {
+        return false;
+    }
+    let norm = trimmed.to_lowercase();
+    let before = baseline.clone();
+    if !baseline.known_ids.iter().any(|existing| existing == &norm) {
+        baseline.known_ids.push(norm.clone());
+    }
+    baseline.pending_new_ids.retain(|existing| existing != &norm);
+    normalize_startup_baseline(baseline);
+    *baseline != before
+}
+
+/// Prunes a deleted Startup entry ID from `known_ids` and `pending_new_ids` so a future external
+/// re-addition is accurately detected as `Новая запись`.
+pub fn remove_known_startup_id(baseline: &mut StartupBaselineState, id: &str) -> bool {
+    let norm = id.trim().to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let before = baseline.clone();
+    baseline
+        .known_ids
+        .retain(|existing| existing.to_lowercase() != norm);
+    baseline
+        .pending_new_ids
+        .retain(|existing| existing.to_lowercase() != norm);
+    normalize_startup_baseline(baseline);
+    *baseline != before
+}
+
 /// `poll_interval_ms`: `0` (paused) | `500` | `1000` (default) | `2000`.
 /// `processes_view_mode`: `"grouped"` (default) | `"flat"`.
 /// `sensor_tier`: `"tier1"` | `"tier2"` (default) | `"tier3"`.
@@ -823,6 +980,8 @@ pub struct TaskManagerSettings {
     pub background_collapsed: bool,
     #[serde(default = "default_tm_sensor_tier")]
     pub sensor_tier: String,
+    #[serde(default)]
+    pub startup_baseline: StartupBaselineState,
 }
 
 impl Default for TaskManagerSettings {
@@ -834,6 +993,7 @@ impl Default for TaskManagerSettings {
             processes_view_mode: default_tm_processes_view_mode(),
             background_collapsed: false,
             sensor_tier: default_tm_sensor_tier(),
+            startup_baseline: StartupBaselineState::default(),
         }
     }
 }
@@ -889,6 +1049,9 @@ pub fn normalize_task_manager_settings(settings: &mut TaskManagerSettings) -> bo
     let norm_tier = normalize_tm_sensor_tier(&settings.sensor_tier);
     if settings.sensor_tier != norm_tier {
         settings.sensor_tier = norm_tier;
+        changed = true;
+    }
+    if normalize_startup_baseline(&mut settings.startup_baseline) {
         changed = true;
     }
     changed
@@ -9017,5 +9180,74 @@ mod tests {
         assert!(normalize_and_migrate(&mut cfg));
         assert_eq!(cfg.explorer.left_pane.tabs[0].view_mode, "columns");
         assert_eq!(cfg.explorer.left_pane.tabs[1].view_mode, "list");
+    }
+
+    #[test]
+    fn startup_baseline_first_run_new_ack_record_and_prune_lifecycle() {
+        let mut baseline = StartupBaselineState::default();
+        assert!(!baseline.initialized);
+
+        // 1. First run captures initial entries with ZERO false `Новая запись` badges
+        let initial = vec![
+            "reg:hkcu:Discord".to_string(),
+            "folder:user:Obsidian.lnk".to_string(),
+            "task:\\PrismBar\\ElevatedHelper".to_string(),
+        ];
+        let (new_first, changed_first) = reconcile_startup_baseline(&mut baseline, &initial);
+        assert!(changed_first);
+        assert!(baseline.initialized);
+        assert!(new_first.is_empty(), "first run must not flag any entry as new");
+        assert_eq!(baseline.known_ids.len(), 3);
+        assert!(baseline.pending_new_ids.is_empty());
+
+        // Idempotent second check with same entries (different casing) changes nothing
+        let same_case_diff = vec![
+            "REG:HKCU:DISCORD".to_string(),
+            "folder:user:obsidian.lnk".to_string(),
+            "TASK:\\PRISMBAR\\ELEVATEDHELPER".to_string(),
+        ];
+        let (new_same, changed_same) = reconcile_startup_baseline(&mut baseline, &same_case_diff);
+        assert!(!changed_same);
+        assert!(new_same.is_empty());
+
+        // 2. External app adds a new entry -> flagged as `Новая запись`
+        let mut with_external = initial.clone();
+        with_external.push("reg:hklm:NewUpdater".to_string());
+        let (new_ext, changed_ext) = reconcile_startup_baseline(&mut baseline, &with_external);
+        assert!(changed_ext);
+        assert!(new_ext.contains("reg:hklm:newupdater"));
+        assert_eq!(new_ext.len(), 1);
+
+        // Refreshing before acknowledge preserves pending `Новая запись` badge during same visit
+        let (still_new, changed_refresh) = reconcile_startup_baseline(&mut baseline, &with_external);
+        assert!(!changed_refresh);
+        assert!(still_new.contains("reg:hklm:newupdater"));
+
+        // 3. Acknowledge clears `Новая запись` for next visit while keeping ID in `known_ids`
+        assert!(acknowledge_startup_new_ids(&mut baseline, None));
+        assert!(baseline.pending_new_ids.is_empty());
+        let (after_ack, _) = reconcile_startup_baseline(&mut baseline, &with_external);
+        assert!(after_ack.is_empty());
+
+        // 4. User-added program via PrismBar registers known immediately (no false New badge)
+        assert!(record_known_startup_id(&mut baseline, "folder:user:MyApp.lnk"));
+        let mut with_user_add = with_external.clone();
+        with_user_add.push("folder:user:MyApp.lnk".to_string());
+        let (after_user_add, _) = reconcile_startup_baseline(&mut baseline, &with_user_add);
+        assert!(after_user_add.is_empty());
+
+        // 5. Deleting an entry prunes its ID so a later external re-addition flags `Новая запись` again
+        assert!(remove_known_startup_id(&mut baseline, "reg:hklm:NewUpdater"));
+        assert!(!baseline.known_ids.contains(&"reg:hklm:newupdater".to_string()));
+        let (readded_new, changed_readd) = reconcile_startup_baseline(&mut baseline, &with_user_add);
+        assert!(changed_readd);
+        assert!(readded_new.contains("reg:hklm:newupdater"));
+
+        // 6. Atomic JSON round-trip on TestBarConfig preserves StartupBaselineState
+        let mut cfg = TestBarConfig::default();
+        cfg.task_manager.startup_baseline = baseline.clone();
+        let raw = serde_json::to_string(&cfg).expect("serialize config");
+        let parsed: TestBarConfig = serde_json::from_str(&raw).expect("deserialize config");
+        assert_eq!(parsed.task_manager.startup_baseline, baseline);
     }
 }

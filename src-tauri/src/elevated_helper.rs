@@ -4042,10 +4042,22 @@ fn dispatch_rpc_request(
                 result: HelperRpcResult::Tier3CpuTemp { temp_c, source },
             }
         }
-        HelperRpcRequest::ToggleSystemStartup { .. }
-        | HelperRpcRequest::ManageSystemStartup { .. } => HelperRpcResponse::Ok {
-            result: HelperRpcResult::Ack { helper_pid: None },
-        },
+        HelperRpcRequest::ToggleSystemStartup { id, enabled } => {
+            match crate::locks_startup::exec_system_startup_toggle(&id, enabled) {
+                Ok(()) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::Ack { helper_pid: None },
+                },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
+        HelperRpcRequest::ManageSystemStartup { id, action, args } => {
+            match crate::locks_startup::exec_system_startup_manage(&id, action, args.as_deref()) {
+                Ok(()) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::Ack { helper_pid: None },
+                },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
         HelperRpcRequest::ManageTier3Sensor {
             action,
             staged_paths,
@@ -5439,6 +5451,53 @@ impl HelperRuntime {
         );
     }
 
+    pub fn toggle_system_startup(&self, id: String, enabled: bool) -> Result<(), HelperError> {
+        let ready = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !ready {
+            return Err(HelperError::HelperUnavailable(
+                "Привилегированный помощник не подключён".to_string(),
+            ));
+        }
+        match self.call_with_timeout(
+            HelperRpcRequest::ToggleSystemStartup { id, enabled },
+            Duration::from_secs(4),
+        )? {
+            HelperRpcResult::Ack { .. } => Ok(()),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для ToggleSystemStartup: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn manage_system_startup(
+        &self,
+        id: String,
+        action: SystemStartupManageAction,
+        args: Option<String>,
+    ) -> Result<(), HelperError> {
+        let ready = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !ready {
+            return Err(HelperError::HelperUnavailable(
+                "Привилегированный помощник не подключён".to_string(),
+            ));
+        }
+        match self.call_with_timeout(
+            HelperRpcRequest::ManageSystemStartup { id, action, args },
+            Duration::from_secs(4),
+        )? {
+            HelperRpcResult::Ack { .. } => Ok(()),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для ManageSystemStartup: {other:?}"
+            ))),
+        }
+    }
+
     /// Stops elevated relay & closes client pipe cleanly on PrismBar exit or `Ctrl+Alt+Shift+Esc`.
     pub fn detach_and_stop_relay(&self) {
         self.clear_etw_net_rates();
@@ -6648,6 +6707,95 @@ mod tests {
                 Duration::from_secs(2),
             )
             .is_ok());
+
+        assert!(client
+            .call(HelperRpcRequest::Shutdown, Duration::from_secs(2))
+            .is_ok());
+        drop(client);
+        assert!(srv_thread.join().expect("server joined").is_ok());
+    }
+
+    #[test]
+    fn named_pipe_startup_rpcs_enforce_allowlist_and_execute_real_validation() {
+        let sid = current_user_sid_string().expect("current user SID");
+        let exe = current_module_exe_path().expect("current module exe");
+        let unique_pipe = format!(
+            r"\\.\pipe\ObsidianShell_TestStartupRpc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let cfg = ServerConfig {
+            pipe_name: unique_pipe.clone(),
+            expected_sid: sid,
+            helper_exe: exe,
+            helper_version: "3.3.2".to_string(),
+            ephemeral: true,
+            parent_pid: None,
+            install_hooks: false,
+        };
+        let shut_srv = Arc::clone(&shutdown);
+        let srv_thread =
+            std::thread::spawn(move || run_pipe_server_loop(cfg, shut_srv, Some(ready_tx), None));
+        ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server ready")
+            .expect("server start ok");
+
+        let client = HelperPipeClient::connect(&unique_pipe, None, None).expect("client connect");
+        client
+            .call(
+                HelperRpcRequest::Handshake {
+                    protocol_version: 1,
+                    app_version: "3.3.2".to_string(),
+                    ui_pid: std::process::id(),
+                    watchdog_pid: 999_999,
+                },
+                Duration::from_secs(2),
+            )
+            .expect("handshake ok");
+
+        // Reject user-scope IDs and traversal attempts strictly (`AD-11` §2)
+        for bad_id in [
+            "folder:user:Discord.lnk",
+            "reg:hkcu:PrismBar",
+            r"folder:system:..\escape.lnk",
+            r"task:\..\Escape",
+            "unknown:source",
+        ] {
+            let err = client
+                .call(
+                    HelperRpcRequest::ToggleSystemStartup {
+                        id: bad_id.to_string(),
+                        enabled: false,
+                    },
+                    Duration::from_secs(2),
+                )
+                .expect_err("must reject disallowed startup id");
+            assert!(
+                matches!(err, HelperError::InvalidRequest(_)),
+                "expected InvalidRequest for {bad_id:?}, got {err:?}"
+            );
+        }
+
+        // Valid system ID targeting nonexistent entry returns real IoError/AccessDenied (NOT stub Ok!)
+        let missing_res = client.call(
+            HelperRpcRequest::ManageSystemStartup {
+                id: "folder:system:__prismbar_nonexistent_test_99999.lnk".to_string(),
+                action: SystemStartupManageAction::Delete,
+                args: None,
+            },
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(missing_res, Err(HelperError::IoError(_)) | Err(HelperError::AccessDenied(_))),
+            "expected real execution error for missing system startup file, got {missing_res:?}"
+        );
 
         assert!(client
             .call(HelperRpcRequest::Shutdown, Duration::from_secs(2))

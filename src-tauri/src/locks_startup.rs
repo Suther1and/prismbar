@@ -1,4 +1,4 @@
-//! Lock & Port Inspector backend (`AD-5`, `AD-7`, `AD-11`, `AD-14`, `AD-15`).
+//! Lock & Port Inspector + 4-Source Startup Manager backend (`AD-5`, `AD-7`, `AD-11`, `AD-14`, `AD-15`).
 //!
 //! Story 3.4 provides:
 //! - Pure target parser (`parse_lock_target_input`) supporting files, folders, and `:port` /
@@ -17,21 +17,30 @@
 //! - `LockScanCoordinator` managing monotonic scan IDs, local cancel flags, and in-flight
 //!   Elevated Helper scan metadata for instant hide/cancel/disconnect cleanup.
 //!
-//! Story 3.5 will extend this module with the 4-source Startup Manager.
+//! Story 3.5 provides:
+//! - Unified 4-source Startup Manager: User/Common Startup Folders (`FOLDERID_Startup`,
+//!   `FOLDERID_CommonStartup` + `IShellLinkW`/`IPersistFile`), User/Machine 64-bit & 32-bit
+//!   (`WOW6432Node`) Registry `Run` + native 12-byte `StartupApproved` reversible toggles,
+//!   and `ITaskService` Logon Scheduled Tasks (`IRegisteredTask::SetEnabled`, `ILogonTrigger::Delay`).
+//! - Canonical validated `StartupEntryId` parser rejecting path traversal (`..`, `/`, `\`, `\0`),
+//!   honest broken-target resolution (`SearchPathW` + `%ENV%`), `.lnk` creation/edit, and
+//!   Elevated Helper dispatch entry points (`exec_system_startup_toggle`, `exec_system_startup_manage`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::core::{Interface, BSTR, PCSTR, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, LUID,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, E_ACCESSDENIED, HANDLE, HWND, LUID, VARIANT_FALSE,
+    VARIANT_TRUE,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -43,29 +52,49 @@ use windows::Win32::Security::{
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileType, QueryDosDeviceW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING,
+    CreateFileW, GetFileType, QueryDosDeviceW, SearchPathW, FILE_ATTRIBUTE_NORMAL,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, OPEN_EXISTING,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ,
+    KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_BINARY, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+};
 use windows::Win32::System::RestartManager::{
     RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
     RM_PROCESS_INFO,
+};
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, ILogonTrigger, ITaskFolder, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
+    TASK_ACTION_TYPE, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN, TASK_LOGON_TYPE,
+    TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE, TASK_TRIGGER_LOGON, TASK_TRIGGER_TYPE2,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     OpenThread, QueryFullProcessImageNameW, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, THREAD_TERMINATE,
 };
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonStartup, FOLDERID_Startup, IShellLinkW, SHGetKnownFolderPath, ShellExecuteW,
+    ShellLink, KNOWN_FOLDER_FLAG, SLGP_RAWPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::coordinator::LockTarget;
-use crate::elevated_helper;
+use crate::elevated_helper::{self, HelperError, SystemStartupManageAction};
 use crate::icon_cache;
 use crate::telemetry::{decode_iphelper_port, is_critical_os_process, tcp_state_label};
 use crate::win_shell::wide;
+use crate::windows_tracker::ComGuard;
 
 pub const LOCK_SCAN_MIN_TIMEOUT_MS: u32 = 500;
 pub const LOCK_SCAN_MAX_TIMEOUT_MS: u32 = 8_000;
@@ -2102,6 +2131,2241 @@ pub fn pick_lock_target_dialog(kind: &str) -> Option<String> {
     }
 }
 
+// ======================= STORY 3.5: 4-SOURCE STARTUP MANAGER =======================
+
+const REG_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const REG_APPROVED_RUN_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const REG_APPROVED_RUN32_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32";
+const REG_APPROVED_FOLDER_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
+const REG_REGEDIT_APPLETS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit";
+
+const MAX_STARTUP_ID_LEN: usize = 512;
+const MAX_STARTUP_ARGS_LEN: usize = 4096;
+const MAX_TASK_FOLDER_DEPTH: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupEntryId {
+    FolderUser(String),
+    FolderSystem(String),
+    RegHkcu(String),
+    RegHklm(String),
+    RegHklm32(String),
+    Task(String),
+}
+
+impl StartupEntryId {
+    pub fn to_canonical_string(&self) -> String {
+        match self {
+            StartupEntryId::FolderUser(name) => format!("folder:user:{name}"),
+            StartupEntryId::FolderSystem(name) => format!("folder:system:{name}"),
+            StartupEntryId::RegHkcu(name) => format!("reg:hkcu:{name}"),
+            StartupEntryId::RegHklm(name) => format!("reg:hklm:{name}"),
+            StartupEntryId::RegHklm32(name) => format!("reg:hklm32:{name}"),
+            StartupEntryId::Task(path) => format!("task:{path}"),
+        }
+    }
+
+    pub fn is_system_scope(&self) -> bool {
+        matches!(
+            self,
+            StartupEntryId::FolderSystem(_)
+                | StartupEntryId::RegHklm(_)
+                | StartupEntryId::RegHklm32(_)
+        )
+    }
+
+    /// Strict `AD-11` §2 allow-list for Elevated Helper RPC (`ToggleSystemStartup` / `ManageSystemStartup`).
+    pub fn is_allowed_in_helper(&self) -> bool {
+        matches!(
+            self,
+            StartupEntryId::FolderSystem(_)
+                | StartupEntryId::RegHklm(_)
+                | StartupEntryId::RegHklm32(_)
+                | StartupEntryId::Task(_)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupEntry {
+    pub id: String,
+    pub name: String,
+    /// `"folder"` | `"registry"` | `"task"`
+    pub source_kind: String,
+    /// `"user"` | `"system"`
+    pub scope: String,
+    /// `"user_folder"` | `"common_folder"` | `"hkcu_run"` | `"hklm_run"` | `"hklm_run32"` | `"task_scheduler"`
+    pub source_detail: String,
+    pub source_location: String,
+    pub target_path: String,
+    pub args: String,
+    pub raw_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_file_path: Option<String>,
+    pub enabled: bool,
+    pub is_new: bool,
+    pub is_broken: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_reason: Option<String>,
+    /// `"none"` (honest `—`) | `"low"` | `"medium"` | `"high"`
+    pub impact_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_label: Option<String>,
+    pub requires_elevation: bool,
+    pub can_edit_args: bool,
+    pub can_open_location: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupListSnapshot {
+    pub entries: Vec<StartupEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_startup_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common_startup_folder: Option<String>,
+    pub new_count: usize,
+    pub broken_count: usize,
+    pub baseline_initialized: bool,
+    pub elevated_ready: bool,
+    pub collected_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupActionResult {
+    pub ok: bool,
+    pub elevation_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupCleanBrokenResult {
+    pub ok: bool,
+    pub cleaned_count: usize,
+    pub cleaned_ids: Vec<String>,
+    pub remaining_system_ids: Vec<String>,
+    pub elevation_required: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupOpError {
+    InvalidRequest(String),
+    AccessDenied(String),
+    NotFound(String),
+    IoError(String),
+}
+
+impl StartupOpError {
+    pub fn into_helper_error(self) -> HelperError {
+        match self {
+            StartupOpError::InvalidRequest(m) => HelperError::InvalidRequest(m),
+            StartupOpError::AccessDenied(m) => HelperError::AccessDenied(m),
+            StartupOpError::NotFound(m) | StartupOpError::IoError(m) => HelperError::IoError(m),
+        }
+    }
+
+    pub fn into_action_result(self, entry_id: Option<String>) -> StartupActionResult {
+        match self {
+            StartupOpError::AccessDenied(msg) => StartupActionResult {
+                ok: false,
+                elevation_required: true,
+                error_code: Some("access_denied".to_string()),
+                message: msg,
+                entry_id,
+            },
+            StartupOpError::InvalidRequest(msg) => StartupActionResult {
+                ok: false,
+                elevation_required: false,
+                error_code: Some("invalid_request".to_string()),
+                message: msg,
+                entry_id,
+            },
+            StartupOpError::NotFound(msg) => StartupActionResult {
+                ok: false,
+                elevation_required: false,
+                error_code: Some("not_found".to_string()),
+                message: msg,
+                entry_id,
+            },
+            StartupOpError::IoError(msg) => StartupActionResult {
+                ok: false,
+                elevation_required: false,
+                error_code: Some("io_error".to_string()),
+                message: msg,
+                entry_id,
+            },
+        }
+    }
+}
+
+// ======================= PURE STARTUP PARSERS & CODECS (`AD-7`) =======================
+
+fn has_control_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == 0 || b < 0x20)
+}
+
+fn validate_single_segment_name(name: &str, label: &str) -> Result<String, String> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err(format!("Пустое имя записи ({label})"));
+    }
+    if name.len() > 255 || has_control_or_nul(name) {
+        return Err(format!("Недопустимые символы в имени записи ({label})"));
+    }
+    if name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+    {
+        return Err(format!("Недопустимый путь или спецсимволы в имени ({label})"));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_registry_value_name(name: &str) -> Result<String, String> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err("Пустое имя параметра реестра".to_string());
+    }
+    if name.len() > 255 || has_control_or_nul(name) {
+        return Err("Недопустимые символы в имени параметра реестра".to_string());
+    }
+    if name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err("Недопустимый путь в имени параметра реестра".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn validate_task_path(path: &str) -> Result<String, String> {
+    if path.len() < 2 || path.len() > 384 || has_control_or_nul(path) {
+        return Err("Некорректный путь задачи планировщика".to_string());
+    }
+    if !path.starts_with('\\') || path.ends_with('\\') || path.contains('/') || path.contains("..") {
+        return Err("Путь задачи планировщика должен начинаться с '\\' и не содержать '..' или '/'".to_string());
+    }
+    if path.contains(r"\\") {
+        return Err("Путь задачи планировщика содержит пустой сегмент".to_string());
+    }
+    for seg in path[1..].split('\\') {
+        if seg.trim().is_empty() || seg == "." || seg == ".." {
+            return Err("Некорректный сегмент пути задачи планировщика".to_string());
+        }
+    }
+    Ok(path.to_string())
+}
+
+/// Strictly parses & validates a canonical Startup Entry ID, rejecting path traversal (`..`, `/`, `\`, `\0`).
+pub fn parse_startup_entry_id(raw: &str) -> Result<StartupEntryId, String> {
+    if raw.is_empty() || raw.len() > MAX_STARTUP_ID_LEN || has_control_or_nul(raw) {
+        return Err("Некорректный идентификатор записи автозагрузки".to_string());
+    }
+    if let Some(name) = raw.strip_prefix("folder:user:") {
+        return Ok(StartupEntryId::FolderUser(validate_single_segment_name(
+            name,
+            "папка пользователя",
+        )?));
+    }
+    if let Some(name) = raw.strip_prefix("folder:system:") {
+        return Ok(StartupEntryId::FolderSystem(validate_single_segment_name(
+            name,
+            "общая папка",
+        )?));
+    }
+    if let Some(name) = raw.strip_prefix("reg:hkcu:") {
+        return Ok(StartupEntryId::RegHkcu(validate_registry_value_name(name)?));
+    }
+    if let Some(name) = raw.strip_prefix("reg:hklm:") {
+        return Ok(StartupEntryId::RegHklm(validate_registry_value_name(name)?));
+    }
+    if let Some(name) = raw.strip_prefix("reg:hklm32:") {
+        return Ok(StartupEntryId::RegHklm32(validate_registry_value_name(
+            name,
+        )?));
+    }
+    if let Some(path) = raw.strip_prefix("task:") {
+        return Ok(StartupEntryId::Task(validate_task_path(path)?));
+    }
+    Err("Неизвестный тип источника автозагрузки".to_string())
+}
+
+/// Decodes Windows `StartupApproved` 12-byte `REG_BINARY` value:
+/// - Absent or empty => enabled (`true`)
+/// - Even first byte (`(b[0] & 1) == 0`, e.g. `0x02`, `0x06`) => enabled (`true`)
+/// - Odd first byte (`(b[0] & 1) == 1`, e.g. `0x03`, `0x07`) => disabled (`false`)
+pub fn is_startup_approved_enabled(bytes: Option<&[u8]>) -> bool {
+    match bytes {
+        None | Some([]) => true,
+        Some(b) => (b[0] & 1) == 0,
+    }
+}
+
+/// Encodes native Windows 12-byte `StartupApproved` `REG_BINARY` payload:
+/// - Enabled: `[0x02, 0..0]`
+/// - Disabled: `[0x03, 0, 0, 0, <8-byte LE FILETIME>]`
+pub fn encode_startup_approved_bytes(enabled: bool, filetime: u64) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    if enabled {
+        out[0] = 0x02;
+    } else {
+        out[0] = 0x03;
+        out[4..12].copy_from_slice(&filetime.to_le_bytes());
+    }
+    out
+}
+
+/// Current UTC timestamp as Windows 100-nanosecond FILETIME since 1601-01-01.
+pub fn current_windows_filetime() -> u64 {
+    const UNIX_TO_WINDOWS_SECS: u64 = 11_644_473_600;
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs().saturating_add(UNIX_TO_WINDOWS_SECS);
+    secs.saturating_mul(10_000_000)
+        .saturating_add((dur.subsec_nanos() / 100) as u64)
+}
+
+/// Expands Windows `%VAR%` environment tokens using a custom case-insensitive lookup closure.
+pub fn expand_windows_env_vars_with<F>(input: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '%') {
+                let end = i + 1 + rel_end;
+                if end > i + 1 {
+                    let var_name: String = chars[i + 1..end].iter().collect();
+                    if let Some(val) = lookup(&var_name) {
+                        out.push_str(&val);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                // Leave unmatched or `%%` literal
+                out.push('%');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Expands Windows `%ENV%` tokens against the current process environment (case-insensitive).
+pub fn expand_windows_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let env_map: HashMap<String, String> = std::env::vars()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+    expand_windows_env_vars_with(input, |name| env_map.get(&name.to_ascii_lowercase()).cloned())
+}
+
+const KNOWN_EXEC_EXTENSIONS: &[&str] = &[
+    ".exe", ".com", ".bat", ".cmd", ".msc", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".ps1",
+    ".lnk", ".cpl", ".scr", ".msi",
+];
+
+/// Splits a Windows Registry `Run` command line into `(executable, arguments)`.
+/// Handles quoted paths (`"C:\Program Files\App\app.exe" --tray`) AND unquoted paths containing
+/// spaces (`C:\Program Files\Vendor\App.exe --minimized`) accurately.
+pub fn split_windows_command_line(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    // Quoted executable path
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(close_idx) = after_open.find('"') {
+            let exe = after_open[..close_idx].trim().to_string();
+            let args = after_open[close_idx + 1..].trim().to_string();
+            return (exe, args);
+        }
+        return (after_open.trim().to_string(), String::new());
+    }
+
+    // No whitespace at all -> whole string is executable
+    if !trimmed.chars().any(char::is_whitespace) {
+        return (trimmed.to_string(), String::new());
+    }
+
+    // Unquoted path that may contain spaces: locate executable extension followed by EOL or whitespace
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best_split: Option<usize> = None;
+    for ext in KNOWN_EXEC_EXTENSIONS {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(ext) {
+            let end_idx = search_from + rel + ext.len();
+            let at_boundary = end_idx == bytes.len()
+                || bytes
+                    .get(end_idx)
+                    .is_some_and(|b| b.is_ascii_whitespace());
+            if at_boundary {
+                best_split = match best_split {
+                    None => Some(end_idx),
+                    Some(prev) => Some(prev.min(end_idx)),
+                };
+                break;
+            }
+            search_from = end_idx;
+        }
+    }
+    if let Some(split_idx) = best_split {
+        let exe = trimmed[..split_idx].trim().to_string();
+        let args = trimmed[split_idx..].trim().to_string();
+        return (exe, args);
+    }
+
+    // Fallback: split at first whitespace
+    if let Some(ws_idx) = trimmed.find(char::is_whitespace) {
+        return (
+            trimmed[..ws_idx].trim().to_string(),
+            trimmed[ws_idx..].trim().to_string(),
+        );
+    }
+    (trimmed.to_string(), String::new())
+}
+
+/// Reassembles a Windows Registry `Run` command line, quoting `exe` when it contains spaces.
+pub fn format_windows_command_line(exe: &str, args: &str) -> String {
+    let clean_exe = exe.trim().trim_matches('"').trim();
+    let clean_args = args.trim();
+    if clean_exe.is_empty() {
+        return clean_args.to_string();
+    }
+    let quoted_exe = if clean_exe.chars().any(char::is_whitespace) {
+        format!("\"{clean_exe}\"")
+    } else {
+        clean_exe.to_string()
+    };
+    if clean_args.is_empty() {
+        quoted_exe
+    } else {
+        format!("{quoted_exe} {clean_args}")
+    }
+}
+
+/// Parses an ISO-8601 Task Scheduler duration string (e.g. `PT30S`, `PT2M`, `PT1M30S`, `P1DT2H`)
+/// into total seconds. Returns `None` for empty, zero (`PT0S`), or invalid values.
+pub fn parse_iso_duration_secs(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_uppercase();
+    let body = s.strip_prefix('P')?;
+    if body.is_empty() {
+        return None;
+    }
+    let mut in_time = false;
+    let mut num_buf = String::new();
+    let mut total: u64 = 0;
+
+    for ch in body.chars() {
+        if ch == 'T' {
+            in_time = true;
+            num_buf.clear();
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        if num_buf.is_empty() {
+            return None;
+        }
+        let val = num_buf.parse::<u64>().ok()?;
+        num_buf.clear();
+        match (in_time, ch) {
+            (false, 'D') => total = total.saturating_add(val.saturating_mul(86_400)),
+            (true, 'H') => total = total.saturating_add(val.saturating_mul(3_600)),
+            (true, 'M') => total = total.saturating_add(val.saturating_mul(60)),
+            (true, 'S') => total = total.saturating_add(val),
+            _ => return None,
+        }
+    }
+
+    if !num_buf.is_empty() || total == 0 {
+        return None;
+    }
+    Some(total.min(u32::MAX as u64) as u32)
+}
+
+/// Formats a positive logon delay in concise Russian (`30 с`, `2 мин`, `1 мин 30 с`, `1 ч`).
+pub fn format_delay_secs_ru(secs: u32) -> String {
+    if secs < 60 {
+        return format!("{secs} с");
+    }
+    if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        return if rem == 0 {
+            format!("{mins} мин")
+        } else {
+            format!("{mins} мин {rem} с")
+        };
+    }
+    let hours = secs / 3600;
+    let rem_mins = (secs % 3600) / 60;
+    if rem_mins == 0 {
+        format!("{hours} ч")
+    } else {
+        format!("{hours} ч {rem_mins} мин")
+    }
+}
+
+pub fn parse_iso_duration_delay_ru(raw: &str) -> Option<(u32, String)> {
+    let secs = parse_iso_duration_secs(raw)?;
+    Some((secs, format_delay_secs_ru(secs)))
+}
+
+fn friendly_startup_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Без имени".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in [".lnk", ".exe", ".bat", ".cmd", ".vbs", ".ps1", ".url"] {
+        if lower.ends_with(ext) && trimmed.len() > ext.len() {
+            return trimmed[..trimmed.len() - ext.len()].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_skipped_startup_folder_file(file_name: &str) -> bool {
+    let lc = file_name.trim().to_ascii_lowercase();
+    lc.is_empty() || lc == "desktop.ini" || lc == "thumbs.db"
+}
+
+fn is_internal_windows_task_folder(folder_path: &str) -> bool {
+    let lc = folder_path.trim().to_ascii_lowercase();
+    lc == r"\microsoft\windows" || lc.starts_with(r"\microsoft\windows\")
+}
+
+fn split_task_folder_and_name(full_path: &str) -> Result<(String, String), String> {
+    let validated = validate_task_path(full_path)?;
+    if let Some(pos) = validated.rfind('\\') {
+        let folder = if pos == 0 {
+            "\\".to_string()
+        } else {
+            validated[..pos].to_string()
+        };
+        let name = validated[pos + 1..].to_string();
+        if name.is_empty() {
+            return Err("Пустое имя задачи планировщика".to_string());
+        }
+        Ok((folder, name))
+    } else {
+        Err("Некорректный путь задачи планировщика".to_string())
+    }
+}
+
+// ======================= WIN32 REGISTRY, FOLDER, .LNK & TASK HELPERS =======================
+
+struct OwnedRegKey(HKEY);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+struct CoTaskMemPwstrGuard(PWSTR);
+
+impl Drop for CoTaskMemPwstrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0 .0.cast::<c_void>()));
+            }
+        }
+    }
+}
+
+fn resolve_known_startup_folder(system_scope: bool) -> Option<String> {
+    let guid = if system_scope {
+        &FOLDERID_CommonStartup
+    } else {
+        &FOLDERID_Startup
+    };
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(guid, KNOWN_FOLDER_FLAG(0), HANDLE::default()).ok()?;
+        let _guard = CoTaskMemPwstrGuard(pwstr);
+        let raw = pwstr.to_string().ok()?;
+        let clean = clean_display_windows_path(&raw);
+        (!clean.is_empty()).then_some(clean)
+    }
+}
+
+pub fn get_startup_folder_path(system_scope: bool) -> Result<String, String> {
+    let folder = resolve_known_startup_folder(system_scope).ok_or_else(|| {
+        if system_scope {
+            "Общая папка автозагрузки недоступна".to_string()
+        } else {
+            "Папка автозагрузки пользователя не найдена".to_string()
+        }
+    })?;
+    if !Path::new(&folder).exists() {
+        if !system_scope {
+            std::fs::create_dir_all(&folder)
+                .map_err(|e| format!("Не удалось открыть папку автозагрузки: {e}"))?;
+        } else {
+            return Err("Общая папка автозагрузки не найдена на диске".to_string());
+        }
+    }
+    Ok(folder)
+}
+
+fn search_windows_executable_path(name: &str) -> Option<String> {
+    let name_w = wide(name);
+    let ext_w = wide(".exe");
+    let has_ext = Path::new(name).extension().is_some();
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe {
+        SearchPathW(
+            PCWSTR::null(),
+            PCWSTR(name_w.as_ptr()),
+            if has_ext {
+                PCWSTR::null()
+            } else {
+                PCWSTR(ext_w.as_ptr())
+            },
+            Some(&mut buf),
+            None,
+        )
+    } as usize;
+    if len > 0 && len < buf.len() {
+        let found = clean_display_windows_path(&String::from_utf16_lossy(&buf[..len]));
+        if !found.is_empty() && Path::new(&found).exists() {
+            return Some(found);
+        }
+    }
+
+    // Explicit %SystemRoot%\System32 & %SystemRoot% fallback for core OS binaries
+    if let Ok(sys_root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+        let candidates = if has_ext {
+            vec![
+                PathBuf::from(&sys_root).join("System32").join(name),
+                PathBuf::from(&sys_root).join(name),
+            ]
+        } else {
+            vec![
+                PathBuf::from(&sys_root)
+                    .join("System32")
+                    .join(format!("{name}.exe")),
+                PathBuf::from(&sys_root).join(format!("{name}.exe")),
+            ]
+        };
+        for cand in candidates {
+            if cand.exists() {
+                return Some(clean_display_windows_path(&cand.to_string_lossy()));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves and validates a Startup executable/target honestly without false `Битая запись` positives
+/// on `%SystemRoot%` paths or bare Windows binaries (`ctfmon.exe`, `rundll32.exe`, `cmd.exe`, etc.).
+/// Returns `(resolved_display_path, exists_on_disk, is_file_location_openable, broken_reason)`.
+pub fn validate_startup_target(raw_target: &str) -> (String, bool, bool, Option<String>) {
+    let trimmed = raw_target.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return (
+            String::new(),
+            false,
+            false,
+            Some("Пустой путь запуска".to_string()),
+        );
+    }
+
+    let lc = trimmed.to_ascii_lowercase();
+    if lc.starts_with("shell:") || lc.starts_with("ms-settings:") || lc.starts_with("http://") || lc.starts_with("https://") {
+        return (trimmed.to_string(), true, false, None);
+    }
+
+    let expanded = expand_windows_env_vars(trimmed);
+    let clean = clean_display_windows_path(&expanded);
+
+    // Explicit filesystem path (drive letter or UNC or contains separator)
+    if clean.contains('\\') || clean.contains(':') {
+        let p = Path::new(&clean);
+        if p.exists() {
+            return (clean, true, true, None);
+        }
+        // Handle paths omitting `.exe` (e.g. `C:\Windows\System32\rundll32`)
+        if p.extension().is_none() {
+            let with_exe = format!("{clean}.exe");
+            if Path::new(&with_exe).exists() {
+                return (with_exe, true, true, None);
+            }
+        }
+        return (
+            clean,
+            false,
+            false,
+            Some("Файл не найден на диске".to_string()),
+        );
+    }
+
+    // Bare binary name (e.g. `ctfmon.exe`, `rundll32.exe`, `SecurityHealthSystray.exe`)
+    if let Some(found) = search_windows_executable_path(&clean) {
+        return (found, true, true, None);
+    }
+
+    (
+        clean,
+        false,
+        false,
+        Some("Исполняемый файл не найден в PATH или System32".to_string()),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ParsedLnkInfo {
+    target_path: String,
+    args: String,
+    has_pidl_target: bool,
+}
+
+fn read_lnk_target_and_args(lnk_path: &Path) -> Result<ParsedLnkInfo, String> {
+    let com = ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err("Не удалось инициализировать COM для чтения ярлыка".to_string());
+    }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("IShellLinkW init failed: {e}"))?;
+        let persist: IPersistFile = link
+            .cast()
+            .map_err(|e| format!("IPersistFile cast failed: {e}"))?;
+        let w = wide(&lnk_path.to_string_lossy());
+        persist
+            .Load(PCWSTR(w.as_ptr()), STGM(0))
+            .map_err(|e| format!("Повреждённый ярлык .lnk: {e}"))?;
+
+        let mut path_buf = [0u16; 1024];
+        let mut fd = std::mem::zeroed();
+        let mut target_path = String::new();
+        if link
+            .GetPath(&mut path_buf, &mut fd, SLGP_RAWPATH.0 as u32)
+            .is_ok()
+        {
+            let len = path_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(path_buf.len());
+            target_path = String::from_utf16_lossy(&path_buf[..len]).trim().to_string();
+        }
+        if target_path.is_empty() {
+            let mut path_buf2 = [0u16; 1024];
+            let mut fd2 = std::mem::zeroed();
+            if link.GetPath(&mut path_buf2, &mut fd2, 0).is_ok() {
+                let len = path_buf2
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(path_buf2.len());
+                target_path = String::from_utf16_lossy(&path_buf2[..len]).trim().to_string();
+            }
+        }
+
+        let mut args_buf = [0u16; 2048];
+        let args = if link.GetArguments(&mut args_buf).is_ok() {
+            let len = args_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(args_buf.len());
+            String::from_utf16_lossy(&args_buf[..len]).trim().to_string()
+        } else {
+            String::new()
+        };
+
+        let mut has_pidl_target = false;
+        if target_path.is_empty() {
+            if let Ok(pidl) = link.GetIDList() {
+                if !pidl.is_null() {
+                    has_pidl_target = true;
+                    CoTaskMemFree(Some(pidl.cast::<c_void>()));
+                }
+            }
+        }
+
+        Ok(ParsedLnkInfo {
+            target_path,
+            args,
+            has_pidl_target,
+        })
+    }
+}
+
+fn create_lnk_shortcut_at(
+    dest_lnk_path: &Path,
+    target_exe: &Path,
+    args: &str,
+) -> Result<(), String> {
+    let com = ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err("Не удалось инициализировать COM для создания ярлыка".to_string());
+    }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("IShellLinkW init failed: {e}"))?;
+        let target_w = wide(&clean_display_windows_path(&target_exe.to_string_lossy()));
+        link.SetPath(PCWSTR(target_w.as_ptr()))
+            .map_err(|e| format!("Не удалось задать путь ярлыка: {e}"))?;
+        if let Some(parent) = target_exe.parent() {
+            let wd_w = wide(&clean_display_windows_path(&parent.to_string_lossy()));
+            let _ = link.SetWorkingDirectory(PCWSTR(wd_w.as_ptr()));
+        }
+        let clean_args = args.trim();
+        if !clean_args.is_empty() {
+            let args_w = wide(clean_args);
+            link.SetArguments(PCWSTR(args_w.as_ptr()))
+                .map_err(|e| format!("Не удалось задать аргументы ярлыка: {e}"))?;
+        }
+        let persist: IPersistFile = link
+            .cast()
+            .map_err(|e| format!("IPersistFile cast failed: {e}"))?;
+        let dest_w = wide(&clean_display_windows_path(&dest_lnk_path.to_string_lossy()));
+        persist
+            .Save(PCWSTR(dest_w.as_ptr()), true)
+            .map_err(|e| format!("Не удалось сохранить ярлык автозагрузки: {e}"))?;
+        Ok(())
+    }
+}
+
+fn edit_lnk_arguments_at(lnk_path: &Path, new_args: &str) -> Result<(), StartupOpError> {
+    if !lnk_path.exists() {
+        return Err(StartupOpError::NotFound(
+            "Файл ярлыка автозагрузки не найден".to_string(),
+        ));
+    }
+    if new_args.len() > MAX_STARTUP_ARGS_LEN || new_args.contains('\0') {
+        return Err(StartupOpError::InvalidRequest(
+            "Аргументы запуска слишком длинные или содержат недопустимые символы".to_string(),
+        ));
+    }
+    let com = ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err(StartupOpError::IoError(
+            "Не удалось инициализировать COM для изменения ярлыка".to_string(),
+        ));
+    }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| StartupOpError::IoError(format!("IShellLinkW init failed: {e}")))?;
+        let persist: IPersistFile = link
+            .cast()
+            .map_err(|e| StartupOpError::IoError(format!("IPersistFile cast failed: {e}")))?;
+        let path_w = wide(&clean_display_windows_path(&lnk_path.to_string_lossy()));
+        persist.Load(PCWSTR(path_w.as_ptr()), STGM(0)).map_err(|e| {
+            if e.code() == E_ACCESSDENIED {
+                StartupOpError::AccessDenied(
+                    "Недостаточно прав для чтения ярлыка автозагрузки".to_string(),
+                )
+            } else {
+                StartupOpError::IoError(format!("Не удалось открыть ярлык: {e}"))
+            }
+        })?;
+
+        let args_w = wide(new_args.trim());
+        link.SetArguments(PCWSTR(args_w.as_ptr())).map_err(|e| {
+            StartupOpError::IoError(format!("Не удалось обновить аргументы ярлыка: {e}"))
+        })?;
+        persist.Save(PCWSTR(path_w.as_ptr()), true).map_err(|e| {
+            if e.code() == E_ACCESSDENIED || (e.code().0 as u32) == 0x8007_0005 {
+                StartupOpError::AccessDenied(
+                    "Недостаточно прав для сохранения ярлыка автозагрузки".to_string(),
+                )
+            } else {
+                StartupOpError::IoError(format!("Не удалось сохранить ярлык: {e}"))
+            }
+        })?;
+        Ok(())
+    }
+}
+
+fn read_startup_approved_map(root: HKEY, subkey: &str) -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    let subkey_w = wide(subkey);
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if open_res != ERROR_SUCCESS {
+        return map;
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let mut name_buf = vec![0u16; 512];
+    let mut data_buf = vec![0u8; 64];
+    let mut index = 0u32;
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut val_type = 0u32;
+        let status = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                Some(&mut val_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        index += 1;
+        if status != ERROR_SUCCESS {
+            if status == ERROR_MORE_DATA {
+                if data_len as usize > data_buf.len() && data_len <= 4096 {
+                    data_buf.resize(data_len as usize, 0);
+                    index -= 1;
+                    continue;
+                }
+            }
+            continue;
+        }
+        if val_type == REG_BINARY.0 {
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let enabled = is_startup_approved_enabled(Some(&data_buf[..data_len as usize]));
+            map.insert(name.to_lowercase(), enabled);
+        }
+    }
+    map
+}
+
+fn write_startup_approved_state(
+    root: HKEY,
+    subkey: &str,
+    value_name: &str,
+    enabled: bool,
+) -> Result<(), StartupOpError> {
+    let subkey_w = wide(subkey);
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status == ERROR_ACCESS_DENIED {
+        return Err(StartupOpError::AccessDenied(
+            "Требуются права администратора для изменения состояния автозагрузки".to_string(),
+        ));
+    }
+    if status != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось открыть StartupApproved (код {})",
+            status.0
+        )));
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let bytes = encode_startup_approved_bytes(enabled, current_windows_filetime());
+    let name_w = wide(value_name);
+    let set_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            0,
+            REG_BINARY,
+            Some(&bytes),
+        )
+    };
+    if set_status == ERROR_ACCESS_DENIED {
+        return Err(StartupOpError::AccessDenied(
+            "Требуются права администратора для записи StartupApproved".to_string(),
+        ));
+    }
+    if set_status != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось записать StartupApproved (код {})",
+            set_status.0
+        )));
+    }
+    Ok(())
+}
+
+fn delete_startup_approved_value_best_effort(root: HKEY, subkey: &str, value_name: &str) {
+    let subkey_w = wide(subkey);
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return;
+    }
+    let _guard = OwnedRegKey(hkey);
+    let name_w = wide(value_name);
+    unsafe {
+        let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+    }
+}
+
+fn enumerate_startup_folder_entries(
+    folder_path: &str,
+    system_scope: bool,
+    approved_map: &HashMap<String, bool>,
+) -> Vec<StartupEntry> {
+    let mut out = Vec::new();
+    let Ok(read_dir) = std::fs::read_dir(folder_path) else {
+        return out;
+    };
+    let scope = if system_scope { "system" } else { "user" };
+    let source_detail = if system_scope {
+        "common_folder"
+    } else {
+        "user_folder"
+    };
+
+    for dir_entry in read_dir.flatten() {
+        let path = dir_entry.path();
+        let Ok(meta) = dir_entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let file_name = dir_entry.file_name().to_string_lossy().to_string();
+        if is_skipped_startup_folder_file(&file_name) {
+            continue;
+        }
+        let id = if system_scope {
+            format!("folder:system:{file_name}")
+        } else {
+            format!("folder:user:{file_name}")
+        };
+        let entry_file_path = clean_display_windows_path(&path.to_string_lossy());
+        let enabled = approved_map
+            .get(&file_name.to_lowercase())
+            .copied()
+            .unwrap_or(true);
+        let is_lnk = file_name.to_ascii_lowercase().ends_with(".lnk");
+
+        let (target_path, args, raw_command, is_broken, broken_reason, can_open_location, icon_src) =
+            if is_lnk {
+                match read_lnk_target_and_args(&path) {
+                    Ok(info) => {
+                        if info.target_path.is_empty() && info.has_pidl_target {
+                            (
+                                entry_file_path.clone(),
+                                info.args,
+                                entry_file_path.clone(),
+                                false,
+                                None,
+                                true,
+                                Some(entry_file_path.clone()),
+                            )
+                        } else {
+                            let (resolved, exists, openable, reason) =
+                                validate_startup_target(&info.target_path);
+                            let raw_cmd = format_windows_command_line(&resolved, &info.args);
+                            let icon_cand = if exists && openable {
+                                Some(resolved.clone())
+                            } else {
+                                Some(entry_file_path.clone())
+                            };
+                            (
+                                resolved,
+                                info.args,
+                                raw_cmd,
+                                !exists,
+                                reason,
+                                exists && openable,
+                                icon_cand,
+                            )
+                        }
+                    }
+                    Err(err_msg) => (
+                        entry_file_path.clone(),
+                        String::new(),
+                        entry_file_path.clone(),
+                        true,
+                        Some(err_msg),
+                        false,
+                        None,
+                    ),
+                }
+            } else {
+                (
+                    entry_file_path.clone(),
+                    String::new(),
+                    entry_file_path.clone(),
+                    false,
+                    None,
+                    true,
+                    Some(entry_file_path.clone()),
+                )
+            };
+
+        let icon_key = icon_src
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(icon_cache::path_icon_key);
+
+        out.push(StartupEntry {
+            id,
+            name: friendly_startup_name(&file_name),
+            source_kind: "folder".to_string(),
+            scope: scope.to_string(),
+            source_detail: source_detail.to_string(),
+            source_location: folder_path.to_string(),
+            target_path,
+            args,
+            raw_command,
+            entry_file_path: Some(entry_file_path),
+            enabled,
+            is_new: false,
+            is_broken,
+            broken_reason,
+            impact_level: "none".to_string(),
+            delay_secs: None,
+            delay_label: None,
+            requires_elevation: system_scope,
+            can_edit_args: is_lnk && !is_broken,
+            can_open_location,
+            icon_key,
+        });
+    }
+    out
+}
+
+fn enumerate_registry_run_entries(
+    root: HKEY,
+    wow_flag: REG_SAM_FLAGS,
+    id_prefix: &str,
+    scope: &str,
+    source_detail: &str,
+    source_location: &str,
+    requires_elevation: bool,
+    approved_map: &HashMap<String, bool>,
+) -> Vec<StartupEntry> {
+    let mut out = Vec::new();
+    let subkey_w = wide(REG_RUN_SUBKEY);
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ | wow_flag,
+            &mut hkey,
+        )
+    };
+    if open_res != ERROR_SUCCESS {
+        return out;
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let mut name_buf = vec![0u16; 512];
+    let mut data_buf = vec![0u8; 4096];
+    let mut index = 0u32;
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut val_type = 0u32;
+        let status = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                Some(&mut val_type),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA && data_len as usize > data_buf.len() && data_len <= 65_536 {
+            data_buf.resize(data_len as usize, 0);
+            continue;
+        }
+        index += 1;
+        if status != ERROR_SUCCESS {
+            continue;
+        }
+        if val_type != REG_SZ.0 && val_type != REG_EXPAND_SZ.0 {
+            continue;
+        }
+        let val_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if val_name.trim().is_empty() {
+            continue;
+        }
+        let u16_slice: Vec<u16> = data_buf[..data_len as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let nul = u16_slice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(u16_slice.len());
+        let raw_cmd = String::from_utf16_lossy(&u16_slice[..nul]).trim().to_string();
+        if raw_cmd.is_empty() {
+            continue;
+        }
+
+        let (exe_raw, args) = split_windows_command_line(&raw_cmd);
+        let (resolved_target, exists, openable, broken_reason) = validate_startup_target(&exe_raw);
+        let enabled = approved_map
+            .get(&val_name.to_lowercase())
+            .copied()
+            .unwrap_or(true);
+        let icon_key = if exists && openable && !resolved_target.is_empty() {
+            Some(icon_cache::path_icon_key(&resolved_target))
+        } else {
+            None
+        };
+
+        out.push(StartupEntry {
+            id: format!("{id_prefix}{val_name}"),
+            name: val_name,
+            source_kind: "registry".to_string(),
+            scope: scope.to_string(),
+            source_detail: source_detail.to_string(),
+            source_location: source_location.to_string(),
+            target_path: resolved_target,
+            args,
+            raw_command: raw_cmd,
+            entry_file_path: None,
+            enabled,
+            is_new: false,
+            is_broken: !exists,
+            broken_reason,
+            impact_level: "none".to_string(),
+            delay_secs: None,
+            delay_label: None,
+            requires_elevation,
+            can_edit_args: true,
+            can_open_location: exists && openable,
+            icon_key,
+        });
+    }
+    out
+}
+
+fn is_system_task_user_id(user_id: &str) -> bool {
+    let lc = user_id.trim().to_ascii_lowercase();
+    lc == "system"
+        || lc == r"nt authority\system"
+        || lc == "local service"
+        || lc == r"nt authority\local service"
+        || lc == "network service"
+        || lc == r"nt authority\network service"
+        || lc == "s-1-5-18"
+        || lc == "s-1-5-19"
+        || lc == "s-1-5-20"
+}
+
+fn walk_logon_tasks_recursive(
+    folder: &ITaskFolder,
+    depth: usize,
+    out: &mut Vec<StartupEntry>,
+) {
+    if depth > MAX_TASK_FOLDER_DEPTH {
+        return;
+    }
+    let folder_path = unsafe { folder.Path() }
+        .map(|b| b.to_string())
+        .unwrap_or_else(|_| "\\".to_string());
+    if is_internal_windows_task_folder(&folder_path) {
+        return;
+    }
+
+    if let Ok(tasks) = unsafe { folder.GetTasks(0) } {
+        let count = unsafe { tasks.Count() }.unwrap_or(0);
+        for i in 1..=count {
+            let Ok(task) = (unsafe { tasks.get_Item(&VARIANT::from(i)) }) else {
+                continue;
+            };
+            let Ok(def) = (unsafe { task.Definition() }) else {
+                continue;
+            };
+            let Ok(triggers) = (unsafe { def.Triggers() }) else {
+                continue;
+            };
+            let mut trig_count = 0i32;
+            let _ = unsafe { triggers.Count(&mut trig_count) };
+            let mut has_logon_trigger = false;
+            let mut delay_pair: Option<(u32, String)> = None;
+            for ti in 1..=trig_count {
+                let Ok(trig) = (unsafe { triggers.get_Item(ti) }) else {
+                    continue;
+                };
+                let mut trig_type = TASK_TRIGGER_TYPE2::default();
+                if unsafe { trig.Type(&mut trig_type) }.is_ok() && trig_type == TASK_TRIGGER_LOGON {
+                    has_logon_trigger = true;
+                    if delay_pair.is_none() {
+                        if let Ok(logon_trig) = trig.cast::<ILogonTrigger>() {
+                            let mut delay_bstr = BSTR::new();
+                            if unsafe { logon_trig.Delay(&mut delay_bstr) }.is_ok() {
+                                delay_pair = parse_iso_duration_delay_ru(&delay_bstr.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_logon_trigger {
+                continue;
+            }
+
+            let Ok(actions) = (unsafe { def.Actions() }) else {
+                continue;
+            };
+            let mut act_count = 0i32;
+            let _ = unsafe { actions.Count(&mut act_count) };
+            let mut exec_path_raw: Option<String> = None;
+            let mut exec_args = String::new();
+            for ai in 1..=act_count {
+                let Ok(action) = (unsafe { actions.get_Item(ai) }) else {
+                    continue;
+                };
+                let mut act_type = TASK_ACTION_TYPE::default();
+                if unsafe { action.Type(&mut act_type) }.is_ok() && act_type == TASK_ACTION_EXEC {
+                    if let Ok(exec) = action.cast::<IExecAction>() {
+                        let mut p = BSTR::new();
+                        if unsafe { exec.Path(&mut p) }.is_ok() {
+                            let s = p.to_string().trim().to_string();
+                            if !s.is_empty() {
+                                exec_path_raw = Some(s);
+                                let mut a = BSTR::new();
+                                if unsafe { exec.Arguments(&mut a) }.is_ok() {
+                                    exec_args = a.to_string().trim().to_string();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(raw_exe) = exec_path_raw else {
+                continue;
+            };
+
+            let full_path = unsafe { task.Path() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if validate_task_path(&full_path).is_err() {
+                continue;
+            }
+            let task_name = unsafe { task.Name() }
+                .map(|b| b.to_string())
+                .unwrap_or_else(|_| full_path.clone());
+            let enabled = unsafe { task.Enabled() }
+                .map(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let (is_elevated_task, is_sys_user) = unsafe { def.Principal() }
+                .map(|p| unsafe {
+                    let mut rl = TASK_RUNLEVEL_TYPE::default();
+                    let is_hi = p.RunLevel(&mut rl).is_ok() && rl == TASK_RUNLEVEL_HIGHEST;
+                    let mut uid = BSTR::new();
+                    let su = p.UserId(&mut uid).is_ok() && is_system_task_user_id(&uid.to_string());
+                    (is_hi, su)
+                })
+                .unwrap_or((false, false));
+            let is_system_scope = is_elevated_task || is_sys_user;
+
+            let (resolved_target, exists, openable, broken_reason) =
+                validate_startup_target(&raw_exe);
+            let raw_command = format_windows_command_line(&resolved_target, &exec_args);
+            let icon_key = if exists && openable && !resolved_target.is_empty() {
+                Some(icon_cache::path_icon_key(&resolved_target))
+            } else {
+                None
+            };
+            let (delay_secs, delay_label) = match delay_pair {
+                Some((s, lbl)) => (Some(s), Some(lbl)),
+                None => (None, None),
+            };
+
+            out.push(StartupEntry {
+                id: format!("task:{full_path}"),
+                name: task_name,
+                source_kind: "task".to_string(),
+                scope: if is_system_scope {
+                    "system".to_string()
+                } else {
+                    "user".to_string()
+                },
+                source_detail: "task_scheduler".to_string(),
+                source_location: full_path,
+                target_path: resolved_target,
+                args: exec_args,
+                raw_command,
+                entry_file_path: None,
+                enabled,
+                is_new: false,
+                is_broken: !exists,
+                broken_reason,
+                impact_level: "none".to_string(),
+                delay_secs,
+                delay_label,
+                requires_elevation: is_system_scope,
+                can_edit_args: true,
+                can_open_location: exists && openable,
+                icon_key,
+            });
+        }
+    }
+
+    if let Ok(subfolders) = unsafe { folder.GetFolders(0) } {
+        let count = unsafe { subfolders.Count() }.unwrap_or(0);
+        for i in 1..=count {
+            if let Ok(sub) = unsafe { subfolders.get_Item(&VARIANT::from(i)) } {
+                walk_logon_tasks_recursive(&sub, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn enumerate_logon_scheduled_tasks() -> Vec<StartupEntry> {
+    let mut out = Vec::new();
+    let com = ComGuard::init_sta();
+    if !com.is_usable() {
+        return out;
+    }
+    unsafe {
+        let Ok(service): Result<ITaskService, _> =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+        else {
+            return out;
+        };
+        if service
+            .Connect(
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+            )
+            .is_err()
+        {
+            return out;
+        }
+        let Ok(root) = service.GetFolder(&BSTR::from("\\")) else {
+            return out;
+        };
+        walk_logon_tasks_recursive(&root, 0, &mut out);
+    }
+    out
+}
+
+/// Enumerates all 4 Windows Startup Sources without touching config or baseline:
+/// 1. User & Common Startup Folders (`FOLDERID_Startup`, `FOLDERID_CommonStartup`)
+/// 2. User Registry `HKCU\...\Run`
+/// 3. Machine Registry `HKLM\...\Run` (64-bit) & `HKLM\...\WOW6432Node\...\Run` (32-bit)
+/// 4. Task Scheduler Logon Tasks (`ITaskService`, skipping internal `\Microsoft\Windows\*`)
+pub fn collect_startup_entries_raw() -> (Vec<StartupEntry>, Option<String>, Option<String>) {
+    let user_folder = resolve_known_startup_folder(false);
+    let common_folder = resolve_known_startup_folder(true);
+
+    let hkcu_folder_approved = read_startup_approved_map(HKEY_CURRENT_USER, REG_APPROVED_FOLDER_SUBKEY);
+    let hklm_folder_approved = read_startup_approved_map(HKEY_LOCAL_MACHINE, REG_APPROVED_FOLDER_SUBKEY);
+    let hkcu_run_approved = read_startup_approved_map(HKEY_CURRENT_USER, REG_APPROVED_RUN_SUBKEY);
+    let hklm_run_approved = read_startup_approved_map(HKEY_LOCAL_MACHINE, REG_APPROVED_RUN_SUBKEY);
+    let hklm_run32_approved = read_startup_approved_map(HKEY_LOCAL_MACHINE, REG_APPROVED_RUN32_SUBKEY);
+
+    let mut entries = Vec::new();
+
+    if let Some(ref uf) = user_folder {
+        entries.extend(enumerate_startup_folder_entries(uf, false, &hkcu_folder_approved));
+    }
+    if let Some(ref cf) = common_folder {
+        entries.extend(enumerate_startup_folder_entries(cf, true, &hklm_folder_approved));
+    }
+
+    entries.extend(enumerate_registry_run_entries(
+        HKEY_CURRENT_USER,
+        KEY_WOW64_64KEY,
+        "reg:hkcu:",
+        "user",
+        "hkcu_run",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        false,
+        &hkcu_run_approved,
+    ));
+    entries.extend(enumerate_registry_run_entries(
+        HKEY_LOCAL_MACHINE,
+        KEY_WOW64_64KEY,
+        "reg:hklm:",
+        "system",
+        "hklm_run",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+        true,
+        &hklm_run_approved,
+    ));
+    entries.extend(enumerate_registry_run_entries(
+        HKEY_LOCAL_MACHINE,
+        KEY_WOW64_32KEY,
+        "reg:hklm32:",
+        "system",
+        "hklm_run32",
+        r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        true,
+        &hklm_run32_approved,
+    ));
+
+    entries.extend(enumerate_logon_scheduled_tasks());
+
+    // Deterministic order: name ascending, then id
+    entries.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+    });
+
+    (entries, user_folder, common_folder)
+}
+
+// ======================= STARTUP MUTATIONS (CORE & ELEVATED HELPER) =======================
+
+fn read_registry_run_value(
+    root: HKEY,
+    wow_flag: REG_SAM_FLAGS,
+    value_name: &str,
+) -> Result<(String, REG_VALUE_TYPE), StartupOpError> {
+    let subkey_w = wide(REG_RUN_SUBKEY);
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE | wow_flag,
+            &mut hkey,
+        )
+    };
+    if status == ERROR_ACCESS_DENIED {
+        return Err(StartupOpError::AccessDenied(
+            "Требуются права администратора для доступа к разделу Run".to_string(),
+        ));
+    }
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        return Err(StartupOpError::NotFound(
+            "Раздел автозагрузки в реестре не найден".to_string(),
+        ));
+    }
+    if status != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Ошибка чтения реестра (код {})",
+            status.0
+        )));
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let name_w = wide(value_name);
+    let mut val_type = REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if q1 == ERROR_FILE_NOT_FOUND {
+        return Err(StartupOpError::NotFound(
+            "Запись автозагрузки в реестре не найдена".to_string(),
+        ));
+    }
+    if q1 != ERROR_SUCCESS || size == 0 {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось прочитать значение реестра (код {})",
+            q1.0
+        )));
+    }
+    let mut buf = vec![0u8; size as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
+    };
+    if q2 != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось прочитать значение реестра (код {})",
+            q2.0
+        )));
+    }
+    let u16s: Vec<u16> = buf[..size as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let nul = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    let val_str = String::from_utf16_lossy(&u16s[..nul]).trim().to_string();
+    let out_type = if val_type == REG_EXPAND_SZ {
+        REG_EXPAND_SZ
+    } else {
+        REG_SZ
+    };
+    Ok((val_str, out_type))
+}
+
+fn edit_registry_run_args(
+    root: HKEY,
+    wow_flag: REG_SAM_FLAGS,
+    value_name: &str,
+    new_args: &str,
+) -> Result<(), StartupOpError> {
+    if new_args.len() > MAX_STARTUP_ARGS_LEN || new_args.contains('\0') {
+        return Err(StartupOpError::InvalidRequest(
+            "Аргументы запуска слишком длинные или содержат недопустимые символы".to_string(),
+        ));
+    }
+    let (existing_cmd, val_type) = read_registry_run_value(root, wow_flag, value_name)?;
+    let (exe_part, _) = split_windows_command_line(&existing_cmd);
+    if exe_part.is_empty() {
+        return Err(StartupOpError::InvalidRequest(
+            "Не удалось определить исполняемый файл в записи реестра".to_string(),
+        ));
+    }
+    let updated_cmd = format_windows_command_line(&exe_part, new_args);
+
+    let subkey_w = wide(REG_RUN_SUBKEY);
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE | wow_flag,
+            &mut hkey,
+        )
+    };
+    if open_res == ERROR_ACCESS_DENIED {
+        return Err(StartupOpError::AccessDenied(
+            "Требуются права администратора для изменения параметра реестра".to_string(),
+        ));
+    }
+    if open_res != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось открыть раздел реестра для записи (код {})",
+            open_res.0
+        )));
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let name_w = wide(value_name);
+    let data_w = wide(&updated_cmd);
+    let byte_slice = unsafe {
+        std::slice::from_raw_parts(data_w.as_ptr().cast::<u8>(), data_w.len() * 2)
+    };
+    let set_res = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            0,
+            val_type,
+            Some(byte_slice),
+        )
+    };
+    if set_res == ERROR_ACCESS_DENIED {
+        return Err(StartupOpError::AccessDenied(
+            "Требуются права администратора для сохранения параметра реестра".to_string(),
+        ));
+    }
+    if set_res != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось сохранить параметр реестра (код {})",
+            set_res.0
+        )));
+    }
+    Ok(())
+}
+
+fn delete_registry_run_value(
+    root: HKEY,
+    wow_flag: REG_SAM_FLAGS,
+    approved_subkey: &str,
+    value_name: &str,
+) -> Result<(), StartupOpError> {
+    let subkey_w = wide(REG_RUN_SUBKEY);
+    let mut hkey = HKEY::default();
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE | wow_flag,
+            &mut hkey,
+        )
+    };
+    if open_res == ERROR_ACCESS_DENIED {
+        return Err(StartupOpError::AccessDenied(
+            "Требуются права администратора для удаления параметра реестра".to_string(),
+        ));
+    }
+    if open_res == ERROR_FILE_NOT_FOUND || open_res == ERROR_PATH_NOT_FOUND {
+        return Err(StartupOpError::NotFound(
+            "Раздел автозагрузки не найден".to_string(),
+        ));
+    }
+    if open_res != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось открыть реестр для удаления (код {})",
+            open_res.0
+        )));
+    }
+    let _guard = OwnedRegKey(hkey);
+
+    let name_w = wide(value_name);
+    let del_res = unsafe { RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr())) };
+    if del_res == ERROR_ACCESS_DENIED {
+        return Err(StartupOpError::AccessDenied(
+            "Требуются права администратора для удаления параметра реестра".to_string(),
+        ));
+    }
+    if del_res == ERROR_FILE_NOT_FOUND {
+        return Err(StartupOpError::NotFound(
+            "Запись автозагрузки уже удалена".to_string(),
+        ));
+    }
+    if del_res != ERROR_SUCCESS {
+        return Err(StartupOpError::IoError(format!(
+            "Не удалось удалить параметр реестра (код {})",
+            del_res.0
+        )));
+    }
+    delete_startup_approved_value_best_effort(root, approved_subkey, value_name);
+    Ok(())
+}
+
+fn map_task_com_err(err: windows::core::Error, fallback_label: &str) -> StartupOpError {
+    let code = err.code().0 as u32;
+    if err.code() == E_ACCESSDENIED || code == 0x8007_0005 {
+        StartupOpError::AccessDenied(
+            "Требуются права администратора для изменения задачи планировщика".to_string(),
+        )
+    } else if code == 0x8007_0002 || code == 0x8007_0003 {
+        StartupOpError::NotFound("Задача планировщика не найдена".to_string())
+    } else {
+        StartupOpError::IoError(format!("{fallback_label}: {err}"))
+    }
+}
+
+fn toggle_scheduled_task_local(full_path: &str, enabled: bool) -> Result<(), StartupOpError> {
+    let (folder_path, task_name) =
+        split_task_folder_and_name(full_path).map_err(StartupOpError::InvalidRequest)?;
+    let com = ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err(StartupOpError::IoError(
+            "Не удалось инициализировать COM для Планировщика заданий".to_string(),
+        ));
+    }
+    unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| map_task_com_err(e, "ITaskService"))?;
+        service
+            .Connect(
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+            )
+            .map_err(|e| map_task_com_err(e, "Подключение к Планировщику"))?;
+        let folder = service
+            .GetFolder(&BSTR::from(folder_path))
+            .map_err(|e| map_task_com_err(e, "Открытие папки Планировщика"))?;
+        let task = folder
+            .GetTask(&BSTR::from(task_name))
+            .map_err(|e| map_task_com_err(e, "Поиск задачи Планировщика"))?;
+        task.SetEnabled(if enabled { VARIANT_TRUE } else { VARIANT_FALSE })
+            .map_err(|e| map_task_com_err(e, "Переключение задачи Планировщика"))?;
+        Ok(())
+    }
+}
+
+fn edit_scheduled_task_args_local(full_path: &str, new_args: &str) -> Result<(), StartupOpError> {
+    if new_args.len() > MAX_STARTUP_ARGS_LEN || new_args.contains('\0') {
+        return Err(StartupOpError::InvalidRequest(
+            "Аргументы запуска слишком длинные или содержат недопустимые символы".to_string(),
+        ));
+    }
+    let (folder_path, task_name) =
+        split_task_folder_and_name(full_path).map_err(StartupOpError::InvalidRequest)?;
+    let com = ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err(StartupOpError::IoError(
+            "Не удалось инициализировать COM для Планировщика заданий".to_string(),
+        ));
+    }
+    unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| map_task_com_err(e, "ITaskService"))?;
+        service
+            .Connect(
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+            )
+            .map_err(|e| map_task_com_err(e, "Подключение к Планировщику"))?;
+        let folder = service
+            .GetFolder(&BSTR::from(folder_path))
+            .map_err(|e| map_task_com_err(e, "Открытие папки Планировщика"))?;
+        let task = folder
+            .GetTask(&BSTR::from(task_name.as_str()))
+            .map_err(|e| map_task_com_err(e, "Поиск задачи Планировщика"))?;
+        let def = task
+            .Definition()
+            .map_err(|e| map_task_com_err(e, "Чтение описания задачи"))?;
+        let actions = def
+            .Actions()
+            .map_err(|e| map_task_com_err(e, "Чтение действий задачи"))?;
+        let mut act_count = 0i32;
+        let _ = actions.Count(&mut act_count);
+        let mut updated = false;
+        for ai in 1..=act_count {
+            if let Ok(action) = actions.get_Item(ai) {
+                let mut act_type = TASK_ACTION_TYPE::default();
+                if action.Type(&mut act_type).is_ok() && act_type == TASK_ACTION_EXEC {
+                    if let Ok(exec) = action.cast::<IExecAction>() {
+                        exec.SetArguments(&BSTR::from(new_args.trim()))
+                            .map_err(|e| map_task_com_err(e, "Обновление аргументов задачи"))?;
+                        updated = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !updated {
+            return Err(StartupOpError::InvalidRequest(
+                "Задача не содержит исполняемого действия".to_string(),
+            ));
+        }
+        let mut logon_type = TASK_LOGON_INTERACTIVE_TOKEN;
+        if let Ok(principal) = def.Principal() {
+            let mut lt = TASK_LOGON_TYPE::default();
+            if principal.LogonType(&mut lt).is_ok() {
+                logon_type = lt;
+            }
+        }
+        folder
+            .RegisterTaskDefinition(
+                &BSTR::from(task_name),
+                &def,
+                TASK_CREATE_OR_UPDATE.0,
+                &VARIANT::default(),
+                &VARIANT::default(),
+                logon_type,
+                &VARIANT::default(),
+            )
+            .map_err(|e| map_task_com_err(e, "Сохранение задачи Планировщика"))?;
+        Ok(())
+    }
+}
+
+fn delete_scheduled_task_local(full_path: &str) -> Result<(), StartupOpError> {
+    let (folder_path, task_name) =
+        split_task_folder_and_name(full_path).map_err(StartupOpError::InvalidRequest)?;
+    let com = ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err(StartupOpError::IoError(
+            "Не удалось инициализировать COM для Планировщика заданий".to_string(),
+        ));
+    }
+    unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| map_task_com_err(e, "ITaskService"))?;
+        service
+            .Connect(
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+                &VARIANT::default(),
+            )
+            .map_err(|e| map_task_com_err(e, "Подключение к Планировщику"))?;
+        let folder = service
+            .GetFolder(&BSTR::from(folder_path))
+            .map_err(|e| map_task_com_err(e, "Открытие папки Планировщика"))?;
+        folder
+            .DeleteTask(&BSTR::from(task_name), 0)
+            .map_err(|e| map_task_com_err(e, "Удаление задачи Планировщика"))?;
+        Ok(())
+    }
+}
+
+fn delete_startup_folder_file(system_scope: bool, file_name: &str) -> Result<(), StartupOpError> {
+    let folder = resolve_known_startup_folder(system_scope).ok_or_else(|| {
+        StartupOpError::NotFound("Папка автозагрузки не найдена".to_string())
+    })?;
+    let target = PathBuf::from(&folder).join(file_name);
+    if !target.exists() {
+        return Err(StartupOpError::NotFound(
+            "Файл автозагрузки уже удалён".to_string(),
+        ));
+    }
+    std::fs::remove_file(&target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            StartupOpError::AccessDenied(
+                "Требуются права администратора для удаления файла из общей автозагрузки".to_string(),
+            )
+        } else {
+            StartupOpError::IoError(format!("Не удалось удалить файл автозагрузки: {e}"))
+        }
+    })?;
+    let root = if system_scope {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    };
+    delete_startup_approved_value_best_effort(root, REG_APPROVED_FOLDER_SUBKEY, file_name);
+    Ok(())
+}
+
+/// Executes a parsed Startup toggle locally (used for user entries in core, and for system entries
+/// inside Elevated Helper or when core itself is already elevated).
+pub fn execute_startup_toggle_local(
+    parsed: &StartupEntryId,
+    enabled: bool,
+) -> Result<(), StartupOpError> {
+    match parsed {
+        StartupEntryId::FolderUser(name) => {
+            let folder = resolve_known_startup_folder(false).ok_or_else(|| {
+                StartupOpError::NotFound("Папка автозагрузки пользователя не найдена".to_string())
+            })?;
+            if !PathBuf::from(&folder).join(name).exists() {
+                return Err(StartupOpError::NotFound(
+                    "Файл автозагрузки не найден".to_string(),
+                ));
+            }
+            write_startup_approved_state(HKEY_CURRENT_USER, REG_APPROVED_FOLDER_SUBKEY, name, enabled)
+        }
+        StartupEntryId::FolderSystem(name) => {
+            let folder = resolve_known_startup_folder(true).ok_or_else(|| {
+                StartupOpError::NotFound("Общая папка автозагрузки не найдена".to_string())
+            })?;
+            if !PathBuf::from(&folder).join(name).exists() {
+                return Err(StartupOpError::NotFound(
+                    "Файл общей автозагрузки не найден".to_string(),
+                ));
+            }
+            write_startup_approved_state(HKEY_LOCAL_MACHINE, REG_APPROVED_FOLDER_SUBKEY, name, enabled)
+        }
+        StartupEntryId::RegHkcu(name) => {
+            let _ = read_registry_run_value(HKEY_CURRENT_USER, KEY_WOW64_64KEY, name)?;
+            write_startup_approved_state(HKEY_CURRENT_USER, REG_APPROVED_RUN_SUBKEY, name, enabled)
+        }
+        StartupEntryId::RegHklm(name) => {
+            let _ = read_registry_run_value(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, name)?;
+            write_startup_approved_state(HKEY_LOCAL_MACHINE, REG_APPROVED_RUN_SUBKEY, name, enabled)
+        }
+        StartupEntryId::RegHklm32(name) => {
+            let _ = read_registry_run_value(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, name)?;
+            write_startup_approved_state(HKEY_LOCAL_MACHINE, REG_APPROVED_RUN32_SUBKEY, name, enabled)
+        }
+        StartupEntryId::Task(path) => toggle_scheduled_task_local(path, enabled),
+    }
+}
+
+/// Executes a parsed Startup delete or edit-args action locally.
+pub fn execute_startup_manage_local(
+    parsed: &StartupEntryId,
+    action: SystemStartupManageAction,
+    args: Option<&str>,
+) -> Result<(), StartupOpError> {
+    match action {
+        SystemStartupManageAction::Delete => match parsed {
+            StartupEntryId::FolderUser(name) => delete_startup_folder_file(false, name),
+            StartupEntryId::FolderSystem(name) => delete_startup_folder_file(true, name),
+            StartupEntryId::RegHkcu(name) => delete_registry_run_value(
+                HKEY_CURRENT_USER,
+                KEY_WOW64_64KEY,
+                REG_APPROVED_RUN_SUBKEY,
+                name,
+            ),
+            StartupEntryId::RegHklm(name) => delete_registry_run_value(
+                HKEY_LOCAL_MACHINE,
+                KEY_WOW64_64KEY,
+                REG_APPROVED_RUN_SUBKEY,
+                name,
+            ),
+            StartupEntryId::RegHklm32(name) => delete_registry_run_value(
+                HKEY_LOCAL_MACHINE,
+                KEY_WOW64_32KEY,
+                REG_APPROVED_RUN32_SUBKEY,
+                name,
+            ),
+            StartupEntryId::Task(path) => delete_scheduled_task_local(path),
+        },
+        SystemStartupManageAction::EditArgs => {
+            let new_args = args.unwrap_or("");
+            match parsed {
+                StartupEntryId::FolderUser(name) => {
+                    if !name.to_ascii_lowercase().ends_with(".lnk") {
+                        return Err(StartupOpError::InvalidRequest(
+                            "Аргументы можно изменить только для ярлыков .lnk".to_string(),
+                        ));
+                    }
+                    let folder = resolve_known_startup_folder(false).ok_or_else(|| {
+                        StartupOpError::NotFound("Папка автозагрузки не найдена".to_string())
+                    })?;
+                    edit_lnk_arguments_at(&PathBuf::from(folder).join(name), new_args)
+                }
+                StartupEntryId::FolderSystem(name) => {
+                    if !name.to_ascii_lowercase().ends_with(".lnk") {
+                        return Err(StartupOpError::InvalidRequest(
+                            "Аргументы можно изменить только для ярлыков .lnk".to_string(),
+                        ));
+                    }
+                    let folder = resolve_known_startup_folder(true).ok_or_else(|| {
+                        StartupOpError::NotFound("Общая папка автозагрузки не найдена".to_string())
+                    })?;
+                    edit_lnk_arguments_at(&PathBuf::from(folder).join(name), new_args)
+                }
+                StartupEntryId::RegHkcu(name) => {
+                    edit_registry_run_args(HKEY_CURRENT_USER, KEY_WOW64_64KEY, name, new_args)
+                }
+                StartupEntryId::RegHklm(name) => {
+                    edit_registry_run_args(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, name, new_args)
+                }
+                StartupEntryId::RegHklm32(name) => {
+                    edit_registry_run_args(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, name, new_args)
+                }
+                StartupEntryId::Task(path) => edit_scheduled_task_args_local(path, new_args),
+            }
+        }
+    }
+}
+
+/// Strictly validated Elevated Helper entry point for `ToggleSystemStartup` (`AD-11` §2).
+pub fn exec_system_startup_toggle(id: &str, enabled: bool) -> Result<(), HelperError> {
+    let parsed = parse_startup_entry_id(id).map_err(HelperError::InvalidRequest)?;
+    if !parsed.is_allowed_in_helper() {
+        return Err(HelperError::InvalidRequest(
+            "Метод помощника принимает только системные источники автозагрузки".to_string(),
+        ));
+    }
+    execute_startup_toggle_local(&parsed, enabled).map_err(StartupOpError::into_helper_error)
+}
+
+/// Strictly validated Elevated Helper entry point for `ManageSystemStartup` (`AD-11` §2).
+pub fn exec_system_startup_manage(
+    id: &str,
+    action: SystemStartupManageAction,
+    args: Option<&str>,
+) -> Result<(), HelperError> {
+    let parsed = parse_startup_entry_id(id).map_err(HelperError::InvalidRequest)?;
+    if !parsed.is_allowed_in_helper() {
+        return Err(HelperError::InvalidRequest(
+            "Метод помощника принимает только системные источники автозагрузки".to_string(),
+        ));
+    }
+    execute_startup_manage_local(&parsed, action, args).map_err(StartupOpError::into_helper_error)
+}
+
+/// Adds an `.exe` or `.lnk` file into a specified Startup directory (purely testable with temp dirs).
+/// Returns `(dest_filename, display_name, dest_full_path)`.
+pub fn add_startup_program_into_dir(
+    source_path: &str,
+    startup_dir: &Path,
+) -> Result<(String, String, PathBuf), String> {
+    let cleaned = clean_display_windows_path(source_path);
+    if cleaned.is_empty() {
+        return Err("Укажите файл .exe или ярлык .lnk".to_string());
+    }
+    let src = Path::new(&cleaned);
+    let meta = std::fs::metadata(src)
+        .map_err(|_| "Выбранный файл не найден на диске".to_string())?;
+    if !meta.is_file() {
+        return Err("Можно добавить только файлы .exe или ярлыки .lnk (не папки)".to_string());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "exe" && ext != "lnk" {
+        return Err("Поддерживаются только файлы .exe и ярлыки .lnk".to_string());
+    }
+
+    std::fs::create_dir_all(startup_dir)
+        .map_err(|e| format!("Не удалось подготовить папку автозагрузки: {e}"))?;
+
+    let base_stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Program");
+
+    // Pick collision-free `.lnk` filename
+    let mut chosen_name = format!("{base_stem}.lnk");
+    let mut dest_path = startup_dir.join(&chosen_name);
+    if dest_path.exists() {
+        let mut found = false;
+        for idx in 2..=99 {
+            let cand_name = format!("{base_stem} ({idx}).lnk");
+            let cand_path = startup_dir.join(&cand_name);
+            if !cand_path.exists() {
+                chosen_name = cand_name;
+                dest_path = cand_path;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err("Не удалось подобрать уникальное имя ярлыка в автозагрузке".to_string());
+        }
+    }
+
+    if ext == "lnk" {
+        // Verify shortcut is readable before copying
+        let _ = read_lnk_target_and_args(src)?;
+        std::fs::copy(src, &dest_path)
+            .map_err(|e| format!("Не удалось скопировать ярлык в автозагрузку: {e}"))?;
+    } else {
+        create_lnk_shortcut_at(&dest_path, src, "")?;
+    }
+
+    let display_name = friendly_startup_name(&chosen_name);
+    Ok((chosen_name, display_name, dest_path))
+}
+
+/// Adds an `.exe` or `.lnk` file to the current user's Startup folder and ensures it starts Enabled.
+/// Returns `(canonical_entry_id, display_name)`.
+pub fn add_startup_program_to_user_folder(source_path: &str) -> Result<(String, String), String> {
+    let user_folder = get_startup_folder_path(false)?;
+    let (file_name, display_name, _) =
+        add_startup_program_into_dir(source_path, Path::new(&user_folder))?;
+    // Ensure any stale disabled StartupApproved entry with the same name is cleared
+    delete_startup_approved_value_best_effort(
+        HKEY_CURRENT_USER,
+        REG_APPROVED_FOLDER_SUBKEY,
+        &file_name,
+    );
+    Ok((format!("folder:user:{file_name}"), display_name))
+}
+
+/// Native `.exe`/`.lnk` file picker for Startup Manager (`rfd`). Caller must hold `ModalPickerGuard`.
+pub fn pick_startup_program_dialog() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Добавить программу в автозагрузку")
+        .add_filter("Программы и ярлыки (*.exe; *.lnk)", &["exe", "lnk"])
+        .pick_file()
+        .map(|p| clean_display_windows_path(&p.to_string_lossy()))
+}
+
+fn launch_shell_open(target: &str, params: Option<&str>) -> Result<(), String> {
+    let verb_w = wide("open");
+    let target_w = wide(target);
+    let params_w = params.map(wide);
+    let hinst = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            params_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(format!("Не удалось открыть «{target}»"));
+    }
+    Ok(())
+}
+
+/// Opens Windows Registry Editor positioned directly on the specified `Computer\HKEY_...` key.
+pub fn open_registry_key_in_regedit(reg_full_key: &str) -> Result<(), String> {
+    let subkey_w = wide(REG_REGEDIT_APPLETS_SUBKEY);
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        let _guard = OwnedRegKey(hkey);
+        let name_w = wide("LastKey");
+        let val_w = wide(reg_full_key);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(val_w.as_ptr().cast::<u8>(), val_w.len() * 2)
+        };
+        unsafe {
+            let _ = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_SZ, Some(bytes));
+        }
+    }
+    launch_shell_open("regedit.exe", None)
+}
+
+/// Opens Windows Task Scheduler MMC snap-in (`taskschd.msc`).
+pub fn open_task_scheduler_mmc() -> Result<(), String> {
+    launch_shell_open("taskschd.msc", None)
+}
+
 // ======================= UNIT & LIVE OS TESTS =======================
 
 #[cfg(test)]
@@ -2431,5 +4695,259 @@ mod tests {
 
         let own_meta = resolve_process_meta(1001, &snap_names, &mut cache, &protected, None);
         assert!(own_meta.is_self_protected);
+    }
+
+    // ======================= STORY 3.5 STARTUP MANAGER TESTS =======================
+
+    #[test]
+    fn startup_entry_id_parser_accepts_canonical_ids_and_rejects_traversal() {
+        assert_eq!(
+            parse_startup_entry_id("folder:user:Discord.lnk"),
+            Ok(StartupEntryId::FolderUser("Discord.lnk".to_string()))
+        );
+        assert_eq!(
+            parse_startup_entry_id("folder:system:SharedApp.lnk"),
+            Ok(StartupEntryId::FolderSystem("SharedApp.lnk".to_string()))
+        );
+        assert_eq!(
+            parse_startup_entry_id("reg:hkcu:PrismBar"),
+            Ok(StartupEntryId::RegHkcu("PrismBar".to_string()))
+        );
+        assert_eq!(
+            parse_startup_entry_id("reg:hklm:SecurityHealth"),
+            Ok(StartupEntryId::RegHklm("SecurityHealth".to_string()))
+        );
+        assert_eq!(
+            parse_startup_entry_id("reg:hklm32:LegacyApp 32"),
+            Ok(StartupEntryId::RegHklm32("LegacyApp 32".to_string()))
+        );
+        assert_eq!(
+            parse_startup_entry_id(r"task:\PrismBar\ElevatedHelper"),
+            Ok(StartupEntryId::Task(r"\PrismBar\ElevatedHelper".to_string()))
+        );
+
+        assert!(!StartupEntryId::FolderUser("a.lnk".into()).is_allowed_in_helper());
+        assert!(!StartupEntryId::RegHkcu("a".into()).is_allowed_in_helper());
+        assert!(StartupEntryId::FolderSystem("a.lnk".into()).is_allowed_in_helper());
+        assert!(StartupEntryId::RegHklm("a".into()).is_allowed_in_helper());
+        assert!(StartupEntryId::RegHklm32("a".into()).is_allowed_in_helper());
+        assert!(StartupEntryId::Task(r"\MyTask".into()).is_allowed_in_helper());
+
+        // Strict traversal & malformed rejections
+        for bad in [
+            "",
+            "unknown:foo",
+            "folder:user:",
+            "folder:user:.",
+            "folder:user:..",
+            r"folder:user:..\evil.lnk",
+            "folder:system:../evil.lnk",
+            r"folder:system:sub\app.lnk",
+            "folder:system:sub/app.lnk",
+            "folder:system:C:evil.lnk",
+            "folder:user:bad\0name.lnk",
+            "reg:hkcu:",
+            r"reg:hklm:..\evil",
+            "reg:hklm:foo/bar",
+            r"reg:hklm32:foo\bar",
+            "reg:hklm:nul\0val",
+            "task:",
+            "task:\\",
+            "task:NoLeadingSlash",
+            r"task:\PrismBar\..\Evil",
+            "task:/Unix/Path",
+            r"task:\Double\\Slash",
+            r"task:\Trailing\",
+            "task:\\Null\0Byte",
+        ] {
+            assert!(
+                parse_startup_entry_id(bad).is_err(),
+                "must reject invalid startup entry id: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_approved_binary_codec_matches_windows_reversible_bitmask() {
+        assert!(is_startup_approved_enabled(None));
+        assert!(is_startup_approved_enabled(Some(&[])));
+        assert!(is_startup_approved_enabled(Some(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert!(is_startup_approved_enabled(Some(&[0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        assert!(!is_startup_approved_enabled(Some(&[0x03, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])));
+        assert!(!is_startup_approved_enabled(Some(&[0x07, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])));
+
+        let enabled_bytes = encode_startup_approved_bytes(true, 133_000_000_000_000_000);
+        assert_eq!(enabled_bytes, [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(is_startup_approved_enabled(Some(&enabled_bytes)));
+
+        let ft = 133_770_000_000_000_000u64;
+        let disabled_bytes = encode_startup_approved_bytes(false, ft);
+        assert_eq!(disabled_bytes[0], 0x03);
+        assert_eq!(&disabled_bytes[1..4], &[0, 0, 0]);
+        assert_eq!(&disabled_bytes[4..12], &ft.to_le_bytes());
+        assert!(!is_startup_approved_enabled(Some(&disabled_bytes)));
+    }
+
+    #[test]
+    fn windows_command_line_splitter_expander_formatter_and_iso_duration_work() {
+        // Quoted path with args
+        assert_eq!(
+            split_windows_command_line(r#""C:\Program Files\PrismBar\prismbar.exe" --silent --tray"#),
+            (
+                r"C:\Program Files\PrismBar\prismbar.exe".to_string(),
+                "--silent --tray".to_string()
+            )
+        );
+        // Unquoted path WITH spaces (legacy Run entry)
+        assert_eq!(
+            split_windows_command_line(r"C:\Program Files\Vendor Suite\updater.exe -silent /min"),
+            (
+                r"C:\Program Files\Vendor Suite\updater.exe".to_string(),
+                "-silent /min".to_string()
+            )
+        );
+        // Bare OS binary with args
+        assert_eq!(
+            split_windows_command_line("rundll32.exe shell32.dll,Control_RunDLL"),
+            (
+                "rundll32.exe".to_string(),
+                "shell32.dll,Control_RunDLL".to_string()
+            )
+        );
+        // Formatting re-quotes paths with spaces
+        assert_eq!(
+            format_windows_command_line(r"C:\Program Files\App\app.exe", "--minimized"),
+            r#""C:\Program Files\App\app.exe" --minimized"#
+        );
+        assert_eq!(
+            format_windows_command_line(r"C:\Tools\app.exe", ""),
+            r"C:\Tools\app.exe"
+        );
+
+        // Env var expansion (case-insensitive)
+        let expanded = expand_windows_env_vars_with(
+            r"%SystemRoot%\System32\SecurityHealthSystray.exe",
+            |k| (k.eq_ignore_ascii_case("systemroot")).then(|| r"C:\Windows".to_string()),
+        );
+        assert_eq!(expanded, r"C:\Windows\System32\SecurityHealthSystray.exe");
+
+        // ISO-8601 task delay formatting
+        assert_eq!(parse_iso_duration_delay_ru(""), None);
+        assert_eq!(parse_iso_duration_delay_ru("PT0S"), None);
+        assert_eq!(parse_iso_duration_delay_ru("PT30S"), Some((30, "30 с".to_string())));
+        assert_eq!(parse_iso_duration_delay_ru("PT2M"), Some((120, "2 мин".to_string())));
+        assert_eq!(parse_iso_duration_delay_ru("PT1M30S"), Some((90, "1 мин 30 с".to_string())));
+        assert_eq!(parse_iso_duration_delay_ru("PT1H"), Some((3600, "1 ч".to_string())));
+        assert_eq!(parse_iso_duration_delay_ru("PT1H15M"), Some((4500, "1 ч 15 мин".to_string())));
+    }
+
+    #[test]
+    fn startup_target_validation_never_marks_valid_os_binaries_broken_and_detects_missing_files() {
+        for valid in [
+            "cmd.exe",
+            "rundll32.exe",
+            r"%SystemRoot%\System32\cmd.exe",
+            r"%WINDIR%\explorer.exe",
+        ] {
+            let (resolved, exists, openable, reason) = validate_startup_target(valid);
+            assert!(
+                exists && openable && reason.is_none(),
+                "valid OS binary {valid:?} must NOT be marked broken (resolved={resolved:?}, reason={reason:?})"
+            );
+        }
+
+        let (_, exists_missing, openable_missing, reason_missing) =
+            validate_startup_target(r"C:\NonExistent_PrismBar_Startup_99999\ghost.exe");
+        assert!(!exists_missing);
+        assert!(!openable_missing);
+        assert!(reason_missing.is_some());
+    }
+
+    #[test]
+    fn startup_lnk_create_read_edit_args_collision_and_broken_detection_in_temp_dir() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismbar_startup_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let startup_dir = tmp_dir.join("Startup");
+        std::fs::create_dir_all(&startup_dir).expect("create temp startup dir");
+
+        let dummy_exe = tmp_dir.join("DemoApp.exe");
+        std::fs::write(&dummy_exe, b"MZ-demo").expect("write dummy exe");
+
+        // 1. Reject unsupported extension and folder
+        let bad_txt = tmp_dir.join("readme.txt");
+        std::fs::write(&bad_txt, b"hello").expect("write txt");
+        assert!(add_startup_program_into_dir(&bad_txt.to_string_lossy(), &startup_dir).is_err());
+        assert!(add_startup_program_into_dir(&tmp_dir.to_string_lossy(), &startup_dir).is_err());
+
+        // 2. Add `.exe` creates real `.lnk`
+        let (name1, disp1, lnk1) =
+            add_startup_program_into_dir(&dummy_exe.to_string_lossy(), &startup_dir)
+                .expect("create first lnk");
+        assert_eq!(name1, "DemoApp.lnk");
+        assert_eq!(disp1, "DemoApp");
+        assert!(lnk1.exists());
+
+        // 3. Read back `.lnk` and edit arguments
+        let parsed1 = read_lnk_target_and_args(&lnk1).expect("read lnk");
+        assert!(parsed1.target_path.to_lowercase().ends_with("demoapp.exe"));
+        assert_eq!(parsed1.args, "");
+
+        edit_lnk_arguments_at(&lnk1, "--minimized --tray").expect("edit lnk args");
+        let parsed1_edited = read_lnk_target_and_args(&lnk1).expect("read edited lnk");
+        assert_eq!(parsed1_edited.args, "--minimized --tray");
+
+        // 4. Adding same `.exe` again creates unique collision-free `DemoApp (2).lnk`
+        let (name2, _, lnk2) =
+            add_startup_program_into_dir(&dummy_exe.to_string_lossy(), &startup_dir)
+                .expect("create second lnk");
+        assert_eq!(name2, "DemoApp (2).lnk");
+        assert!(lnk2.exists());
+
+        // 5. Enumerate folder: healthy entries detected; disabled map respected
+        let mut approved = HashMap::new();
+        approved.insert("demoapp (2).lnk".to_string(), false);
+        let listed = enumerate_startup_folder_entries(&startup_dir.to_string_lossy(), false, &approved);
+        assert_eq!(listed.len(), 2);
+        let e1 = listed.iter().find(|e| e.id == "folder:user:DemoApp.lnk").unwrap();
+        let e2 = listed.iter().find(|e| e.id == "folder:user:DemoApp (2).lnk").unwrap();
+        assert!(e1.enabled);
+        assert!(!e1.is_broken);
+        assert_eq!(e1.args, "--minimized --tray");
+        assert!(e1.can_edit_args);
+        assert!(!e2.enabled);
+
+        // 6. Delete target exe -> entries become accurately flagged `is_broken = true`
+        std::fs::remove_file(&dummy_exe).expect("remove dummy exe");
+        let listed_broken = enumerate_startup_folder_entries(&startup_dir.to_string_lossy(), false, &approved);
+        assert!(listed_broken.iter().all(|e| e.is_broken));
+        assert!(listed_broken.iter().all(|e| e.broken_reason.is_some()));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn helper_startup_dispatch_rejects_user_scope_and_traversal_ids() {
+        assert!(matches!(
+            exec_system_startup_toggle("folder:user:Discord.lnk", false),
+            Err(HelperError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            exec_system_startup_toggle("reg:hkcu:PrismBar", false),
+            Err(HelperError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            exec_system_startup_toggle(r"folder:system:..\evil.lnk", false),
+            Err(HelperError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            exec_system_startup_manage(r"task:\..\evil", SystemStartupManageAction::Delete, None),
+            Err(HelperError::InvalidRequest(_))
+        ));
     }
 }
