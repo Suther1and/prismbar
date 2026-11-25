@@ -1285,7 +1285,7 @@ fn release_helper_latched_modifiers() {
     let inputs = build_modifier_release_inputs(latched);
     if !inputs.is_empty() {
         unsafe {
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
         }
     }
 }
@@ -1334,7 +1334,7 @@ fn query_hwnd_is_elevated_off_hook(hwnd: HWND) -> bool {
             token,
             TokenElevation,
             Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            size_of::<TOKEN_ELEVATION>() as u32,
             &mut ret_len,
         )
         .is_ok();
@@ -1364,22 +1364,38 @@ fn is_vk_down_async(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
+/// Typed input snapshot for Helper's lock-free `WH_KEYBOARD_LL` decision evaluator (`AD-11` §3).
+#[derive(Debug, Clone, Copy)]
+pub struct HelperLlKeyEventInput {
+    pub msg: u32,
+    pub vk: u16,
+    pub flags: u32,
+    pub dw_extra_info: usize,
+    pub fg_elevated: bool,
+    pub relay_mask: u32,
+    pub ctrl_down: bool,
+    pub shift_down: bool,
+    pub alt_down: bool,
+}
+
 /// Pure lock-free decision function for Helper's elevated `WH_KEYBOARD_LL` callback (`AD-11` §3).
 /// Mirrors `win_shell.rs` hook semantics with ZERO `OpenProcess`, ZERO IPC, and ZERO `SetWindowPos`.
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_helper_ll_key_event(
-    msg: u32,
-    vk: u16,
-    flags: u32,
-    dw_extra_info: usize,
-    fg_elevated: bool,
-    relay_mask: u32,
+    input: &HelperLlKeyEventInput,
     alttab_session_active: &mut bool,
     ctrl_shift_esc_held: &mut bool,
-    ctrl_down: bool,
-    shift_down: bool,
-    alt_down: bool,
 ) -> HelperHookDecision {
+    let &HelperLlKeyEventInput {
+        msg,
+        vk,
+        flags,
+        dw_extra_info,
+        fg_elevated,
+        relay_mask,
+        ctrl_down,
+        shift_down,
+        alt_down,
+    } = input;
     let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
     if vk == VK_DUMMY_MASK || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO || is_injected {
         return HelperHookDecision::default();
@@ -1561,17 +1577,19 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
                 || is_vk_down_async(VK_MENU.0);
 
             let decision = evaluate_helper_ll_key_event(
-                msg,
-                vk,
-                flags,
-                extra,
-                fg_elevated,
-                mask,
+                &HelperLlKeyEventInput {
+                    msg,
+                    vk,
+                    flags,
+                    dw_extra_info: extra,
+                    fg_elevated,
+                    relay_mask: mask,
+                    ctrl_down: ctrl,
+                    shift_down: shift,
+                    alt_down: alt,
+                },
                 &mut alttab_active,
                 &mut ctrl_shift_esc_held,
-                ctrl,
-                shift,
-                alt,
             );
             HELPER_RELAY_ALTTAB_ACTIVE.store(alttab_active, Ordering::Release);
             HELPER_CTRL_SHIFT_ESC_HELD.store(ctrl_shift_esc_held, Ordering::Release);
@@ -1631,10 +1649,10 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
             if let Some(mk_vk) = decision.masked_keyup_vk {
                 let extended = (flags & LLKHF_EXTENDED_FLAG) != 0 || mk_vk == VK_RMENU.0;
                 let inputs = build_masked_keyup_inputs(mk_vk, extended);
-                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
             } else if decision.suppress_alt_mask {
                 let inputs = build_dummy_mask_inputs();
-                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
             }
 
             if decision.swallow {
@@ -1878,12 +1896,12 @@ unsafe extern "system" fn etw_net_buffer_callback(_logfile: *mut EVENT_TRACE_LOG
 
 fn build_etw_properties_buffer(session_name: &str) -> (Vec<u64>, Vec<u16>) {
     let name_w = wide(session_name);
-    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let name_bytes = name_w.len() * std::mem::size_of::<u16>();
+    let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
+    let name_bytes = name_w.len() * size_of::<u16>();
     let total_size = props_size + name_bytes + 64;
-    let word_count = total_size.div_ceil(std::mem::size_of::<u64>());
+    let word_count = total_size.div_ceil(size_of::<u64>());
     let mut buf = vec![0u64; word_count];
-    let byte_len = word_count * std::mem::size_of::<u64>();
+    let byte_len = word_count * size_of::<u64>();
     unsafe {
         let base_ptr = buf.as_mut_ptr() as *mut u8;
         let props = &mut *(base_ptr as *mut EVENT_TRACE_PROPERTIES);
@@ -2175,9 +2193,9 @@ pub fn query_process_command_line_safe(handle: HANDLE) -> Option<String> {
         let mut needed: u32 = 512;
         for _ in 0..3 {
             let cap = (needed as usize).clamp(128, 131_072);
-            let word_count = cap.div_ceil(std::mem::size_of::<u64>());
+            let word_count = cap.div_ceil(size_of::<u64>());
             let mut buf = vec![0u64; word_count];
-            let buf_bytes = word_count * std::mem::size_of::<u64>();
+            let buf_bytes = word_count * size_of::<u64>();
             let mut ret_len = 0u32;
             let status = func(
                 handle,
@@ -2186,7 +2204,7 @@ pub fn query_process_command_line_safe(handle: HANDLE) -> Option<String> {
                 buf_bytes as u32,
                 &mut ret_len,
             );
-            if status >= 0 && buf_bytes >= std::mem::size_of::<NtUnicodeString>() {
+            if status >= 0 && buf_bytes >= size_of::<NtUnicodeString>() {
                 let us = &*(buf.as_ptr() as *const NtUnicodeString);
                 let byte_len = us.length as usize;
                 if us.buffer.is_null() || byte_len == 0 || (byte_len % 2) != 0 {
@@ -2198,7 +2216,7 @@ pub fn query_process_command_line_safe(handle: HANDLE) -> Option<String> {
                 let Some(str_end) = ptr_addr.checked_add(byte_len) else {
                     return None;
                 };
-                if (ptr_addr % std::mem::align_of::<u16>()) != 0
+                if (ptr_addr % align_of::<u16>()) != 0
                     || ptr_addr < buf_start
                     || str_end > buf_end
                 {
@@ -2270,7 +2288,7 @@ pub fn query_process_parent_pid_safe(handle: HANDLE) -> Option<u32> {
             handle,
             0,
             &mut info as *mut _ as *mut c_void,
-            std::mem::size_of::<NtProcessBasicInformation>() as u32,
+            size_of::<NtProcessBasicInformation>() as u32,
             &mut ret_len,
         );
         if status >= 0 && info.inherited_from_unique_process_id > 0 {
@@ -2412,7 +2430,7 @@ pub fn inspect_process_details_os(pid: u32) -> Result<HelperProcessDetailsPayloa
                     tok,
                     TokenElevation,
                     Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
-                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    size_of::<TOKEN_ELEVATION>() as u32,
                     &mut ret_len,
                 )
                 .is_ok()
@@ -2505,7 +2523,7 @@ fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
         };
         let _guard = OwnedHandle::from_raw(snap);
         let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         if Process32FirstW(snap, &mut entry).is_ok() {
@@ -2644,14 +2662,14 @@ unsafe fn query_physical_drive_model(handle: HANDLE, idx: u32) -> String {
         handle,
         IOCTL_STORAGE_QUERY_PROPERTY,
         Some(&query as *const _ as *const c_void),
-        std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+        size_of::<STORAGE_PROPERTY_QUERY>() as u32,
         Some(buf.as_mut_ptr() as *mut c_void),
         buf.len() as u32,
         Some(&mut returned),
         None,
     )
     .is_ok();
-    if !ok || (returned as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+    if !ok || (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
         return format!("NVMe #{idx}");
     }
     let desc = &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR);
@@ -2700,9 +2718,9 @@ fn exec_read_nvme_temps() -> Vec<NvmeTempReading> {
                 handle,
                 IOCTL_STORAGE_QUERY_PROPERTY,
                 Some(&query as *const _ as *const c_void),
-                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
                 Some(&mut desc as *mut _ as *mut c_void),
-                std::mem::size_of::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>() as u32,
+                size_of::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>() as u32,
                 Some(&mut bytes_returned),
                 None,
             )
@@ -2748,7 +2766,7 @@ fn ensure_admin_only_staging_dir(dir: &Path) -> Result<(), HelperError> {
     let sd_mem = build_security_descriptor_from_sddl(TIER3_STAGING_SDDL)
         .map_err(HelperError::AccessDenied)?;
     let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd_mem.0,
         bInheritHandle: BOOL(0),
     };
@@ -2804,13 +2822,13 @@ fn harden_staging_file_acl(path: &Path) -> Result<(), HelperError> {
 fn verify_authenticode_signature(path: &Path) -> Result<(), HelperError> {
     let mut path_w = wide(&path.to_string_lossy());
     let mut file_info = WINTRUST_FILE_INFO {
-        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(path_w.as_mut_ptr()),
         hFile: HANDLE::default(),
         pgKnownSubject: std::ptr::null_mut(),
     };
     let mut wt_data = WINTRUST_DATA {
-        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
         fdwRevocationChecks: WTD_REVOKE_NONE,
         dwUnionChoice: WTD_CHOICE_FILE,
@@ -2928,7 +2946,7 @@ fn run_hidden_command_wait(
     };
     unsafe {
         let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            cb: size_of::<STARTUPINFOW>() as u32,
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
@@ -3067,7 +3085,7 @@ unsafe fn pawnio_execute_fn(
         Some(in_buf.as_ptr() as *const c_void),
         in_buf.len() as u32,
         Some(out_buf.as_mut_ptr() as *mut c_void),
-        (out_buf.len() * std::mem::size_of::<u64>()) as u32,
+        (out_buf.len() * size_of::<u64>()) as u32,
         Some(&mut returned),
         None,
     )
@@ -3675,7 +3693,7 @@ pub fn launch_self_elevated(args: &str, wait_for_exit: bool) -> Result<(), Helpe
 
     unsafe {
         let mut sei = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: PCWSTR(verb_w.as_ptr()),
             lpFile: PCWSTR(file_w.as_ptr()),
@@ -4096,7 +4114,7 @@ fn run_pipe_server_loop(
     let sddl = build_pipe_sddl(&cfg.expected_sid)?;
     let sd_mem = build_security_descriptor_from_sddl(&sddl)?;
     let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd_mem.0,
         bInheritHandle: BOOL(0),
     };
@@ -5983,8 +6001,19 @@ mod tests {
         // 1. Medium-IL foreground -> never intercepts Ctrl+Shift+Esc
         assert_eq!(
             evaluate_helper_ll_key_event(
-                WM_KEYDOWN, VK_ESCAPE.0, 0, 0, false, mask, &mut alttab, &mut cse_held,
-                true, true, false
+                &HelperLlKeyEventInput {
+                    msg: WM_KEYDOWN,
+                    vk: VK_ESCAPE.0,
+                    flags: 0,
+                    dw_extra_info: 0,
+                    fg_elevated: false,
+                    relay_mask: mask,
+                    ctrl_down: true,
+                    shift_down: true,
+                    alt_down: false,
+                },
+                &mut alttab,
+                &mut cse_held,
             ),
             HelperHookDecision::default()
         );
@@ -5992,8 +6021,19 @@ mod tests {
 
         // 2. Elevated foreground + Ctrl+Shift+Esc -> relays once, suppresses repeat, swallows matching Esc UP
         let d1 = evaluate_helper_ll_key_event(
-            WM_KEYDOWN, VK_ESCAPE.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
-            true, true, false
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_ESCAPE.0,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: true,
+                shift_down: true,
+                alt_down: false,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(d1.swallow);
         assert_eq!(d1.action, Some(HelperRelayAction::ToggleTaskManager));
@@ -6001,8 +6041,19 @@ mod tests {
 
         // Auto-repeat while held swallows without re-emitting ToggleTaskManager
         let d_rep = evaluate_helper_ll_key_event(
-            WM_KEYDOWN, VK_ESCAPE.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
-            true, true, false
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_ESCAPE.0,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: true,
+                shift_down: true,
+                alt_down: false,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(d_rep.swallow);
         assert_eq!(d_rep.action, None);
@@ -6010,8 +6061,19 @@ mod tests {
 
         // Matching VK_ESCAPE key-up is swallowed cleanly and clears held latch
         let d_up = evaluate_helper_ll_key_event(
-            WM_KEYUP, VK_ESCAPE.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
-            true, true, false
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_ESCAPE.0,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: true,
+                shift_down: true,
+                alt_down: false,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(d_up.swallow);
         assert_eq!(d_up.action, None);
@@ -6021,8 +6083,19 @@ mod tests {
         alttab = true;
         cse_held = true;
         let d_emerg = evaluate_helper_ll_key_event(
-            WM_SYSKEYDOWN, VK_ESCAPE.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
-            true, true, true
+            &HelperLlKeyEventInput {
+                msg: WM_SYSKEYDOWN,
+                vk: VK_ESCAPE.0,
+                flags: LLKHF_ALTDOWN_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: true,
+                shift_down: true,
+                alt_down: true,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert_eq!(d_emerg, HelperHookDecision::default());
         assert!(!alttab);
@@ -6030,8 +6103,19 @@ mod tests {
 
         // 4. Elevated Alt+Tab initiation -> arrows -> Alt UP commit with atomic [0xE8, 0xE8 UP, Alt UP]
         let d_at = evaluate_helper_ll_key_event(
-            WM_SYSKEYDOWN, VK_TAB.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
-            false, false, true
+            &HelperLlKeyEventInput {
+                msg: WM_SYSKEYDOWN,
+                vk: VK_TAB.0,
+                flags: LLKHF_ALTDOWN_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: true,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(d_at.swallow);
         assert!(d_at.suppress_alt_mask);
@@ -6039,8 +6123,19 @@ mod tests {
         assert!(alttab);
 
         let d_nav = evaluate_helper_ll_key_event(
-            WM_SYSKEYDOWN, VK_RIGHT.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
-            false, false, true
+            &HelperLlKeyEventInput {
+                msg: WM_SYSKEYDOWN,
+                vk: VK_RIGHT.0,
+                flags: LLKHF_ALTDOWN_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: true,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(d_nav.swallow);
         assert_eq!(
@@ -6051,8 +6146,19 @@ mod tests {
         );
 
         let d_commit = evaluate_helper_ll_key_event(
-            WM_KEYUP, VK_LMENU.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
-            false, false, false
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LMENU.0,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(d_commit.swallow);
         assert_eq!(d_commit.action, Some(HelperRelayAction::AltTabCommit));
@@ -6070,8 +6176,19 @@ mod tests {
         // auto-cancels session without swallowing the user's key
         alttab = true;
         let d_valve = evaluate_helper_ll_key_event(
-            WM_KEYDOWN, 0x41, 0, 0, true, mask, &mut alttab, &mut cse_held,
-            false, false, false
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: 0x41,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(!d_valve.swallow);
         assert_eq!(d_valve.action, Some(HelperRelayAction::AltTabCancel));
@@ -6080,8 +6197,19 @@ mod tests {
         // 6. Active Alt+Tab Esc cancel sets suppress_alt_mask and clears session
         alttab = true;
         let d_cancel = evaluate_helper_ll_key_event(
-            WM_SYSKEYDOWN, VK_ESCAPE.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
-            false, false, true
+            &HelperLlKeyEventInput {
+                msg: WM_SYSKEYDOWN,
+                vk: VK_ESCAPE.0,
+                flags: LLKHF_ALTDOWN_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: true,
+            },
+            &mut alttab,
+            &mut cse_held,
         );
         assert!(d_cancel.swallow);
         assert!(d_cancel.suppress_alt_mask);
@@ -6120,7 +6248,7 @@ mod tests {
         let sddl = build_pipe_sddl(&sid).expect("sddl");
         let sd_mem = build_security_descriptor_from_sddl(&sddl).expect("sd");
         let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd_mem.0,
             bInheritHandle: BOOL(0),
         };
@@ -6474,7 +6602,7 @@ mod tests {
         // Verify 8-byte aligned ETW properties buffer and BufferCallback stop flag
         let (etw_buf, _) = build_etw_properties_buffer(ETW_NET_SESSION_NAME);
         assert_eq!(
-            (etw_buf.as_ptr() as usize) % std::mem::align_of::<EVENT_TRACE_PROPERTIES>(),
+            (etw_buf.as_ptr() as usize) % align_of::<EVENT_TRACE_PROPERTIES>(),
             0
         );
         ETW_NET_STOP_FLAG.store(false, Ordering::Release);

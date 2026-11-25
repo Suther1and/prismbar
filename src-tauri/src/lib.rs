@@ -995,7 +995,7 @@ struct SensorPollCache {
     tier3_cpu: Option<(std::time::Instant, Option<(f32, String)>)>,
 }
 
-static SENSOR_POLL_CACHE: std::sync::OnceLock<Mutex<SensorPollCache>> = std::sync::OnceLock::new();
+static SENSOR_POLL_CACHE: OnceLock<Mutex<SensorPollCache>> = OnceLock::new();
 
 fn invalidate_sensor_poll_cache() {
     if let Some(lock) = SENSOR_POLL_CACHE.get() {
@@ -4433,7 +4433,7 @@ fn get_performance_history() -> Vec<UnifiedTelemetrySnapshot> {
 }
 
 #[tauri::command]
-async fn reset_network_session(app: AppHandle) -> Result<network_monitor::NetworkSnapshot, String> {
+async fn reset_network_session(app: AppHandle) -> Result<NetworkSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let snap = network_monitor::reset_network_session();
         app.state::<AppState>().tm_poller.request_immediate_tick();
@@ -4480,7 +4480,7 @@ async fn install_tier3_sensor(app: AppHandle) -> Result<sensors::Tier3SensorStat
             let _ = mutate_config_and_emit(&app, &state, |cfg| {
                 config::set_task_manager_settings(
                     cfg,
-                    config::TaskManagerSettingsPatch {
+                    TaskManagerSettingsPatch {
                         sensor_tier: Some("tier3".to_string()),
                         ..Default::default()
                     },
@@ -4512,7 +4512,7 @@ async fn uninstall_tier3_sensor(app: AppHandle) -> Result<sensors::Tier3SensorSt
         let _ = mutate_config_and_emit(&app, &state, |cfg| {
             config::set_task_manager_settings(
                 cfg,
-                config::TaskManagerSettingsPatch {
+                TaskManagerSettingsPatch {
                     sensor_tier: Some("tier2".to_string()),
                     ..Default::default()
                 },
@@ -5264,12 +5264,17 @@ async fn tm_cancel_lock_scan(app: AppHandle, scan_id: Option<u64>) -> Result<(),
     Ok(())
 }
 
-#[tauri::command]
-async fn tm_pick_lock_target(app: AppHandle, kind: String) -> Result<Option<String>, String> {
+async fn run_task_manager_modal_picker<F>(
+    app: AppHandle,
+    pick: F,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _modal_guard = ModalPickerGuard::acquire(&state.coordinator);
-        let picked = locks_startup::pick_lock_target_dialog(&kind);
+        let picked = pick();
         let h = app.clone();
         let _ = app.run_on_main_thread(move || {
             let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
@@ -5286,32 +5291,33 @@ async fn tm_pick_lock_target(app: AppHandle, kind: String) -> Result<Option<Stri
     .map_err(|e| format!("task join error: {e}"))
 }
 
+#[tauri::command]
+async fn tm_pick_lock_target(app: AppHandle, kind: String) -> Result<Option<String>, String> {
+    run_task_manager_modal_picker(app, move || locks_startup::pick_lock_target_dialog(&kind)).await
+}
+
 // ======================= STORY 3.5: 4-SOURCE STARTUP MANAGER IPC =======================
 
 const STARTUP_SYSTEM_ACCESS_DENIED_MSG: &str =
     "Отказано в доступе системой (объект защищён правами SYSTEM / TrustedInstaller)";
 
 fn map_helper_err_to_startup_result(
-    err: elevated_helper::HelperError,
+    err: HelperError,
     entry_id: Option<String>,
 ) -> locks_startup::StartupActionResult {
     let elevation_required = matches!(
         err,
-        elevated_helper::HelperError::HelperUnavailable(_)
-            | elevated_helper::HelperError::VersionMismatch { .. }
+        HelperError::HelperUnavailable(_) | HelperError::VersionMismatch { .. }
     );
     let (error_code, message) = match &err {
-        elevated_helper::HelperError::AccessDenied(_) => (
+        HelperError::AccessDenied(_) => (
             "access_denied",
             STARTUP_SYSTEM_ACCESS_DENIED_MSG.to_string(),
         ),
-        elevated_helper::HelperError::HelperUnavailable(_)
-        | elevated_helper::HelperError::VersionMismatch { .. } => {
+        HelperError::HelperUnavailable(_) | HelperError::VersionMismatch { .. } => {
             ("helper_unavailable", err.to_russian_message())
         }
-        elevated_helper::HelperError::InvalidRequest(_) => {
-            ("invalid_request", err.to_russian_message())
-        }
+        HelperError::InvalidRequest(_) => ("invalid_request", err.to_russian_message()),
         _ => ("io_error", err.to_russian_message()),
     };
     locks_startup::StartupActionResult {
@@ -5396,7 +5402,7 @@ fn summarize_clean_broken_startup_results(
 }
 
 fn dispatch_startup_toggle_blocking(
-    helper: &elevated_helper::HelperRuntime,
+    helper: &HelperRuntime,
     id: &str,
     enabled: bool,
 ) -> locks_startup::StartupActionResult {
@@ -5495,7 +5501,7 @@ fn dispatch_startup_toggle_blocking(
 }
 
 fn dispatch_startup_manage_blocking(
-    helper: &elevated_helper::HelperRuntime,
+    helper: &HelperRuntime,
     id: &str,
     action: elevated_helper::SystemStartupManageAction,
     args: Option<String>,
@@ -5701,24 +5707,7 @@ async fn tm_add_startup_program(
 
 #[tauri::command]
 async fn tm_pick_startup_program(app: AppHandle) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let _modal_guard = ModalPickerGuard::acquire(&state.coordinator);
-        let picked = locks_startup::pick_startup_program_dialog();
-        let h = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                .is_window_visible("task_manager");
-            if visible {
-                if let Some(win) = h.get_webview_window("task_manager") {
-                    let _ = win.set_focus();
-                }
-            }
-        });
-        picked
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))
+    run_task_manager_modal_picker(app, locks_startup::pick_startup_program_dialog).await
 }
 
 #[tauri::command]
@@ -9383,18 +9372,18 @@ async fn get_icon_for_path(app: AppHandle, path: String) -> Result<Option<String
 
 #[tauri::command]
 fn get_app_version(app: AppHandle) -> String {
-    crate::updater::current_app_version(&app)
+    updater::current_app_version(&app)
 }
 
 #[tauri::command]
-async fn check_for_updates(app: AppHandle) -> Result<crate::updater::UpdateCheckResult, String> {
-    crate::updater::check_for_updates(&app).await
+async fn check_for_updates(app: AppHandle) -> Result<updater::UpdateCheckResult, String> {
+    updater::check_for_updates(&app).await
 }
 
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
     let app_for_cleanup = app.clone();
-    crate::updater::download_and_install_update(&app, move || {
+    updater::download_and_install_update(&app, move || {
         let st = app_for_cleanup.state::<AppState>();
         let hide_native = st.hide_native;
         st.tm_poller.stop();
@@ -12820,7 +12809,7 @@ mod integration_tests {
     #[test]
     fn story35_map_helper_err_access_denied_does_not_loop_elevation() {
         let denied = map_helper_err_to_startup_result(
-            elevated_helper::HelperError::AccessDenied("Protected by SYSTEM".to_string()),
+            HelperError::AccessDenied("Protected by SYSTEM".to_string()),
             Some("reg:hklm:ProtectedApp".to_string()),
         );
         assert!(!denied.ok);
@@ -12829,7 +12818,7 @@ mod integration_tests {
         assert!(denied.message.contains("SYSTEM"));
 
         let unavailable = map_helper_err_to_startup_result(
-            elevated_helper::HelperError::HelperUnavailable("pipe missing".to_string()),
+            HelperError::HelperUnavailable("pipe missing".to_string()),
             Some("reg:hklm:App".to_string()),
         );
         assert!(!unavailable.ok);
@@ -12837,7 +12826,7 @@ mod integration_tests {
         assert_eq!(unavailable.error_code.as_deref(), Some("helper_unavailable"));
 
         let mismatch = map_helper_err_to_startup_result(
-            elevated_helper::HelperError::VersionMismatch {
+            HelperError::VersionMismatch {
                 helper_version: "1.0.0".to_string(),
                 app_version: "2.0.0".to_string(),
             },

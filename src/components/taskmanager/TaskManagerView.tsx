@@ -1,7 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import '../../styles/shell-host.css';
-import '../../styles/task-manager.css';
 import {
   consumePendingHandoff,
   fetchIconsBatch,
@@ -148,6 +146,7 @@ import {
   type ProcessSparkSample,
 } from './ProcessDetailsDrawer';
 import { StartupWorkspace } from './StartupWorkspace';
+import { GenericProcessGlyph, PowerGlyph, ShieldGlyph } from './taskManagerIcons';
 
 const HISTORY_CAPACITY = 60;
 const SPARK_HISTORY_CAPACITY = 30;
@@ -320,12 +319,7 @@ const SectionGlyph: React.FC<{ section: TaskManagerSection }> = ({ section }) =>
         </svg>
       );
     case 'startup':
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-          <path d="M12 2v10" strokeLinecap="round" />
-          <path d="M18.4 6.6a9 9 0 1 1-12.77.04" strokeLinecap="round" />
-        </svg>
-      );
+      return <PowerGlyph size={15} />;
     case 'locks':
       return (
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -381,17 +375,6 @@ const RailToggleGlyph: React.FC<{ collapsed: boolean }> = ({ collapsed }) => (
   </svg>
 );
 
-const ShieldGlyph: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path
-      d="M8 2L13 4V8.1C13 11 10.9 13.1 8 14C5.1 13.1 3 11 3 8.1V4L8 2Z"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      strokeLinejoin="round"
-    />
-  </svg>
-);
-
 const ChevronRightSmall: React.FC = () => (
   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" aria-hidden="true">
     <polyline points="9 18 15 12 9 6" strokeLinecap="round" strokeLinejoin="round" />
@@ -402,13 +385,6 @@ const FreezeGlyph: React.FC = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
     <rect x="6" y="4" width="4" height="16" rx="1" />
     <rect x="14" y="4" width="4" height="16" rx="1" />
-  </svg>
-);
-
-const GenericProcessGlyph: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-    <rect x="4" y="4" width="16" height="16" rx="3.5" />
-    <circle cx="12" cy="12" r="2.2" />
   </svg>
 );
 

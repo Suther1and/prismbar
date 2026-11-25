@@ -1,7 +1,6 @@
 import type {
   GpuAdapterMetrics,
   HelperStatusSnapshot,
-  LockHolder,
   LockHolderKind,
   LockScanPhase,
   LockScanProgressEvent,

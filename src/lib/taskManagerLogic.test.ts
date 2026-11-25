@@ -9,6 +9,14 @@ import {
   Tier3OptInModal,
 } from '../components/taskmanager/PerformanceWorkspace';
 import {
+  CopyGlyph,
+  FolderGlyph,
+  GenericProcessGlyph,
+  PowerGlyph,
+  RefreshGlyph,
+  ShieldGlyph,
+} from '../components/taskmanager/taskManagerIcons';
+import {
   buildPerformanceChartSeries,
   buildProcessRows,
   buildTelemetryStripCells,
@@ -1494,5 +1502,146 @@ describe('Story 3.5 — Startup Manager pure logic, 4 sources, filters, badges &
       }),
     );
     expect(emptyHtml).toContain('Записей автозагрузки нет');
+  });
+});
+
+async function readRepoText(relPath: string): Promise<string> {
+  // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
+  const fsMod = await import('node:fs');
+  return fsMod.readFileSync(new URL(relPath, import.meta.url), 'utf8');
+}
+
+describe('Story 3.6 — Epic 3 Obsidian Task Manager & Helper cleanup contracts', () => {
+  it('locks vite.config.ts chunking, main.tsx CSS cascade order, and zero .css imports in taskmanager TSX', async () => {
+    const viteConfigSrc = await readRepoText('../../vite.config.ts');
+    expect(viteConfigSrc).toContain('cssCodeSplit: false');
+    expect(viteConfigSrc).toContain("normalized.endsWith('.css')");
+    expect(viteConfigSrc).toContain("return 'view-task-manager'");
+
+    const mainSrc = await readRepoText('../main.tsx');
+    const order = [
+      "import './styles/fonts.css'",
+      "import './styles/tokens.css'",
+      "import './styles/themes.css'",
+      "import './styles/obsidian-explorer.css'",
+      "import './styles/task-manager.css'",
+    ];
+    let prevIdx = -1;
+    for (const stmt of order) {
+      const idx = mainSrc.indexOf(stmt);
+      expect(idx, `src/main.tsx must contain ${stmt}`).toBeGreaterThan(prevIdx);
+      prevIdx = idx;
+    }
+
+    // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
+    const fsMod = await import('node:fs');
+    const tmDir = new URL('../components/taskmanager/', import.meta.url);
+    const files: string[] = fsMod
+      .readdirSync(tmDir)
+      .filter((name: string) => name.endsWith('.tsx'));
+    expect(files.length).toBeGreaterThanOrEqual(8);
+    for (const file of files) {
+      const src = await readRepoText(`../components/taskmanager/${file}`);
+      expect(src, `${file} must not import stylesheets directly`).not.toMatch(
+        /import\s+['"][^'"]+\.css['"]/,
+      );
+    }
+  });
+
+  it('renders every shared taskManagerIcons.tsx glyph with aria-hidden and custom size/className props', () => {
+    const glyphs = [
+      { name: 'GenericProcessGlyph', Component: GenericProcessGlyph },
+      { name: 'ShieldGlyph', Component: ShieldGlyph },
+      { name: 'RefreshGlyph', Component: RefreshGlyph },
+      { name: 'FolderGlyph', Component: FolderGlyph },
+      { name: 'CopyGlyph', Component: CopyGlyph },
+      { name: 'PowerGlyph', Component: PowerGlyph },
+    ];
+
+    for (const { name, Component } of glyphs) {
+      const defaultHtml = renderToStaticMarkup(React.createElement(Component));
+      expect(defaultHtml, `${name} default render`).toContain('<svg');
+      expect(defaultHtml, `${name} aria-hidden`).toContain('aria-hidden="true"');
+      expect(defaultHtml, `${name} default dimensions`).toMatch(/width="\d+"/);
+
+      const sizedHtml = renderToStaticMarkup(
+        React.createElement(Component, { size: 18, className: 'ic-custom' }),
+      );
+      expect(sizedHtml, `${name} custom width`).toContain('width="18"');
+      expect(sizedHtml, `${name} custom height`).toContain('height="18"');
+      expect(sizedHtml, `${name} custom className`).toContain('class="ic-custom"');
+
+      const classOnlyHtml = renderToStaticMarkup(
+        React.createElement(Component, { className: 'ic14' }),
+      );
+      expect(classOnlyHtml, `${name} class-only render`).toContain('class="ic14"');
+      expect(classOnlyHtml, `${name} class-only omits inline width on <svg>`).not.toMatch(
+        /^<svg[^>]*\swidth=/,
+      );
+    }
+  });
+
+  it('enforces DESIGN.md >= 11px floor, canonical fallback tokens, WCAG AA accent links, GPU transitions, and zero dead CSS', async () => {
+    const css = await readRepoText('../styles/task-manager.css');
+
+    // 1. Strict >= 11px font-size floor
+    for (const match of css.matchAll(/font-size:\s*([0-9.]+)px/g)) {
+      const px = Number(match[1]);
+      expect(px, `font-size ${match[0]} drops below 11px floor`).toBeGreaterThanOrEqual(11);
+    }
+
+    // 2. Canonical DESIGN.md --accent-soft (0.14) and --accent-border (0.36) fallback tokens
+    for (const match of css.matchAll(/var\(--accent-soft,\s*([^)]+\))/g)) {
+      expect(match[1].trim()).toBe('rgba(217, 88, 38, 0.14)');
+    }
+    for (const match of css.matchAll(/var\(--accent-border,\s*([^)]+\))/g)) {
+      expect(match[1].trim()).toBe('rgba(217, 88, 38, 0.36)');
+    }
+
+    // 3. WCAG 2.2 AA contrast on primary legend readout & inline action link
+    expect(css).toMatch(/\.tm-perf-legend-v\.is-primary\s*\{[^}]*color:\s*var\(--accent-hover,\s*#e56c3c\);/);
+    expect(css).toMatch(/\.tm-inline-link\s*\{[^}]*color:\s*var\(--accent-hover,\s*#e56c3c\);/);
+
+    // 4. GPU-only / color transitions (zero layout-reflowing or `all` transitions)
+    for (const match of css.matchAll(/transition:\s*([^;]+);/g)) {
+      const val = match[1].replace(/\s+/g, ' ').trim();
+      expect(val, `disallowed layout transition: ${val}`).not.toMatch(
+        /\b(all|width|height|top|left|right|bottom|margin|padding|border-radius)\b/i,
+      );
+    }
+
+    // 5. Zero orphaned Story 3.1 placeholder selectors
+    const deadSelectors = [
+      '.tm-subbar-meta',
+      '.tm-chart-box',
+      '.tm-disk-row',
+      '.tm-disk-head',
+      '.tm-source-grid',
+      '.tm-source-item',
+      '.tm-kv-wrap',
+    ];
+    for (const sel of deadSelectors) {
+      expect(css, `orphaned placeholder selector ${sel} must remain removed`).not.toContain(sel);
+    }
+  });
+
+  it('enforces zero #[allow(clippy::too_many_arguments)] across Epic 3 Rust modules and deduplicated picker dispatch', async () => {
+    const epic3RustFiles = [
+      '../../src-tauri/src/elevated_helper.rs',
+      '../../src-tauri/src/telemetry.rs',
+      '../../src-tauri/src/sensors.rs',
+      '../../src-tauri/src/locks_startup.rs',
+    ];
+    for (const rel of epic3RustFiles) {
+      const src = await readRepoText(rel);
+      expect(src, `${rel} must not contain clippy::too_many_arguments suppression`).not.toContain(
+        'clippy::too_many_arguments',
+      );
+    }
+
+    const libSrc = await readRepoText('../../src-tauri/src/lib.rs');
+    expect(libSrc).toContain('async fn run_task_manager_modal_picker');
+    expect(libSrc).toContain('run_task_manager_modal_picker(app, move || locks_startup::pick_lock_target_dialog(&kind))');
+    expect(libSrc).toContain('run_task_manager_modal_picker(app, locks_startup::pick_startup_program_dialog)');
   });
 });

@@ -11,6 +11,7 @@ import { OverlayHostView } from './components/ShellHostFrame';
 import { ExplorerView } from './components/explorer/ExplorerView';
 import { TaskManagerView } from './components/taskmanager/TaskManagerView';
 import './styles/obsidian-explorer.css';
+import './styles/task-manager.css';
 import {
   applyThemeProfileToDocument,
   DEFAULT_THEME_PROFILE,

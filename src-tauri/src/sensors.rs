@@ -796,7 +796,7 @@ pub fn probe_hwinfo_sm2() -> Option<Tier2BridgeReading> {
             let q = VirtualQuery(
                 Some(view.Value),
                 &mut mbi,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                size_of::<MEMORY_BASIC_INFORMATION>(),
             );
             let mapped_len = if q != 0 {
                 mbi.RegionSize.min(16 * 1024 * 1024)
@@ -1260,7 +1260,7 @@ fn winhttp_download_bytes(url: &str) -> Result<Vec<u8>, String> {
                 session.handle,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 &policy as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
+                size_of::<u32>() as u32,
             );
         }
     }
@@ -1315,7 +1315,7 @@ fn winhttp_download_bytes(url: &str) -> Result<Vec<u8>, String> {
         }
 
         let mut status_code: u32 = 0;
-        let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+        let mut status_size: u32 = size_of::<u32>() as u32;
         if (api.query_headers)(
             request.handle,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,

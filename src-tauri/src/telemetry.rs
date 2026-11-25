@@ -369,7 +369,7 @@ struct NvmlProcessInfoV2 {
     compute_instance_id: u32,
 }
 
-type NvmlDevice = *mut std::ffi::c_void;
+type NvmlDevice = *mut c_void;
 type FnInit = unsafe extern "C" fn() -> i32;
 type FnShutdown = unsafe extern "C" fn() -> i32;
 type FnGetDeviceCount = unsafe extern "C" fn(*mut u32) -> i32;
@@ -1442,7 +1442,7 @@ fn query_system_memory_perf_counters(
     };
     unsafe {
         let mut ms = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
         if GlobalMemoryStatusEx(&mut ms).is_ok() {
@@ -1452,7 +1452,7 @@ fn query_system_memory_perf_counters(
         }
 
         let mut pi = PERFORMANCE_INFORMATION {
-            cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
             ..Default::default()
         };
         if GetPerformanceInfo(&mut pi, pi.cb).is_ok() {
@@ -2344,33 +2344,57 @@ fn collect_raw_telemetry_with_ttl(min_interval: Duration) -> CachedRawTelemetry 
     fresh
 }
 
+/// Typed input bundle for `build_unified_telemetry_snapshot`.
+pub struct UnifiedTelemetryAssemblyInput<'a> {
+    pub timestamp_ms: u64,
+    pub cpu_name: String,
+    pub cpu_pct: u32,
+    pub cpu_freq_ghz: Option<f32>,
+    pub cpu_cores: u32,
+    pub cpu_temp_c: Option<f32>,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub gpu: Option<GpuTelemetrySnapshot>,
+    pub samples: &'a [RawProcessSample],
+    pub disks: Vec<DiskHeadroomInfo>,
+    pub disk_read_bytes_per_sec: u64,
+    pub disk_write_bytes_per_sec: u64,
+    pub nvme_temp_c: Option<i32>,
+    pub network: crate::network_monitor::NetworkSnapshot,
+    pub uptime_secs: u64,
+    pub total_process_count: u32,
+    pub pid_to_hwnd: &'a HashMap<u32, isize>,
+}
+
 /// Pure assembler building a `UnifiedTelemetrySnapshot` from cached raw samples + network snapshot.
 /// Guarantees honest `None` for unavailable temperatures (zero fake numbers, `AD-14` §2).
-#[allow(clippy::too_many_arguments)]
 pub fn build_unified_telemetry_snapshot<FKey>(
-    timestamp_ms: u64,
-    cpu_name: String,
-    cpu_pct: u32,
-    cpu_freq_ghz: Option<f32>,
-    cpu_cores: u32,
-    cpu_temp_c: Option<f32>,
-    ram_used_bytes: u64,
-    ram_total_bytes: u64,
-    gpu: Option<GpuTelemetrySnapshot>,
-    samples: &[RawProcessSample],
-    disks: Vec<DiskHeadroomInfo>,
-    disk_read_bytes_per_sec: u64,
-    disk_write_bytes_per_sec: u64,
-    nvme_temp_c: Option<i32>,
-    network: crate::network_monitor::NetworkSnapshot,
-    uptime_secs: u64,
-    total_process_count: u32,
-    pid_to_hwnd: &HashMap<u32, isize>,
+    input: UnifiedTelemetryAssemblyInput<'_>,
     resolve_icon_key: FKey,
 ) -> (UnifiedTelemetrySnapshot, Vec<(String, String)>)
 where
     FKey: FnMut(&str) -> Option<String>,
 {
+    let UnifiedTelemetryAssemblyInput {
+        timestamp_ms,
+        cpu_name,
+        cpu_pct,
+        cpu_freq_ghz,
+        cpu_cores,
+        cpu_temp_c,
+        ram_used_bytes,
+        ram_total_bytes,
+        gpu,
+        samples,
+        disks,
+        disk_read_bytes_per_sec,
+        disk_write_bytes_per_sec,
+        nvme_temp_c,
+        network,
+        uptime_secs,
+        total_process_count,
+        pid_to_hwnd,
+    } = input;
     let total_ram = ram_total_bytes.max(1);
     let ram_total_gb = (total_ram as f64 / BYTES_PER_GIB).round() as f32;
     let ram_used_gb = round_gb_1(ram_used_bytes);
@@ -2511,24 +2535,26 @@ impl CollectorService {
             build_top3_subsystem_consumers(&raw.samples, nvml_pid_map, &pdh_per_pid, pid_to_hwnd);
 
         let (mut snap, icon_sources) = build_unified_telemetry_snapshot(
-            timestamp_ms,
-            raw.cpu_name,
-            raw.cpu_pct,
-            raw.cpu_freq_ghz,
-            raw.cpu_cores,
-            sensors.cpu_temp_c,
-            raw.ram_used_bytes,
-            raw.ram_total_bytes,
-            raw.gpu,
-            &raw.samples,
-            disks,
-            disk_read_bps,
-            disk_write_bps,
-            primary_nvme_temp,
-            network,
-            raw.uptime_secs,
-            raw.total_process_count,
-            pid_to_hwnd,
+            UnifiedTelemetryAssemblyInput {
+                timestamp_ms,
+                cpu_name: raw.cpu_name,
+                cpu_pct: raw.cpu_pct,
+                cpu_freq_ghz: raw.cpu_freq_ghz,
+                cpu_cores: raw.cpu_cores,
+                cpu_temp_c: sensors.cpu_temp_c,
+                ram_used_bytes: raw.ram_used_bytes,
+                ram_total_bytes: raw.ram_total_bytes,
+                gpu: raw.gpu,
+                samples: &raw.samples,
+                disks,
+                disk_read_bytes_per_sec: disk_read_bps,
+                disk_write_bytes_per_sec: disk_write_bps,
+                nvme_temp_c: primary_nvme_temp,
+                network,
+                uptime_secs: raw.uptime_secs,
+                total_process_count: raw.total_process_count,
+                pid_to_hwnd,
+            },
             |exe| resolve_exe_icon_key_into_cache_mutex(exe, cache),
         );
 
@@ -2602,19 +2628,19 @@ impl CollectorService {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        build_task_manager_processes_snapshot(
+        build_task_manager_processes_snapshot(ProcessesSnapshotAssemblyInput {
             timestamp_ms,
-            &raw.samples,
-            &kernel_info,
-            &window_meta,
-            &ports_by_pid,
+            samples: &raw.samples,
+            kernel_info: &kernel_info,
+            window_meta: &window_meta,
+            ports_by_pid: &ports_by_pid,
             nvml_gpu,
-            &pdh_gpu,
+            pdh_gpu: &pdh_gpu,
             etw_net_rates,
             own_pid,
-            helper_pid.unwrap_or(0),
+            helper_pid: helper_pid.unwrap_or(0),
             watchdog_pid,
-        )
+        })
     }
 }
 
@@ -2817,8 +2843,8 @@ struct NtSystemThreadInformation {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<NtSystemProcessInformation>() == 256);
-    assert!(std::mem::size_of::<NtSystemThreadInformation>() == 80);
+    assert!(size_of::<NtSystemProcessInformation>() == 256);
+    assert!(size_of::<NtSystemThreadInformation>() == 80);
 };
 
 /// Single-pass `NtQuerySystemInformation(SystemProcessInformation = 5)` extracting thread count,
@@ -2857,9 +2883,9 @@ pub fn query_system_process_kernel_info() -> HashMap<u32, SystemProcKernelInfo> 
             let mut ret_len: u32 = 0;
 
             for _ in 0..5 {
-                let word_count = buf_size.div_ceil(std::mem::size_of::<u64>());
+                let word_count = buf_size.div_ceil(size_of::<u64>());
                 buf.resize(word_count, 0);
-                let byte_cap = word_count * std::mem::size_of::<u64>();
+                let byte_cap = word_count * size_of::<u64>();
                 let status = func(
                     SYSTEM_PROCESS_INFORMATION,
                     buf.as_mut_ptr() as *mut c_void,
@@ -2873,10 +2899,10 @@ pub fn query_system_process_kernel_info() -> HashMap<u32, SystemProcKernelInfo> 
                         byte_cap
                     };
                     let base_ptr = buf.as_ptr() as *const u8;
-                    let proc_sz = std::mem::size_of::<NtSystemProcessInformation>();
-                    let thr_sz = std::mem::size_of::<NtSystemThreadInformation>();
-                    let proc_align = std::mem::align_of::<NtSystemProcessInformation>();
-                    let thr_align = std::mem::align_of::<NtSystemThreadInformation>();
+                    let proc_sz = size_of::<NtSystemProcessInformation>();
+                    let thr_sz = size_of::<NtSystemThreadInformation>();
+                    let proc_align = align_of::<NtSystemProcessInformation>();
+                    let thr_align = align_of::<NtSystemThreadInformation>();
                     let mut offset = 0usize;
 
                     while offset + proc_sz <= valid_len && (offset % proc_align) == 0 {
@@ -3037,9 +3063,9 @@ where
     }
     for _ in 0..3 {
         let alloc_bytes = (size as usize).saturating_add(64).min(max_bytes);
-        let words = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
+        let words = alloc_bytes.div_ceil(size_of::<u64>());
         let mut buf = vec![0u64; words];
-        let byte_cap = words * std::mem::size_of::<u64>();
+        let byte_cap = words * size_of::<u64>();
         let mut actual = byte_cap as u32;
         let rc = query(Some(buf.as_mut_ptr() as *mut c_void), &mut actual);
         if rc == 0 {
@@ -3073,7 +3099,7 @@ pub fn collect_process_ports() -> HashMap<u32, Vec<ProcessPortInfo>> {
         }) {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_TCPROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_TCPROW_OWNER_PID);
@@ -3094,7 +3120,7 @@ pub fn collect_process_ports() -> HashMap<u32, Vec<ProcessPortInfo>> {
         }) {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_TCP6ROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_TCP6ROW_OWNER_PID);
@@ -3115,7 +3141,7 @@ pub fn collect_process_ports() -> HashMap<u32, Vec<ProcessPortInfo>> {
         }) {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_UDPROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_UDPROW_OWNER_PID);
@@ -3130,7 +3156,7 @@ pub fn collect_process_ports() -> HashMap<u32, Vec<ProcessPortInfo>> {
         }) {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_UDP6ROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_UDP6ROW_OWNER_PID);
@@ -3208,9 +3234,9 @@ unsafe fn read_pdh_double_array_with_zero_policy(
     if status != PDH_MORE_DATA || buf_size == 0 || buf_size > 8 * 1024 * 1024 {
         return Vec::new();
     }
-    let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+    let words = (buf_size as usize).div_ceil(size_of::<u64>());
     let mut raw = vec![0u64; words];
-    let mut alloc_bytes = (words * std::mem::size_of::<u64>()) as u32;
+    let mut alloc_bytes = (words * size_of::<u64>()) as u32;
     let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
     let status2 = PdhGetFormattedCounterArrayW(
         counter,
@@ -3388,23 +3414,40 @@ pub fn query_pdh_gpu_per_pid() -> HashMap<u32, PdhGpuProcessSample> {
     query_pdh_gpu_full().0
 }
 
+/// Typed input bundle for `build_task_manager_processes_snapshot`.
+pub struct ProcessesSnapshotAssemblyInput<'a> {
+    pub timestamp_ms: u64,
+    pub samples: &'a [RawProcessSample],
+    pub kernel_info: &'a HashMap<u32, SystemProcKernelInfo>,
+    pub window_meta: &'a HashMap<u32, WindowProcessMeta>,
+    pub ports_by_pid: &'a HashMap<u32, Vec<ProcessPortInfo>>,
+    pub nvml_gpu: Option<&'a HashMap<u32, GpuProcessSample>>,
+    pub pdh_gpu: &'a HashMap<u32, PdhGpuProcessSample>,
+    pub etw_net_rates: Option<&'a HashMap<u32, u64>>,
+    pub own_pid: u32,
+    pub helper_pid: u32,
+    pub watchdog_pid: u32,
+}
+
 /// Pure assembler turning single-pass OS telemetry, kernel info, window/hung metadata,
 /// IP Helper ports, NVML/PDH GPU, and optional Helper ETW net rates into `TaskManagerProcessesSnapshot`.
 /// Registers lazy `(icon_key, exe_path)` sources WITHOUT eagerly extracting icons.
-#[allow(clippy::too_many_arguments)]
 pub fn build_task_manager_processes_snapshot(
-    timestamp_ms: u64,
-    samples: &[RawProcessSample],
-    kernel_info: &HashMap<u32, SystemProcKernelInfo>,
-    window_meta: &HashMap<u32, WindowProcessMeta>,
-    ports_by_pid: &HashMap<u32, Vec<ProcessPortInfo>>,
-    nvml_gpu: Option<&HashMap<u32, GpuProcessSample>>,
-    pdh_gpu: &HashMap<u32, PdhGpuProcessSample>,
-    etw_net_rates: Option<&HashMap<u32, u64>>,
-    own_pid: u32,
-    helper_pid: u32,
-    watchdog_pid: u32,
+    input: ProcessesSnapshotAssemblyInput<'_>,
 ) -> (TaskManagerProcessesSnapshot, Vec<(String, String)>) {
+    let ProcessesSnapshotAssemblyInput {
+        timestamp_ms,
+        samples,
+        kernel_info,
+        window_meta,
+        ports_by_pid,
+        nvml_gpu,
+        pdh_gpu,
+        etw_net_rates,
+        own_pid,
+        helper_pid,
+        watchdog_pid,
+    } = input;
     let mut processes = Vec::with_capacity(samples.len());
     let mut icon_sources: Vec<(String, String)> = Vec::new();
     let mut seen_icon_keys: HashSet<String> = HashSet::new();
@@ -3542,7 +3585,7 @@ pub fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
             return vec![root_pid];
         };
         let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         if Process32FirstW(snap, &mut entry).is_ok() {
@@ -3941,7 +3984,7 @@ pub fn restart_process_medium_il(
 
     unsafe {
         let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            cb: size_of::<STARTUPINFOW>() as u32,
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
@@ -4072,7 +4115,7 @@ fn extract_shell_icon_png(exe_path: &str) -> Option<String> {
             PCWSTR(w.as_ptr()),
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut sfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
+            size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_LARGEICON,
         );
         if res == 0 || sfi.hIcon.is_invalid() {
@@ -4645,19 +4688,24 @@ mod tests {
             sample(1001, "chrome.exe", Some(r"C:\Apps\Chrome\chrome.exe"), 0.5, 4.2),
             sample(1002, "dwm.exe", Some(r"C:\Windows\System32\dwm.exe"), 0.1, 0.5),
         ];
-        let (snap_no_etw, sources) = build_task_manager_processes_snapshot(
-            12345,
-            &samples,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            None,
-            &HashMap::new(),
-            None,
-            my_pid,
-            0,
-            0,
-        );
+        let empty_kernel = HashMap::new();
+        let empty_windows = HashMap::new();
+        let empty_ports = HashMap::new();
+        let empty_pdh = HashMap::new();
+        let (snap_no_etw, sources) =
+            build_task_manager_processes_snapshot(ProcessesSnapshotAssemblyInput {
+                timestamp_ms: 12345,
+                samples: &samples,
+                kernel_info: &empty_kernel,
+                window_meta: &empty_windows,
+                ports_by_pid: &empty_ports,
+                nvml_gpu: None,
+                pdh_gpu: &empty_pdh,
+                etw_net_rates: None,
+                own_pid: my_pid,
+                helper_pid: 0,
+                watchdog_pid: 0,
+            });
         assert!(!snap_no_etw.etw_net_available);
         assert_eq!(snap_no_etw.total_count, 2);
         assert_eq!(sources.len(), 2);
@@ -4666,19 +4714,20 @@ mod tests {
 
         let mut etw_map = HashMap::new();
         etw_map.insert(1001u32, 512_000u64);
-        let (snap_etw, _) = build_task_manager_processes_snapshot(
-            12346,
-            &samples,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            None,
-            &HashMap::new(),
-            Some(&etw_map),
-            my_pid,
-            0,
-            0,
-        );
+        let (snap_etw, _) =
+            build_task_manager_processes_snapshot(ProcessesSnapshotAssemblyInput {
+                timestamp_ms: 12346,
+                samples: &samples,
+                kernel_info: &empty_kernel,
+                window_meta: &empty_windows,
+                ports_by_pid: &empty_ports,
+                nvml_gpu: None,
+                pdh_gpu: &empty_pdh,
+                etw_net_rates: Some(&etw_map),
+                own_pid: my_pid,
+                helper_pid: 0,
+                watchdog_pid: 0,
+            });
         assert!(snap_etw.etw_net_available);
         assert_eq!(snap_etw.processes[0].net_bytes_per_sec, Some(512_000));
         assert_eq!(snap_etw.processes[1].net_bytes_per_sec, Some(0));
@@ -4834,38 +4883,41 @@ mod tests {
 
         // 4. 60-sample TelemetryHistoryRing keeps newest 60 samples cleanly
         let mut ring = TelemetryHistoryRing::new(60);
+        let empty_hwnds = HashMap::new();
         let (base_snap, _) = build_unified_telemetry_snapshot(
-            1,
-            "Ryzen 9".into(),
-            10,
-            Some(4.5),
-            16,
-            None,
-            8 * GIB,
-            32 * GIB,
-            None,
-            &[],
-            vec![],
-            0,
-            0,
-            None,
-            crate::network_monitor::NetworkSnapshot {
-                online: true,
-                kind: "ethernet".into(),
-                adapter_name: "Ethernet".into(),
-                local_ip: "127.0.0.1".into(),
-                rx_bytes_per_sec: 0,
-                tx_bytes_per_sec: 0,
-                ping_ms: None,
-                ping_host: "1.1.1.1".into(),
-                link_speed_bps: Some(1_000_000_000),
-                session_rx_bytes: 0,
-                session_tx_bytes: 0,
-                session_started_at_ms: 1,
+            UnifiedTelemetryAssemblyInput {
+                timestamp_ms: 1,
+                cpu_name: "Ryzen 9".into(),
+                cpu_pct: 10,
+                cpu_freq_ghz: Some(4.5),
+                cpu_cores: 16,
+                cpu_temp_c: None,
+                ram_used_bytes: 8 * GIB,
+                ram_total_bytes: 32 * GIB,
+                gpu: None,
+                samples: &[],
+                disks: vec![],
+                disk_read_bytes_per_sec: 0,
+                disk_write_bytes_per_sec: 0,
+                nvme_temp_c: None,
+                network: crate::network_monitor::NetworkSnapshot {
+                    online: true,
+                    kind: "ethernet".into(),
+                    adapter_name: "Ethernet".into(),
+                    local_ip: "127.0.0.1".into(),
+                    rx_bytes_per_sec: 0,
+                    tx_bytes_per_sec: 0,
+                    ping_ms: None,
+                    ping_host: "1.1.1.1".into(),
+                    link_speed_bps: Some(1_000_000_000),
+                    session_rx_bytes: 0,
+                    session_tx_bytes: 0,
+                    session_started_at_ms: 1,
+                },
+                uptime_secs: 100,
+                total_process_count: 10,
+                pid_to_hwnd: &empty_hwnds,
             },
-            100,
-            10,
-            &HashMap::new(),
             |_| None,
         );
         for i in 1..=75u64 {

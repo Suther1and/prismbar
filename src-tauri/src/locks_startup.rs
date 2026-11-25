@@ -672,7 +672,7 @@ pub fn is_current_process_elevated() -> bool {
             token,
             TokenElevation,
             Some((&mut elev as *mut TOKEN_ELEVATION).cast::<c_void>()),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            size_of::<TOKEN_ELEVATION>() as u32,
             &mut ret_len,
         )
         .is_err()
@@ -783,7 +783,7 @@ fn snapshot_process_names() -> HashMap<u32, String> {
         };
         let _guard = OwnedWinHandle::from_raw(snap);
         let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         if Process32FirstW(snap, &mut entry).is_ok() {
@@ -996,9 +996,9 @@ where
     }
     for _ in 0..3 {
         let alloc_bytes = (size as usize).saturating_add(64).min(max_bytes);
-        let words = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
+        let words = alloc_bytes.div_ceil(size_of::<u64>());
         let mut buf = vec![0u64; words];
-        let byte_cap = words * std::mem::size_of::<u64>();
+        let byte_cap = words * size_of::<u64>();
         let mut actual = byte_cap as u32;
         let rc = query(Some(buf.as_mut_ptr() as *mut c_void), &mut actual);
         if rc == 0 {
@@ -1035,7 +1035,7 @@ pub fn scan_port_owners(target_port: u16, protected_pids: &[u32]) -> Vec<LockHol
         {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_TCPROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_TCPROW_OWNER_PID);
@@ -1077,7 +1077,7 @@ pub fn scan_port_owners(target_port: u16, protected_pids: &[u32]) -> Vec<LockHol
         {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_TCP6ROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_TCP6ROW_OWNER_PID);
@@ -1119,7 +1119,7 @@ pub fn scan_port_owners(target_port: u16, protected_pids: &[u32]) -> Vec<LockHol
         {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_UDPROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_UDPROW_OWNER_PID);
@@ -1157,7 +1157,7 @@ pub fn scan_port_owners(target_port: u16, protected_pids: &[u32]) -> Vec<LockHol
         {
             let base = buf.as_ptr() as *const u8;
             let count = *(base as *const u32) as usize;
-            let row_sz = std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+            let row_sz = size_of::<MIB_UDP6ROW_OWNER_PID>();
             let max_rows = valid_len.saturating_sub(4) / row_sz;
             for i in 0..count.min(max_rows) {
                 let row = &*(base.add(4 + i * row_sz) as *const MIB_UDP6ROW_OWNER_PID);
@@ -1221,9 +1221,9 @@ struct SystemHandleTableEntryInfoEx {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<NtUnicodeString>() == 16);
-    assert!(std::mem::size_of::<SystemHandleInformationExHeader>() == 16);
-    assert!(std::mem::size_of::<SystemHandleTableEntryInfoEx>() == 40);
+    assert!(size_of::<NtUnicodeString>() == 16);
+    assert!(size_of::<SystemHandleInformationExHeader>() == 16);
+    assert!(size_of::<SystemHandleTableEntryInfoEx>() == 40);
 };
 
 type NtQuerySystemInformationFn =
@@ -1270,7 +1270,7 @@ fn query_disk_handle_nt_name_owned(
     }
 
     for _ in 0..3 {
-        let byte_cap = buf.len() * std::mem::size_of::<u64>();
+        let byte_cap = buf.len() * size_of::<u64>();
         let mut ret_len: u32 = 0;
         let status = unsafe {
             query_object(
@@ -1282,7 +1282,7 @@ fn query_disk_handle_nt_name_owned(
             )
         };
         if status >= 0 {
-            if byte_cap < std::mem::size_of::<NtUnicodeString>() {
+            if byte_cap < size_of::<NtUnicodeString>() {
                 return None;
             }
             let us = unsafe { &*(buf.as_ptr() as *const NtUnicodeString) };
@@ -1309,7 +1309,7 @@ fn query_disk_handle_nt_name_owned(
                 .saturating_add(512)
                 .max(byte_cap.saturating_mul(2))
                 .min(64 * 1024);
-            buf.resize(next_bytes.div_ceil(std::mem::size_of::<u64>()), 0);
+            buf.resize(next_bytes.div_ceil(size_of::<u64>()), 0);
             continue;
         }
         break;
@@ -1559,9 +1559,9 @@ fn query_extended_handle_table(
     let mut ret_len: u32 = 0;
 
     for _ in 0..8 {
-        let words = buf_bytes.div_ceil(std::mem::size_of::<u64>());
+        let words = buf_bytes.div_ceil(size_of::<u64>());
         buf.resize(words, 0);
-        let byte_cap = words * std::mem::size_of::<u64>();
+        let byte_cap = words * size_of::<u64>();
         let status = unsafe {
             query_system_info(
                 SYSTEM_EXTENDED_HANDLE_INFORMATION,
@@ -1854,8 +1854,8 @@ pub fn run_lock_scan_streaming<F>(
                         // Close our own benign probe handle immediately after snapshot capture!
                         drop(probe_guard);
 
-                        let hdr_sz = std::mem::size_of::<SystemHandleInformationExHeader>();
-                        let ent_sz = std::mem::size_of::<SystemHandleTableEntryInfoEx>();
+                        let hdr_sz = size_of::<SystemHandleInformationExHeader>();
+                        let ent_sz = size_of::<SystemHandleTableEntryInfoEx>();
                         if valid_len >= hdr_sz {
                             let base_ptr = table_buf.as_ptr() as *const u8;
                             let hdr =
@@ -4619,8 +4619,8 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!(
             "prismbar_lock_test_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));

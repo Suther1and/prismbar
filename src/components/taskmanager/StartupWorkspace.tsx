@@ -20,6 +20,7 @@ import {
 } from '../../lib/taskManagerLogic';
 import { CloseWindowIcon } from '../Icons';
 import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
+import { CopyGlyph, FolderGlyph, PowerGlyph, RefreshGlyph } from './taskManagerIcons';
 
 export type StartupContextActionId =
   | 'toggle'
@@ -57,12 +58,6 @@ export interface StartupWorkspaceProps {
   forceResetOverlaySignal?: number;
 }
 
-const FolderGlyph: React.FC = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <path d="M3 6a2 2 0 0 1 2-2h4.6l2 2.4H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" strokeLinejoin="round" />
-  </svg>
-);
-
 const PlusGlyph: React.FC = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
     <line x1="12" y1="5" x2="12" y2="19" strokeLinecap="round" />
@@ -70,23 +65,9 @@ const PlusGlyph: React.FC = () => (
   </svg>
 );
 
-const RefreshGlyph: React.FC = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <polyline points="23 4 23 10 17 10" strokeLinecap="round" strokeLinejoin="round" />
-    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
 const ChevronDownGlyph: React.FC = () => (
   <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" aria-hidden="true">
     <polyline points="6 9 12 15 18 9" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
-const PowerGlyph: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <path d="M12 2v10" strokeLinecap="round" />
-    <path d="M18.4 6.6a9 9 0 1 1-12.77.04" strokeLinecap="round" />
   </svg>
 );
 
@@ -118,13 +99,6 @@ const EditGlyph: React.FC = () => (
   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
     <path d="M12 20h9" strokeLinecap="round" />
     <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" strokeLinejoin="round" />
-  </svg>
-);
-
-const CopyGlyph: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <rect x="9" y="9" width="11" height="11" rx="2" />
-    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
   </svg>
 );
 

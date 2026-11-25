@@ -11,6 +11,12 @@ import {
   lockTargetCanonicalKey,
 } from '../../lib/taskManagerLogic';
 import { CloseWindowIcon } from '../Icons';
+import {
+  FolderGlyph,
+  GenericProcessGlyph,
+  RefreshGlyph,
+  ShieldGlyph,
+} from './taskManagerIcons';
 
 export interface LockInspectorWorkspaceProps {
   inputRef: React.RefObject<HTMLInputElement | null>;
@@ -45,19 +51,6 @@ const FilePickGlyph: React.FC = () => (
   </svg>
 );
 
-const FolderPickGlyph: React.FC = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <path d="M3 6a2 2 0 0 1 2-2h4.6l2 2.4H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" strokeLinejoin="round" />
-  </svg>
-);
-
-const RefreshGlyph: React.FC = () => (
-  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <polyline points="23 4 23 10 17 10" strokeLinecap="round" strokeLinejoin="round" />
-    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
 const LockOutlineGlyph: React.FC = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
     <rect x="4" y="11" width="16" height="10" rx="2.5" />
@@ -69,24 +62,6 @@ const UnlockCheckGlyph: React.FC = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
     <circle cx="12" cy="12" r="9" />
     <polyline points="8.5 12.5 11 15 15.8 9.8" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
-const GenericProcessGlyph: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-    <rect x="4" y="4" width="16" height="16" rx="3.5" />
-    <circle cx="12" cy="12" r="2.2" />
-  </svg>
-);
-
-const ShieldWarnGlyph: React.FC = () => (
-  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path
-      d="M8 2L13 4V8.1C13 11 10.9 13.1 8 14C5.1 13.1 3 11 3 8.1V4L8 2Z"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      strokeLinejoin="round"
-    />
   </svg>
 );
 
@@ -224,7 +199,7 @@ export const LockInspectorWorkspace: React.FC<LockInspectorWorkspaceProps> = ({
                 disabled={scanning}
                 onClick={() => onPickTarget('folder')}
               >
-                <FolderPickGlyph />
+                <FolderGlyph />
                 <span>Выбрать папку</span>
               </button>
               {scanState && !scanning && (
@@ -314,7 +289,7 @@ export const LockInspectorWorkspace: React.FC<LockInspectorWorkspaceProps> = ({
           <section className="tm-lock-nonadmin-bar" role="note">
             <div className="tm-lock-nonadmin-copy">
               <span className="tm-lock-nonadmin-icon" aria-hidden="true">
-                <ShieldWarnGlyph />
+                <ShieldGlyph />
               </span>
               <div className="tm-lock-nonadmin-text">
                 <strong>Обычный режим</strong>

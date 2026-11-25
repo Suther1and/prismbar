@@ -10,6 +10,7 @@ import {
 } from '../../lib/explorerContextMenuLogic';
 import type { ProcessPriorityLevel } from '../../lib/ipc';
 import { SAFE_PROCESS_PRIORITIES } from '../../lib/taskManagerLogic';
+import { CopyGlyph, FolderGlyph } from './taskManagerIcons';
 
 export interface ProcessContextMenuTarget {
   pid: number;
@@ -53,12 +54,6 @@ const InfoGlyph: React.FC = () => (
   </svg>
 );
 
-const FolderOpenGlyph: React.FC = () => (
-  <svg className="ic14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-  </svg>
-);
-
 const PausePlayGlyph: React.FC<{ suspended: boolean }> = ({ suspended }) =>
   suspended ? (
     <svg className="ic14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
@@ -75,13 +70,6 @@ const RestartGlyph: React.FC = () => (
   <svg className="ic14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
     <path d="M21 12a9 9 0 1 1-2.64-6.36" strokeLinecap="round" />
     <polyline points="21 3 21 9 15 9" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-);
-
-const CopyGlyph: React.FC = () => (
-  <svg className="ic14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-    <rect x="9" y="9" width="11" height="11" rx="2" />
-    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
   </svg>
 );
 
@@ -107,14 +95,14 @@ function renderIconForAction(id: ProcessContextActionId, suspended: boolean): Re
     case 'details':
       return <InfoGlyph />;
     case 'open-location':
-      return <FolderOpenGlyph />;
+      return <FolderGlyph className="ic14" />;
     case 'suspend-resume':
       return <PausePlayGlyph suspended={suspended} />;
     case 'restart':
       return <RestartGlyph />;
     case 'copy-pid':
     case 'copy-path':
-      return <CopyGlyph />;
+      return <CopyGlyph className="ic14" />;
     case 'soft-kill':
       return <StopGlyph />;
     case 'kill-tree':
