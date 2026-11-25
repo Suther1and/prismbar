@@ -361,7 +361,10 @@
 .tile-edit-pop,
 .fx-ctx-menu,
 .exp-ctx-menu,
-.exp-ql-card {
+.exp-ql-card,
+.tm-ctx-menu,
+.tm-details-drawer,
+.tm-modal {
   background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
 }
 

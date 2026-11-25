@@ -485,6 +485,8 @@ export function applyThemeProfileToDocument(
   target.dataset.hoverGlow = 'off';
   target.dataset.radius = profile.geometry.radiusProfile;
   target.dataset.density = profile.geometry.density;
+  target.dataset.fontScale = String(Math.round(rt.fontScale * 100));
+  target.dataset.tmCompactCols = rt.fontScale >= 1.099 ? 'true' : 'false';
   target.dataset.motion = profile.motion.preset;
   target.dataset.tactilePress = profile.motion.tactilePress ? 'on' : 'off';
 

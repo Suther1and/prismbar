@@ -22,13 +22,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, BSTR, HRESULT, PCSTR, PCWSTR, PWSTR, VARIANT};
+use windows::core::{Interface, BSTR, GUID, HRESULT, PCSTR, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
-    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA,
-    ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, VARIANT_FALSE, VARIANT_TRUE,
-    WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA,
+    ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS,
+    FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    LRESULT, VARIANT_FALSE, VARIANT_TRUE, WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -42,6 +42,13 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Diagnostics::Etw::{
+    CloseTrace, ControlTraceW, OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_LOGFILEW_0, EVENT_TRACE_LOGFILEW_1, EVENT_TRACE_PROPERTIES,
+    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESSTRACE_HANDLE,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -65,12 +72,13 @@ use windows::Win32::System::TaskScheduler::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
-    GetExitCodeProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResetEvent,
-    SetEvent, SetPriorityClass, SetThreadPriority, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
-    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS, PROCESS_NAME_WIN32,
+    GetExitCodeProcess, GetPriorityClass, GetProcessHandleCount, GetProcessTimes, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, ResetEvent, SetEvent, SetPriorityClass,
+    SetThreadPriority, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_PRIORITY_HIGHEST,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT,
@@ -584,6 +592,12 @@ pub enum HelperPushEvent {
         scan_id: u64,
         done: bool,
         holders: Vec<serde_json::Value>,
+    },
+    /// Per-PID combined TCP/UDP network bytes/sec pushed 1/s strictly while `StartEtwNet` is active (`AD-11`).
+    /// Encoded as `[pid, bytesPerSec]` pairs (not a JSON map) so internally-tagged `serde` frames
+    /// never hit string-key integer deserialization limits.
+    EtwNetTick {
+        rates: Vec<(u32, u64)>,
     },
 }
 
@@ -1742,9 +1756,662 @@ impl Drop for ElevatedRelayHooks {
     }
 }
 
-// ======================= PRIVILEGED OPERATIONS =======================
+// ======================= PRIVILEGED OPERATIONS & LIVE ETW NET =======================
 
-fn exec_soft_close_window(hwnd_raw: isize) -> Result<HelperRpcResult, HelperError> {
+pub const ETW_NET_SESSION_NAME: &str = "PrismBarEtwNet";
+const ETW_NET_STALENESS_TTL: Duration = Duration::from_secs(3);
+const INVALID_PROCESSTRACE_HANDLE_VAL: u64 = u64::MAX;
+
+/// Kernel `TcpIp` ETW provider GUID (`{9a280ac0-c8e0-11d1-84e2-00c04fb998a2}`).
+pub const TCPIP_PROVIDER_GUID: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
+/// Kernel `UdpIp` ETW provider GUID (`{bf3a50c5-a9c9-4988-a005-2df0b7c80f80}`).
+pub const UDPIP_PROVIDER_GUID: GUID = GUID::from_u128(0xbf3a50c5_a9c9_4988_a005_2df0b7c80f80);
+/// Dedicated session GUID for independent `EVENT_TRACE_SYSTEM_LOGGER_MODE` `"PrismBarEtwNet"`.
+const PRISMBAR_ETW_SESSION_GUID: GUID = GUID::from_u128(0x7c4e29a1_8b63_4e5f_9a12_3d8b4c7e1f90);
+
+static ETW_NET_ACCUM: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
+
+fn etw_net_accum() -> &'static Mutex<HashMap<u32, u64>> {
+    ETW_NET_ACCUM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Pure parser for kernel `TcpIp` / `UdpIp` Send/Recv ETW event records.
+/// Extracts `(pid, transferred_bytes)` for IPv4/IPv6 Send/Recv opcodes (`10`, `11`, `26`, `27`).
+pub fn parse_etw_network_event(
+    provider: &GUID,
+    opcode: u8,
+    header_pid: u32,
+    user_data: &[u8],
+) -> Option<(u32, u64)> {
+    if *provider != TCPIP_PROVIDER_GUID && *provider != UDPIP_PROVIDER_GUID {
+        return None;
+    }
+    // 10 = SendIPV4, 11 = RecvIPV4, 26 = SendIPV6, 27 = RecvIPV6
+    if !matches!(opcode, 10 | 11 | 26 | 27) {
+        return None;
+    }
+    if user_data.len() < 8 {
+        return None;
+    }
+    let payload_pid = u32::from_le_bytes([user_data[0], user_data[1], user_data[2], user_data[3]]);
+    let size = u32::from_le_bytes([user_data[4], user_data[5], user_data[6], user_data[7]]) as u64;
+    let pid = if payload_pid != 0 && payload_pid != u32::MAX {
+        payload_pid
+    } else if header_pid != 0 && header_pid != u32::MAX {
+        header_pid
+    } else {
+        return None;
+    };
+    if size == 0 || size > 64 * 1024 * 1024 {
+        return None;
+    }
+    Some((pid, size))
+}
+
+unsafe extern "system" fn etw_net_event_record_callback(record: *mut EVENT_RECORD) {
+    if record.is_null() {
+        return;
+    }
+    let rec = &*record;
+    let provider = rec.EventHeader.ProviderId;
+    let opcode = rec.EventHeader.EventDescriptor.Opcode;
+    let header_pid = rec.EventHeader.ProcessId;
+    let data_len = rec.UserDataLength as usize;
+    if rec.UserData.is_null() || data_len < 8 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts(rec.UserData as *const u8, data_len);
+    if let Some((pid, bytes)) = parse_etw_network_event(&provider, opcode, header_pid, slice) {
+        if let Ok(mut map) = etw_net_accum().try_lock() {
+            let entry = map.entry(pid).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        }
+    }
+}
+
+static ETW_NET_STOP_FLAG: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn etw_net_buffer_callback(_logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
+    if ETW_NET_STOP_FLAG.load(Ordering::Acquire) {
+        0
+    } else {
+        1
+    }
+}
+
+fn build_etw_properties_buffer(session_name: &str) -> (Vec<u64>, Vec<u16>) {
+    let name_w = wide(session_name);
+    let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+    let name_bytes = name_w.len() * std::mem::size_of::<u16>();
+    let total_size = props_size + name_bytes + 64;
+    let word_count = total_size.div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; word_count];
+    let byte_len = word_count * std::mem::size_of::<u64>();
+    unsafe {
+        let base_ptr = buf.as_mut_ptr() as *mut u8;
+        let props = &mut *(base_ptr as *mut EVENT_TRACE_PROPERTIES);
+        props.Wnode.BufferSize = byte_len as u32;
+        props.Wnode.Guid = PRISMBAR_ETW_SESSION_GUID;
+        props.Wnode.ClientContext = 1; // QPC
+        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        props.BufferSize = 64; // 64 KB buffers
+        props.MinimumBuffers = 2;
+        props.MaximumBuffers = 8;
+        props.FlushTimer = 1;
+        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+        props.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
+        props.LoggerNameOffset = props_size as u32;
+        std::ptr::copy_nonoverlapping(
+            name_w.as_ptr() as *const u8,
+            base_ptr.add(props_size),
+            name_bytes,
+        );
+    }
+    (buf, name_w)
+}
+
+fn stop_etw_session_by_name(session_name: &str) {
+    let (mut buf, name_w) = build_etw_properties_buffer(session_name);
+    unsafe {
+        let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+        let _ = ControlTraceW(
+            CONTROLTRACE_HANDLE::default(),
+            PCWSTR(name_w.as_ptr()),
+            props,
+            EVENT_TRACE_CONTROL_STOP,
+        );
+    }
+}
+
+struct EtwNetController {
+    running: bool,
+    session_handle: u64,
+    trace_handle: u64,
+    stop_signal: Option<Arc<(Mutex<bool>, Condvar)>>,
+    flush_join: Option<std::thread::JoinHandle<()>>,
+    consume_join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EtwNetController {
+    fn new() -> Self {
+        Self {
+            running: false,
+            session_handle: 0,
+            trace_handle: INVALID_PROCESSTRACE_HANDLE_VAL,
+            stop_signal: None,
+            flush_join: None,
+            consume_join: None,
+        }
+    }
+
+    /// Starts the independent `"PrismBarEtwNet"` real-time system logger and 1/s pipe push flusher.
+    /// Returns `Err(HelperError::AccessDenied)` when lacking trace privileges (keeping `etw_active == false`).
+    fn start(
+        &mut self,
+        active_writer: Arc<Mutex<Option<Arc<Mutex<SyncPipeWriter>>>>>,
+    ) -> Result<(), HelperError> {
+        if self.running {
+            return Ok(());
+        }
+        ETW_NET_STOP_FLAG.store(false, Ordering::Release);
+        etw_net_accum()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let (mut props_buf, name_w) = build_etw_properties_buffer(ETW_NET_SESSION_NAME);
+        let mut session_handle = CONTROLTRACE_HANDLE::default();
+        let mut err = unsafe {
+            StartTraceW(
+                &mut session_handle,
+                PCWSTR(name_w.as_ptr()),
+                props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+            )
+        };
+        if err == ERROR_ALREADY_EXISTS {
+            stop_etw_session_by_name(ETW_NET_SESSION_NAME);
+            let (mut retry_buf, retry_name) = build_etw_properties_buffer(ETW_NET_SESSION_NAME);
+            err = unsafe {
+                StartTraceW(
+                    &mut session_handle,
+                    PCWSTR(retry_name.as_ptr()),
+                    retry_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES,
+                )
+            };
+        }
+        if err != ERROR_SUCCESS {
+            if err == ERROR_ACCESS_DENIED {
+                return Err(HelperError::AccessDenied(format!(
+                    "StartTraceW({ETW_NET_SESSION_NAME}) denied: administrator trace privilege required"
+                )));
+            }
+            return Err(HelperError::IoError(format!(
+                "StartTraceW({ETW_NET_SESSION_NAME}) failed: {err:?}"
+            )));
+        }
+
+        let mut log_name_w = wide(ETW_NET_SESSION_NAME);
+        let mut logfile = EVENT_TRACE_LOGFILEW {
+            LoggerName: PWSTR(log_name_w.as_mut_ptr()),
+            Anonymous1: EVENT_TRACE_LOGFILEW_0 {
+                ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
+            },
+            BufferCallback: Some(etw_net_buffer_callback),
+            Anonymous2: EVENT_TRACE_LOGFILEW_1 {
+                EventRecordCallback: Some(etw_net_event_record_callback),
+            },
+            ..Default::default()
+        };
+        let trace_h = unsafe { OpenTraceW(&mut logfile) };
+        if trace_h.Value == INVALID_PROCESSTRACE_HANDLE_VAL {
+            stop_etw_session_by_name(ETW_NET_SESSION_NAME);
+            return Err(HelperError::IoError(
+                "OpenTraceW(PrismBarEtwNet) returned invalid handle".to_string(),
+            ));
+        }
+
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let trace_val = trace_h.Value;
+        let consume_join = std::thread::Builder::new()
+            .name("prismbar-helper-etw-consume".to_string())
+            .spawn(move || unsafe {
+                let handles = [PROCESSTRACE_HANDLE { Value: trace_val }];
+                let _ = ProcessTrace(&handles, None, None);
+            })
+            .ok();
+
+        let flush_stop = Arc::clone(&stop_signal);
+        let flush_join = std::thread::Builder::new()
+            .name("prismbar-helper-etw-flush".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*flush_stop;
+                let mut last_flush = Instant::now();
+                loop {
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    let (next_g, _) = cvar
+                        .wait_timeout(guard, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *next_g {
+                        break;
+                    }
+                    drop(next_g);
+
+                    let elapsed = last_flush.elapsed().as_secs_f64().max(0.25);
+                    last_flush = Instant::now();
+                    let drained: HashMap<u32, u64> = {
+                        let mut acc = etw_net_accum().lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *acc)
+                    };
+                    let mut rates: Vec<(u32, u64)> = Vec::with_capacity(drained.len());
+                    for (pid, bytes) in drained {
+                        let bps = (bytes as f64 / elapsed).round().max(0.0) as u64;
+                        if bps > 0 {
+                            rates.push((pid, bps));
+                        }
+                    }
+
+                    let writer_opt = active_writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(writer) = writer_opt {
+                        let frame = HelperWireFrame::Push {
+                            event: HelperPushEvent::EtwNetTick { rates },
+                        };
+                        let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.write_frame(&frame).is_err() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        self.running = true;
+        self.session_handle = session_handle.Value;
+        self.trace_handle = trace_val;
+        self.stop_signal = Some(stop_signal);
+        self.consume_join = consume_join;
+        self.flush_join = flush_join;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        ETW_NET_STOP_FLAG.store(true, Ordering::Release);
+        if let Some(sig) = self.stop_signal.take() {
+            let (lock, cvar) = &*sig;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            cvar.notify_all();
+        }
+        // Call ControlTraceW(STOP) BEFORE CloseTrace so the real-time session flushes and
+        // wakes ProcessTrace promptly without hanging on buffer delivery.
+        if self.running || self.session_handle != 0 {
+            stop_etw_session_by_name(ETW_NET_SESSION_NAME);
+            self.session_handle = 0;
+            self.running = false;
+        }
+        if self.trace_handle != INVALID_PROCESSTRACE_HANDLE_VAL {
+            let th = PROCESSTRACE_HANDLE {
+                Value: self.trace_handle,
+            };
+            self.trace_handle = INVALID_PROCESSTRACE_HANDLE_VAL;
+            unsafe {
+                let _ = CloseTrace(th);
+            }
+        }
+        etw_net_accum()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Some(j) = self.flush_join.take() {
+            let _ = j.join();
+        }
+        if let Some(j) = self.consume_join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for EtwNetController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HelperProcessDetailsPayload {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub exe_path: Option<String>,
+    pub command_line: Option<String>,
+    pub working_dir: Option<String>,
+    pub priority: Option<String>,
+    pub threads: u32,
+    pub handles: u32,
+    pub suspended: bool,
+    pub uptime_secs: Option<u64>,
+    pub elevated: Option<bool>,
+    pub is_ppl: bool,
+}
+
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct NtProcessBasicInformation {
+    exit_status: i32,
+    peb_base_address: *mut c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+/// Queries process command line via kernel `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`
+/// using ONLY `PROCESS_QUERY_LIMITED_INFORMATION` — ZERO `ReadProcessMemory` ever called (`AD-2`).
+pub fn query_process_command_line_safe(handle: HANDLE) -> Option<String> {
+    type NtQueryInfoFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+    unsafe {
+        let ntdll_w = wide("ntdll.dll");
+        let hmod = LoadLibraryW(PCWSTR(ntdll_w.as_ptr())).ok()?;
+        let cs = CString::new("NtQueryInformationProcess").ok()?;
+        let ptr = GetProcAddress(hmod, PCSTR(cs.as_ptr() as *const u8))?;
+        let func: NtQueryInfoFn = std::mem::transmute(ptr);
+
+        let mut needed: u32 = 512;
+        for _ in 0..3 {
+            let cap = (needed as usize).clamp(128, 131_072);
+            let word_count = cap.div_ceil(std::mem::size_of::<u64>());
+            let mut buf = vec![0u64; word_count];
+            let buf_bytes = word_count * std::mem::size_of::<u64>();
+            let mut ret_len = 0u32;
+            let status = func(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf_bytes as u32,
+                &mut ret_len,
+            );
+            if status >= 0 && buf_bytes >= std::mem::size_of::<NtUnicodeString>() {
+                let us = &*(buf.as_ptr() as *const NtUnicodeString);
+                let byte_len = us.length as usize;
+                if us.buffer.is_null() || byte_len == 0 || (byte_len % 2) != 0 {
+                    return None;
+                }
+                let ptr_addr = us.buffer as usize;
+                let buf_start = buf.as_ptr() as usize;
+                let buf_end = buf_start.saturating_add(buf_bytes);
+                let Some(str_end) = ptr_addr.checked_add(byte_len) else {
+                    return None;
+                };
+                if (ptr_addr % std::mem::align_of::<u16>()) != 0
+                    || ptr_addr < buf_start
+                    || str_end > buf_end
+                {
+                    return None;
+                }
+                let units = byte_len / 2;
+                let slice = std::slice::from_raw_parts(us.buffer, units);
+                let s = String::from_utf16_lossy(slice).trim().to_string();
+                return (!s.is_empty()).then_some(s);
+            }
+            if matches!(
+                status,
+                STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL | STATUS_INFO_LENGTH_MISMATCH
+            ) && ret_len > needed
+                && ret_len <= 131_072
+            {
+                needed = ret_len + 64;
+                continue;
+            }
+            break;
+        }
+        None
+    }
+}
+
+/// Queries PPL protection via `NtQueryInformationProcess(ProcessProtectionInformation = 61)`.
+pub fn query_process_is_ppl_safe(handle: HANDLE) -> bool {
+    type NtQueryInfoFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+    const PROCESS_PROTECTION_INFORMATION: u32 = 61;
+    unsafe {
+        let ntdll_w = wide("ntdll.dll");
+        let Ok(hmod) = LoadLibraryW(PCWSTR(ntdll_w.as_ptr())) else {
+            return false;
+        };
+        let Ok(cs) = CString::new("NtQueryInformationProcess") else {
+            return false;
+        };
+        let Some(ptr) = GetProcAddress(hmod, PCSTR(cs.as_ptr() as *const u8)) else {
+            return false;
+        };
+        let func: NtQueryInfoFn = std::mem::transmute(ptr);
+        let mut ps_protection: u8 = 0;
+        let mut ret_len: u32 = 0;
+        let status = func(
+            handle,
+            PROCESS_PROTECTION_INFORMATION,
+            &mut ps_protection as *mut u8 as *mut c_void,
+            1,
+            &mut ret_len,
+        );
+        status >= 0 && (ps_protection & 0x07) != 0
+    }
+}
+
+/// Queries parent PID via `NtQueryInformationProcess(ProcessBasicInformation = 0)`.
+pub fn query_process_parent_pid_safe(handle: HANDLE) -> Option<u32> {
+    type NtQueryInfoFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+    unsafe {
+        let ntdll_w = wide("ntdll.dll");
+        let hmod = LoadLibraryW(PCWSTR(ntdll_w.as_ptr())).ok()?;
+        let cs = CString::new("NtQueryInformationProcess").ok()?;
+        let ptr = GetProcAddress(hmod, PCSTR(cs.as_ptr() as *const u8))?;
+        let func: NtQueryInfoFn = std::mem::transmute(ptr);
+        let mut info = std::mem::zeroed::<NtProcessBasicInformation>();
+        let mut ret_len = 0u32;
+        let status = func(
+            handle,
+            0,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<NtProcessBasicInformation>() as u32,
+            &mut ret_len,
+        );
+        if status >= 0 && info.inherited_from_unique_process_id > 0 {
+            Some(info.inherited_from_unique_process_id as u32)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn map_priority_class_to_label(raw: u32) -> Option<&'static str> {
+    if raw == 0 {
+        return None;
+    }
+    if raw == IDLE_PRIORITY_CLASS.0 {
+        Some("idle")
+    } else if raw == BELOW_NORMAL_PRIORITY_CLASS.0 {
+        Some("below_normal")
+    } else if raw == NORMAL_PRIORITY_CLASS.0 {
+        Some("normal")
+    } else if raw == ABOVE_NORMAL_PRIORITY_CLASS.0 {
+        Some("above_normal")
+    } else if raw == HIGH_PRIORITY_CLASS.0 {
+        Some("high")
+    } else if raw == REALTIME_PRIORITY_CLASS.0 {
+        Some("realtime")
+    } else {
+        Some("normal")
+    }
+}
+
+pub fn filetime_to_uptime_secs(creation: FILETIME) -> Option<u64> {
+    let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+    if ticks == 0 {
+        return None;
+    }
+    const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+    let unix_secs = (ticks / 10_000_000).checked_sub(WINDOWS_TO_UNIX_EPOCH_SECS)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(now_secs.saturating_sub(unix_secs))
+}
+
+/// Inspects process details using strictly `PROCESS_QUERY_LIMITED_INFORMATION` + kernel syscalls
+/// (never calling `ReadProcessMemory` on any process, guaranteeing `AD-2` safety).
+pub fn inspect_process_details_os(pid: u32) -> Result<HelperProcessDetailsPayload, HelperError> {
+    if pid == 0 {
+        return Err(HelperError::InvalidRequest("pid is 0".to_string()));
+    }
+    let kernel_map = crate::telemetry::query_system_process_kernel_info();
+    let kernel_info = kernel_map.get(&pid).copied();
+
+    unsafe {
+        let handle_res = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        let handle = match handle_res {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(ki) = kernel_info {
+                    // Never infer PPL from OpenProcess ERROR_ACCESS_DENIED (Medium IL also gets
+                    // ACCESS_DENIED on ordinary non-PPL SYSTEM services). Only `query_process_is_ppl_safe`
+                    // authoritatively sets `is_ppl`.
+                    return Ok(HelperProcessDetailsPayload {
+                        pid,
+                        parent_pid: ki.parent_pid,
+                        exe_path: None,
+                        command_line: None,
+                        working_dir: None,
+                        priority: None,
+                        threads: ki.threads,
+                        handles: ki.handles,
+                        suspended: ki.suspended,
+                        uptime_secs: None,
+                        elevated: None,
+                        is_ppl: false,
+                    });
+                }
+                return Err(classify_open_process_err(e, pid));
+            }
+        };
+        let _guard = OwnedHandle::from_raw(handle);
+
+        let mut exe_buf = vec![0u16; 32_768];
+        let mut exe_len = exe_buf.len() as u32;
+        let exe_path = if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(exe_buf.as_mut_ptr()),
+            &mut exe_len,
+        )
+        .is_ok()
+            && exe_len > 0
+        {
+            Some(String::from_utf16_lossy(&exe_buf[..exe_len as usize]))
+        } else {
+            None
+        };
+
+        let command_line = query_process_command_line_safe(handle);
+        let working_dir = exe_path
+            .as_deref()
+            .and_then(|p| Path::new(p).parent())
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
+
+        let priority = map_priority_class_to_label(GetPriorityClass(handle)).map(str::to_string);
+        let parent_pid = query_process_parent_pid_safe(handle)
+            .or_else(|| kernel_info.and_then(|k| k.parent_pid));
+        let is_ppl = query_process_is_ppl_safe(handle);
+
+        let mut handles = kernel_info.map(|k| k.handles).unwrap_or(0);
+        if handles == 0 {
+            let mut hcount = 0u32;
+            if GetProcessHandleCount(handle, &mut hcount).is_ok() {
+                handles = hcount;
+            }
+        }
+        let threads = kernel_info.map(|k| k.threads).unwrap_or(0);
+        let suspended = kernel_info.map(|k| k.suspended).unwrap_or(false);
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let uptime_secs = if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+            filetime_to_uptime_secs(creation)
+        } else {
+            None
+        };
+
+        let elevated = {
+            let mut tok = HANDLE::default();
+            if OpenProcessToken(handle, TOKEN_QUERY, &mut tok).is_ok() {
+                let _tg = OwnedHandle::from_raw(tok);
+                let mut elev = TOKEN_ELEVATION::default();
+                let mut ret_len = 0u32;
+                if GetTokenInformation(
+                    tok,
+                    TokenElevation,
+                    Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut ret_len,
+                )
+                .is_ok()
+                {
+                    Some(elev.TokenIsElevated != 0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        Ok(HelperProcessDetailsPayload {
+            pid,
+            parent_pid,
+            exe_path,
+            command_line,
+            working_dir,
+            priority,
+            threads,
+            handles,
+            suspended,
+            uptime_secs,
+            elevated,
+            is_ppl,
+        })
+    }
+}
+
+fn exec_soft_close_window(
+    hwnd_raw: isize,
+    helper_pid: u32,
+    ui_pid: u32,
+    watchdog_pid: u32,
+) -> Result<HelperRpcResult, HelperError> {
     if hwnd_raw == 0 {
         return Err(HelperError::InvalidRequest("hwnd is 0".to_string()));
     }
@@ -1754,6 +2421,11 @@ fn exec_soft_close_window(hwnd_raw: isize) -> Result<HelperRpcResult, HelperErro
             return Err(HelperError::InvalidRequest(
                 "Окно уже закрыто".to_string(),
             ));
+        }
+        let mut owner_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+        if owner_pid != 0 {
+            validate_target_pid(owner_pid, helper_pid, ui_pid, watchdog_pid)?;
         }
         PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| {
             HelperError::AccessDenied(format!("PostMessageW(WM_CLOSE) failed: {e}"))
@@ -2292,6 +2964,8 @@ fn dispatch_rpc_request(
     req: HelperRpcRequest,
     shutdown_flag: &AtomicBool,
     cancel_event: HANDLE,
+    etw: &mut EtwNetController,
+    active_writer: &Arc<Mutex<Option<Arc<Mutex<SyncPipeWriter>>>>>,
 ) -> HelperRpcResponse {
     if let Err(err) = session.check_request_policy(&req) {
         return HelperRpcResponse::Err { error: err };
@@ -2318,6 +2992,7 @@ fn dispatch_rpc_request(
             resp
         }
         HelperRpcRequest::Shutdown => {
+            etw.stop();
             session.on_client_disconnected();
             ElevatedRelayHooks::disable_relay();
             shutdown_flag.store(true, Ordering::Release);
@@ -2330,7 +3005,12 @@ fn dispatch_rpc_request(
                 },
             }
         }
-        HelperRpcRequest::SoftCloseWindow { hwnd } => match exec_soft_close_window(hwnd) {
+        HelperRpcRequest::SoftCloseWindow { hwnd } => match exec_soft_close_window(
+            hwnd,
+            session.helper_pid,
+            session.ui_pid(),
+            session.watchdog_pid(),
+        ) {
             Ok(result) => HelperRpcResponse::Ok { result },
             Err(error) => HelperRpcResponse::Err { error },
         },
@@ -2359,19 +3039,31 @@ fn dispatch_rpc_request(
             Ok(result) => HelperRpcResponse::Ok { result },
             Err(error) => HelperRpcResponse::Err { error },
         },
-        HelperRpcRequest::QueryProcessDetails { pid } => HelperRpcResponse::Ok {
-            result: HelperRpcResult::ProcessDetails(serde_json::json!({
-                "pid": pid,
-                "elevated": true,
-            })),
+        HelperRpcRequest::QueryProcessDetails { pid } => match inspect_process_details_os(pid) {
+            Ok(details) => match serde_json::to_value(details) {
+                Ok(val) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::ProcessDetails(val),
+                },
+                Err(e) => HelperRpcResponse::Err {
+                    error: HelperError::IoError(format!("serialize process details: {e}")),
+                },
+            },
+            Err(error) => HelperRpcResponse::Err { error },
         },
-        HelperRpcRequest::StartEtwNet => {
-            session.etw_active = true;
-            HelperRpcResponse::Ok {
-                result: HelperRpcResult::Ack { helper_pid: None },
+        HelperRpcRequest::StartEtwNet => match etw.start(Arc::clone(active_writer)) {
+            Ok(()) => {
+                session.etw_active = true;
+                HelperRpcResponse::Ok {
+                    result: HelperRpcResult::Ack { helper_pid: None },
+                }
             }
-        }
+            Err(error) => {
+                session.etw_active = false;
+                HelperRpcResponse::Err { error }
+            }
+        },
         HelperRpcRequest::StopEtwNet => {
+            etw.stop();
             session.etw_active = false;
             HelperRpcResponse::Ok {
                 result: HelperRpcResult::Ack { helper_pid: None },
@@ -2576,6 +3268,7 @@ fn run_pipe_server_loop(
 
         let mut session =
             HelperSessionState::new(helper_pid, cfg.helper_version.clone(), cfg.ephemeral);
+        let mut etw_controller = EtwNetController::new();
 
         while !shutdown_flag.load(Ordering::Acquire) {
             let frame_res = unsafe {
@@ -2593,6 +3286,8 @@ fn run_pipe_server_loop(
                         req,
                         &shutdown_flag,
                         cancel_event.raw(),
+                        &mut etw_controller,
+                        &active_writer,
                     );
                     let reply = HelperWireFrame::Response { id, resp };
                     let write_res = writer
@@ -2667,6 +3362,7 @@ fn run_pipe_server_loop(
         }
 
         // Immediate disconnect cleanup (`AD-11` §2): tear down ETW, lock scans, & elevated relay
+        etw_controller.stop();
         *active_writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         session.on_client_disconnected();
         ElevatedRelayHooks::disable_relay();
@@ -3083,6 +3779,7 @@ struct HelperRuntimeInner {
 pub struct HelperRuntime {
     app_version: String,
     inner: Arc<Mutex<HelperRuntimeInner>>,
+    etw_rates: Arc<Mutex<Option<(Instant, HashMap<u32, u64>)>>>,
     connect_lock: Mutex<()>,
     rpc_ctrl_lock: Mutex<()>,
     wake: Arc<Condvar>,
@@ -3134,6 +3831,7 @@ impl HelperRuntime {
                 detaching: false,
                 stopped: false,
             })),
+            etw_rates: Arc::new(Mutex::new(None)),
             connect_lock: Mutex::new(()),
             rpc_ctrl_lock: Mutex::new(()),
             wake: Arc::new(Condvar::new()),
@@ -3386,9 +4084,22 @@ impl HelperRuntime {
             ));
         };
 
-        let on_push_cb = self.on_push.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let external_push_cb = self.on_push.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let etw_rates_push = Arc::clone(&self.etw_rates);
+        let on_push_cb: Option<Arc<dyn Fn(HelperPushEvent) + Send + Sync>> =
+            Some(Arc::new(move |ev: HelperPushEvent| {
+                if let HelperPushEvent::EtwNetTick { ref rates } = ev {
+                    let rate_map: HashMap<u32, u64> = rates.iter().copied().collect();
+                    *etw_rates_push.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((Instant::now(), rate_map));
+                }
+                if let Some(ref cb) = external_push_cb {
+                    cb(ev);
+                }
+            }));
         let rt_disc = Arc::clone(self);
         let on_disc = Arc::new(move || {
+            rt_disc.clear_etw_net_rates();
             let mut g = rt_disc.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.stopped || g.detaching {
                 return;
@@ -3576,9 +4287,38 @@ impl HelperRuntime {
         }
     }
 
+    pub fn clear_etw_net_rates(&self) {
+        *self.etw_rates.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn record_etw_net_rates(&self, rates: HashMap<u32, u64>, at: Instant) {
+        *self.etw_rates.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, rates));
+    }
+
+    /// Returns the latest Helper ETW per-PID network rates (B/s) strictly when connected,
+    /// version-matched, ETW active, and updated within `3 s`; returns `None` otherwise (`AD-11`).
+    pub fn etw_net_rates_snapshot(&self) -> Option<HashMap<u32, u64>> {
+        let etw_live = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch && g.status.etw_active
+        };
+        if !etw_live {
+            return None;
+        }
+        let guard = self.etw_rates.lock().unwrap_or_else(|e| e.into_inner());
+        let (updated_at, ref map) = *guard.as_ref()?;
+        if updated_at.elapsed() > ETW_NET_STALENESS_TTL {
+            return None;
+        }
+        Some(map.clone())
+    }
+
     /// Synchronously records the desired ETW active state (called on the UI/main thread
     /// before spawning `reconcile_etw_active` so quick show->hide transitions converge cleanly).
     pub fn set_desired_etw_active(&self, active: bool) {
+        if !active {
+            self.clear_etw_net_rates();
+        }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.desired_etw_active = active;
     }
@@ -3605,7 +4345,10 @@ impl HelperRuntime {
             } else {
                 HelperRpcRequest::StopEtwNet
             };
-            if client.call(req, Duration::from_millis(600)).is_err() {
+            if !desired {
+                self.clear_etw_net_rates();
+            }
+            if client.call(req, Duration::from_millis(2500)).is_err() {
                 return;
             }
             self.update_status_if_connected(&client, |st| {
@@ -3639,6 +4382,7 @@ impl HelperRuntime {
 
     /// Stops elevated relay & closes client pipe cleanly on PrismBar exit or `Ctrl+Alt+Shift+Esc`.
     pub fn detach_and_stop_relay(&self) {
+        self.clear_etw_net_rates();
         let client = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.stopped = true;
@@ -4373,10 +5117,13 @@ mod tests {
             );
             assert!(matches!(wd_kill, Err(HelperError::SelfProtected(_))));
 
-            // Turn on ETW, lock scan, and relay then drop connection without stopping them
-            assert!(client
-                .call(HelperRpcRequest::StartEtwNet, Duration::from_secs(2))
-                .is_ok());
+            // Turn on ETW (succeeds when elevated, returns AccessDenied when non-admin),
+            // lock scan, and relay then drop connection without stopping them
+            let etw_res = client.call(HelperRpcRequest::StartEtwNet, Duration::from_secs(2));
+            assert!(
+                etw_res.is_ok() || matches!(etw_res, Err(HelperError::AccessDenied(_))),
+                "StartEtwNet must return Ok (elevated) or AccessDenied (non-admin), got {etw_res:?}"
+            );
             assert!(client
                 .call(
                     HelperRpcRequest::ScanFileLocks {
@@ -4487,5 +5234,177 @@ mod tests {
                 next_backoff_ms: PIPE_CONNECT_MAX_BACKOFF_MS
             }
         );
+    }
+
+    #[test]
+    fn etw_network_parser_extracts_tcp_udp_pid_bytes_and_rejects_noise() {
+        let mut payload = [0u8; 16];
+        payload[0..4].copy_from_slice(&4242u32.to_le_bytes());
+        payload[4..8].copy_from_slice(&1500u32.to_le_bytes());
+
+        // TCP IPv4 Send (10), Recv (11), IPv6 Send (26), UDP Recv IPv6 (27)
+        assert_eq!(
+            parse_etw_network_event(&TCPIP_PROVIDER_GUID, 10, 999, &payload),
+            Some((4242, 1500))
+        );
+        assert_eq!(
+            parse_etw_network_event(&TCPIP_PROVIDER_GUID, 26, 999, &payload),
+            Some((4242, 1500))
+        );
+        assert_eq!(
+            parse_etw_network_event(&UDPIP_PROVIDER_GUID, 27, 999, &payload),
+            Some((4242, 1500))
+        );
+
+        // Fallback to header PID when payload PID is 0
+        payload[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            parse_etw_network_event(&TCPIP_PROVIDER_GUID, 11, 8888, &payload),
+            Some((8888, 1500))
+        );
+
+        // Non-transfer opcode or unrelated provider rejected
+        assert_eq!(
+            parse_etw_network_event(&TCPIP_PROVIDER_GUID, 12, 8888, &payload),
+            None
+        );
+        assert_eq!(
+            parse_etw_network_event(&PRISMBAR_ETW_SESSION_GUID, 10, 8888, &payload),
+            None
+        );
+
+        // Wire frame round-trip for HelperPushEvent::EtwNetTick
+        let rates = vec![(4242u32, 125_000u64), (7777u32, 4_096u64)];
+        let frame = HelperWireFrame::Push {
+            event: HelperPushEvent::EtwNetTick { rates },
+        };
+        let encoded = encode_wire_frame(&frame).expect("encode etw tick");
+        let decoded = decode_wire_frame(&encoded[4..]).expect("decode etw tick");
+        assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn helper_runtime_etw_rate_cache_honors_connection_staleness_and_clear() {
+        let rt = HelperRuntime::new("3.3.2", 0);
+        let mut map = HashMap::new();
+        map.insert(1010, 8192);
+        rt.record_etw_net_rates(map.clone(), Instant::now());
+
+        // Disconnected -> strictly None
+        assert!(rt.etw_net_rates_snapshot().is_none());
+
+        // Simulate connected + etw_active -> returns fresh rates
+        {
+            let mut g = rt.inner.lock().unwrap();
+            g.status.connected = true;
+            g.status.version_mismatch = false;
+            g.status.etw_active = true;
+        }
+        assert_eq!(rt.etw_net_rates_snapshot(), Some(map));
+
+        // Stale (> 3 s) -> strictly None
+        rt.record_etw_net_rates(HashMap::new(), Instant::now() - Duration::from_secs(5));
+        assert!(rt.etw_net_rates_snapshot().is_none());
+
+        // Fresh again, then set_desired_etw_active(false) clears immediately
+        let mut map2 = HashMap::new();
+        map2.insert(2020, 4096);
+        rt.record_etw_net_rates(map2, Instant::now());
+        assert!(rt.etw_net_rates_snapshot().is_some());
+        rt.set_desired_etw_active(false);
+        assert!(rt.etw_net_rates_snapshot().is_none());
+    }
+
+    #[test]
+    fn inspect_process_details_and_soft_close_self_protection_work_cleanly() {
+        let my_pid = std::process::id();
+        let details = inspect_process_details_os(my_pid).expect("inspect own process details");
+        assert_eq!(details.pid, my_pid);
+        assert!(details.exe_path.as_deref().is_some_and(|p| !p.is_empty()));
+        assert!(details.working_dir.as_deref().is_some_and(|p| !p.is_empty()));
+        assert!(details.threads >= 1);
+        assert!(details.handles >= 1);
+        assert!(details.priority.is_some());
+        assert!(!details.is_ppl);
+
+        // SoftCloseWindow targeting a real HWND owned by our own PID must return SelfProtected
+        unsafe {
+            let cls = wide("STATIC");
+            let hwnd = windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden test window");
+            let res = exec_soft_close_window(hwnd.0 as isize, 999_991, my_pid, 999_992);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            assert!(
+                matches!(res, Err(HelperError::SelfProtected(_))),
+                "SoftCloseWindow targeting UI PID must be rejected as SelfProtected, got {res:?}"
+            );
+        }
+
+        // Verify 8-byte aligned ETW properties buffer and BufferCallback stop flag
+        let (etw_buf, _) = build_etw_properties_buffer(ETW_NET_SESSION_NAME);
+        assert_eq!(
+            (etw_buf.as_ptr() as usize) % std::mem::align_of::<EVENT_TRACE_PROPERTIES>(),
+            0
+        );
+        ETW_NET_STOP_FLAG.store(false, Ordering::Release);
+        assert_eq!(unsafe { etw_net_buffer_callback(std::ptr::null_mut()) }, 1);
+        ETW_NET_STOP_FLAG.store(true, Ordering::Release);
+        assert_eq!(unsafe { etw_net_buffer_callback(std::ptr::null_mut()) }, 0);
+        ETW_NET_STOP_FLAG.store(false, Ordering::Release);
+
+        // Verify StartEtwNet keeps session.etw_active == false when StartTraceW returns AccessDenied
+        let mut sess = HelperSessionState::new(999_991, "3.3.2", false);
+        sess.auth = SessionAuthState::Ready {
+            ui_pid: my_pid,
+            watchdog_pid: 999_992,
+        };
+        let shutdown_flag = AtomicBool::new(false);
+        let mut etw_ctrl = EtwNetController::new();
+        let active_writer: Arc<Mutex<Option<Arc<Mutex<SyncPipeWriter>>>>> =
+            Arc::new(Mutex::new(None));
+        let start_resp = dispatch_rpc_request(
+            &mut sess,
+            HelperRpcRequest::StartEtwNet,
+            &shutdown_flag,
+            HANDLE::default(),
+            &mut etw_ctrl,
+            &active_writer,
+        );
+        match start_resp {
+            HelperRpcResponse::Ok { .. } => {
+                assert!(sess.etw_active);
+                let _ = dispatch_rpc_request(
+                    &mut sess,
+                    HelperRpcRequest::StopEtwNet,
+                    &shutdown_flag,
+                    HANDLE::default(),
+                    &mut etw_ctrl,
+                    &active_writer,
+                );
+                assert!(!sess.etw_active);
+            }
+            HelperRpcResponse::Err {
+                error: HelperError::AccessDenied(_),
+            } => {
+                assert!(
+                    !sess.etw_active,
+                    "session.etw_active must remain false when StartTraceW returns AccessDenied"
+                );
+            }
+            other => panic!("unexpected StartEtwNet response: {other:?}"),
+        }
     }
 }

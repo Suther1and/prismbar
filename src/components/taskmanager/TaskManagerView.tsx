@@ -4,77 +4,148 @@ import '../../styles/shell-host.css';
 import '../../styles/task-manager.css';
 import {
   consumePendingHandoff,
+  fetchIconsBatch,
   getHelperStatus,
+  getProcessDetails,
   getShellWindowState,
+  getTaskManagerProcesses,
   getUnifiedTelemetry,
   hideShellWindow,
   ipc,
   isTauri,
   minimizeShellWindow,
   onEvent,
+  openLocation,
   openNativeTaskManager,
   openStyleStudio,
   reconnectElevatedHelper,
   registerElevatedHelper,
+  restartWindowsExplorer,
   runElevatedHelperOnce,
   setShellWindowAlwaysOnTop,
   setTaskManagerSettings,
   startFramelessResize,
+  tmKillProcess,
+  tmKillProcessTree,
+  tmRestartProcess,
+  tmSetProcessPriority,
+  tmSoftCloseProcess,
+  tmSuspendResumeProcess,
   toggleMaximizeShellWindow,
   unregisterElevatedHelper,
   type HelperStatusSnapshot,
   type PendingHandoff,
+  type ProcessActionResult,
+  type ProcessDetails,
+  type ProcessEntry,
+  type ProcessPriorityLevel,
+  type ProcessesViewMode,
   type ResizeEdge,
   type ShellWindowState,
   type TaskManagerPollIntervalMs,
+  type TaskManagerProcessesSnapshot,
   type TaskManagerSection,
   type TaskManagerSettings,
-  type TaskManagerSubsystem,
   type TestBarConfig,
   type UnifiedTelemetrySnapshot,
 } from '../../lib/ipc';
 import { formatIpcError } from '../../lib/flyoutLogic';
+import {
+  computeScrollTopForListIndex,
+  computeVirtualListRange,
+} from '../../lib/fileExplorerLogic';
 import { RESIZE_HANDLES } from '../../lib/shellHostLogic';
 import {
+  buildProcessRows,
   buildTelemetryStripCells,
   createMockHelperStatus,
+  createMockProcessDetails,
+  createMockProcessesSnapshot,
   createMockUnifiedTelemetry,
   DEFAULT_TASK_MANAGER_SETTINGS,
+  defaultProcessSortDir,
   deriveHelperViewModel,
-  filterTopProcesses,
+  findSelectableRowIndex,
   formatDiskThroughput,
+  formatMemoryMbRu,
   formatNetworkSpeedRu,
-  formatPollIntervalLabel,
+  formatProcessActionErrorRu,
+  formatProcessDiskRu,
+  formatProcessNetRu,
   formatRamPairRu,
   formatTempHonest,
   formatUptimeRu,
+  formatVramShortRu,
+  getRowPrimaryPid,
+  isCriticalOsProcess,
+  normalizeProcessesViewMode,
   normalizeTaskManagerSection,
   normalizeTaskManagerSettings,
+  PROCESS_FILTER_CHIPS,
+  reconcileFrozenProcessRows,
   reduceTaskManagerHandoff,
+  resolveProcessTargetForFocus,
   resolveTaskManagerShortcut,
   TASK_MANAGER_POLL_OPTIONS,
   TASK_MANAGER_SECTIONS,
   TASK_MANAGER_SUBSYSTEMS,
+  type ProcessFilterChip,
+  type ProcessSortColumn,
+  type ProcessSortDir,
+  type ProcessVirtualRow,
   type TaskManagerNavState,
 } from '../../lib/taskManagerLogic';
 import { CloseWindowIcon, PaletteIcon, SearchIcon } from '../Icons';
+import {
+  ProcessConfirmModal,
+  type ProcessModalState,
+} from './ProcessConfirmModal';
+import {
+  ProcessContextMenu,
+  type ProcessContextActionId,
+  type ProcessContextMenuTarget,
+} from './ProcessContextMenu';
+import {
+  ProcessDetailsDrawer,
+  type ProcessSparkSample,
+} from './ProcessDetailsDrawer';
 
 const HISTORY_CAPACITY = 60;
+const SPARK_HISTORY_CAPACITY = 30;
+const SPARK_PID_LIMIT = 16;
 
 type MockHelperPreset = 'non_admin' | 'admin_scheduled' | 'admin_once' | 'version_mismatch';
 
-function readBrowserPreviewParams(): {
+interface BrowserPreviewParams {
   helperPreset: MockHelperPreset;
   section: TaskManagerSection;
   collapsed: boolean;
   openHelperPanel: boolean;
-} {
+  expandGroup: string | null;
+  detailsPid: number | null;
+  freeze: boolean;
+  ctxPid: number | null;
+  modal: 'critical' | 'elevation' | null;
+  fontScalePct: number | null;
+  viewMode: ProcessesViewMode;
+  search: string;
+}
+
+function readBrowserPreviewParams(): BrowserPreviewParams {
   if (typeof window === 'undefined') {
     return {
       helperPreset: 'non_admin',
       section: 'processes',
       collapsed: false,
       openHelperPanel: false,
+      expandGroup: null,
+      detailsPid: null,
+      freeze: false,
+      ctxPid: null,
+      modal: null,
+      fontScalePct: null,
+      viewMode: 'grouped',
+      search: '',
     };
   }
   const sp = new URLSearchParams(window.location.search);
@@ -88,7 +159,50 @@ function readBrowserPreviewParams(): {
   const section = normalizeTaskManagerSection(sp.get('mockTab'));
   const collapsed = sp.get('mockCollapsed') === '1';
   const openHelperPanel = sp.get('mockHelperPanel') === '1';
-  return { helperPreset, section, collapsed, openHelperPanel };
+  const expandGroup = sp.get('mockExpand')?.trim() || null;
+  const detailsRaw = Number(sp.get('mockDetails'));
+  const detailsPid = Number.isFinite(detailsRaw) && detailsRaw > 0 ? detailsRaw : null;
+  const freeze = sp.get('mockFreeze') === '1';
+  const ctxRaw = Number(sp.get('mockCtx'));
+  const ctxPid = Number.isFinite(ctxRaw) && ctxRaw > 0 ? ctxRaw : null;
+  const modalRaw = sp.get('mockModal');
+  const modal = modalRaw === 'critical' || modalRaw === 'elevation' ? modalRaw : null;
+  const fsRaw = Number(sp.get('mockFontScale'));
+  const fontScalePct = Number.isFinite(fsRaw) && fsRaw >= 90 && fsRaw <= 115 ? fsRaw : null;
+  const viewMode = normalizeProcessesViewMode(sp.get('mockViewMode'));
+  const search = sp.get('mockSearch') ?? '';
+  return {
+    helperPreset,
+    section,
+    collapsed,
+    openHelperPanel,
+    expandGroup,
+    detailsPid,
+    freeze,
+    ctxPid,
+    modal,
+    fontScalePct,
+    viewMode,
+    search,
+  };
+}
+
+interface PendingProcessOperation {
+  kind: 'soft_kill' | 'force_kill' | 'kill_tree' | 'suspend_resume' | 'set_priority' | 'restart';
+  pid: number;
+  pids: number[];
+  hwnd: number | null;
+  hasVisibleWindow: boolean;
+  name: string;
+  rawName: string;
+  suspend?: boolean;
+  priority?: ProcessPriorityLevel;
+}
+
+interface SoftCloseFallbackState {
+  pid: number;
+  name: string;
+  readyForForce: boolean;
 }
 
 const SectionGlyph: React.FC<{ section: TaskManagerSection }> = ({ section }) => {
@@ -181,9 +295,50 @@ const ShieldGlyph: React.FC = () => (
   </svg>
 );
 
+const ChevronRightSmall: React.FC = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" aria-hidden="true">
+    <polyline points="9 18 15 12 9 6" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const FreezeGlyph: React.FC = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+    <rect x="6" y="4" width="4" height="16" rx="1" />
+    <rect x="14" y="4" width="4" height="16" rx="1" />
+  </svg>
+);
+
+const GenericProcessGlyph: React.FC = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+    <rect x="4" y="4" width="16" height="16" rx="3.5" />
+    <circle cx="12" cy="12" r="2.2" />
+  </svg>
+);
+
+function actionLabelRu(op: PendingProcessOperation): string {
+  switch (op.kind) {
+    case 'soft_kill':
+      return 'Снять задачу';
+    case 'force_kill':
+      return 'Принудительно снять';
+    case 'kill_tree':
+      return op.pids.length > 1 ? `Снять группу (${op.pids.length})` : 'Снять дерево процессов';
+    case 'suspend_resume':
+      return op.suspend ? 'Приостановить процесс' : 'Возобновить процесс';
+    case 'set_priority':
+      return 'Изменить приоритет';
+    case 'restart':
+      return 'Перезапустить процесс';
+  }
+}
+
 export const TaskManagerView: React.FC = () => {
   const tauriEnv = isTauri();
   const previewDefaults = useMemo(() => readBrowserPreviewParams(), []);
+  const initialMockElevated =
+    !tauriEnv &&
+    (previewDefaults.helperPreset === 'admin_scheduled' ||
+      previewDefaults.helperPreset === 'admin_once');
 
   const [winState, setWinState] = useState<ShellWindowState>({
     label: 'task_manager',
@@ -196,13 +351,14 @@ export const TaskManagerView: React.FC = () => {
   const [tmSettings, setTmSettings] = useState<TaskManagerSettings>({
     ...DEFAULT_TASK_MANAGER_SETTINGS,
     sidebarCollapsed: !tauriEnv ? previewDefaults.collapsed : false,
+    processesViewMode: !tauriEnv ? previewDefaults.viewMode : 'grouped',
   });
 
   const [nav, setNav] = useState<TaskManagerNavState>({
     section: !tauriEnv ? previewDefaults.section : 'processes',
     subsystem: 'cpu',
-    searchQuery: '',
-    highlightedPid: null,
+    searchQuery: !tauriEnv ? previewDefaults.search : '',
+    highlightedPid: !tauriEnv ? previewDefaults.detailsPid ?? 14820 : null,
     lockTargetInput: '',
   });
 
@@ -215,19 +371,11 @@ export const TaskManagerView: React.FC = () => {
   const [helperBusy, setHelperBusy] = useState(false);
 
   const [telemetry, setTelemetry] = useState<UnifiedTelemetrySnapshot | null>(() =>
-    tauriEnv
-      ? null
-      : createMockUnifiedTelemetry(
-          previewDefaults.helperPreset === 'admin_scheduled' ||
-            previewDefaults.helperPreset === 'admin_once',
-        ),
+    tauriEnv ? null : createMockUnifiedTelemetry(initialMockElevated),
   );
   const [history, setHistory] = useState<UnifiedTelemetrySnapshot[]>(() => {
     if (tauriEnv) return [];
-    const base = createMockUnifiedTelemetry(
-      previewDefaults.helperPreset === 'admin_scheduled' ||
-        previewDefaults.helperPreset === 'admin_once',
-    );
+    const base = createMockUnifiedTelemetry(initialMockElevated);
     return Array.from({ length: 18 }, (_, i) => ({
       ...base,
       timestampMs: base.timestampMs - (18 - i) * 1000,
@@ -237,9 +385,128 @@ export const TaskManagerView: React.FC = () => {
     }));
   });
 
-  const [toast, setToast] = useState<string | null>(null);
+  // Full Processes state
+  const [procSnapshot, setProcSnapshot] = useState<TaskManagerProcessesSnapshot | null>(() =>
+    tauriEnv ? null : createMockProcessesSnapshot(initialMockElevated, 312),
+  );
+  const [filterChip, setFilterChip] = useState<ProcessFilterChip>('all');
+  const [sortBy, setSortBy] = useState<ProcessSortColumn>('cpu');
+  const [sortDir, setSortDir] = useState<ProcessSortDir>('desc');
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => {
+    const s = new Set<string>();
+    if (!tauriEnv && previewDefaults.expandGroup) {
+      const g = previewDefaults.expandGroup.toLowerCase();
+      s.add(g.startsWith('grp:') ? g : `grp:${g.endsWith('.exe') ? g : `${g}.exe`}`);
+    }
+    return s;
+  });
+
+  // Selection, Details Drawer, Context Menu, Confirm Modal, Freeze & Soft-Close fallback
+  const [selectedRowId, setSelectedRowId] = useState<string | null>(() => {
+    if (!tauriEnv && previewDefaults.detailsPid) return `proc:${previewDefaults.detailsPid}`;
+    return !tauriEnv ? 'proc:14820' : null;
+  });
+  const [detailsOpen, setDetailsOpen] = useState<boolean>(
+    !tauriEnv ? previewDefaults.detailsPid !== null : false,
+  );
+  const [detailsPid, setDetailsPid] = useState<number | null>(
+    !tauriEnv ? previewDefaults.detailsPid : null,
+  );
+  const [detailsData, setDetailsData] = useState<ProcessDetails | null>(null);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+
+  const [manualFreeze, setManualFreeze] = useState<boolean>(
+    !tauriEnv ? previewDefaults.freeze : false,
+  );
+  const [pointerOverTable, setPointerOverTable] = useState(false);
+  const [frozenBaseRows, setFrozenBaseRows] = useState<ProcessVirtualRow[] | null>(null);
+
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    target: ProcessContextMenuTarget;
+  } | null>(() => {
+    if (tauriEnv || !previewDefaults.ctxPid) return null;
+    const snap = createMockProcessesSnapshot(initialMockElevated, 312);
+    const p = snap.processes.find((x) => x.pid === previewDefaults.ctxPid) ?? snap.processes[0];
+    return {
+      x: 420,
+      y: 230,
+      target: {
+        pid: p.pid,
+        pids: [p.pid],
+        name: p.name,
+        rawName: p.rawName,
+        exePath: p.exePath,
+        isGroup: false,
+        isSuspended: p.isSuspended,
+        isCritical: p.isCritical,
+        isPpl: p.isPpl,
+        isSelfProtected: p.isSelfProtected,
+        exited: false,
+        currentPriority: 'normal',
+      },
+    };
+  });
+
+  const [modalState, setModalState] = useState<ProcessModalState | null>(() => {
+    if (tauriEnv || !previewDefaults.modal) return null;
+    if (previewDefaults.modal === 'critical') {
+      return {
+        kind: 'critical_os',
+        processName: 'dwm',
+        rawName: 'dwm.exe',
+        pid: 1120,
+        actionLabel: 'Снять дерево процессов',
+      };
+    }
+    return {
+      kind: 'elevation_required',
+      processName: 'Adobe Premiere Pro',
+      pid: 14820,
+      actionLabel: 'Снять задачу',
+    };
+  });
+  const pendingOpRef = useRef<PendingProcessOperation | null>(null);
+
+  const [softCloseFallback, setSoftCloseFallback] = useState<SoftCloseFallbackState | null>(null);
+  const softCloseTimerRef = useRef<number | null>(null);
+  const [restartingExplorer, setRestartingExplorer] = useState(false);
+  const [pendingFocusPid, setPendingFocusPid] = useState<number | null>(null);
+
+  // Lazy visible-row native icon map
+  const [iconMap, setIconMap] = useState<Record<string, string>>({});
+  const iconRequestedRef = useRef<Set<string>>(new Set());
+
+  // Bounded per-PID sparkline history (max 16 PIDs × 30 samples)
+  const sparkMapRef = useRef<Map<number, ProcessSparkSample[]>>(new Map());
+  const [sparkTick, setSparkTick] = useState(0);
+
+  // Virtualization scroll & container height
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const procListRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(440);
+  const [rowHeight, setRowHeight] = useState(36);
+
+  const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const liveProcessesRef = useRef<ProcessEntry[]>([]);
+  const mountedRef = useRef(true);
+  const modalOpenRef = useRef(modalState !== null);
+  const contextMenuOpenRef = useRef(contextMenu !== null);
+  const focusRefreshAttemptedPidRef = useRef<number | null>(null);
+
+  modalOpenRef.current = modalState !== null;
+  contextMenuOpenRef.current = contextMenu !== null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -249,8 +516,70 @@ export const TaskManagerView: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 2600);
+    }, 2800);
   }, []);
+
+  const focusProcessList = useCallback(() => {
+    if (modalOpenRef.current || contextMenuOpenRef.current) return;
+    requestAnimationFrame(() => {
+      if (!mountedRef.current || modalOpenRef.current || contextMenuOpenRef.current) return;
+      procListRef.current?.focus({ preventScroll: true });
+    });
+  }, []);
+
+  // Apply browser-preview fontScale override for 115% inspection without touching Tauri theme profile
+  useEffect(() => {
+    if (tauriEnv || !previewDefaults.fontScalePct) return;
+    const scale = previewDefaults.fontScalePct / 100;
+    document.documentElement.style.setProperty('--font-scale', String(scale));
+    document.documentElement.dataset.fontScale = String(previewDefaults.fontScalePct);
+    document.documentElement.dataset.tmCompactCols = scale >= 1.099 ? 'true' : 'false';
+  }, [previewDefaults.fontScalePct, tauriEnv]);
+
+  // Measure virtualized scroll viewport & CSS --row-height cleanly (including live theme density updates)
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const syncDims = () => {
+      const h = el.clientHeight;
+      if (h > 0) setViewportHeight(h);
+      const rawRowH = getComputedStyle(document.documentElement)
+        .getPropertyValue('--row-height')
+        .trim();
+      const parsed = Number.parseFloat(rawRowH);
+      if (Number.isFinite(parsed) && parsed >= 24 && parsed <= 56) {
+        setRowHeight(Math.round(parsed));
+      }
+    };
+    syncDims();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncDims) : null;
+    ro?.observe(el);
+    const mo =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(syncDims)
+        : null;
+    mo?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-density', 'style', 'data-font-scale'],
+    });
+    if (!ro) {
+      window.addEventListener('resize', syncDims);
+    }
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+      if (!ro) {
+        window.removeEventListener('resize', syncDims);
+      }
+    };
+  }, [nav.section]);
+
+  // Initial focus on process list when entering Processes section
+  useEffect(() => {
+    if (nav.section === 'processes' && !modalState && !contextMenu) {
+      focusProcessList();
+    }
+  }, [focusProcessList, nav.section, modalState, contextMenu]);
 
   const pushTelemetrySample = useCallback((snap: UnifiedTelemetrySnapshot) => {
     setTelemetry(snap);
@@ -260,12 +589,68 @@ export const TaskManagerView: React.FC = () => {
     });
   }, []);
 
+  const pushProcessesSample = useCallback((snap: TaskManagerProcessesSnapshot) => {
+    liveProcessesRef.current = snap.processes;
+    setProcSnapshot(snap);
+    // Record bounded sparkline samples strictly for currently inspected PID (zero bloat across 300+ PIDs)
+    setDetailsPid((currentPid) => {
+      if (currentPid !== null) {
+        const found = snap.processes.find((p) => p.pid === currentPid);
+        if (found) {
+          const map = sparkMapRef.current;
+          const prev = map.get(currentPid) ?? [];
+          const next = [
+            ...prev,
+            {
+              cpuPct: found.cpuPct,
+              memMb: found.memBytes / (1024 * 1024),
+              gpuPct: found.gpuPct,
+            },
+          ];
+          const trimmed =
+            next.length > SPARK_HISTORY_CAPACITY
+              ? next.slice(next.length - SPARK_HISTORY_CAPACITY)
+              : next;
+          map.delete(currentPid);
+          map.set(currentPid, trimmed);
+          while (map.size > SPARK_PID_LIMIT) {
+            const oldestKey = map.keys().next().value;
+            if (oldestKey !== undefined) map.delete(oldestKey);
+            else break;
+          }
+          setSparkTick((t) => t + 1);
+        }
+      }
+      return currentPid;
+    });
+  }, []);
+
+  const clearTransientOverlays = useCallback(() => {
+    contextMenuOpenRef.current = false;
+    modalOpenRef.current = false;
+    setContextMenu(null);
+    setDetailsOpen(false);
+    setModalState(null);
+    pendingOpRef.current = null;
+    setHelperPanelOpen(false);
+    setPointerOverTable(false);
+    setSoftCloseFallback(null);
+    if (softCloseTimerRef.current !== null) {
+      window.clearTimeout(softCloseTimerRef.current);
+      softCloseTimerRef.current = null;
+    }
+  }, []);
+
   const applyHandoff = useCallback((handoff: PendingHandoff | null | undefined) => {
     if (!handoff) return;
     setNav((prev) => reduceTaskManagerHandoff(prev, handoff));
+    if (handoff.kind === 'focus_process') {
+      setFilterChip('all');
+      setPendingFocusPid(handoff.pid);
+    }
   }, []);
 
-  // Hydrate window state, config, Helper status, initial telemetry, and pending handoffs
+  // Hydrate window state, config, Helper status, initial telemetry/processes, and pending handoffs
   useEffect(() => {
     if (!tauriEnv) return;
     let active = true;
@@ -298,6 +683,11 @@ export const TaskManagerView: React.FC = () => {
           if (active && snap) pushTelemetrySample(snap);
         })
         .catch(() => {});
+      void getTaskManagerProcesses(false)
+        .then((snap) => {
+          if (active && snap) pushProcessesSample(snap);
+        })
+        .catch(() => {});
     };
 
     hydrate();
@@ -316,13 +706,22 @@ export const TaskManagerView: React.FC = () => {
       if (payload?.label === 'task_manager') setWinState(payload);
     });
     sub<{ label: string; visible: boolean }>('window-visibility', (payload) => {
-      if (payload?.label === 'task_manager' && payload.visible) {
-        void consumePendingHandoff('task_manager')
-          .then((handoff) => {
-            if (active && handoff) applyHandoff(handoff);
-          })
-          .catch(() => {});
+      if (payload?.label !== 'task_manager') return;
+      if (!payload.visible) {
+        clearTransientOverlays();
+        return;
       }
+      focusProcessList();
+      void consumePendingHandoff('task_manager')
+        .then((handoff) => {
+          if (active && handoff) applyHandoff(handoff);
+        })
+        .catch(() => {});
+      void getTaskManagerProcesses(false)
+        .then((snap) => {
+          if (active && snap) pushProcessesSample(snap);
+        })
+        .catch(() => {});
     });
     sub<TestBarConfig>('config-updated', (cfg) => {
       if (cfg?.taskManager) {
@@ -334,6 +733,9 @@ export const TaskManagerView: React.FC = () => {
     });
     sub<UnifiedTelemetrySnapshot>('tm-telemetry-tick', (snap) => {
       if (snap) pushTelemetrySample(snap);
+    });
+    sub<TaskManagerProcessesSnapshot>('tm-processes-tick', (snap) => {
+      if (snap) pushProcessesSample(snap);
     });
     sub<PendingHandoff>('tm-open-section', (handoff) => {
       applyHandoff(handoff);
@@ -352,7 +754,14 @@ export const TaskManagerView: React.FC = () => {
       active = false;
       for (const fn of unlisteners) fn();
     };
-  }, [applyHandoff, pushTelemetrySample, tauriEnv]);
+  }, [
+    applyHandoff,
+    clearTransientOverlays,
+    focusProcessList,
+    pushProcessesSample,
+    pushTelemetrySample,
+    tauriEnv,
+  ]);
 
   // Persist Task Manager behavioral settings atomically (`AD-4`)
   const updateTmSettings = useCallback(
@@ -371,15 +780,307 @@ export const TaskManagerView: React.FC = () => {
     [showToast, tauriEnv],
   );
 
+  // Build live rows & chip counts
+  const viewMode: ProcessesViewMode = normalizeProcessesViewMode(tmSettings.processesViewMode);
+  const liveProcesses = procSnapshot?.processes ?? [];
+  liveProcessesRef.current = liveProcesses;
+
+  const liveBuild = useMemo(
+    () =>
+      buildProcessRows({
+        processes: liveProcesses,
+        viewMode,
+        filterChip,
+        searchQuery: nav.searchQuery,
+        sortBy,
+        sortDir,
+        expandedGroups,
+        backgroundCollapsed: tmSettings.backgroundCollapsed,
+      }),
+    [
+      expandedGroups,
+      filterChip,
+      liveProcesses,
+      nav.searchQuery,
+      sortBy,
+      sortDir,
+      tmSettings.backgroundCollapsed,
+      viewMode,
+    ],
+  );
+
+  // Manual Space Freeze OR pointer hover / context menu auto-pause
+  const isOrderFrozen = manualFreeze || pointerOverTable || contextMenu !== null;
+  const prevFrozenRef = useRef(false);
+
+  // Capture base order snapshot on transition into frozen state (and populate once first
+  // snapshot arrives if frozen while initially empty); release cleanly on unfreeze.
+  useEffect(() => {
+    if (isOrderFrozen && !prevFrozenRef.current) {
+      setFrozenBaseRows(liveBuild.rows);
+    } else if (
+      isOrderFrozen &&
+      liveBuild.rows.length > 0 &&
+      (!frozenBaseRows || frozenBaseRows.length === 0)
+    ) {
+      setFrozenBaseRows(liveBuild.rows);
+    } else if (!isOrderFrozen && prevFrozenRef.current) {
+      setFrozenBaseRows(null);
+    }
+    prevFrozenRef.current = isOrderFrozen;
+  }, [frozenBaseRows, isOrderFrozen, liveBuild.rows]);
+
+  // If user explicitly changes search/filter/sort/expand/viewMode while frozen, resnap order cleanly
+  useEffect(() => {
+    if (isOrderFrozen) {
+      setFrozenBaseRows(liveBuild.rows);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    viewMode,
+    filterChip,
+    nav.searchQuery,
+    sortBy,
+    sortDir,
+    expandedGroups,
+    tmSettings.backgroundCollapsed,
+  ]);
+
+  const displayedRows = useMemo<ProcessVirtualRow[]>(() => {
+    if (isOrderFrozen && frozenBaseRows) {
+      return reconcileFrozenProcessRows(frozenBaseRows, liveProcesses);
+    }
+    return liveBuild.rows;
+  }, [frozenBaseRows, isOrderFrozen, liveBuild.rows, liveProcesses]);
+
+  // Virtualized visible slice (`300+` rows smooth)
+  const virtualRange = useMemo(
+    () =>
+      computeVirtualListRange({
+        totalCount: displayedRows.length,
+        scrollTop,
+        viewportHeight,
+        rowHeight,
+        overscan: 6,
+      }),
+    [displayedRows.length, rowHeight, scrollTop, viewportHeight],
+  );
+
+  const visibleRows = useMemo(
+    () => displayedRows.slice(virtualRange.startIndex, virtualRange.endIndex),
+    [displayedRows, virtualRange.endIndex, virtualRange.startIndex],
+  );
+
+  // Lazy native icon batch loading STRICTLY for visible virtualized rows
+  // Guard updates with `mountedRef` (not effect cleanup) so 1s ticks / scrolls never abort
+  // in-flight fetches while keys stay in `iconRequestedRef`; clear failed keys to allow retries.
+  useEffect(() => {
+    if (!tauriEnv || visibleRows.length === 0) return;
+    const missing: string[] = [];
+    for (const r of visibleRows) {
+      const key =
+        r.kind === 'group' ? r.iconKey : r.kind === 'process' ? r.entry.iconKey : null;
+      if (key && !iconMap[key] && !iconRequestedRef.current.has(key)) {
+        iconRequestedRef.current.add(key);
+        missing.push(key);
+      }
+    }
+    if (missing.length === 0) return;
+    void fetchIconsBatch(missing)
+      .then((fetched) => {
+        if (!mountedRef.current || !fetched) return;
+        const entries = Object.entries(fetched);
+        if (entries.length === 0) return;
+        setIconMap((prev) => ({ ...prev, ...fetched }));
+      })
+      .catch(() => {
+        for (const key of missing) {
+          iconRequestedRef.current.delete(key);
+        }
+      });
+  }, [iconMap, tauriEnv, visibleRows]);
+
+  // Resolve pending `focus_process(pid)` handoff (expand Background/group, resnap if frozen, select & scroll)
+  useEffect(() => {
+    if (pendingFocusPid === null) {
+      focusRefreshAttemptedPidRef.current = null;
+      return;
+    }
+    if (!procSnapshot) return;
+    const pid = pendingFocusPid;
+    const res = resolveProcessTargetForFocus(pid, procSnapshot.processes, viewMode);
+    if (!res.found) {
+      if (tauriEnv && focusRefreshAttemptedPidRef.current !== pid) {
+        focusRefreshAttemptedPidRef.current = pid;
+        void getTaskManagerProcesses(true)
+          .then((snap) => {
+            if (!mountedRef.current) return;
+            if (snap) {
+              pushProcessesSample(snap);
+            } else {
+              focusRefreshAttemptedPidRef.current = null;
+              setPendingFocusPid(null);
+              showToast(`Процесс PID ${pid} не найден или уже завершён`);
+            }
+          })
+          .catch(() => {
+            if (!mountedRef.current) return;
+            focusRefreshAttemptedPidRef.current = null;
+            setPendingFocusPid(null);
+            showToast(`Процесс PID ${pid} не найден или уже завершён`);
+          });
+        return;
+      }
+      focusRefreshAttemptedPidRef.current = null;
+      setPendingFocusPid(null);
+      showToast(`Процесс PID ${pid} не найден или уже завершён`);
+      return;
+    }
+    if (res.category === 'background' && tmSettings.backgroundCollapsed) {
+      void updateTmSettings({ backgroundCollapsed: false });
+      return;
+    }
+    if (res.expandGroupKey && !expandedGroups.has(res.expandGroupKey)) {
+      setExpandedGroups((prev) => {
+        const next = new Set(prev);
+        next.add(res.expandGroupKey!);
+        return next;
+      });
+      return;
+    }
+
+    // Match exact child/process row FIRST; only fall back to group header if no process row exists.
+    let targetIdx = displayedRows.findIndex((r) => r.kind === 'process' && r.entry.pid === pid);
+    if (targetIdx < 0 && isOrderFrozen) {
+      const liveHasExact = liveBuild.rows.some(
+        (r) =>
+          (r.kind === 'process' && r.entry.pid === pid) ||
+          (r.kind === 'group' && (r.primaryPid === pid || r.pids.includes(pid))),
+      );
+      if (liveHasExact) {
+        setFrozenBaseRows(liveBuild.rows);
+        return;
+      }
+    }
+    if (targetIdx < 0) {
+      targetIdx = displayedRows.findIndex(
+        (r) => r.kind === 'group' && (r.primaryPid === pid || r.pids.includes(pid)),
+      );
+    }
+    if (targetIdx >= 0) {
+      const targetRow = displayedRows[targetIdx];
+      setSelectedRowId(targetRow.id);
+      setNav((prev) => ({ ...prev, highlightedPid: pid }));
+      const nextScrollTop = computeScrollTopForListIndex(
+        targetIdx,
+        scrollTop,
+        viewportHeight,
+        rowHeight,
+      );
+      if (tableScrollRef.current) {
+        tableScrollRef.current.scrollTop = nextScrollTop;
+        setScrollTop(nextScrollTop);
+      }
+      focusRefreshAttemptedPidRef.current = null;
+      setPendingFocusPid(null);
+      focusProcessList();
+    }
+  }, [
+    displayedRows,
+    expandedGroups,
+    focusProcessList,
+    isOrderFrozen,
+    liveBuild.rows,
+    pendingFocusPid,
+    procSnapshot,
+    pushProcessesSample,
+    rowHeight,
+    scrollTop,
+    showToast,
+    tauriEnv,
+    tmSettings.backgroundCollapsed,
+    updateTmSettings,
+    viewMode,
+    viewportHeight,
+  ]);
+
+  // On-demand `get_process_details(pid)` strictly for the selected PID when Details drawer is open
+  const helperVm = useMemo(() => deriveHelperViewModel(helperStatus), [helperStatus]);
+
+  // Clear stale details immediately whenever the inspected PID changes
+  useEffect(() => {
+    setDetailsData(null);
+  }, [detailsPid]);
+
+  useEffect(() => {
+    if (!detailsOpen || detailsPid === null) return;
+    const entry = liveProcessesRef.current.find((p) => p.pid === detailsPid);
+    if (!tauriEnv) {
+      if (entry) {
+        setDetailsData(createMockProcessDetails(entry, helperVm.elevatedReady));
+        // Seed mock sparklines cleanly so drawer looks alive immediately in browser preview
+        if (!sparkMapRef.current.has(detailsPid)) {
+          const baseMemMb = entry.memBytes / (1024 * 1024);
+          sparkMapRef.current.set(
+            detailsPid,
+            Array.from({ length: 16 }, (_, i) => ({
+              cpuPct: Math.max(0, Math.min(100, entry.cpuPct + Math.sin(i * 0.6) * 2.4)),
+              memMb: Math.max(1, baseMemMb * (0.97 + (i / 16) * 0.03)),
+              gpuPct: Math.max(0, Math.min(100, entry.gpuPct + Math.cos(i * 0.5) * 1.4)),
+            })),
+          );
+          setSparkTick((t) => t + 1);
+        }
+      } else {
+        setDetailsData(null);
+      }
+      setDetailsLoading(false);
+      return;
+    }
+
+    let active = true;
+    setDetailsData(null);
+    setDetailsLoading(true);
+    void getProcessDetails(detailsPid)
+      .then((det) => {
+        if (active) {
+          setDetailsData(det);
+          setDetailsLoading(false);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setDetailsData(null);
+          setDetailsLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [detailsOpen, detailsPid, helperVm.elevatedReady, tauriEnv]);
+
+  // Clear soft-close fallback banner automatically if the process exited
+  useEffect(() => {
+    if (!softCloseFallback) return;
+    const stillAlive = liveProcesses.some((p) => p.pid === softCloseFallback.pid);
+    if (!stillAlive) {
+      setSoftCloseFallback(null);
+      if (softCloseTimerRef.current !== null) {
+        window.clearTimeout(softCloseTimerRef.current);
+        softCloseTimerRef.current = null;
+      }
+    }
+  }, [liveProcesses, softCloseFallback]);
+
   // Window frame actions
   const handleHide = useCallback(() => {
-    setHelperPanelOpen(false);
+    clearTransientOverlays();
     if (!tauriEnv) {
       setWinState((prev) => ({ ...prev, visible: false }));
       return;
     }
     void hideShellWindow('task_manager').catch(() => {});
-  }, [tauriEnv]);
+  }, [clearTransientOverlays, tauriEnv]);
 
   const handleMinimize = useCallback(() => {
     if (!tauriEnv) return;
@@ -454,60 +1155,13 @@ export const TaskManagerView: React.FC = () => {
     [handleToggleMaximize],
   );
 
-  // Keyboard shortcuts (`1–3`, `Ctrl+Tab`, `Ctrl+L`, `Ctrl+F`, cascading `Esc`)
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const el = event.target as HTMLElement | null;
-      const isEditingInput = Boolean(
-        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable),
-      );
-      const action = resolveTaskManagerShortcut(
-        {
-          key: event.key,
-          ctrlKey: event.ctrlKey,
-          shiftKey: event.shiftKey,
-          altKey: event.altKey,
-          metaKey: event.metaKey,
-          isEditingInput,
-        },
-        {
-          activeSection: nav.section,
-          searchQuery: nav.searchQuery,
-          hasOpenPopover: helperPanelOpen,
-        },
-      );
-      if (!action) return;
-      event.preventDefault();
-      switch (action.type) {
-        case 'switch_section':
-          setNav((prev) => ({ ...prev, section: action.section }));
-          break;
-        case 'focus_search':
-          searchInputRef.current?.focus();
-          searchInputRef.current?.select();
-          break;
-        case 'close_popover':
-          setHelperPanelOpen(false);
-          break;
-        case 'clear_search':
-          setNav((prev) => ({ ...prev, searchQuery: '' }));
-          break;
-        case 'hide_window':
-          handleHide();
-          break;
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleHide, helperPanelOpen, nav.searchQuery, nav.section]);
-
   // Helper management actions
   const runHelperAction = useCallback(
     async (
       kind: 'register' | 'once' | 'unregister' | 'reconnect',
       successMsg: string,
-    ) => {
-      if (helperBusy) return;
+    ): Promise<boolean> => {
+      if (helperBusy) return false;
       setHelperBusy(true);
       try {
         if (!tauriEnv) {
@@ -519,10 +1173,12 @@ export const TaskManagerView: React.FC = () => {
                 : kind === 'unregister'
                   ? createMockHelperStatus('non_admin')
                   : helperStatus;
+          const elev = mockNext.connected && !mockNext.versionMismatch;
           setHelperStatus(mockNext);
-          setTelemetry(createMockUnifiedTelemetry(mockNext.connected && !mockNext.versionMismatch));
+          setTelemetry(createMockUnifiedTelemetry(elev));
+          setProcSnapshot(createMockProcessesSnapshot(elev, 312));
           showToast(successMsg);
-          return;
+          return elev;
         }
         const next =
           kind === 'register'
@@ -533,9 +1189,12 @@ export const TaskManagerView: React.FC = () => {
                 ? await unregisterElevatedHelper()
                 : await reconnectElevatedHelper();
         setHelperStatus(next);
-        showToast(next.connected && !next.versionMismatch ? successMsg : next.lastError ?? successMsg);
+        const ready = next.connected && !next.versionMismatch;
+        showToast(ready ? successMsg : next.lastError ?? successMsg);
+        return ready;
       } catch (err) {
         showToast(formatIpcError(err));
+        return false;
       } finally {
         setHelperBusy(false);
       }
@@ -543,14 +1202,712 @@ export const TaskManagerView: React.FC = () => {
     [helperBusy, helperStatus, showToast, tauriEnv],
   );
 
-  const helperVm = useMemo(() => deriveHelperViewModel(helperStatus), [helperStatus]);
+  // Safe Windows Explorer restart (`AD-2`, `AD-15`)
+  const handleRestartExplorer = useCallback(async () => {
+    if (restartingExplorer) return;
+    setRestartingExplorer(true);
+    try {
+      if (!tauriEnv) {
+        showToast('Проводник Windows перезапущен · открытые папки сохранены');
+        return;
+      }
+      const report = await restartWindowsExplorer();
+      showToast(report.message);
+    } catch (err) {
+      showToast(formatIpcError(err));
+    } finally {
+      setRestartingExplorer(false);
+    }
+  }, [restartingExplorer, showToast, tauriEnv]);
+
+  // Copy helper
+  const handleCopyText = useCallback(
+    (value: string, label: string) => {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText(value)
+          .then(() => showToast(label))
+          .catch(() => showToast(label));
+      } else {
+        showToast(label);
+      }
+    },
+    [showToast],
+  );
+
+  // Open file location in Obsidian Explorer (Epic 2 handoff)
+  const handleOpenLocation = useCallback(
+    (exePath: string) => {
+      if (!tauriEnv) {
+        showToast(`Открытие в Obsidian Explorer: ${exePath}`);
+        return;
+      }
+      void openLocation(exePath).catch((err) => showToast(formatIpcError(err)));
+    },
+    [showToast, tauriEnv],
+  );
+
+  // Execute a process action (with mock fallback, 1.5s soft-close timer, and FR-13 elevation retry)
+  const executeProcessOp = useCallback(
+    async (op: PendingProcessOperation) => {
+      if (!tauriEnv) {
+        // Browser mock simulation exercising all guards & states cleanly
+        const current = liveProcessesRef.current.find((p) => p.pid === op.pid);
+        if (current?.isSelfProtected) {
+          showToast('Защищённый системный процесс PrismBar');
+          return;
+        }
+        if (current?.isPpl) {
+          showToast('Защищено ядром Windows / античитом');
+          return;
+        }
+        if (!helperVm.elevatedReady && (current?.isCritical || op.pid === 1120)) {
+          pendingOpRef.current = op;
+          modalOpenRef.current = true;
+          setModalState({
+            kind: 'elevation_required',
+            processName: op.name,
+            pid: op.pid,
+            actionLabel: actionLabelRu(op),
+          });
+          return;
+        }
+        if (op.kind === 'soft_kill' && op.hasVisibleWindow && current?.isHung) {
+          showToast(`Запрос закрытия отправлен «${op.name}» (ожидание 1.5 с)…`);
+          setSoftCloseFallback({ pid: op.pid, name: op.name, readyForForce: false });
+          if (softCloseTimerRef.current !== null) window.clearTimeout(softCloseTimerRef.current);
+          softCloseTimerRef.current = window.setTimeout(() => {
+            setSoftCloseFallback({ pid: op.pid, name: op.name, readyForForce: true });
+          }, 1500);
+          return;
+        }
+        if (op.kind === 'soft_kill' || op.kind === 'force_kill' || op.kind === 'kill_tree') {
+          const removeSet = new Set(op.kind === 'kill_tree' ? op.pids : [op.pid]);
+          setProcSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  totalCount: Math.max(0, prev.processes.length - removeSet.size),
+                  processes: prev.processes.filter((p) => !removeSet.has(p.pid)),
+                }
+              : prev,
+          );
+          if (detailsPid !== null && removeSet.has(detailsPid)) {
+            setDetailsOpen(false);
+          }
+          setSoftCloseFallback((cur) => (cur && removeSet.has(cur.pid) ? null : cur));
+          showToast(`Процесс «${op.name}» снят`);
+          return;
+        }
+        if (op.kind === 'suspend_resume') {
+          const nextSusp = Boolean(op.suspend);
+          setProcSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  processes: prev.processes.map((p) =>
+                    p.pid === op.pid ? { ...p, isSuspended: nextSusp } : p,
+                  ),
+                }
+              : prev,
+          );
+          setDetailsData((prev) => (prev && prev.pid === op.pid ? { ...prev, isSuspended: nextSusp } : prev));
+          showToast(
+            nextSusp
+              ? `Процесс «${op.name}» приостановлен`
+              : `Процесс «${op.name}» возобновлён`,
+          );
+          return;
+        }
+        if (op.kind === 'set_priority' && op.priority) {
+          setDetailsData((prev) =>
+            prev && prev.pid === op.pid ? { ...prev, priority: op.priority ?? null } : prev,
+          );
+          showToast(`Приоритет «${op.name}» обновлён`);
+          return;
+        }
+        if (op.kind === 'restart') {
+          showToast(`Процесс «${op.name}» перезапущен (обычные права)`);
+          return;
+        }
+        return;
+      }
+
+      try {
+        let res: ProcessActionResult;
+        switch (op.kind) {
+          case 'soft_kill':
+            if (op.hasVisibleWindow && op.hwnd) {
+              res = await tmSoftCloseProcess(op.pid, op.hwnd);
+              if (res.ok) {
+                showToast(`Запрос закрытия отправлен «${op.name}»`);
+                setSoftCloseFallback({ pid: op.pid, name: op.name, readyForForce: false });
+                if (softCloseTimerRef.current !== null) {
+                  window.clearTimeout(softCloseTimerRef.current);
+                }
+                softCloseTimerRef.current = window.setTimeout(() => {
+                  void (async () => {
+                    let procs = liveProcessesRef.current;
+                    try {
+                      const fresh = await getTaskManagerProcesses(true);
+                      if (mountedRef.current && fresh) {
+                        pushProcessesSample(fresh);
+                        procs = fresh.processes;
+                      }
+                    } catch {
+                      // fall back to latest snapshot
+                    }
+                    if (!mountedRef.current) return;
+                    const stillAlive = procs.some((p) => p.pid === op.pid);
+                    if (stillAlive) {
+                      setSoftCloseFallback({ pid: op.pid, name: op.name, readyForForce: true });
+                    } else {
+                      setSoftCloseFallback(null);
+                    }
+                  })();
+                }, 1500);
+                return;
+              }
+            } else {
+              res = await tmKillProcess(op.pid);
+            }
+            break;
+          case 'force_kill':
+            res = await tmKillProcess(op.pid);
+            setSoftCloseFallback((cur) => (cur?.pid === op.pid ? null : cur));
+            break;
+          case 'kill_tree':
+            res = await tmKillProcessTree(
+              op.pid,
+              op.pids.filter((x) => x !== op.pid),
+            );
+            setSoftCloseFallback((cur) => (cur && op.pids.includes(cur.pid) ? null : cur));
+            break;
+          case 'suspend_resume':
+            res = await tmSuspendResumeProcess(op.pid, Boolean(op.suspend));
+            break;
+          case 'set_priority':
+            res = await tmSetProcessPriority(op.pid, op.priority ?? 'normal');
+            break;
+          case 'restart':
+            res = await tmRestartProcess(op.pid);
+            break;
+        }
+
+        if (res.ok) {
+          showToast(res.message);
+          if (op.kind === 'set_priority' && op.priority && detailsPid === op.pid) {
+            setDetailsData((prev) => (prev ? { ...prev, priority: op.priority ?? null } : prev));
+          }
+          if (op.kind === 'suspend_resume' && detailsPid === op.pid) {
+            setDetailsData((prev) =>
+              prev ? { ...prev, isSuspended: Boolean(op.suspend) } : prev,
+            );
+          }
+          return;
+        }
+
+        if (res.errorCode === 'access_denied' && !helperVm.elevatedReady) {
+          pendingOpRef.current = op;
+          modalOpenRef.current = true;
+          setModalState({
+            kind: 'elevation_required',
+            processName: op.name,
+            pid: op.pid,
+            actionLabel: actionLabelRu(op),
+          });
+          return;
+        }
+
+        showToast(formatProcessActionErrorRu(res.errorCode, res.message));
+      } catch (err) {
+        showToast(formatIpcError(err));
+      }
+    },
+    [detailsPid, helperVm.elevatedReady, pushProcessesSample, showToast, tauriEnv],
+  );
+
+  // Guarded entry point: enforces SelfProtected, PPL, and Critical OS confirmation modal
+  const requestProcessOp = useCallback(
+    (
+      op: PendingProcessOperation,
+      flags: { isSelfProtected: boolean; isCritical: boolean; isPpl: boolean },
+    ) => {
+      if (flags.isSelfProtected) {
+        showToast('Защищённый системный процесс PrismBar');
+        return;
+      }
+      const needsCriticalGuard =
+        (flags.isCritical || isCriticalOsProcess(op.rawName)) &&
+        (op.kind === 'soft_kill' ||
+          op.kind === 'force_kill' ||
+          op.kind === 'kill_tree' ||
+          (op.kind === 'suspend_resume' && op.suspend) ||
+          op.kind === 'restart');
+      if (needsCriticalGuard) {
+        pendingOpRef.current = op;
+        modalOpenRef.current = true;
+        setModalState({
+          kind: 'critical_os',
+          processName: op.name,
+          rawName: op.rawName || op.name,
+          pid: op.pid,
+          actionLabel: actionLabelRu(op),
+        });
+        return;
+      }
+      if (flags.isPpl) {
+        showToast('Защищено ядром Windows / античитом');
+        return;
+      }
+      void executeProcessOp(op);
+    },
+    [executeProcessOp, showToast],
+  );
+
+  const selectedRow = useMemo(
+    () => displayedRows.find((r) => r.id === selectedRowId),
+    [displayedRows, selectedRowId],
+  );
+
+  const buildOpFromRow = useCallback(
+    (
+      row: ProcessVirtualRow,
+      kind: PendingProcessOperation['kind'],
+      extra?: { suspend?: boolean; priority?: ProcessPriorityLevel },
+    ): { op: PendingProcessOperation; flags: { isSelfProtected: boolean; isCritical: boolean; isPpl: boolean } } | null => {
+      if (row.kind === 'section') return null;
+      if (row.kind === 'group') {
+        return {
+          op: {
+            kind,
+            pid: row.primaryPid,
+            pids: row.pids,
+            hwnd: row.hwnd,
+            hasVisibleWindow: row.category === 'apps' && row.hwnd !== null,
+            name: row.name,
+            rawName: row.rawName,
+            ...extra,
+          },
+          flags: {
+            isSelfProtected: row.isSelfProtected,
+            isCritical: row.isCritical,
+            isPpl: row.isPpl,
+          },
+        };
+      }
+      return {
+        op: {
+          kind,
+          pid: row.entry.pid,
+          pids: [row.entry.pid],
+          hwnd: row.entry.hwnd,
+          hasVisibleWindow: row.entry.hasVisibleWindow,
+          name: row.entry.name,
+          rawName: row.entry.rawName,
+          ...extra,
+        },
+        flags: {
+          isSelfProtected: row.entry.isSelfProtected,
+          isCritical: row.entry.isCritical,
+          isPpl: row.entry.isPpl,
+        },
+      };
+    },
+    [],
+  );
+
+  const openDetailsForRow = useCallback((row: ProcessVirtualRow) => {
+    const pid = getRowPrimaryPid(row);
+    if (pid === null) return;
+    setSelectedRowId(row.id);
+    setDetailsPid(pid);
+    setDetailsOpen(true);
+    setNav((prev) => ({ ...prev, highlightedPid: pid }));
+  }, []);
+
+  const toggleGroupExpanded = useCallback((groupKey: string, force?: boolean) => {
+    setExpandedGroups((prev) => {
+      const next = new Set(prev);
+      const currently = next.has(groupKey);
+      const target = force !== undefined ? force : !currently;
+      if (target) next.add(groupKey);
+      else next.delete(groupKey);
+      return next;
+    });
+  }, []);
+
+  const handleSortClick = useCallback(
+    (col: ProcessSortColumn) => {
+      if (sortBy === col) {
+        setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+      } else {
+        setSortBy(col);
+        setSortDir(defaultProcessSortDir(col));
+      }
+    },
+    [sortBy],
+  );
+
+  const toggleManualFreeze = useCallback(() => {
+    setManualFreeze((prev) => {
+      const next = !prev;
+      showToast(
+        next ? 'Заморозка списка активна — порядок строк зафиксирован' : 'Обновление порядка строк возобновлено',
+      );
+      return next;
+    });
+  }, [showToast]);
+
+  // Global keyboard shortcuts (cascading Esc, 1-3, Ctrl+Tab, Ctrl+L, Ctrl+F, /, Space Freeze, Del/Shift+Del, arrows, type-anywhere)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const el = event.target as HTMLElement | null;
+      const isEditingInput = Boolean(
+        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable),
+      );
+      const isInteractiveWidget = Boolean(
+        el &&
+          (el.tagName === 'BUTTON' ||
+            el.tagName === 'A' ||
+            el.tagName === 'SELECT' ||
+            Boolean(
+              el.closest(
+                'button, a, select, [role="button"], [role="tab"], [role="switch"], [role="menuitem"]',
+              ),
+            )),
+      );
+      const action = resolveTaskManagerShortcut(
+        {
+          key: event.key,
+          ctrlKey: event.ctrlKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+          metaKey: event.metaKey,
+          isEditingInput,
+          isInteractiveWidget,
+        },
+        {
+          activeSection: nav.section,
+          searchQuery: nav.searchQuery,
+          hasOpenPopover: helperPanelOpen,
+          hasOpenModal: modalState !== null,
+          hasOpenContextMenu: contextMenu !== null,
+          hasOpenDetails: detailsOpen,
+        },
+      );
+      if (!action) return;
+      event.preventDefault();
+
+      switch (action.type) {
+        case 'switch_section':
+          setNav((prev) => ({ ...prev, section: action.section }));
+          break;
+        case 'focus_search': {
+          const inp = searchInputRef.current;
+          if (inp) {
+            inp.focus({ preventScroll: true });
+            inp.select();
+          }
+          break;
+        }
+        case 'type_to_search': {
+          const inp = searchInputRef.current;
+          if (inp) {
+            inp.focus({ preventScroll: true });
+          }
+          setNav((prev) => ({ ...prev, searchQuery: prev.searchQuery + action.char }));
+          requestAnimationFrame(() => {
+            const cur = searchInputRef.current;
+            if (cur && document.activeElement === cur) {
+              const end = cur.value.length;
+              cur.setSelectionRange(end, end);
+            }
+          });
+          break;
+        }
+        case 'toggle_freeze':
+          toggleManualFreeze();
+          break;
+        case 'move_selection': {
+          const curIdx = displayedRows.findIndex((r) => r.id === selectedRowId);
+          const nextIdx = findSelectableRowIndex(displayedRows, curIdx, action.delta);
+          if (nextIdx >= 0) {
+            const nextRow = displayedRows[nextIdx];
+            setSelectedRowId(nextRow.id);
+            const pid = getRowPrimaryPid(nextRow);
+            if (pid !== null) {
+              setNav((prev) => ({ ...prev, highlightedPid: pid }));
+              if (detailsOpen) setDetailsPid(pid);
+            }
+            const nextScroll = computeScrollTopForListIndex(
+              nextIdx,
+              scrollTop,
+              viewportHeight,
+              rowHeight,
+            );
+            if (tableScrollRef.current && nextScroll !== scrollTop) {
+              tableScrollRef.current.scrollTop = nextScroll;
+              setScrollTop(nextScroll);
+            }
+          }
+          break;
+        }
+        case 'expand_group':
+          if (selectedRow?.kind === 'group' && !selectedRow.expanded) {
+            toggleGroupExpanded(selectedRow.groupKey, true);
+          }
+          break;
+        case 'collapse_group':
+          if (selectedRow?.kind === 'group' && selectedRow.expanded) {
+            toggleGroupExpanded(selectedRow.groupKey, false);
+          } else if (selectedRow?.kind === 'process' && selectedRow.parentGroupKey) {
+            toggleGroupExpanded(selectedRow.parentGroupKey, false);
+            setSelectedRowId(selectedRow.parentGroupKey);
+          }
+          break;
+        case 'open_details':
+          if (selectedRow && selectedRow.kind !== 'section') {
+            openDetailsForRow(selectedRow);
+          }
+          break;
+        case 'soft_kill':
+          if (selectedRow) {
+            const built = buildOpFromRow(selectedRow, 'soft_kill');
+            if (built) requestProcessOp(built.op, built.flags);
+          }
+          break;
+        case 'kill_tree':
+          if (selectedRow) {
+            const built = buildOpFromRow(selectedRow, 'kill_tree');
+            if (built) requestProcessOp(built.op, built.flags);
+          }
+          break;
+        case 'close_modal':
+          if (!helperBusy) {
+            modalOpenRef.current = false;
+            setModalState(null);
+            pendingOpRef.current = null;
+            focusProcessList();
+          }
+          break;
+        case 'close_context_menu':
+          contextMenuOpenRef.current = false;
+          setContextMenu(null);
+          focusProcessList();
+          break;
+        case 'close_popover':
+          setHelperPanelOpen(false);
+          focusProcessList();
+          break;
+        case 'clear_search':
+          setNav((prev) => ({ ...prev, searchQuery: '' }));
+          focusProcessList();
+          break;
+        case 'close_details':
+          setDetailsOpen(false);
+          focusProcessList();
+          break;
+        case 'hide_window':
+          handleHide();
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    buildOpFromRow,
+    contextMenu,
+    detailsOpen,
+    displayedRows,
+    focusProcessList,
+    handleHide,
+    helperBusy,
+    helperPanelOpen,
+    modalState,
+    nav.searchQuery,
+    nav.section,
+    openDetailsForRow,
+    requestProcessOp,
+    rowHeight,
+    scrollTop,
+    selectedRow,
+    selectedRowId,
+    toggleGroupExpanded,
+    toggleManualFreeze,
+    viewportHeight,
+  ]);
+
+  // Context menu action dispatcher
+  const handleContextAction = useCallback(
+    (action: ProcessContextActionId) => {
+      if (!contextMenu) return;
+      const t = contextMenu.target;
+      const row = displayedRows.find(
+        (r) =>
+          (r.kind === 'group' && r.primaryPid === t.pid && t.isGroup) ||
+          (r.kind === 'process' && r.entry.pid === t.pid),
+      );
+      switch (action) {
+        case 'details':
+          setDetailsPid(t.pid);
+          setDetailsOpen(true);
+          break;
+        case 'open-location':
+          if (t.exePath) handleOpenLocation(t.exePath);
+          break;
+        case 'suspend-resume':
+          requestProcessOp(
+            {
+              kind: 'suspend_resume',
+              pid: t.pid,
+              pids: t.pids,
+              hwnd: null,
+              hasVisibleWindow: false,
+              name: t.name,
+              rawName: t.rawName,
+              suspend: !t.isSuspended,
+            },
+            { isSelfProtected: t.isSelfProtected, isCritical: t.isCritical, isPpl: t.isPpl },
+          );
+          break;
+        case 'restart':
+          requestProcessOp(
+            {
+              kind: 'restart',
+              pid: t.pid,
+              pids: [t.pid],
+              hwnd: null,
+              hasVisibleWindow: false,
+              name: t.name,
+              rawName: t.rawName,
+            },
+            { isSelfProtected: t.isSelfProtected, isCritical: t.isCritical, isPpl: t.isPpl },
+          );
+          break;
+        case 'copy-pid':
+          handleCopyText(String(t.pid), `PID ${t.pid} скопирован`);
+          break;
+        case 'copy-path':
+          if (t.exePath) handleCopyText(t.exePath, 'Путь файла скопирован');
+          break;
+        case 'soft-kill': {
+          const built = row ? buildOpFromRow(row, 'soft_kill') : null;
+          if (built) requestProcessOp(built.op, built.flags);
+          else {
+            requestProcessOp(
+              {
+                kind: 'soft_kill',
+                pid: t.pid,
+                pids: t.pids,
+                hwnd: null,
+                hasVisibleWindow: false,
+                name: t.name,
+                rawName: t.rawName,
+              },
+              { isSelfProtected: t.isSelfProtected, isCritical: t.isCritical, isPpl: t.isPpl },
+            );
+          }
+          break;
+        }
+        case 'kill-tree': {
+          const built = row ? buildOpFromRow(row, 'kill_tree') : null;
+          if (built) requestProcessOp(built.op, built.flags);
+          else {
+            requestProcessOp(
+              {
+                kind: 'kill_tree',
+                pid: t.pid,
+                pids: t.pids,
+                hwnd: null,
+                hasVisibleWindow: false,
+                name: t.name,
+                rawName: t.rawName,
+              },
+              { isSelfProtected: t.isSelfProtected, isCritical: t.isCritical, isPpl: t.isPpl },
+            );
+          }
+          break;
+        }
+      }
+      contextMenuOpenRef.current = false;
+      if (!modalOpenRef.current) {
+        focusProcessList();
+      }
+    },
+    [
+      buildOpFromRow,
+      contextMenu,
+      displayedRows,
+      focusProcessList,
+      handleCopyText,
+      handleOpenLocation,
+      requestProcessOp,
+    ],
+  );
+
+  const handleContextPriority = useCallback(
+    (priority: ProcessPriorityLevel) => {
+      if (!contextMenu) return;
+      const t = contextMenu.target;
+      requestProcessOp(
+        {
+          kind: 'set_priority',
+          pid: t.pid,
+          pids: [t.pid],
+          hwnd: null,
+          hasVisibleWindow: false,
+          name: t.name,
+          rawName: t.rawName,
+          priority,
+        },
+        { isSelfProtected: t.isSelfProtected, isCritical: t.isCritical, isPpl: t.isPpl },
+      );
+      contextMenuOpenRef.current = false;
+      if (!modalOpenRef.current) {
+        focusProcessList();
+      }
+    },
+    [contextMenu, focusProcessList, requestProcessOp],
+  );
+
+  // Selected Details drawer process entry + sparkline history
+  const detailsEntry = useMemo<ProcessEntry | null>(() => {
+    if (detailsPid === null) return null;
+    const live = liveProcesses.find((p) => p.pid === detailsPid);
+    if (live) return live;
+    // Fallback to frozen row entry if process exited while frozen
+    const frozenRow = displayedRows.find(
+      (r) => r.kind === 'process' && r.entry.pid === detailsPid,
+    );
+    if (frozenRow && frozenRow.kind === 'process') return frozenRow.entry;
+    return null;
+  }, [detailsPid, displayedRows, liveProcesses]);
+
+  const detailsExited = useMemo(
+    () =>
+      detailsPid !== null &&
+      liveProcesses.length > 0 &&
+      !liveProcesses.some((p) => p.pid === detailsPid),
+    [detailsPid, liveProcesses],
+  );
+
+  const detailsGroupPids = useMemo<number[] | null>(() => {
+    if (selectedRow?.kind === 'group' && selectedRow.primaryPid === detailsPid) {
+      return selectedRow.pids;
+    }
+    return null;
+  }, [detailsPid, selectedRow]);
+
+  const detailsSparkHistory = useMemo<ProcessSparkSample[]>(() => {
+    void sparkTick;
+    if (detailsPid === null) return [];
+    return sparkMapRef.current.get(detailsPid) ?? [];
+  }, [detailsPid, sparkTick]);
+
   const stripCells = useMemo(
     () => buildTelemetryStripCells(telemetry, helperVm.elevatedReady),
     [telemetry, helperVm.elevatedReady],
-  );
-  const filteredProcesses = useMemo(
-    () => filterTopProcesses(telemetry?.topProcesses ?? [], nav.searchQuery),
-    [nav.searchQuery, telemetry?.topProcesses],
   );
 
   const activeSectionMeta = useMemo(
@@ -558,7 +1915,7 @@ export const TaskManagerView: React.FC = () => {
     [nav.section],
   );
 
-  // Rolling SVG series for Performance view
+  // Rolling SVG series for Performance view (preserved cleanly from Story 3.1)
   const chartModel = useMemo(() => {
     const pts = history.length > 0 ? history : telemetry ? [telemetry] : [];
     const values = pts.map((item) => {
@@ -635,13 +1992,233 @@ export const TaskManagerView: React.FC = () => {
 
   const navBadgeFor = (section: TaskManagerSection): string => {
     if (section === 'processes') {
-      return telemetry ? String(telemetry.totalProcessCount) : '—';
+      const count = procSnapshot?.totalCount ?? telemetry?.totalProcessCount;
+      return count !== undefined ? String(count) : '—';
     }
     if (section === 'performance') {
       return telemetry ? `${telemetry.cpuPct}%` : '—';
     }
     if (section === 'locks') return 'Ctrl+L';
     return '—';
+  };
+
+  const sortIndicator = (col: ProcessSortColumn): string => {
+    if (sortBy !== col) return '';
+    return sortDir === 'asc' ? ' ▲' : ' ▼';
+  };
+
+  const renderProcessRow = (row: ProcessVirtualRow) => {
+    if (row.kind === 'section') {
+      return (
+        <div
+          key={row.id}
+          className={`tm-proc-section${row.collapsible ? ' is-collapsible' : ''}`}
+          role="row"
+          style={{ height: `${rowHeight}px` }}
+          onClick={
+            row.collapsible
+              ? () =>
+                  void updateTmSettings({
+                    backgroundCollapsed: !tmSettings.backgroundCollapsed,
+                  })
+              : undefined
+          }
+        >
+          {row.collapsible && (
+            <span
+              className={`tm-chev-btn${row.collapsed ? '' : ' is-open'}`}
+              aria-hidden="true"
+            >
+              <ChevronRightSmall />
+            </span>
+          )}
+          <span>
+            {row.label} ({row.count})
+          </span>
+        </div>
+      );
+    }
+
+    const isGroup = row.kind === 'group';
+    const pid = isGroup ? row.primaryPid : row.entry.pid;
+    const name = isGroup ? row.name : row.entry.name;
+    const rawName = isGroup ? row.rawName : row.entry.rawName;
+    const windowTitle = isGroup ? row.windowTitle : row.entry.windowTitle;
+    const iconKey = isGroup ? row.iconKey : row.entry.iconKey;
+    const iconUri = iconKey ? iconMap[iconKey] ?? null : null;
+    const cpuPct = isGroup ? row.cpuPct : row.entry.cpuPct;
+    const memBytes = isGroup ? row.memBytes : row.entry.memBytes;
+    const gpuPct = isGroup ? row.gpuPct : row.entry.gpuPct;
+    const vramBytes = isGroup ? row.vramBytes : row.entry.vramBytes;
+    const usesGpu = isGroup ? row.usesGpu : row.entry.usesGpu;
+    const diskBps = isGroup
+      ? row.diskBytesPerSec
+      : row.entry.diskReadBytesPerSec + row.entry.diskWriteBytesPerSec;
+    const netBps = isGroup ? row.netBytesPerSec : row.entry.netBytesPerSec;
+    const isHung = isGroup ? row.isHung : row.entry.isHung;
+    const isSuspended = isGroup ? row.isSuspended : row.entry.isSuspended;
+    const isPpl = isGroup ? row.isPpl : row.entry.isPpl;
+    const isCritical = isGroup ? row.isCritical : row.entry.isCritical;
+    const isSelfProtected = isGroup ? row.isSelfProtected : row.entry.isSelfProtected;
+    const exited = row.exited;
+    const isChild = !isGroup && row.isChild;
+    const isSelected = selectedRowId === row.id;
+
+    const subtitle =
+      isChild && windowTitle && windowTitle !== name
+        ? windowTitle
+        : isChild && rawName
+          ? rawName
+          : !isGroup && windowTitle && windowTitle !== name
+            ? windowTitle
+            : null;
+
+    const cpuHeat = cpuPct >= 5 ? Math.min(1, cpuPct / 100) : 0;
+    const ramGb = memBytes / (1024 * 1024 * 1024);
+    const ramHeat = ramGb >= 0.8 ? Math.min(1, ramGb / 8) : 0;
+    const gpuHeat = gpuPct >= 5 ? Math.min(1, gpuPct / 100) : 0;
+    const vramShort = formatVramShortRu(vramBytes);
+    const gpuDisplay = usesGpu
+      ? gpuPct >= 0.1
+        ? `${gpuPct.toFixed(1)}%`
+        : vramShort || 'Акт.'
+      : '0%';
+
+    return (
+      <div
+        key={row.id}
+        role="row"
+        aria-selected={isSelected}
+        data-row-id={row.id}
+        data-pid={pid}
+        className={`tm-proc-row${isSelected ? ' is-selected' : ''}${isChild ? ' is-child' : ''}${
+          isHung ? ' is-hung' : ''
+        }${isSuspended ? ' is-suspended' : ''}${exited ? ' is-exited' : ''}`}
+        style={{ height: `${rowHeight}px` }}
+        onClick={() => openDetailsForRow(row)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setSelectedRowId(row.id);
+          contextMenuOpenRef.current = true;
+          setContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            target: {
+              pid,
+              pids: isGroup ? row.pids : [pid],
+              name,
+              rawName,
+              exePath: isGroup ? row.exePath : row.entry.exePath,
+              isGroup,
+              isSuspended,
+              isCritical,
+              isPpl,
+              isSelfProtected,
+              exited,
+              currentPriority: detailsData?.pid === pid ? detailsData.priority : null,
+            },
+          });
+        }}
+      >
+        <div className="tm-proc-name-cell">
+          {isGroup ? (
+            <button
+              type="button"
+              className={`tm-chev-btn${row.expanded ? ' is-open' : ''}`}
+              aria-label={row.expanded ? 'Свернуть группу' : 'Раскрыть группу'}
+              aria-expanded={row.expanded}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleGroupExpanded(row.groupKey);
+              }}
+            >
+              <ChevronRightSmall />
+            </button>
+          ) : (
+            <span className="tm-chev-spacer" aria-hidden="true" />
+          )}
+
+          <span className="tm-proc-icon" aria-hidden="true">
+            {iconUri ? (
+              <img src={iconUri} alt="" className="native-ic-xs" draggable={false} />
+            ) : (
+              <GenericProcessGlyph />
+            )}
+          </span>
+
+          <span className="tm-proc-title-group">
+            <span className="tm-proc-title">{name}</span>
+            {isGroup && <span className="tm-proc-count-badge">{row.count}</span>}
+            {subtitle && <span className="tm-proc-sub">{subtitle}</span>}
+          </span>
+
+          {exited && <span className="tm-badge is-neutral">Завершён</span>}
+          {!exited && isSuspended && <span className="tm-badge is-warn">Пауза</span>}
+          {!exited && isPpl && <span className="tm-badge is-neutral">PPL</span>}
+          {!exited && isHung && (
+            <>
+              <span className="tm-badge is-danger">Не отвечает</span>
+              <button
+                type="button"
+                className="tm-inline-kill"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const built = buildOpFromRow(row, 'soft_kill');
+                  if (built) requestProcessOp(built.op, built.flags);
+                }}
+              >
+                Снять
+              </button>
+            </>
+          )}
+        </div>
+
+        <span className="tm-num tm-col-pid">{pid}</span>
+
+        <span className={`tm-num tm-heat-cell${cpuPct >= 10 ? ' is-hot' : ''}`}>
+          {cpuHeat > 0 && (
+            <span
+              className="tm-heat-bar"
+              aria-hidden="true"
+              style={{ transform: `scaleX(${cpuHeat.toFixed(3)})` }}
+            />
+          )}
+          <span className="tm-heat-val">{cpuPct.toFixed(1)}%</span>
+        </span>
+
+        <span className={`tm-num tm-heat-cell${ramGb >= 2 ? ' is-hot' : ''}`}>
+          {ramHeat > 0 && (
+            <span
+              className="tm-heat-bar"
+              aria-hidden="true"
+              style={{ transform: `scaleX(${ramHeat.toFixed(3)})` }}
+            />
+          )}
+          <span className="tm-heat-val">{formatMemoryMbRu(memBytes)}</span>
+        </span>
+
+        <span
+          className={`tm-num tm-heat-cell${gpuPct >= 10 ? ' is-hot' : ''}`}
+          title={vramShort ? `VRAM: ${vramShort}` : undefined}
+        >
+          {gpuHeat > 0 && (
+            <span
+              className="tm-heat-bar"
+              aria-hidden="true"
+              style={{ transform: `scaleX(${gpuHeat.toFixed(3)})` }}
+            />
+          )}
+          <span className="tm-heat-val">{gpuDisplay}</span>
+        </span>
+
+        <span className={`tm-num tm-col-disk${diskBps >= 5 * 1024 * 1024 ? ' is-hot' : ''}`}>
+          {formatProcessDiskRu(diskBps)}
+        </span>
+
+        <span className="tm-num tm-col-net">{formatProcessNetRu(netBps)}</span>
+      </div>
+    );
   };
 
   return (
@@ -742,14 +2319,30 @@ export const TaskManagerView: React.FC = () => {
             </button>
 
             {!tmSettings.sidebarCollapsed && (
-              <button
-                type="button"
-                className="tm-btn"
-                style={{ width: '100%' }}
-                onClick={handleOpenNative}
-              >
-                Штатный Диспетчер Windows
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="tm-btn"
+                  style={{ width: '100%' }}
+                  title="Перезапустить Проводник Windows"
+                  aria-label="Перезапустить Проводник Windows"
+                  disabled={restartingExplorer}
+                  onClick={() => void handleRestartExplorer()}
+                >
+                  <span className="tm-btn-text">
+                    {restartingExplorer ? 'Перезапуск…' : 'Перезапуск Проводника'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="tm-btn tm-btn-subtle"
+                  style={{ width: '100%' }}
+                  title="Штатный Диспетчер Windows"
+                  onClick={handleOpenNative}
+                >
+                  <span className="tm-btn-text">Штатный Диспетчер Windows</span>
+                </button>
+              </>
             )}
           </div>
         </aside>
@@ -783,15 +2376,18 @@ export const TaskManagerView: React.FC = () => {
                 className="tm-search-input"
                 value={nav.searchQuery}
                 onChange={(e) => setNav((prev) => ({ ...prev, searchQuery: e.target.value }))}
-                placeholder="Имя процесса или PID (Ctrl+F)..."
-                aria-label="Поиск процессов"
+                placeholder="Имя, PID, путь или :порт (Ctrl+F)…"
+                aria-label="Поиск процессов или портов"
               />
               {nav.searchQuery && (
                 <button
                   type="button"
                   className="tm-search-clear"
                   aria-label="Очистить поиск"
-                  onClick={() => setNav((prev) => ({ ...prev, searchQuery: '' }))}
+                  onClick={() => {
+                    setNav((prev) => ({ ...prev, searchQuery: '' }));
+                    focusProcessList();
+                  }}
                 >
                   <CloseWindowIcon className="ic12" />
                 </button>
@@ -799,6 +2395,19 @@ export const TaskManagerView: React.FC = () => {
             </div>
 
             <div className="tm-topbar-right" data-no-drag="true">
+              {nav.section === 'processes' && (
+                <button
+                  type="button"
+                  className={`tm-btn tm-btn-freeze${manualFreeze ? ' is-active' : ''}`}
+                  aria-pressed={manualFreeze}
+                  title="Заморозка списка (Пробел)"
+                  onClick={toggleManualFreeze}
+                >
+                  <FreezeGlyph />
+                  <span className="tm-freeze-label">Заморозка списка</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 className="shell-win-btn"
@@ -875,7 +2484,7 @@ export const TaskManagerView: React.FC = () => {
             </div>
           )}
 
-          {/* MAIN WORKSPACE BODY WITH <70% SCRIM GUARD */}
+          {/* MAIN WORKSPACE BODY WITH <70% SCRIM GUARD & 0PX-REFLOW DETAILS DRAWER */}
           <main className="tm-body obs-scrim-surface">
             {/* FLAT 5-METRIC TONAL TELEMETRY STRIP (DESIGN.md) */}
             <div className="tm-telemetry-strip" role="region" aria-label="Сводка телеметрии">
@@ -901,105 +2510,227 @@ export const TaskManagerView: React.FC = () => {
               })}
             </div>
 
-            {/* VIEW 1: PROCESSES */}
+            {/* VIEW 1: FULL PROCESSES WORKSPACE */}
             {nav.section === 'processes' && (
               <>
                 <div className="tm-subbar">
-                  <div className="tm-subbar-meta">
-                    <span className="tm-mono">
-                      Процессы: {telemetry ? telemetry.totalProcessCount : '—'}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tm-mono">{formatPollIntervalLabel(tmSettings.pollIntervalMs)}</span>
-                    {!helperVm.elevatedReady && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>Обычный режим (сеть по процессам: —)</span>
-                      </>
-                    )}
+                  <div className="tm-chip-row" role="tablist" aria-label="Фильтры процессов">
+                    {PROCESS_FILTER_CHIPS.map((chip) => {
+                      const count = liveBuild.chipCounts[chip.id];
+                      const active = filterChip === chip.id;
+                      return (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          className={`tm-chip${active ? ' is-active' : ''}${
+                            chip.id === 'hung' && count > 0 ? ' is-hung-alert' : ''
+                          }`}
+                          onClick={() => setFilterChip(chip.id)}
+                        >
+                          <span>{chip.label}</span>
+                          <span className="tm-mono tm-chip-count">{count}</span>
+                        </button>
+                      );
+                    })}
                   </div>
 
-                  <div className="tm-seg" role="group" aria-label="Частота опроса">
-                    {TASK_MANAGER_POLL_OPTIONS.map((opt) => (
+                  <div className="tm-subbar-controls">
+                    <div className="tm-seg" role="group" aria-label="Режим списка процессов">
                       <button
-                        key={opt.ms}
                         type="button"
-                        className={`tm-seg-btn${tmSettings.pollIntervalMs === opt.ms ? ' is-active' : ''}`}
-                        onClick={() => handlePollRateSelect(opt.ms)}
+                        className={`tm-seg-btn${viewMode === 'grouped' ? ' is-active' : ''}`}
+                        onClick={() => void updateTmSettings({ processesViewMode: 'grouped' })}
                       >
-                        {opt.shortLabel}
+                        Группы
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        className={`tm-seg-btn${viewMode === 'flat' ? ' is-active' : ''}`}
+                        onClick={() => void updateTmSettings({ processesViewMode: 'flat' })}
+                      >
+                        Плоский
+                      </button>
+                    </div>
+
+                    <div className="tm-seg" role="group" aria-label="Частота опроса">
+                      {TASK_MANAGER_POLL_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.ms}
+                          type="button"
+                          className={`tm-seg-btn${tmSettings.pollIntervalMs === opt.ms ? ' is-active' : ''}`}
+                          onClick={() => handlePollRateSelect(opt.ms)}
+                        >
+                          {opt.shortLabel}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
-                <div className="tm-scroll">
-                  <div className="tm-proc-head">
-                    <span>Имя процесса</span>
-                    <span>PID</span>
-                    <span>ЦП %</span>
-                    <span>ОЗУ</span>
-                    <span className="tm-col-gpu">ГП / VRAM</span>
-                    <span className="tm-col-net">Сеть</span>
-                  </div>
-
-                  {filteredProcesses.length === 0 ? (
-                    <div className="tm-empty">
-                      <span>
-                        {nav.searchQuery.trim()
-                          ? 'По запросу процессы не найдены'
-                          : 'Сбор активных процессов…'}
-                      </span>
-                      {nav.searchQuery.trim() && (
-                        <button
-                          type="button"
-                          className="tm-btn"
-                          onClick={() => setNav((prev) => ({ ...prev, searchQuery: '' }))}
-                        >
-                          Сбросить поиск
-                        </button>
-                      )}
+                {/* 1.5s Soft-Close Force Fallback Bar */}
+                {softCloseFallback?.readyForForce && (
+                  <div className="tm-force-bar" role="alert">
+                    <span>
+                      Процесс <strong>{softCloseFallback.name}</strong> (PID{' '}
+                      <span className="tm-mono">{softCloseFallback.pid}</span>) не закрылся за 1.5 с
+                    </span>
+                    <div className="tm-force-bar-actions">
+                      <button
+                        type="button"
+                        className="tm-btn tm-btn-danger tm-btn-xs"
+                        onClick={() => {
+                          const target = liveProcesses.find((p) => p.pid === softCloseFallback.pid);
+                          requestProcessOp(
+                            {
+                              kind: 'force_kill',
+                              pid: softCloseFallback.pid,
+                              pids: [softCloseFallback.pid],
+                              hwnd: target?.hwnd ?? null,
+                              hasVisibleWindow: target?.hasVisibleWindow ?? false,
+                              name: softCloseFallback.name,
+                              rawName: target?.rawName ?? softCloseFallback.name,
+                            },
+                            {
+                              isSelfProtected: target?.isSelfProtected ?? false,
+                              isCritical: target?.isCritical ?? false,
+                              isPpl: target?.isPpl ?? false,
+                            },
+                          );
+                        }}
+                      >
+                        Принудительно снять
+                      </button>
+                      <button
+                        type="button"
+                        className="tm-search-clear"
+                        aria-label="Скрыть уведомление"
+                        onClick={() => setSoftCloseFallback(null)}
+                      >
+                        <CloseWindowIcon className="ic12" />
+                      </button>
                     </div>
-                  ) : (
-                    filteredProcesses.map((proc) => {
-                      const isSel =
-                        nav.highlightedPid !== null &&
-                        (proc.pid === nav.highlightedPid || proc.pids.includes(nav.highlightedPid));
-                      const gpuCell = proc.usesGpu
-                        ? proc.vramGb > 0
-                          ? `${proc.vramGb.toFixed(1)} ГБ`
-                          : 'Активен'
-                        : '—';
-                      return (
-                        <div
-                          key={`${proc.name}-${proc.pid}`}
-                          className={`tm-proc-row${isSel ? ' is-selected' : ''}`}
-                          onClick={() =>
-                            setNav((prev) => ({ ...prev, highlightedPid: proc.pid }))
-                          }
-                        >
-                          <div className="tm-proc-name-cell">
-                            <span className="tm-proc-title">{proc.name}</span>
-                            {proc.pids.length > 1 && (
-                              <span className="tm-proc-count-badge">{proc.pids.length}</span>
-                            )}
-                          </div>
-                          <span className="tm-num">{proc.pid}</span>
-                          <span className={`tm-num${proc.cpuPct >= 10 ? ' is-hot' : ''}`}>
-                            {proc.cpuPct}%
-                          </span>
-                          <span className="tm-num">{proc.memGb.toFixed(1)} ГБ</span>
-                          <span className="tm-num tm-col-gpu">{gpuCell}</span>
-                          <span className="tm-num tm-col-net">—</span>
-                        </div>
-                      );
-                    })
-                  )}
+                  </div>
+                )}
+
+                {/* Fixed Sortable Table Header */}
+                <div className="tm-proc-head-wrap">
+                  <div className="tm-proc-head" role="row">
+                    <button
+                      type="button"
+                      className={`tm-col-sort is-left${sortBy === 'name' ? ' is-sorted' : ''}`}
+                      onClick={() => handleSortClick('name')}
+                    >
+                      Имя процесса{sortIndicator('name')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tm-col-sort tm-col-pid${sortBy === 'pid' ? ' is-sorted' : ''}`}
+                      onClick={() => handleSortClick('pid')}
+                    >
+                      PID{sortIndicator('pid')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tm-col-sort${sortBy === 'cpu' ? ' is-sorted' : ''}`}
+                      onClick={() => handleSortClick('cpu')}
+                    >
+                      ЦП %{sortIndicator('cpu')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tm-col-sort${sortBy === 'ram' ? ' is-sorted' : ''}`}
+                      onClick={() => handleSortClick('ram')}
+                    >
+                      ОЗУ{sortIndicator('ram')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tm-col-sort${sortBy === 'gpu' ? ' is-sorted' : ''}`}
+                      onClick={() => handleSortClick('gpu')}
+                    >
+                      ГП %{sortIndicator('gpu')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tm-col-sort tm-col-disk${sortBy === 'disk' ? ' is-sorted' : ''}`}
+                      onClick={() => handleSortClick('disk')}
+                    >
+                      Диск{sortIndicator('disk')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tm-col-sort tm-col-net${sortBy === 'net' ? ' is-sorted' : ''}`}
+                      onClick={() => handleSortClick('net')}
+                    >
+                      Сеть{sortIndicator('net')}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Virtualized Process List Scroll Container */}
+                <div
+                  ref={tableScrollRef}
+                  className="tm-table-scroll"
+                  onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+                  onMouseEnter={() => setPointerOverTable(true)}
+                  onMouseLeave={() => setPointerOverTable(false)}
+                >
+                  <div
+                    ref={procListRef}
+                    className="tm-proc-list"
+                    role="grid"
+                    tabIndex={0}
+                    aria-label="Список процессов"
+                    aria-rowcount={displayedRows.length}
+                  >
+                    {displayedRows.length === 0 ? (
+                      <div className="tm-empty">
+                        <span>
+                          {nav.searchQuery.trim() || filterChip !== 'all'
+                            ? 'По текущему фильтру процессы не найдены'
+                            : 'Сбор активных процессов…'}
+                        </span>
+                        {(nav.searchQuery.trim() || filterChip !== 'all') && (
+                          <button
+                            type="button"
+                            className="tm-btn"
+                            onClick={() => {
+                              setNav((prev) => ({ ...prev, searchQuery: '' }));
+                              setFilterChip('all');
+                              focusProcessList();
+                            }}
+                          >
+                            Сбросить поиск
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        {virtualRange.topSpacerPx > 0 && (
+                          <div
+                            className="tm-virtual-spacer"
+                            style={{ height: `${virtualRange.topSpacerPx}px` }}
+                            aria-hidden="true"
+                          />
+                        )}
+                        {visibleRows.map(renderProcessRow)}
+                        {virtualRange.bottomSpacerPx > 0 && (
+                          <div
+                            className="tm-virtual-spacer"
+                            style={{ height: `${virtualRange.bottomSpacerPx}px` }}
+                            aria-hidden="true"
+                          />
+                        )}
+                      </>
+                    )}
+                  </div>
                 </div>
               </>
             )}
 
-            {/* VIEW 2: PERFORMANCE */}
+            {/* VIEW 2: PERFORMANCE (Preserved from Story 3.1 + wired focus_process Top-3) */}
             {nav.section === 'performance' && (
               <div className="tm-scroll">
                 <div className="tm-stack">
@@ -1083,12 +2814,7 @@ export const TaskManagerView: React.FC = () => {
                           type="button"
                           className="tm-consumer-btn"
                           onClick={() =>
-                            setNav((prev) => ({
-                              ...prev,
-                              section: 'processes',
-                              highlightedPid: p.pid,
-                              searchQuery: p.name,
-                            }))
+                            applyHandoff({ kind: 'focus_process', pid: p.pid })
                           }
                         >
                           <span>{p.name}</span>
@@ -1288,6 +3014,121 @@ export const TaskManagerView: React.FC = () => {
               </div>
             )}
 
+            {/* 0PX-REFLOW FLOATING DETAILS DRAWER (`340px`, `0.97` opacity, `translate3d`) */}
+            <ProcessDetailsDrawer
+              open={nav.section === 'processes' && detailsOpen && detailsEntry !== null}
+              entry={detailsEntry}
+              details={detailsData}
+              loading={detailsLoading}
+              exited={detailsExited}
+              iconUri={detailsEntry?.iconKey ? iconMap[detailsEntry.iconKey] ?? null : null}
+              history={detailsSparkHistory}
+              groupPids={detailsGroupPids}
+              onClose={() => {
+                setDetailsOpen(false);
+                focusProcessList();
+              }}
+              onOpenLocation={handleOpenLocation}
+              onCopyText={handleCopyText}
+              onSetPriority={(pid, priority) => {
+                if (!detailsEntry) return;
+                requestProcessOp(
+                  {
+                    kind: 'set_priority',
+                    pid,
+                    pids: [pid],
+                    hwnd: detailsEntry.hwnd,
+                    hasVisibleWindow: detailsEntry.hasVisibleWindow,
+                    name: detailsEntry.name,
+                    rawName: detailsEntry.rawName,
+                    priority,
+                  },
+                  {
+                    isSelfProtected: detailsEntry.isSelfProtected,
+                    isCritical: detailsEntry.isCritical,
+                    isPpl: detailsEntry.isPpl,
+                  },
+                );
+              }}
+              onSuspendResume={(pid, suspend) => {
+                if (!detailsEntry) return;
+                requestProcessOp(
+                  {
+                    kind: 'suspend_resume',
+                    pid,
+                    pids: [pid],
+                    hwnd: detailsEntry.hwnd,
+                    hasVisibleWindow: detailsEntry.hasVisibleWindow,
+                    name: detailsEntry.name,
+                    rawName: detailsEntry.rawName,
+                    suspend,
+                  },
+                  {
+                    isSelfProtected: detailsEntry.isSelfProtected,
+                    isCritical: detailsEntry.isCritical,
+                    isPpl: detailsEntry.isPpl,
+                  },
+                );
+              }}
+              onRestart={(pid) => {
+                if (!detailsEntry) return;
+                requestProcessOp(
+                  {
+                    kind: 'restart',
+                    pid,
+                    pids: [pid],
+                    hwnd: detailsEntry.hwnd,
+                    hasVisibleWindow: detailsEntry.hasVisibleWindow,
+                    name: detailsEntry.name,
+                    rawName: detailsEntry.rawName,
+                  },
+                  {
+                    isSelfProtected: detailsEntry.isSelfProtected,
+                    isCritical: detailsEntry.isCritical,
+                    isPpl: detailsEntry.isPpl,
+                  },
+                );
+              }}
+              onSoftKill={() => {
+                if (!detailsEntry) return;
+                requestProcessOp(
+                  {
+                    kind: 'soft_kill',
+                    pid: detailsEntry.pid,
+                    pids: [detailsEntry.pid],
+                    hwnd: detailsEntry.hwnd,
+                    hasVisibleWindow: detailsEntry.hasVisibleWindow,
+                    name: detailsEntry.name,
+                    rawName: detailsEntry.rawName,
+                  },
+                  {
+                    isSelfProtected: detailsEntry.isSelfProtected,
+                    isCritical: detailsEntry.isCritical,
+                    isPpl: detailsEntry.isPpl,
+                  },
+                );
+              }}
+              onKillTree={() => {
+                if (!detailsEntry) return;
+                requestProcessOp(
+                  {
+                    kind: 'kill_tree',
+                    pid: detailsEntry.pid,
+                    pids: detailsGroupPids ?? [detailsEntry.pid],
+                    hwnd: detailsEntry.hwnd,
+                    hasVisibleWindow: detailsEntry.hasVisibleWindow,
+                    name: detailsEntry.name,
+                    rawName: detailsEntry.rawName,
+                  },
+                  {
+                    isSelfProtected: detailsEntry.isSelfProtected,
+                    isCritical: detailsEntry.isCritical,
+                    isPpl: detailsEntry.isPpl,
+                  },
+                );
+              }}
+            />
+
             {/* ELEVATED HELPER CONTROL POPOVER */}
             {helperPanelOpen && (
               <section
@@ -1301,7 +3142,10 @@ export const TaskManagerView: React.FC = () => {
                     type="button"
                     className="tm-btn tm-btn-subtle"
                     style={{ height: 24, padding: '0 8px' }}
-                    onClick={() => setHelperPanelOpen(false)}
+                    onClick={() => {
+                      setHelperPanelOpen(false);
+                      focusProcessList();
+                    }}
                   >
                     Закрыть
                   </button>
@@ -1436,6 +3280,82 @@ export const TaskManagerView: React.FC = () => {
           </main>
         </div>
       </div>
+
+      {/* 1-LEVEL SLIDING-TRACK CONTEXT MENU */}
+      {contextMenu && (
+        <ProcessContextMenu
+          anchorX={contextMenu.x}
+          anchorY={contextMenu.y}
+          target={contextMenu.target}
+          onAction={handleContextAction}
+          onSetPriority={handleContextPriority}
+          onClose={() => {
+            contextMenuOpenRef.current = false;
+            setContextMenu(null);
+            if (!modalOpenRef.current) {
+              focusProcessList();
+            }
+          }}
+        />
+      )}
+
+      {/* CRITICAL OS PROCESS GUARD & FR-13 ELEVATION MODAL (`file-dialog-modal`) */}
+      {modalState && (
+        <ProcessConfirmModal
+          modal={modalState}
+          busy={helperBusy}
+          onCancel={() => {
+            if (helperBusy) return;
+            modalOpenRef.current = false;
+            setModalState(null);
+            pendingOpRef.current = null;
+            focusProcessList();
+          }}
+          onConfirmCritical={() => {
+            const pending = pendingOpRef.current;
+            pendingOpRef.current = null;
+            modalOpenRef.current = false;
+            setModalState(null);
+            if (pending) {
+              void executeProcessOp(pending);
+            }
+            if (!modalOpenRef.current) {
+              focusProcessList();
+            }
+          }}
+          onEnableAdminPermanent={() => {
+            const pending = pendingOpRef.current;
+            void runHelperAction(
+              'register',
+              'Режим администратора включён без повторных окон UAC',
+            ).then((ok) => {
+              modalOpenRef.current = false;
+              setModalState(null);
+              pendingOpRef.current = null;
+              if (ok && pending) {
+                void executeProcessOp(pending);
+              }
+              if (!modalOpenRef.current) {
+                focusProcessList();
+              }
+            });
+          }}
+          onRunAdminOnce={() => {
+            const pending = pendingOpRef.current;
+            void runHelperAction('once', 'Разовый сеанс администратора запущен').then((ok) => {
+              modalOpenRef.current = false;
+              setModalState(null);
+              pendingOpRef.current = null;
+              if (ok && pending) {
+                void executeProcessOp(pending);
+              }
+              if (!modalOpenRef.current) {
+                focusProcessList();
+              }
+            });
+          }}
+        />
+      )}
     </div>
   );
 };

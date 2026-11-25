@@ -1300,6 +1300,91 @@ fn get_unified_telemetry(
 }
 
 #[tauri::command]
+fn get_task_manager_processes(
+    _force_refresh: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "timestampMs": now_ms(),
+        "totalCount": 0,
+        "etwNetAvailable": false,
+        "processes": [],
+    }))
+}
+
+#[tauri::command]
+fn get_process_details(_pid: u32) -> Result<serde_json::Value, String> {
+    Err("Инспекция процессов Obsidian Task Manager доступна только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_soft_close_process(_pid: u32, _hwnd: Option<isize>) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "ok": false,
+        "errorCode": "invalid_request",
+        "message": "Управление процессами доступно только на Windows",
+        "affectedPids": [],
+    }))
+}
+
+#[tauri::command]
+fn tm_kill_process(_pid: u32) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "ok": false,
+        "errorCode": "invalid_request",
+        "message": "Управление процессами доступно только на Windows",
+        "affectedPids": [],
+    }))
+}
+
+#[tauri::command]
+fn tm_kill_process_tree(
+    _pid: u32,
+    _extra_pids: Option<Vec<u32>>,
+) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "ok": false,
+        "errorCode": "invalid_request",
+        "message": "Управление процессами доступно только на Windows",
+        "affectedPids": [],
+    }))
+}
+
+#[tauri::command]
+fn tm_suspend_resume_process(_pid: u32, _suspend: bool) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "ok": false,
+        "errorCode": "invalid_request",
+        "message": "Управление процессами доступно только на Windows",
+        "affectedPids": [],
+    }))
+}
+
+#[tauri::command]
+fn tm_set_process_priority(_pid: u32, _priority: String) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "ok": false,
+        "errorCode": "invalid_request",
+        "message": "Управление процессами доступно только на Windows",
+        "affectedPids": [],
+    }))
+}
+
+#[tauri::command]
+fn tm_restart_process(_pid: u32) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "ok": false,
+        "errorCode": "invalid_request",
+        "message": "Управление процессами доступно только на Windows",
+        "affectedPids": [],
+    }))
+}
+
+#[tauri::command]
+fn restart_windows_explorer() -> Result<serde_json::Value, String> {
+    Err("Перезапуск explorer.exe доступен только на Windows".to_string())
+}
+
+#[tauri::command]
 fn get_helper_status(app: AppHandle) -> serde_json::Value {
     serde_json::json!({
         "connected": false,
@@ -3215,6 +3300,15 @@ pub fn run() {
             open_native_task_manager,
             set_task_manager_settings,
             get_unified_telemetry,
+            get_task_manager_processes,
+            get_process_details,
+            tm_soft_close_process,
+            tm_kill_process,
+            tm_kill_process_tree,
+            tm_suspend_resume_process,
+            tm_set_process_priority,
+            tm_restart_process,
+            restart_windows_explorer,
             get_helper_status,
             register_elevated_helper,
             run_elevated_helper_once,

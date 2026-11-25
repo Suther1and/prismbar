@@ -2048,6 +2048,154 @@ pub fn list_open_window_groups() -> Vec<AppWindowGroup> {
     list_open_window_groups_cached(fallback_icon_cache())
 }
 
+/// Lightweight per-PID visible top-level window metadata (`hwnd`, `title`, `is_hung`)
+/// shared with `CollectorService` for Obsidian Task Manager without duplicating icon extraction
+/// or monitor-attribution work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowProcessMeta {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub title: String,
+    pub is_hung: bool,
+}
+
+/// Single-pass `EnumWindows` scan returning the primary visible top-level window metadata per PID
+/// (including `IsHungAppWindow` status and UWP `ApplicationFrameHost` child-PID resolution).
+/// Prefers hung windows first, then active foreground window, then earliest visible titled window.
+pub fn enumerate_window_process_meta() -> HashMap<u32, WindowProcessMeta> {
+    struct MetaCtx {
+        own_pid: u32,
+        own_desktop_map: HashMap<isize, OwnDesktopWindowEntry>,
+        fg_hwnd: HWND,
+        by_pid: HashMap<u32, (WindowProcessMeta, u8)>,
+    }
+
+    extern "system" fn meta_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut MetaCtx);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_VISIBLE.0) == 0 {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
+
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut _ as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+
+            let title_len = GetWindowTextLengthW(hwnd);
+            if title_len <= 0 {
+                return BOOL(1);
+            }
+            let mut title_buf = vec![0u16; (title_len + 1) as usize];
+            let got = GetWindowTextW(hwnd, &mut title_buf);
+            if got <= 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&title_buf[..got as usize]);
+            if title == "Program Manager" || title == "Windows Input Experience" {
+                return BOOL(1);
+            }
+
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Windows.UI.Core.CoreWindow"
+                ) {
+                    return BOOL(1);
+                }
+            }
+
+            let mut host_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut host_pid));
+            if host_pid == 0 {
+                return BOOL(1);
+            }
+            let hwnd_raw = hwnd.0 as isize;
+            if host_pid == ctx.own_pid && !ctx.own_desktop_map.contains_key(&hwnd_raw) {
+                return BOOL(1);
+            }
+
+            let effective_pid = if host_pid == ctx.own_pid {
+                host_pid
+            } else {
+                let (host_exe, _) = cached_process_exe_and_aumid(host_pid);
+                if is_application_frame_host(&host_exe) {
+                    resolve_uwp_child_pid(hwnd, host_pid).unwrap_or(host_pid)
+                } else {
+                    host_pid
+                }
+            };
+
+            let is_hung = IsHungAppWindow(hwnd).as_bool();
+            let priority = if is_hung {
+                3u8
+            } else if hwnd == ctx.fg_hwnd {
+                2u8
+            } else {
+                1u8
+            };
+
+            let replace = match ctx.by_pid.get(&effective_pid) {
+                Some((_, existing_prio)) => priority > *existing_prio,
+                None => true,
+            };
+            if replace {
+                ctx.by_pid.insert(
+                    effective_pid,
+                    (
+                        WindowProcessMeta {
+                            pid: effective_pid,
+                            hwnd: hwnd_raw,
+                            title,
+                            is_hung,
+                        },
+                        priority,
+                    ),
+                );
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = MetaCtx {
+        own_pid: unsafe { GetCurrentProcessId() },
+        own_desktop_map: own_desktop_windows_snapshot(),
+        fg_hwnd: unsafe { GetForegroundWindow() },
+        by_pid: HashMap::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(meta_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.by_pid.into_iter().map(|(k, (v, _))| (k, v)).collect()
+}
+
 pub fn focus_or_toggle_window(hwnd_raw: isize, toggle_minimize: bool) {
     if hwnd_raw == 0 {
         return;

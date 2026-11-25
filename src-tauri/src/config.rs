@@ -797,7 +797,12 @@ fn default_tm_poll_interval_ms() -> u32 {
 }
 
 /// Persisted behavioral preferences for Obsidian Task Manager (`AD-4`, Epic 3.1).
+fn default_tm_processes_view_mode() -> String {
+    "grouped".to_string()
+}
+
 /// `poll_interval_ms`: `0` (paused) | `500` | `1000` (default) | `2000`.
+/// `processes_view_mode`: `"grouped"` (default) | `"flat"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskManagerSettings {
@@ -807,6 +812,10 @@ pub struct TaskManagerSettings {
     pub poll_interval_ms: u32,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default = "default_tm_processes_view_mode")]
+    pub processes_view_mode: String,
+    #[serde(default)]
+    pub background_collapsed: bool,
 }
 
 impl Default for TaskManagerSettings {
@@ -815,6 +824,8 @@ impl Default for TaskManagerSettings {
             repeat_press_hides: true,
             poll_interval_ms: TM_POLL_INTERVAL_DEFAULT_MS,
             sidebar_collapsed: false,
+            processes_view_mode: default_tm_processes_view_mode(),
+            background_collapsed: false,
         }
     }
 }
@@ -825,6 +836,8 @@ pub struct TaskManagerSettingsPatch {
     pub repeat_press_hides: Option<bool>,
     pub poll_interval_ms: Option<u32>,
     pub sidebar_collapsed: Option<bool>,
+    pub processes_view_mode: Option<String>,
+    pub background_collapsed: Option<bool>,
 }
 
 pub fn normalize_tm_poll_interval_ms(raw: u32) -> u32 {
@@ -836,14 +849,27 @@ pub fn normalize_tm_poll_interval_ms(raw: u32) -> u32 {
     }
 }
 
+pub fn normalize_tm_processes_view_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("flat") {
+        "flat".to_string()
+    } else {
+        "grouped".to_string()
+    }
+}
+
 pub fn normalize_task_manager_settings(settings: &mut TaskManagerSettings) -> bool {
+    let mut changed = false;
     let norm = normalize_tm_poll_interval_ms(settings.poll_interval_ms);
     if settings.poll_interval_ms != norm {
         settings.poll_interval_ms = norm;
-        true
-    } else {
-        false
+        changed = true;
     }
+    let norm_mode = normalize_tm_processes_view_mode(&settings.processes_view_mode);
+    if settings.processes_view_mode != norm_mode {
+        settings.processes_view_mode = norm_mode;
+        changed = true;
+    }
+    changed
 }
 
 pub fn set_task_manager_settings(
@@ -859,6 +885,12 @@ pub fn set_task_manager_settings(
     }
     if let Some(v) = patch.sidebar_collapsed {
         cfg.task_manager.sidebar_collapsed = v;
+    }
+    if let Some(v) = patch.processes_view_mode {
+        cfg.task_manager.processes_view_mode = normalize_tm_processes_view_mode(&v);
+    }
+    if let Some(v) = patch.background_collapsed {
+        cfg.task_manager.background_collapsed = v;
     }
     normalize_task_manager_settings(&mut cfg.task_manager);
     cfg.task_manager != before
@@ -6068,18 +6100,30 @@ mod tests {
         assert!(cfg.hotkeys.ctrl_shift_esc);
         assert!(!cfg.hotkeys.win_v);
 
-        // TaskManagerSettings mutation normalizes poll intervals atomically
+        // TaskManagerSettings mutation normalizes poll intervals and view modes atomically
         assert!(set_task_manager_settings(
             &mut cfg,
             TaskManagerSettingsPatch {
                 repeat_press_hides: Some(false),
                 poll_interval_ms: Some(450),
                 sidebar_collapsed: Some(true),
+                processes_view_mode: Some("FLAT".to_string()),
+                background_collapsed: Some(true),
             }
         ));
         assert!(!cfg.task_manager.repeat_press_hides);
         assert_eq!(cfg.task_manager.poll_interval_ms, 500);
         assert!(cfg.task_manager.sidebar_collapsed);
+        assert_eq!(cfg.task_manager.processes_view_mode, "flat");
+        assert!(cfg.task_manager.background_collapsed);
+        assert!(set_task_manager_settings(
+            &mut cfg,
+            TaskManagerSettingsPatch {
+                processes_view_mode: Some("unexpected".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(cfg.task_manager.processes_view_mode, "grouped");
         assert!(set_task_manager_settings(
             &mut cfg,
             TaskManagerSettingsPatch {

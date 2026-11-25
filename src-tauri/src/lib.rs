@@ -71,18 +71,26 @@ use coordinator::{
     TaskManagerHotkeyAction, WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT,
     EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL,
 };
-use elevated_helper::{HelperPushEvent, HelperRelayAction, HelperRuntime, HelperStatusSnapshot};
+use elevated_helper::{
+    HelperError, HelperProcessDetailsPayload, HelperPushEvent, HelperRelayAction, HelperRpcRequest,
+    HelperRpcResult, HelperRuntime, HelperStatusSnapshot, SafeProcessPriority,
+};
 use icon_cache::IconCache;
 use media::MediaState;
 use network_monitor::NetworkSnapshot;
 use quick_toggles::QuickTogglesState;
 use system_widgets::{ClipboardEntry, NetworkInfo, PeripheralBattery, SessionAlert, TrayAppItem};
-use telemetry::{CollectorService, TelemetryState, UnifiedTelemetrySnapshot};
+use telemetry::{
+    CollectorService, ProcessActionErrorCode, ProcessActionResult, ProcessDetailsSnapshot,
+    TaskManagerProcessesSnapshot, TelemetryState, UnifiedTelemetrySnapshot,
+};
 use theme_profile::{
     ResolvedTokens, ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
     ThemeWatcherHandle,
 };
-use win_shell::{AltTabDirection, ShellAppBarEvent, ShellHookEvent, WatchdogArgs};
+use win_shell::{
+    AltTabDirection, ExplorerRestartReport, ShellAppBarEvent, ShellHookEvent, WatchdogArgs,
+};
 use windows_tracker::{AppWindowGroup, JumpListItem};
 
 const DOCK_BAR_LOGICAL_HEIGHT: f64 = 52.0;
@@ -984,6 +992,26 @@ fn sample_unified_telemetry_with_icon_sources(
     };
     let (snap, sources) =
         CollectorService::sample_unified(&state.icon_cache, &pid_to_hwnd, min_interval, nvme_temp_c);
+    state.register_icon_sources(sources);
+    snap
+}
+
+fn sample_processes_with_icon_sources(
+    state: &AppState,
+    min_interval: std::time::Duration,
+) -> TaskManagerProcessesSnapshot {
+    let helper_status = state.helper.status();
+    let etw_rates = state.helper.etw_net_rates_snapshot();
+    let own_pid = telemetry::current_process_pid();
+    let watchdog_pid = win_shell::watchdog_pid();
+    let (snap, sources) = CollectorService::sample_processes(
+        min_interval,
+        etw_rates.as_ref(),
+        own_pid,
+        helper_status.helper_pid,
+        watchdog_pid,
+    );
+    // Register lazy (icon_key, exe_path) pairs only — zero eager SHGetFileInfoW extraction across 300+ rows.
     state.register_icon_sources(sources);
     snap
 }
@@ -3466,6 +3494,18 @@ fn persist_desktop_window_bounds(app: &AppHandle, label: &str) {
     });
 }
 
+fn sync_task_manager_etw_desired(state: &AppState) {
+    let visible = lock_unpoisoned(&state.coordinator).is_window_visible("task_manager");
+    let poll_ms = lock_unpoisoned(&state.config).task_manager.poll_interval_ms;
+    let helper_st = state.helper.status();
+    let want_etw = visible && poll_ms != 0 && !helper_st.version_mismatch;
+    state.helper.set_desired_etw_active(want_etw);
+    let helper_clone = Arc::clone(&state.helper);
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        helper_clone.reconcile_etw_active();
+    });
+}
+
 fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindowState, String> {
     if !coordinator::is_desktop_window_label(label) && !coordinator::is_overlay_window_label(label) {
         return Err(format!("Unsupported managed shell window label: {label}"));
@@ -3521,11 +3561,7 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
             st.explorer_services.resume();
         } else if label == "task_manager" {
             st.tm_poller.set_active(true);
-            st.helper.set_desired_etw_active(true);
-            let helper_clone = Arc::clone(&st.helper);
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                helper_clone.reconcile_etw_active();
-            });
+            sync_task_manager_etw_desired(&st);
             let cfg_snap = lock_unpoisoned(&st.config).clone();
             let helper_snap = st.helper.status();
             let _ = app.emit_to("task_manager", "config-updated", &cfg_snap);
@@ -3637,11 +3673,7 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         st.explorer_services.suspend_all();
     } else if label == "task_manager" {
         st.tm_poller.set_active(false);
-        st.helper.set_desired_etw_active(false);
-        let helper_clone = Arc::clone(&st.helper);
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            helper_clone.reconcile_etw_active();
-        });
+        sync_task_manager_etw_desired(&st);
     }
     let _ = app.emit_to(
         label,
@@ -4165,6 +4197,7 @@ fn set_task_manager_settings(
     state
         .tm_poller
         .set_poll_interval_ms(updated.task_manager.poll_interval_ms);
+    sync_task_manager_etw_desired(&state);
     Ok(updated)
 }
 
@@ -4190,6 +4223,459 @@ async fn get_unified_telemetry(
     })
     .await
     .map_err(|e| format!("task join error: {e}"))
+}
+
+fn helper_error_to_action_result(err: HelperError) -> ProcessActionResult {
+    match err {
+        HelperError::PplProtected(_) => ProcessActionResult::err(
+            ProcessActionErrorCode::PplProtected,
+            "Защищено ядром Windows / античитом",
+        ),
+        HelperError::SelfProtected(msg) => {
+            ProcessActionResult::err(ProcessActionErrorCode::SelfProtected, msg)
+        }
+        HelperError::AccessDenied(msg) => {
+            ProcessActionResult::err(ProcessActionErrorCode::AccessDenied, msg)
+        }
+        HelperError::HelperUnavailable(msg) => {
+            ProcessActionResult::err(ProcessActionErrorCode::HelperUnavailable, msg)
+        }
+        HelperError::InvalidRequest(msg) => {
+            ProcessActionResult::err(ProcessActionErrorCode::InvalidRequest, msg)
+        }
+        other => ProcessActionResult::err(
+            ProcessActionErrorCode::IoError,
+            other.to_russian_message(),
+        ),
+    }
+}
+
+fn helper_ready_for_rpc(state: &AppState) -> bool {
+    let st = state.helper.status();
+    st.connected && !st.version_mismatch
+}
+
+fn query_process_details_combined(
+    state: &AppState,
+    pid: u32,
+) -> Result<ProcessDetailsSnapshot, String> {
+    let own_pid = telemetry::current_process_pid();
+    let helper_status = state.helper.status();
+    let watchdog_pid = win_shell::watchdog_pid();
+    let mut details =
+        telemetry::query_process_details_local(pid, own_pid, helper_status.helper_pid, watchdog_pid)?;
+
+    if helper_status.connected && !helper_status.version_mismatch {
+        if let Ok(HelperRpcResult::ProcessDetails(val)) =
+            state.helper.call(HelperRpcRequest::QueryProcessDetails { pid })
+        {
+            if let Ok(elev) = serde_json::from_value::<HelperProcessDetailsPayload>(val) {
+                if elev.exe_path.as_deref().is_some_and(|s| !s.is_empty()) {
+                    details.exe_path = elev.exe_path;
+                }
+                if elev.command_line.as_deref().is_some_and(|s| !s.is_empty()) {
+                    details.command_line = elev.command_line;
+                }
+                if elev.working_dir.as_deref().is_some_and(|s| !s.is_empty()) {
+                    details.working_dir = elev.working_dir;
+                }
+                if elev.priority.is_some() {
+                    details.priority = elev.priority;
+                }
+                if elev.parent_pid.is_some() {
+                    details.parent_pid = elev.parent_pid;
+                }
+                if elev.threads > 0 {
+                    details.threads = elev.threads;
+                }
+                if elev.handles > 0 {
+                    details.handles = elev.handles;
+                }
+                if elev.uptime_secs.is_some() {
+                    details.uptime_secs = elev.uptime_secs;
+                }
+                if elev.elevated.is_some() {
+                    details.elevated = elev.elevated;
+                }
+                details.is_suspended = elev.suspended;
+                details.is_ppl = elev.is_ppl;
+            }
+        }
+    }
+    Ok(details)
+}
+
+#[tauri::command]
+async fn get_task_manager_processes(
+    app: AppHandle,
+    force_refresh: Option<bool>,
+) -> Result<TaskManagerProcessesSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let ttl = if force_refresh.unwrap_or(false) {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(450)
+        };
+        sample_processes_with_icon_sources(&state, ttl)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn get_process_details(
+    app: AppHandle,
+    pid: u32,
+) -> Result<ProcessDetailsSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        query_process_details_combined(&state, pid)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn tm_soft_close_process(
+    app: AppHandle,
+    pid: u32,
+    hwnd: Option<isize>,
+) -> Result<ProcessActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let own_pid = telemetry::current_process_pid();
+        let helper_pid = state.helper.status().helper_pid.unwrap_or(0);
+        let watchdog_pid = win_shell::watchdog_pid();
+
+        let target_hwnd = hwnd.filter(|&h| h != 0).or_else(|| {
+            windows_tracker::enumerate_window_process_meta()
+                .get(&pid)
+                .map(|m| m.hwnd)
+        });
+        let Some(hwnd_val) = target_hwnd else {
+            return ProcessActionResult::err(
+                ProcessActionErrorCode::InvalidRequest,
+                "У процесса нет видимого окна",
+            );
+        };
+
+        let local = telemetry::soft_close_process_window_local(
+            pid,
+            hwnd_val,
+            own_pid,
+            helper_pid,
+            watchdog_pid,
+        );
+        if local.ok || local.error_code != Some(ProcessActionErrorCode::AccessDenied) {
+            return local;
+        }
+        if helper_ready_for_rpc(&state) {
+            match state
+                .helper
+                .call(HelperRpcRequest::SoftCloseWindow { hwnd: hwnd_val })
+            {
+                Ok(_) => ProcessActionResult::success(
+                    format!("Запрос мягкого закрытия отправлен (PID {pid})"),
+                    vec![pid],
+                ),
+                Err(err) => helper_error_to_action_result(err),
+            }
+        } else {
+            local
+        }
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn tm_kill_process(app: AppHandle, pid: u32) -> Result<ProcessActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let own_pid = telemetry::current_process_pid();
+        let helper_pid = state.helper.status().helper_pid.unwrap_or(0);
+        let watchdog_pid = win_shell::watchdog_pid();
+
+        let local = telemetry::kill_process_pid_local(pid, own_pid, helper_pid, watchdog_pid);
+        let result = if local.ok
+            || local.error_code != Some(ProcessActionErrorCode::AccessDenied)
+        {
+            local
+        } else if helper_ready_for_rpc(&state) {
+            match state.helper.call(HelperRpcRequest::KillPid { pid }) {
+                Ok(_) => {
+                    CollectorService::invalidate();
+                    ProcessActionResult::success(format!("Процесс PID {pid} снят"), vec![pid])
+                }
+                Err(err) => helper_error_to_action_result(err),
+            }
+        } else {
+            local
+        };
+
+        if result.ok {
+            CollectorService::invalidate();
+            state.tm_poller.request_immediate_tick();
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn tm_kill_process_tree(
+    app: AppHandle,
+    pid: u32,
+    extra_pids: Option<Vec<u32>>,
+) -> Result<ProcessActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let own_pid = telemetry::current_process_pid();
+        let helper_pid = state.helper.status().helper_pid.unwrap_or(0);
+        let watchdog_pid = win_shell::watchdog_pid();
+        let extras = extra_pids.unwrap_or_default();
+
+        let local = telemetry::kill_process_tree_local(
+            pid,
+            &extras,
+            own_pid,
+            helper_pid,
+            watchdog_pid,
+        );
+        let result = if local.ok
+            || local.error_code != Some(ProcessActionErrorCode::AccessDenied)
+        {
+            local
+        } else if helper_ready_for_rpc(&state) {
+            let mut roots = vec![pid];
+            for e in extras {
+                if e != 0 && !roots.contains(&e) {
+                    roots.push(e);
+                }
+            }
+            let mut affected = Vec::new();
+            let mut first_err: Option<ProcessActionResult> = None;
+            for rpid in roots {
+                match state.helper.call(HelperRpcRequest::KillTree { pid: rpid }) {
+                    Ok(_) => affected.push(rpid),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(helper_error_to_action_result(err));
+                        }
+                    }
+                }
+            }
+            if !affected.is_empty() {
+                CollectorService::invalidate();
+                ProcessActionResult::success(
+                    format!("Дерево процессов снято (корней: {})", affected.len()),
+                    affected,
+                )
+            } else {
+                first_err.unwrap_or(local)
+            }
+        } else {
+            local
+        };
+
+        if result.ok {
+            CollectorService::invalidate();
+            state.tm_poller.request_immediate_tick();
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn tm_suspend_resume_process(
+    app: AppHandle,
+    pid: u32,
+    suspend: bool,
+) -> Result<ProcessActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let own_pid = telemetry::current_process_pid();
+        let helper_pid = state.helper.status().helper_pid.unwrap_or(0);
+        let watchdog_pid = win_shell::watchdog_pid();
+
+        let local =
+            telemetry::suspend_resume_local(pid, suspend, own_pid, helper_pid, watchdog_pid);
+        let result = if local.ok
+            || local.error_code != Some(ProcessActionErrorCode::AccessDenied)
+        {
+            local
+        } else if helper_ready_for_rpc(&state) {
+            match state
+                .helper
+                .call(HelperRpcRequest::SuspendResume { pid, suspend })
+            {
+                Ok(_) => ProcessActionResult::success(
+                    if suspend {
+                        format!("Процесс PID {pid} приостановлен")
+                    } else {
+                        format!("Процесс PID {pid} возобновлён")
+                    },
+                    vec![pid],
+                ),
+                Err(err) => helper_error_to_action_result(err),
+            }
+        } else {
+            local
+        };
+
+        if result.ok {
+            CollectorService::invalidate();
+            state.tm_poller.request_immediate_tick();
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn tm_set_process_priority(
+    app: AppHandle,
+    pid: u32,
+    priority: SafeProcessPriority,
+) -> Result<ProcessActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let own_pid = telemetry::current_process_pid();
+        let helper_pid = state.helper.status().helper_pid.unwrap_or(0);
+        let watchdog_pid = win_shell::watchdog_pid();
+
+        let local =
+            telemetry::set_priority_local(pid, priority, own_pid, helper_pid, watchdog_pid);
+        let result = if local.ok
+            || local.error_code != Some(ProcessActionErrorCode::AccessDenied)
+        {
+            local
+        } else if helper_ready_for_rpc(&state) {
+            match state
+                .helper
+                .call(HelperRpcRequest::SetPriority { pid, priority })
+            {
+                Ok(_) => ProcessActionResult::success(
+                    format!("Приоритет процесса PID {pid} обновлён"),
+                    vec![pid],
+                ),
+                Err(err) => helper_error_to_action_result(err),
+            }
+        } else {
+            local
+        };
+
+        if result.ok {
+            CollectorService::invalidate();
+            state.tm_poller.request_immediate_tick();
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+/// Restarts a process by snapshotting its executable/cmdline/working-dir first, terminating it
+/// (via local or Elevated Helper if needed), awaiting exit (`<= 2 s`), and relaunching STRICTLY
+/// at Medium IL inside PrismBar core so user apps/games never inherit admin privileges (`AD-11`).
+#[tauri::command]
+async fn tm_restart_process(app: AppHandle, pid: u32) -> Result<ProcessActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let own_pid = telemetry::current_process_pid();
+        let helper_pid = state.helper.status().helper_pid.unwrap_or(0);
+        let watchdog_pid = win_shell::watchdog_pid();
+
+        if pid == 0
+            || pid == 4
+            || pid == own_pid
+            || (helper_pid != 0 && pid == helper_pid)
+            || (watchdog_pid != 0 && pid == watchdog_pid)
+        {
+            return ProcessActionResult::err(
+                ProcessActionErrorCode::SelfProtected,
+                "Нельзя перезапускать защищённый системный процесс PrismBar",
+            );
+        }
+
+        let details = match query_process_details_combined(&state, pid) {
+            Ok(d) => d,
+            Err(msg) => {
+                return ProcessActionResult::err(ProcessActionErrorCode::AccessDenied, msg);
+            }
+        };
+        let Some(exe_path) = details
+            .exe_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return ProcessActionResult::err(
+                ProcessActionErrorCode::AccessDenied,
+                "Путь к исполняемому файлу недоступен для перезапуска",
+            );
+        };
+
+        let kill_local = telemetry::kill_process_pid_local(pid, own_pid, helper_pid, watchdog_pid);
+        let killed = if kill_local.ok {
+            true
+        } else if kill_local.error_code == Some(ProcessActionErrorCode::AccessDenied)
+            && helper_ready_for_rpc(&state)
+        {
+            match state.helper.call(HelperRpcRequest::KillPid { pid }) {
+                Ok(_) => true,
+                Err(err) => return helper_error_to_action_result(err),
+            }
+        } else {
+            return kill_local;
+        };
+
+        if killed {
+            let _ = telemetry::wait_for_process_exit(pid, std::time::Duration::from_secs(2));
+        }
+
+        // Launch strictly at Medium IL in PrismBar core (NEVER via Elevated Helper!)
+        match telemetry::restart_process_medium_il(
+            &exe_path,
+            details.command_line.as_deref(),
+            details.working_dir.as_deref(),
+        ) {
+            Ok(new_pid) => {
+                CollectorService::invalidate();
+                state.tm_poller.request_immediate_tick();
+                let mut affected = vec![pid];
+                if new_pid != 0 {
+                    affected.push(new_pid);
+                }
+                ProcessActionResult::success(
+                    format!("Процесс «{}» перезапущен", details.name),
+                    affected,
+                )
+            }
+            Err(msg) => ProcessActionResult::err(ProcessActionErrorCode::IoError, msg),
+        }
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn restart_windows_explorer(app: AppHandle) -> Result<ExplorerRestartReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let hide_native = app.state::<AppState>().hide_native;
+        let report = win_shell::restart_windows_explorer_safe(hide_native)?;
+        CollectorService::invalidate();
+        app.state::<AppState>().tm_poller.request_immediate_tick();
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -8000,6 +8486,15 @@ pub fn run(hide_native: bool) {
             open_native_task_manager,
             set_task_manager_settings,
             get_unified_telemetry,
+            get_task_manager_processes,
+            get_process_details,
+            tm_soft_close_process,
+            tm_kill_process,
+            tm_kill_process_tree,
+            tm_suspend_resume_process,
+            tm_set_process_priority,
+            tm_restart_process,
+            restart_windows_explorer,
             get_helper_status,
             register_elevated_helper,
             run_elevated_helper_once,
@@ -8755,6 +9250,9 @@ pub fn run(hide_native: bool) {
                             }),
                         );
                     }
+                    HelperPushEvent::EtwNetTick { .. } => {
+                        // Cached inside HelperRuntime.etw_rates and merged on each tm-processes-tick.
+                    }
                 },
                 move |status| {
                     let st = h_helper_status.state::<AppState>();
@@ -8767,14 +9265,10 @@ pub fn run(hide_native: bool) {
                     };
                     if is_new_connection {
                         lock_unpoisoned(&st.coordinator).reset_helper_relay_session();
+                        sync_task_manager_etw_desired(&st);
                         if lock_unpoisoned(&st.coordinator).is_window_visible("task_manager")
                             && !status.version_mismatch
                         {
-                            st.helper.set_desired_etw_active(true);
-                            let helper_etw = Arc::clone(&st.helper);
-                            let _ = tauri::async_runtime::spawn_blocking(move || {
-                                helper_etw.reconcile_etw_active();
-                            });
                             st.tm_poller.request_immediate_tick();
                         }
                     }
@@ -8830,8 +9324,13 @@ pub fn run(hide_native: bool) {
                             std::time::Duration::from_millis(ttl_ms),
                             nvme_temp,
                         );
+                        let procs_snap = sample_processes_with_icon_sources(
+                            &st,
+                            std::time::Duration::from_millis(ttl_ms),
+                        );
                         if lock_unpoisoned(&st.coordinator).is_window_visible("task_manager") {
                             let _ = h_tm.emit_to("task_manager", "tm-telemetry-tick", &snap);
+                            let _ = h_tm.emit_to("task_manager", "tm-processes-tick", &procs_snap);
                         }
                     }
                 });
@@ -10977,6 +11476,15 @@ mod integration_tests {
             "open_native_task_manager",
             "set_task_manager_settings",
             "get_unified_telemetry",
+            "get_task_manager_processes",
+            "get_process_details",
+            "tm_soft_close_process",
+            "tm_kill_process",
+            "tm_kill_process_tree",
+            "tm_suspend_resume_process",
+            "tm_set_process_priority",
+            "tm_restart_process",
+            "restart_windows_explorer",
             "get_helper_status",
             "register_elevated_helper",
             "run_elevated_helper_once",

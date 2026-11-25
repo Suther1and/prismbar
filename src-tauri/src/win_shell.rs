@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ALREADY_EXISTS,
     ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -49,10 +50,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, SHQueryUserNotificationState, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
-    ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA, QUNS_ACCEPTS_NOTIFICATIONS,
-    QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
-    QUNS_RUNNING_D3D_FULL_SCREEN,
+    IShellWindows, IWebBrowserApp, SHAppBarMessage, SHQueryUserNotificationState, ShellExecuteW,
+    ShellWindows, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
+    ABN_POSCHANGED, APPBARDATA, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT,
+    QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CallWindowProcW, CreateWindowExW, DefWindowProcW,
@@ -67,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SHOW_WINDOW_CMD, SM_CXSCREEN,
     SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SPI_SETWORKAREA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY,
@@ -2306,6 +2307,7 @@ unsafe extern "system" fn appbar_msg_wnd_proc(
             ctx.shell_ops.schedule_staggered_rehide();
             ctx.appbar_registered.set(false);
             apply_appbar_on_hwnd(hwnd, ctx, true, false, None);
+            notify_taskbar_created_signal();
             (ctx.on_event)(ShellAppBarEvent::TaskbarCreated);
             return Some(LRESULT(0));
         }
@@ -2337,6 +2339,10 @@ unsafe extern "system" fn appbar_msg_wnd_proc(
                 Some(LRESULT(0))
             }
             WM_APPBAR_ENSURE_REGISTERED => {
+                let force = wparam.0 != 0;
+                if force {
+                    ctx.appbar_registered.set(false);
+                }
                 if !ctx.appbar_registered.get() {
                     ctx.shell_ops.hide_native_taskbar();
                     apply_appbar_on_hwnd(hwnd, ctx, true, false, None);
@@ -2545,6 +2551,19 @@ impl AppBarMessageWindow {
         }
     }
 
+    pub fn force_reregister(&self) {
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(self.hwnd as *mut _),
+                    WM_APPBAR_ENSURE_REGISTERED,
+                    WPARAM(1),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     pub fn request_close_nonblocking(&self) {
         if self.hwnd != 0 {
             unsafe {
@@ -2619,6 +2638,365 @@ pub fn ensure_appbar_registered_if_needed() {
     if let Some(wnd) = slot.as_ref() {
         wnd.ensure_registered();
     }
+}
+
+/// Forces full `ABM_NEW` + `ABM_SETPOS` re-registration on the live AppBar window even when
+/// `APPBAR_HWND` still holds the pre-restart handle (e.g., if `TaskbarCreated` timed out).
+pub fn force_reregister_appbar() {
+    if RESTORE_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    let slot = APPBAR_MSG_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(wnd) = slot.as_ref() {
+        wnd.force_reregister();
+    }
+}
+
+pub struct TaskbarCreatedLatch {
+    seq: AtomicU64,
+    lock: Mutex<u64>,
+    cvar: Condvar,
+}
+
+impl TaskbarCreatedLatch {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            lock: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn notify(&self) {
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let next = guard.saturating_add(1);
+        *guard = next;
+        self.seq.store(next, Ordering::Release);
+        self.cvar.notify_all();
+    }
+
+    pub fn wait_since(&self, prev_seq: u64, timeout: std::time::Duration) -> bool {
+        if self.seq() > prev_seq {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard <= prev_seq {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                return *guard > prev_seq;
+            }
+        }
+        true
+    }
+}
+
+static TASKBAR_CREATED_LATCH: OnceLock<TaskbarCreatedLatch> = OnceLock::new();
+
+fn taskbar_created_latch() -> &'static TaskbarCreatedLatch {
+    TASKBAR_CREATED_LATCH.get_or_init(TaskbarCreatedLatch::new)
+}
+
+pub fn taskbar_created_seq() -> u64 {
+    taskbar_created_latch().seq()
+}
+
+pub fn notify_taskbar_created_signal() {
+    taskbar_created_latch().notify();
+}
+
+pub fn wait_for_taskbar_created_since(prev_seq: u64, timeout: std::time::Duration) -> bool {
+    taskbar_created_latch().wait_since(prev_seq, timeout)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerRestartReport {
+    pub captured_folders: usize,
+    pub reopened_folders: usize,
+    pub taskbar_created_received: bool,
+    pub message: String,
+}
+
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Converts a COM `IShellWindows` `LocationURL` (`file:///C:/Users/...` or `file://server/share`)
+/// into a clean Windows filesystem path. Returns `None` for non-filesystem URLs (`http:`, `shell:`).
+pub fn parse_shell_window_file_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.len() < 8 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("file://") {
+        return None;
+    }
+    let after_scheme = &trimmed[7..];
+    let decoded = if let Some(local) = after_scheme.strip_prefix('/') {
+        let mut s = percent_decode_utf8(local).replace('/', "\\");
+        while s.starts_with('\\') && s.len() > 2 && s.as_bytes().get(2) == Some(&b':') {
+            s.remove(0);
+        }
+        s
+    } else if !after_scheme.is_empty() {
+        // UNC share: file://server/share/dir -> \\server\share\dir
+        format!(r"\\{}", percent_decode_utf8(after_scheme).replace('/', "\\"))
+    } else {
+        return None;
+    };
+
+    let clean = decoded.trim().to_string();
+    if clean.is_empty() || clean.contains('\0') {
+        return None;
+    }
+    let is_drive = clean.len() >= 2
+        && clean.as_bytes()[0].is_ascii_alphabetic()
+        && clean.as_bytes()[1] == b':';
+    let is_unc = clean.starts_with(r"\\") && clean.len() > 3;
+    if !is_drive && !is_unc {
+        return None;
+    }
+    Some(clean)
+}
+
+pub fn dedupe_explorer_folder_paths(paths: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in paths {
+        let trimmed = p.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.trim_end_matches('\\').to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+/// Captures open native Windows Explorer folder filesystem paths via STA COM `IShellWindows` (`AD-5`, `AD-15`).
+/// Zero DLL injection and zero `ReadProcessMemory` on `explorer.exe` (`AD-2`).
+pub fn capture_open_explorer_folders() -> Vec<String> {
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return Vec::new();
+    }
+    let mut raw_paths = Vec::new();
+    unsafe {
+        let Ok(shell_windows): Result<IShellWindows, _> =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let count = shell_windows.Count().unwrap_or(0).clamp(0, 128);
+        for idx in 0..count {
+            let var = VARIANT::from(idx);
+            let Ok(disp) = shell_windows.Item(&var) else {
+                continue;
+            };
+            let Ok(browser) = disp.cast::<IWebBrowserApp>() else {
+                continue;
+            };
+            let Ok(url_bstr) = browser.LocationURL() else {
+                continue;
+            };
+            let url = url_bstr.to_string();
+            if let Some(fs_path) = parse_shell_window_file_url(&url) {
+                if Path::new(&fs_path).is_dir() {
+                    raw_paths.push(fs_path);
+                }
+            }
+        }
+    }
+    dedupe_explorer_folder_paths(raw_paths)
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ProcessIdToSessionId(dwprocessid: u32, psessionid: *mut u32) -> BOOL;
+}
+
+fn list_current_session_explorer_pids() -> Vec<u32> {
+    let mut own_session = 0u32;
+    let mut out = Vec::new();
+    unsafe {
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session);
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if name.eq_ignore_ascii_case("explorer.exe") && entry.th32ProcessID != 0 {
+                    let mut proc_sess = 0u32;
+                    if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_sess).as_bool()
+                        && proc_sess == own_session
+                    {
+                        out.push(entry.th32ProcessID);
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// Safely restarts user-session `explorer.exe` (`AD-2`, `AD-15` §2):
+/// 1. Captures open native Explorer filesystem folders via STA `IShellWindows`.
+/// 2. Terminates user-session `explorer.exe` WITHOUT calling `restore_native_taskbar()`.
+/// 3. Relaunches `explorer.exe` at Medium IL if Windows did not auto-respawn it.
+/// 4. Awaits `TaskbarCreated` (`AD-2`), re-asserts native taskbar hide + `52px` AppBar.
+/// 5. Reopens captured folders via `ShellExecuteW`.
+pub fn restart_windows_explorer_safe(hide_native: bool) -> Result<ExplorerRestartReport, String> {
+    let folders = capture_open_explorer_folders();
+    let captured_folders = folders.len();
+    let prev_seq = taskbar_created_seq();
+
+    let old_pids = list_current_session_explorer_pids();
+    for &pid in &old_pids {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = TerminateProcess(h, 0);
+                let _ = WaitForSingleObject(h, 1500);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
+    // Brief grace period for Winlogon AutoRestartShell before launching explorer.exe explicitly at Medium IL
+    let mut respawned = false;
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let live = list_current_session_explorer_pids();
+        if live.iter().any(|pid| !old_pids.contains(pid)) {
+            respawned = true;
+            break;
+        }
+    }
+    if !respawned {
+        let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let explorer_exe = PathBuf::from(&win_dir).join("explorer.exe");
+        let spawn_target = if explorer_exe.exists() {
+            explorer_exe
+        } else {
+            PathBuf::from("explorer.exe")
+        };
+        std::process::Command::new(&spawn_target)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить explorer.exe: {e}"))?;
+    }
+
+    let taskbar_created_received =
+        wait_for_taskbar_created_since(prev_seq, std::time::Duration::from_secs(6));
+
+    // Re-assert native taskbar hide + AppBar registration strictly according to `hide_native` (`AD-2`).
+    // If `TaskbarCreated` timed out, force full `ABM_NEW` + `ABM_SETPOS` because `APPBAR_HWND`
+    // still holds the pre-restart handle.
+    if hide_native {
+        ensure_native_taskbar_hidden_if_needed();
+        if taskbar_created_received {
+            ensure_appbar_registered_if_needed();
+        } else {
+            force_reregister_appbar();
+        }
+        schedule_staggered_native_rehide();
+    } else if !taskbar_created_received {
+        force_reregister_appbar();
+    }
+
+    let mut reopened_folders = 0usize;
+    if !folders.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        let _com_reopen = crate::windows_tracker::ComGuard::init_sta();
+        let verb_w = wide("open");
+        for folder in &folders {
+            if !Path::new(folder).is_dir() {
+                continue;
+            }
+            let target_w = wide(folder);
+            let hinst = unsafe {
+                ShellExecuteW(
+                    HWND::default(),
+                    PCWSTR(verb_w.as_ptr()),
+                    PCWSTR(target_w.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (hinst.0 as isize) > 32 {
+                reopened_folders += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+    }
+
+    let message = if taskbar_created_received {
+        if captured_folders > 0 {
+            format!(
+                "Проводник Windows перезапущен · восстановлено папок: {reopened_folders} из {captured_folders}"
+            )
+        } else {
+            "Проводник Windows перезапущен · панель PrismBar восстановлена".to_string()
+        }
+    } else if captured_folders > 0 {
+        format!(
+            "Проводник перезапущен (ожидание TaskbarCreated истекло) · восстановлено папок: {reopened_folders} из {captured_folders}"
+        )
+    } else {
+        "Проводник перезапущен (ожидание TaskbarCreated истекло) · панель PrismBar пересинхронизирована".to_string()
+    };
+
+    Ok(ExplorerRestartReport {
+        captured_folders,
+        reopened_folders,
+        taskbar_created_received,
+        message,
+    })
 }
 
 pub fn stop_appbar_message_window() {
@@ -8277,5 +8655,51 @@ mod tests {
         assert!(monitors[0].monitor_rect.width() > 0);
         assert!(monitors[0].work_area.width() > 0);
         assert!(monitors[0].dpi >= 96);
+    }
+
+    #[test]
+    fn taskbar_created_seq_waiter_wakes_promptly_and_times_out_cleanly() {
+        let latch = std::sync::Arc::new(TaskbarCreatedLatch::new());
+        let seq = latch.seq();
+        // Immediate timeout when no signal arrives
+        assert!(!latch.wait_since(seq, std::time::Duration::from_millis(30)));
+
+        let latch_clone = std::sync::Arc::clone(&latch);
+        let notify_handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            latch_clone.notify();
+        });
+        assert!(latch.wait_since(seq, std::time::Duration::from_millis(500)));
+        assert!(latch.seq() > seq);
+        let _ = notify_handle.join();
+    }
+
+    #[test]
+    fn parse_shell_window_file_url_decodes_local_cyrillic_unc_and_filters_non_fs() {
+        assert_eq!(
+            parse_shell_window_file_url("file:///C:/Users/loki2/Downloads").as_deref(),
+            Some(r"C:\Users\loki2\Downloads")
+        );
+        assert_eq!(
+            parse_shell_window_file_url(
+                "file:///D:/%D0%94%D0%BE%D0%BA%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D1%8B/My%20Work"
+            )
+            .as_deref(),
+            Some(r"D:\Документы\My Work")
+        );
+        assert_eq!(
+            parse_shell_window_file_url("file://fileserver/Projects/Alpha").as_deref(),
+            Some(r"\\fileserver\Projects\Alpha")
+        );
+        assert_eq!(parse_shell_window_file_url("https://example.com"), None);
+        assert_eq!(parse_shell_window_file_url("shell:::{20D04FE0}"), None);
+        assert_eq!(parse_shell_window_file_url(""), None);
+
+        let deduped = dedupe_explorer_folder_paths(vec![
+            r"C:\Users\loki2\Downloads\".to_string(),
+            r"c:\users\loki2\downloads".to_string(),
+            r"D:\Work".to_string(),
+        ]);
+        assert_eq!(deduped.len(), 2);
     }
 }

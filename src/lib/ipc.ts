@@ -270,17 +270,117 @@ export interface ExplorerSessionPatch {
 }
 
 export type TaskManagerPollIntervalMs = 0 | 500 | 1000 | 2000;
+export type ProcessesViewMode = 'grouped' | 'flat';
 
 export interface TaskManagerSettings {
   repeatPressHides: boolean;
   pollIntervalMs: TaskManagerPollIntervalMs | number;
   sidebarCollapsed: boolean;
+  processesViewMode: ProcessesViewMode | string;
+  backgroundCollapsed: boolean;
 }
 
 export interface TaskManagerSettingsPatch {
   repeatPressHides?: boolean;
   pollIntervalMs?: number;
   sidebarCollapsed?: boolean;
+  processesViewMode?: ProcessesViewMode | string;
+  backgroundCollapsed?: boolean;
+}
+
+export interface ProcessPortInfo {
+  protocol: 'TCP' | 'UDP' | string;
+  localPort: number;
+  state?: string | null;
+}
+
+export interface ProcessEntry {
+  pid: number;
+  parentPid: number | null;
+  name: string;
+  rawName: string;
+  exePath: string | null;
+  iconKey: string | null;
+  windowTitle: string | null;
+  hwnd: number | null;
+  hasVisibleWindow: boolean;
+  isHung: boolean;
+  isSuspended: boolean;
+  isCritical: boolean;
+  isPpl: boolean;
+  isSelfProtected: boolean;
+  cpuPct: number;
+  memBytes: number;
+  gpuPct: number;
+  vramBytes: number;
+  usesGpu: boolean;
+  diskReadBytesPerSec: number;
+  diskWriteBytesPerSec: number;
+  netBytesPerSec: number | null;
+  threads: number;
+  handles: number;
+  startTimeSecs: number;
+  ports: ProcessPortInfo[];
+}
+
+export interface TaskManagerProcessesSnapshot {
+  timestampMs: number;
+  totalCount: number;
+  etwNetAvailable: boolean;
+  processes: ProcessEntry[];
+}
+
+export type ProcessPriorityLevel =
+  | 'idle'
+  | 'below_normal'
+  | 'normal'
+  | 'above_normal'
+  | 'high';
+
+export interface ProcessDetails {
+  pid: number;
+  parentPid: number | null;
+  name: string;
+  rawName: string;
+  exePath: string | null;
+  commandLine: string | null;
+  workingDir: string | null;
+  priority: ProcessPriorityLevel | 'realtime' | string | null;
+  threads: number;
+  handles: number;
+  isSuspended: boolean;
+  isHung: boolean;
+  isCritical: boolean;
+  isPpl: boolean;
+  isSelfProtected: boolean;
+  elevated: boolean | null;
+  uptimeSecs: number | null;
+  windowTitle: string | null;
+  hwnd: number | null;
+  ports: ProcessPortInfo[];
+}
+
+export type ProcessActionErrorCode =
+  | 'access_denied'
+  | 'ppl_protected'
+  | 'self_protected'
+  | 'not_found'
+  | 'helper_unavailable'
+  | 'invalid_request'
+  | 'io_error';
+
+export interface ProcessActionResult {
+  ok: boolean;
+  errorCode?: ProcessActionErrorCode | null;
+  message: string;
+  affectedPids: number[];
+}
+
+export interface RestartExplorerResult {
+  capturedFolders: number;
+  reopenedFolders: number;
+  taskbarCreatedReceived: boolean;
+  message: string;
 }
 
 export type TaskManagerSection = 'processes' | 'performance' | 'startup' | 'locks';
@@ -1676,6 +1776,62 @@ export function setTaskManagerSettings(
 
 export function getUnifiedTelemetry(forceRefresh = false): Promise<UnifiedTelemetrySnapshot> {
   return ipc<UnifiedTelemetrySnapshot>('get_unified_telemetry', { forceRefresh });
+}
+
+export function getTaskManagerProcesses(
+  forceRefresh = false,
+): Promise<TaskManagerProcessesSnapshot> {
+  return ipc<TaskManagerProcessesSnapshot>('get_task_manager_processes', { forceRefresh });
+}
+
+export function getProcessDetails(pid: number): Promise<ProcessDetails> {
+  return ipc<ProcessDetails>('get_process_details', { pid });
+}
+
+export function tmSoftCloseProcess(
+  pid: number,
+  hwnd?: number | null,
+): Promise<ProcessActionResult> {
+  return ipc<ProcessActionResult>('tm_soft_close_process', {
+    pid,
+    hwnd: hwnd ?? null,
+  });
+}
+
+export function tmKillProcess(pid: number): Promise<ProcessActionResult> {
+  return ipc<ProcessActionResult>('tm_kill_process', { pid });
+}
+
+export function tmKillProcessTree(
+  pid: number,
+  extraPids?: number[],
+): Promise<ProcessActionResult> {
+  return ipc<ProcessActionResult>('tm_kill_process_tree', {
+    pid,
+    extraPids: extraPids && extraPids.length > 0 ? extraPids : null,
+  });
+}
+
+export function tmSuspendResumeProcess(
+  pid: number,
+  suspend: boolean,
+): Promise<ProcessActionResult> {
+  return ipc<ProcessActionResult>('tm_suspend_resume_process', { pid, suspend });
+}
+
+export function tmSetProcessPriority(
+  pid: number,
+  priority: ProcessPriorityLevel,
+): Promise<ProcessActionResult> {
+  return ipc<ProcessActionResult>('tm_set_process_priority', { pid, priority });
+}
+
+export function tmRestartProcess(pid: number): Promise<ProcessActionResult> {
+  return ipc<ProcessActionResult>('tm_restart_process', { pid });
+}
+
+export function restartWindowsExplorer(): Promise<RestartExplorerResult> {
+  return ipc<RestartExplorerResult>('restart_windows_explorer');
 }
 
 export function getHelperStatus(): Promise<HelperStatusSnapshot> {

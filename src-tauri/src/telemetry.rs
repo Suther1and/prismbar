@@ -1,24 +1,52 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{c_void, CString};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::{
     CpuRefreshKind, Disks, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
     System, UpdateKind,
 };
-use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE,
+    HWND, LPARAM, STILL_ACTIVE, WIN32_ERROR, WPARAM,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
+};
+use windows::Win32::System::Threading::{
+    CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, SetPriorityClass,
+    TerminateProcess, WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, HIGH_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTUPINFOW,
+};
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetWindowThreadProcessId, IsWindow, PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
+};
 
+use crate::elevated_helper::{self, SafeProcessPriority};
 use crate::icon_cache::{self, IconCache};
 use crate::win_shell::wide;
 use crate::windows_tracker::{
-    extract_icon_for_path, extract_icon_for_path_cached, friendly_exe_name, hicon_to_data_url,
-    terminate_process_pids,
+    enumerate_window_process_meta, extract_icon_for_path, extract_icon_for_path_cached,
+    friendly_exe_name, hicon_to_data_url, terminate_process_pids, WindowProcessMeta,
 };
 
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
@@ -129,10 +157,14 @@ pub struct RawDiskSample {
 #[derive(Debug, Clone)]
 pub struct RawProcessSample {
     pub pid: u32,
+    pub parent_pid: Option<u32>,
     pub raw_name: String,
     pub exe_path: Option<String>,
     pub mem_bytes: u64,
     pub cpu_pct_normalized: f32,
+    pub disk_read_bytes_per_sec: u64,
+    pub disk_write_bytes_per_sec: u64,
+    pub start_time_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1181,6 +1213,11 @@ fn collect_raw_telemetry_with_ttl(min_interval: Duration) -> CachedRawTelemetry 
     let cpu_cores = state.sys.cpus().len().max(1) as u32;
     let cpu_count = cpu_cores as f32;
 
+    let disk_elapsed_secs = state
+        .last_disk_io_at
+        .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+        .filter(|&secs| secs >= 0.05);
+
     let mut total_disk_read = 0u64;
     let mut total_disk_write = 0u64;
     let mut total_process_count = 0u32;
@@ -1194,28 +1231,32 @@ fn collect_raw_telemetry_with_ttl(min_interval: Duration) -> CachedRawTelemetry 
             let du = proc_.disk_usage();
             total_disk_read = total_disk_read.saturating_add(du.read_bytes);
             total_disk_write = total_disk_write.saturating_add(du.written_bytes);
+            let (proc_read_bps, proc_write_bps) = match disk_elapsed_secs {
+                Some(secs) => (
+                    (du.read_bytes as f64 / secs).round().max(0.0) as u64,
+                    (du.written_bytes as f64 / secs).round().max(0.0) as u64,
+                ),
+                None => (0, 0),
+            };
             RawProcessSample {
                 pid: pid.as_u32(),
+                parent_pid: proc_.parent().map(|p| p.as_u32()),
                 raw_name: proc_.name().to_string_lossy().to_string(),
                 exe_path: proc_.exe().map(|p| p.to_string_lossy().to_string()),
                 mem_bytes: proc_.memory(),
                 cpu_pct_normalized: proc_.cpu_usage() / cpu_count,
+                disk_read_bytes_per_sec: proc_read_bps,
+                disk_write_bytes_per_sec: proc_write_bps,
+                start_time_secs: proc_.start_time(),
             }
         })
         .collect();
 
-    let (disk_read_bytes_per_sec, disk_write_bytes_per_sec) = match state.last_disk_io_at {
-        Some(prev) => {
-            let secs = now.saturating_duration_since(prev).as_secs_f64();
-            if secs >= 0.05 {
-                (
-                    (total_disk_read as f64 / secs).round().max(0.0) as u64,
-                    (total_disk_write as f64 / secs).round().max(0.0) as u64,
-                )
-            } else {
-                (0, 0)
-            }
-        }
+    let (disk_read_bytes_per_sec, disk_write_bytes_per_sec) = match disk_elapsed_secs {
+        Some(secs) => (
+            (total_disk_read as f64 / secs).round().max(0.0) as u64,
+            (total_disk_write as f64 / secs).round().max(0.0) as u64,
+        ),
         None => (0, 0),
     };
     state.last_disk_io_at = Some(now);
@@ -1380,6 +1421,1404 @@ impl CollectorService {
     pub fn invalidate() {
         invalidate_telemetry_cache();
     }
+
+    /// Full single-pass Processes snapshot for Obsidian Task Manager sharing the exact same
+    /// `collect_raw_telemetry_with_ttl` sample (`FR-25`, `AD-14`), registering lazy `(icon_key, exe_path)`
+    /// sources without eager `SHGetFileInfoW` extraction across 300+ rows.
+    pub fn sample_processes(
+        min_interval: Duration,
+        etw_net_rates: Option<&HashMap<u32, u64>>,
+        own_pid: u32,
+        helper_pid: Option<u32>,
+        watchdog_pid: u32,
+    ) -> (TaskManagerProcessesSnapshot, Vec<(String, String)>) {
+        let raw = collect_raw_telemetry_with_ttl(min_interval);
+        let kernel_info = query_system_process_kernel_info();
+        let window_meta = enumerate_window_process_meta();
+        let ports_by_pid = collect_process_ports();
+        let pdh_gpu = query_pdh_gpu_per_pid();
+        let nvml_gpu = raw
+            .gpu
+            .as_ref()
+            .map(|g| &g.per_pid_gpu);
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        build_task_manager_processes_snapshot(
+            timestamp_ms,
+            &raw.samples,
+            &kernel_info,
+            &window_meta,
+            &ports_by_pid,
+            nvml_gpu,
+            &pdh_gpu,
+            etw_net_rates,
+            own_pid,
+            helper_pid.unwrap_or(0),
+            watchdog_pid,
+        )
+    }
+}
+
+// ======================= STORY 3.2: FULL PROCESSES WORKSPACE BACKEND =======================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessPortInfo {
+    pub protocol: String,
+    pub local_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessEntrySnapshot {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub raw_name: String,
+    pub exe_path: Option<String>,
+    pub icon_key: Option<String>,
+    pub window_title: Option<String>,
+    pub hwnd: Option<isize>,
+    pub has_visible_window: bool,
+    pub is_hung: bool,
+    pub is_suspended: bool,
+    pub is_critical: bool,
+    pub is_ppl: bool,
+    pub is_self_protected: bool,
+    pub cpu_pct: f32,
+    pub mem_bytes: u64,
+    pub gpu_pct: f32,
+    pub vram_bytes: u64,
+    pub uses_gpu: bool,
+    pub disk_read_bytes_per_sec: u64,
+    pub disk_write_bytes_per_sec: u64,
+    pub net_bytes_per_sec: Option<u64>,
+    pub threads: u32,
+    pub handles: u32,
+    pub start_time_secs: u64,
+    pub ports: Vec<ProcessPortInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskManagerProcessesSnapshot {
+    pub timestamp_ms: u64,
+    pub total_count: u32,
+    pub etw_net_available: bool,
+    pub processes: Vec<ProcessEntrySnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDetailsSnapshot {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub raw_name: String,
+    pub exe_path: Option<String>,
+    pub command_line: Option<String>,
+    pub working_dir: Option<String>,
+    pub priority: Option<String>,
+    pub threads: u32,
+    pub handles: u32,
+    pub is_suspended: bool,
+    pub is_hung: bool,
+    pub is_critical: bool,
+    pub is_ppl: bool,
+    pub is_self_protected: bool,
+    pub elevated: Option<bool>,
+    pub uptime_secs: Option<u64>,
+    pub window_title: Option<String>,
+    pub hwnd: Option<isize>,
+    pub ports: Vec<ProcessPortInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessActionErrorCode {
+    AccessDenied,
+    PplProtected,
+    SelfProtected,
+    NotFound,
+    HelperUnavailable,
+    InvalidRequest,
+    IoError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessActionResult {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ProcessActionErrorCode>,
+    pub message: String,
+    #[serde(default)]
+    pub affected_pids: Vec<u32>,
+}
+
+impl ProcessActionResult {
+    pub fn success(message: impl Into<String>, affected_pids: Vec<u32>) -> Self {
+        Self {
+            ok: true,
+            error_code: None,
+            message: message.into(),
+            affected_pids,
+        }
+    }
+
+    pub fn err(code: ProcessActionErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error_code: Some(code),
+            message: message.into(),
+            affected_pids: Vec::new(),
+        }
+    }
+}
+
+/// Identifies critical Windows OS processes whose termination/suspension risks an immediate crash/BSOD.
+pub fn is_critical_os_process(raw_name: &str) -> bool {
+    let low = raw_name.trim().to_ascii_lowercase();
+    let stem = low.strip_suffix(".exe").unwrap_or(low.as_str());
+    matches!(
+        stem,
+        "system" | "csrss" | "lsass" | "wininit" | "smss" | "services" | "winlogon" | "dwm"
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemProcKernelInfo {
+    pub parent_pid: Option<u32>,
+    pub threads: u32,
+    pub handles: u32,
+    pub suspended: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+#[repr(C)]
+struct NtSystemProcessInformation {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: [usize; 2],
+    base_priority: i32,
+    _pad1: u32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    _pad2: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
+}
+
+#[cfg(target_pointer_width = "64")]
+#[repr(C)]
+struct NtSystemThreadInformation {
+    kernel_time: i64,
+    user_time: i64,
+    create_time: i64,
+    wait_time: u32,
+    _pad1: u32,
+    start_address: *mut c_void,
+    client_id_unique_process: usize,
+    client_id_unique_thread: usize,
+    priority: i32,
+    base_priority: i32,
+    context_switches: u32,
+    thread_state: u32,
+    wait_reason: u32,
+    _pad2: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<NtSystemProcessInformation>() == 256);
+    assert!(std::mem::size_of::<NtSystemThreadInformation>() == 80);
+};
+
+/// Single-pass `NtQuerySystemInformation(SystemProcessInformation = 5)` extracting thread count,
+/// handle count, parent PID, and exact suspended status across all processes without per-PID syscalls.
+pub fn query_system_process_kernel_info() -> HashMap<u32, SystemProcKernelInfo> {
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        return HashMap::new();
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        type NtQuerySystemInformationFn =
+            unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+        const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+        const THREAD_STATE_WAITING: u32 = 5;
+        const WAIT_REASON_SUSPENDED: u32 = 5;
+
+        let mut out = HashMap::new();
+        unsafe {
+            let ntdll_w = wide("ntdll.dll");
+            let Ok(hmod) = LoadLibraryW(PCWSTR(ntdll_w.as_ptr())) else {
+                return out;
+            };
+            let Ok(cs) = CString::new("NtQuerySystemInformation") else {
+                return out;
+            };
+            let Some(ptr) = GetProcAddress(hmod, PCSTR(cs.as_ptr() as *const u8)) else {
+                return out;
+            };
+            let func: NtQuerySystemInformationFn = std::mem::transmute(ptr);
+
+            let mut buf_size: usize = 512 * 1024;
+            let mut buf: Vec<u64> = Vec::new();
+            let mut ret_len: u32 = 0;
+
+            for _ in 0..5 {
+                let word_count = buf_size.div_ceil(std::mem::size_of::<u64>());
+                buf.resize(word_count, 0);
+                let byte_cap = word_count * std::mem::size_of::<u64>();
+                let status = func(
+                    SYSTEM_PROCESS_INFORMATION,
+                    buf.as_mut_ptr() as *mut c_void,
+                    byte_cap as u32,
+                    &mut ret_len,
+                );
+                if status >= 0 {
+                    let valid_len = if (ret_len as usize) > 0 && (ret_len as usize) <= byte_cap {
+                        ret_len as usize
+                    } else {
+                        byte_cap
+                    };
+                    let base_ptr = buf.as_ptr() as *const u8;
+                    let proc_sz = std::mem::size_of::<NtSystemProcessInformation>();
+                    let thr_sz = std::mem::size_of::<NtSystemThreadInformation>();
+                    let proc_align = std::mem::align_of::<NtSystemProcessInformation>();
+                    let thr_align = std::mem::align_of::<NtSystemThreadInformation>();
+                    let mut offset = 0usize;
+
+                    while offset + proc_sz <= valid_len && (offset % proc_align) == 0 {
+                        let entry =
+                            &*(base_ptr.add(offset) as *const NtSystemProcessInformation);
+                        let pid = entry.unique_process_id as u32;
+                        let threads = entry.number_of_threads;
+                        let handles = entry.handle_count;
+                        let parent_pid = if entry.inherited_from_unique_process_id > 0 {
+                            Some(entry.inherited_from_unique_process_id as u32)
+                        } else {
+                            None
+                        };
+
+                        let entry_end = if entry.next_entry_offset > 0 {
+                            (offset + entry.next_entry_offset as usize).min(valid_len)
+                        } else {
+                            valid_len
+                        };
+
+                        let mut suspended = false;
+                        if pid != 0 && threads > 0 {
+                            let thr_start = offset + proc_sz;
+                            if (thr_start % thr_align) == 0 {
+                                let avail_threads = entry_end.saturating_sub(thr_start) / thr_sz;
+                                let count = (threads as usize).min(avail_threads);
+                                if count > 0 {
+                                    suspended = true;
+                                    for ti in 0..count {
+                                        let t = &*(base_ptr.add(thr_start + ti * thr_sz)
+                                            as *const NtSystemThreadInformation);
+                                        if t.thread_state != THREAD_STATE_WAITING
+                                            || t.wait_reason != WAIT_REASON_SUSPENDED
+                                        {
+                                            suspended = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if pid != 0 {
+                            out.insert(
+                                pid,
+                                SystemProcKernelInfo {
+                                    parent_pid,
+                                    threads,
+                                    handles,
+                                    suspended,
+                                },
+                            );
+                        }
+
+                        if entry.next_entry_offset == 0 {
+                            break;
+                        }
+                        let next = offset.saturating_add(entry.next_entry_offset as usize);
+                        if next <= offset {
+                            break;
+                        }
+                        offset = next;
+                    }
+                    break;
+                }
+                if status == STATUS_INFO_LENGTH_MISMATCH {
+                    buf_size = (ret_len as usize)
+                        .saturating_add(131_072)
+                        .max(buf_size.saturating_mul(2))
+                        .min(32 * 1024 * 1024);
+                    continue;
+                }
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Converts a Windows IP Helper network-byte-order `dwLocalPort` into host `u16` port.
+pub fn decode_iphelper_port(raw: u32) -> u16 {
+    (((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF)) as u16
+}
+
+pub fn tcp_state_label(state: u32) -> Option<&'static str> {
+    match state {
+        1 => Some("CLOSED"),
+        2 => Some("LISTEN"),
+        3 => Some("SYN_SENT"),
+        4 => Some("SYN_RCVD"),
+        5 => Some("ESTABLISHED"),
+        6 => Some("FIN_WAIT1"),
+        7 => Some("FIN_WAIT2"),
+        8 => Some("CLOSE_WAIT"),
+        9 => Some("CLOSING"),
+        10 => Some("LAST_ACK"),
+        11 => Some("TIME_WAIT"),
+        _ => None,
+    }
+}
+
+const MAX_PORTS_PER_PID: usize = 24;
+
+fn push_port_dedup(
+    map: &mut HashMap<u32, Vec<ProcessPortInfo>>,
+    pid: u32,
+    protocol: &str,
+    port: u16,
+    state: Option<&'static str>,
+) {
+    if pid == 0 || port == 0 {
+        return;
+    }
+    let list = map.entry(pid).or_default();
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|p| p.local_port == port && p.protocol == protocol)
+    {
+        if existing.state.as_deref() != Some("LISTEN") && state == Some("LISTEN") {
+            existing.state = state.map(str::to_string);
+        }
+        return;
+    }
+    list.push(ProcessPortInfo {
+        protocol: protocol.to_string(),
+        local_port: port,
+        state: state.map(str::to_string),
+    });
+}
+
+/// Sorts each PID's sockets with `LISTEN` first (then ascending port/protocol) and truncates
+/// to `MAX_PORTS_PER_PID` AFTER sorting so busy processes never lose listening ports like `:3000`.
+pub fn finalize_process_ports(map: &mut HashMap<u32, Vec<ProcessPortInfo>>) {
+    for list in map.values_mut() {
+        list.sort_by(|a, b| {
+            let a_listen = a.state.as_deref() == Some("LISTEN");
+            let b_listen = b.state.as_deref() == Some("LISTEN");
+            b_listen
+                .cmp(&a_listen)
+                .then_with(|| a.local_port.cmp(&b.local_port))
+                .then_with(|| a.protocol.cmp(&b.protocol))
+        });
+        list.truncate(MAX_PORTS_PER_PID);
+    }
+}
+
+unsafe fn fetch_iphelper_table_aligned<F>(max_bytes: usize, mut query: F) -> Option<(Vec<u64>, usize)>
+where
+    F: FnMut(Option<*mut c_void>, &mut u32) -> u32,
+{
+    let mut size = 0u32;
+    let rc0 = query(None, &mut size);
+    if rc0 != ERROR_INSUFFICIENT_BUFFER.0 && rc0 != 0 {
+        return None;
+    }
+    if size <= 4 || (size as usize) > max_bytes {
+        return None;
+    }
+    for _ in 0..3 {
+        let alloc_bytes = (size as usize).saturating_add(64).min(max_bytes);
+        let words = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let byte_cap = words * std::mem::size_of::<u64>();
+        let mut actual = byte_cap as u32;
+        let rc = query(Some(buf.as_mut_ptr() as *mut c_void), &mut actual);
+        if rc == 0 {
+            let valid = if actual > 0 && (actual as usize) <= byte_cap {
+                actual as usize
+            } else {
+                byte_cap
+            };
+            return Some((buf, valid));
+        }
+        if rc == ERROR_INSUFFICIENT_BUFFER.0 && actual > size && (actual as usize) <= max_bytes {
+            size = actual;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+/// Collects active TCP & UDP IPv4/IPv6 local ports per PID via Windows IP Helper APIs.
+pub fn collect_process_ports() -> HashMap<u32, Vec<ProcessPortInfo>> {
+    const AF_INET_U32: u32 = 2;
+    const AF_INET6_U32: u32 = 23;
+    const MAX_PORTS_BUF: usize = 8 * 1024 * 1024;
+    let mut map: HashMap<u32, Vec<ProcessPortInfo>> = HashMap::new();
+
+    unsafe {
+        // TCP IPv4
+        if let Some((buf, valid_len)) = fetch_iphelper_table_aligned(MAX_PORTS_BUF, |ptr, sz| {
+            GetExtendedTcpTable(ptr, sz, false, AF_INET_U32, TCP_TABLE_OWNER_PID_ALL, 0)
+        }) {
+            let base = buf.as_ptr() as *const u8;
+            let count = *(base as *const u32) as usize;
+            let row_sz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            let max_rows = valid_len.saturating_sub(4) / row_sz;
+            for i in 0..count.min(max_rows) {
+                let row = &*(base.add(4 + i * row_sz) as *const MIB_TCPROW_OWNER_PID);
+                let port = decode_iphelper_port(row.dwLocalPort);
+                push_port_dedup(
+                    &mut map,
+                    row.dwOwningPid,
+                    "TCP",
+                    port,
+                    tcp_state_label(row.dwState),
+                );
+            }
+        }
+
+        // TCP IPv6
+        if let Some((buf, valid_len)) = fetch_iphelper_table_aligned(MAX_PORTS_BUF, |ptr, sz| {
+            GetExtendedTcpTable(ptr, sz, false, AF_INET6_U32, TCP_TABLE_OWNER_PID_ALL, 0)
+        }) {
+            let base = buf.as_ptr() as *const u8;
+            let count = *(base as *const u32) as usize;
+            let row_sz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let max_rows = valid_len.saturating_sub(4) / row_sz;
+            for i in 0..count.min(max_rows) {
+                let row = &*(base.add(4 + i * row_sz) as *const MIB_TCP6ROW_OWNER_PID);
+                let port = decode_iphelper_port(row.dwLocalPort);
+                push_port_dedup(
+                    &mut map,
+                    row.dwOwningPid,
+                    "TCP",
+                    port,
+                    tcp_state_label(row.dwState),
+                );
+            }
+        }
+
+        // UDP IPv4
+        if let Some((buf, valid_len)) = fetch_iphelper_table_aligned(MAX_PORTS_BUF, |ptr, sz| {
+            GetExtendedUdpTable(ptr, sz, false, AF_INET_U32, UDP_TABLE_OWNER_PID, 0)
+        }) {
+            let base = buf.as_ptr() as *const u8;
+            let count = *(base as *const u32) as usize;
+            let row_sz = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+            let max_rows = valid_len.saturating_sub(4) / row_sz;
+            for i in 0..count.min(max_rows) {
+                let row = &*(base.add(4 + i * row_sz) as *const MIB_UDPROW_OWNER_PID);
+                let port = decode_iphelper_port(row.dwLocalPort);
+                push_port_dedup(&mut map, row.dwOwningPid, "UDP", port, None);
+            }
+        }
+
+        // UDP IPv6
+        if let Some((buf, valid_len)) = fetch_iphelper_table_aligned(MAX_PORTS_BUF, |ptr, sz| {
+            GetExtendedUdpTable(ptr, sz, false, AF_INET6_U32, UDP_TABLE_OWNER_PID, 0)
+        }) {
+            let base = buf.as_ptr() as *const u8;
+            let count = *(base as *const u32) as usize;
+            let row_sz = std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+            let max_rows = valid_len.saturating_sub(4) / row_sz;
+            for i in 0..count.min(max_rows) {
+                let row = &*(base.add(4 + i * row_sz) as *const MIB_UDP6ROW_OWNER_PID);
+                let port = decode_iphelper_port(row.dwLocalPort);
+                push_port_dedup(&mut map, row.dwOwningPid, "UDP", port, None);
+            }
+        }
+    }
+
+    finalize_process_ports(&mut map);
+    map
+}
+
+/// Parses a Windows PDH GPU counter instance name (`pid_14820_luid_0x00000000_...`) into its PID.
+pub fn parse_pdh_gpu_instance_pid(instance_name: &str) -> Option<u32> {
+    let lower = instance_name.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("pid_")?;
+    let digits = rest.split('_').next()?;
+    let pid = digits.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PdhGpuProcessSample {
+    pub gpu_pct: f32,
+    pub dedicated_vram_bytes: u64,
+}
+
+struct PdhGpuState {
+    query: isize,
+    engine_counter: isize,
+    mem_counter: isize,
+    primed: bool,
+    last_sample_at: Option<Instant>,
+    cached: HashMap<u32, PdhGpuProcessSample>,
+}
+
+impl Drop for PdhGpuState {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+            self.query = 0;
+        }
+    }
+}
+
+static PDH_GPU_STATE: OnceLock<Mutex<Option<PdhGpuState>>> = OnceLock::new();
+static PDH_GPU_INIT_FAILED: OnceLock<bool> = OnceLock::new();
+
+unsafe fn read_pdh_double_array(counter: isize) -> Vec<(String, f64)> {
+    if counter == 0 {
+        return Vec::new();
+    }
+    let mut buf_size = 0u32;
+    let mut item_count = 0u32;
+    let status = PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut buf_size,
+        &mut item_count,
+        None,
+    );
+    if status != PDH_MORE_DATA || buf_size == 0 || buf_size > 8 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut raw = vec![0u64; words];
+    let mut alloc_bytes = (words * std::mem::size_of::<u64>()) as u32;
+    let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+    let status2 = PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut alloc_bytes,
+        &mut item_count,
+        Some(items_ptr),
+    );
+    if status2 != 0 || item_count == 0 {
+        return Vec::new();
+    }
+    let slice = std::slice::from_raw_parts(items_ptr, item_count as usize);
+    let mut out = Vec::with_capacity(slice.len());
+    for item in slice {
+        if item.FmtValue.CStatus != 0 || item.szName.is_null() {
+            continue;
+        }
+        if let Ok(name) = item.szName.to_string() {
+            let val = item.FmtValue.Anonymous.doubleValue;
+            if val.is_finite() && val > 0.0 {
+                out.push((name, val));
+            }
+        }
+    }
+    out
+}
+
+/// Lightweight PDH per-PID GPU Engine % + Dedicated VRAM reader (only invoked while Task Manager is open).
+pub fn query_pdh_gpu_per_pid() -> HashMap<u32, PdhGpuProcessSample> {
+    if PDH_GPU_INIT_FAILED.get().copied().unwrap_or(false) {
+        return HashMap::new();
+    }
+    let lock = PDH_GPU_STATE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if guard.is_none() {
+        unsafe {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 || query == 0 {
+                let _ = PDH_GPU_INIT_FAILED.set(true);
+                return HashMap::new();
+            }
+            let eng_path = wide(r"\GPU Engine(*)\Utilization Percentage");
+            let mut engine_counter: isize = 0;
+            let eng_ok =
+                PdhAddEnglishCounterW(query, PCWSTR(eng_path.as_ptr()), 0, &mut engine_counter) == 0;
+            let mem_path = wide(r"\GPU Process Memory(*)\Dedicated Usage");
+            let mut mem_counter: isize = 0;
+            let mem_ok =
+                PdhAddEnglishCounterW(query, PCWSTR(mem_path.as_ptr()), 0, &mut mem_counter) == 0;
+            if !eng_ok && !mem_ok {
+                let _ = PdhCloseQuery(query);
+                let _ = PDH_GPU_INIT_FAILED.set(true);
+                return HashMap::new();
+            }
+            let _ = PdhCollectQueryData(query);
+            *guard = Some(PdhGpuState {
+                query,
+                engine_counter: if eng_ok { engine_counter } else { 0 },
+                mem_counter: if mem_ok { mem_counter } else { 0 },
+                primed: true,
+                last_sample_at: Some(Instant::now()),
+                cached: HashMap::new(),
+            });
+            return HashMap::new();
+        }
+    }
+
+    let Some(st) = guard.as_mut() else {
+        return HashMap::new();
+    };
+    if let Some(last) = st.last_sample_at {
+        if last.elapsed() < Duration::from_millis(400) {
+            return st.cached.clone();
+        }
+    }
+
+    let mut out: HashMap<u32, PdhGpuProcessSample> = HashMap::new();
+    unsafe {
+        if PdhCollectQueryData(st.query) != 0 {
+            return st.cached.clone();
+        }
+        if st.primed {
+            for (name, pct) in read_pdh_double_array(st.engine_counter) {
+                if let Some(pid) = parse_pdh_gpu_instance_pid(&name) {
+                    let entry = out.entry(pid).or_default();
+                    entry.gpu_pct = (entry.gpu_pct + pct as f32).min(100.0);
+                }
+            }
+            for (name, bytes) in read_pdh_double_array(st.mem_counter) {
+                if let Some(pid) = parse_pdh_gpu_instance_pid(&name) {
+                    let entry = out.entry(pid).or_default();
+                    entry.dedicated_vram_bytes = entry
+                        .dedicated_vram_bytes
+                        .saturating_add(bytes.round().max(0.0) as u64);
+                }
+            }
+        }
+    }
+    st.last_sample_at = Some(Instant::now());
+    st.cached = out.clone();
+    out
+}
+
+/// Pure assembler turning single-pass OS telemetry, kernel info, window/hung metadata,
+/// IP Helper ports, NVML/PDH GPU, and optional Helper ETW net rates into `TaskManagerProcessesSnapshot`.
+/// Registers lazy `(icon_key, exe_path)` sources WITHOUT eagerly extracting icons.
+#[allow(clippy::too_many_arguments)]
+pub fn build_task_manager_processes_snapshot(
+    timestamp_ms: u64,
+    samples: &[RawProcessSample],
+    kernel_info: &HashMap<u32, SystemProcKernelInfo>,
+    window_meta: &HashMap<u32, WindowProcessMeta>,
+    ports_by_pid: &HashMap<u32, Vec<ProcessPortInfo>>,
+    nvml_gpu: Option<&HashMap<u32, GpuProcessSample>>,
+    pdh_gpu: &HashMap<u32, PdhGpuProcessSample>,
+    etw_net_rates: Option<&HashMap<u32, u64>>,
+    own_pid: u32,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> (TaskManagerProcessesSnapshot, Vec<(String, String)>) {
+    let mut processes = Vec::with_capacity(samples.len());
+    let mut icon_sources: Vec<(String, String)> = Vec::new();
+    let mut seen_icon_keys: HashSet<String> = HashSet::new();
+
+    for s in samples {
+        if s.pid == 0 {
+            continue;
+        }
+        let exe_clean = s
+            .exe_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+
+        let icon_key = exe_clean.as_deref().map(|exe| {
+            let key = icon_cache::path_icon_key(exe);
+            if seen_icon_keys.insert(key.clone()) {
+                icon_sources.push((key.clone(), exe.to_string()));
+            }
+            key
+        });
+
+        let nice_name = exe_clean
+            .as_deref()
+            .map(friendly_exe_name)
+            .unwrap_or_else(|| {
+                let trimmed = s.raw_name.trim();
+                trimmed
+                    .strip_suffix(".exe")
+                    .or_else(|| trimmed.strip_suffix(".EXE"))
+                    .unwrap_or(trimmed)
+                    .to_string()
+            });
+        let display_name = if nice_name.trim().is_empty() {
+            s.raw_name.clone()
+        } else {
+            nice_name
+        };
+
+        let ki = kernel_info.get(&s.pid).copied().unwrap_or_default();
+        let win = window_meta.get(&s.pid);
+        let nv = nvml_gpu.and_then(|m| m.get(&s.pid)).copied().unwrap_or_default();
+        let pdh = pdh_gpu.get(&s.pid).copied().unwrap_or_default();
+
+        let vram_bytes = nv.vram_bytes.max(pdh.dedicated_vram_bytes);
+        let gpu_pct = ((pdh.gpu_pct * 10.0).round() / 10.0).clamp(0.0, 100.0);
+        let uses_gpu = nv.active_context || vram_bytes > 0 || gpu_pct >= 0.1;
+
+        let net_bytes_per_sec = etw_net_rates.map(|rates| rates.get(&s.pid).copied().unwrap_or(0));
+        let is_self_protected = s.pid == own_pid
+            || (helper_pid != 0 && s.pid == helper_pid)
+            || (watchdog_pid != 0 && s.pid == watchdog_pid);
+
+        let cpu_pct = ((s.cpu_pct_normalized.max(0.0) * 10.0).round() / 10.0).clamp(0.0, 100.0);
+        let ports = ports_by_pid.get(&s.pid).cloned().unwrap_or_default();
+
+        processes.push(ProcessEntrySnapshot {
+            pid: s.pid,
+            parent_pid: s.parent_pid.or(ki.parent_pid),
+            name: display_name,
+            raw_name: s.raw_name.clone(),
+            exe_path: exe_clean,
+            icon_key,
+            window_title: win.map(|w| w.title.clone()),
+            hwnd: win.map(|w| w.hwnd),
+            has_visible_window: win.is_some(),
+            is_hung: win.map(|w| w.is_hung).unwrap_or(false),
+            is_suspended: ki.suspended,
+            is_critical: is_critical_os_process(&s.raw_name),
+            is_ppl: false,
+            is_self_protected,
+            cpu_pct,
+            mem_bytes: s.mem_bytes,
+            gpu_pct,
+            vram_bytes,
+            uses_gpu,
+            disk_read_bytes_per_sec: s.disk_read_bytes_per_sec,
+            disk_write_bytes_per_sec: s.disk_write_bytes_per_sec,
+            net_bytes_per_sec,
+            threads: ki.threads,
+            handles: ki.handles,
+            start_time_secs: s.start_time_secs,
+            ports,
+        });
+    }
+
+    let total_count = processes.len() as u32;
+    (
+        TaskManagerProcessesSnapshot {
+            timestamp_ms,
+            total_count,
+            etw_net_available: etw_net_rates.is_some(),
+            processes,
+        },
+        icon_sources,
+    )
+}
+
+/// Pure tree descendant collector returning leaf-first PIDs (cycle-safe) for Kill Tree.
+pub fn collect_descendants_from_edges(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid) in edges {
+        if pid != 0 {
+            children_map.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_pid];
+    let mut order = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        order.push(pid);
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                if !visited.contains(&kid) {
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    order.reverse();
+    order
+}
+
+pub fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
+    let mut edges = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return vec![root_pid];
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    collect_descendants_from_edges(root_pid, &edges)
+}
+
+fn check_local_self_protection(
+    pid: u32,
+    own_pid: u32,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> Result<(), ProcessActionResult> {
+    if pid == 0 || pid == 4 {
+        return Err(ProcessActionResult::err(
+            ProcessActionErrorCode::SelfProtected,
+            "Системный процесс ядра Windows защищён от завершения",
+        ));
+    }
+    if pid == own_pid
+        || (helper_pid != 0 && pid == helper_pid)
+        || (watchdog_pid != 0 && pid == watchdog_pid)
+    {
+        return Err(ProcessActionResult::err(
+            ProcessActionErrorCode::SelfProtected,
+            "Процесс PrismBar, Watchdog и Привилегированный помощник защищены от завершения",
+        ));
+    }
+    Ok(())
+}
+
+pub fn soft_close_process_window_local(
+    pid: u32,
+    hwnd_raw: isize,
+    own_pid: u32,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> ProcessActionResult {
+    if let Err(r) = check_local_self_protection(pid, own_pid, helper_pid, watchdog_pid) {
+        return r;
+    }
+    if hwnd_raw == 0 {
+        return ProcessActionResult::err(
+            ProcessActionErrorCode::InvalidRequest,
+            "У процесса нет видимого окна для мягкого закрытия",
+        );
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        if !IsWindow(hwnd).as_bool() {
+            return ProcessActionResult::err(
+                ProcessActionErrorCode::NotFound,
+                "Окно процесса уже закрыто",
+            );
+        }
+        let mut owner_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+        if owner_pid != 0 {
+            if let Err(r) =
+                check_local_self_protection(owner_pid, own_pid, helper_pid, watchdog_pid)
+            {
+                return r;
+            }
+        }
+        match PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) {
+            Ok(()) => ProcessActionResult::success(
+                format!("Отправлен запрос закрытия окну (PID {pid})"),
+                vec![pid],
+            ),
+            Err(e) => {
+                if WIN32_ERROR::from_error(&e) == Some(ERROR_ACCESS_DENIED) {
+                    ProcessActionResult::err(
+                        ProcessActionErrorCode::AccessDenied,
+                        "Окно запущено от имени администратора (UIPI). Требуются права администратора.",
+                    )
+                } else {
+                    ProcessActionResult::err(
+                        ProcessActionErrorCode::IoError,
+                        format!("Не удалось отправить WM_CLOSE (PID {pid}): {e}"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn kill_process_pid_local(
+    pid: u32,
+    own_pid: u32,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> ProcessActionResult {
+    if let Err(r) = check_local_self_protection(pid, own_pid, helper_pid, watchdog_pid) {
+        return r;
+    }
+    unsafe {
+        match OpenProcess(PROCESS_TERMINATE, false, pid) {
+            Ok(h) => {
+                let res = TerminateProcess(h, 1);
+                let _ = CloseHandle(h);
+                match res {
+                    Ok(()) => {
+                        invalidate_telemetry_cache();
+                        ProcessActionResult::success(format!("Процесс PID {pid} снят"), vec![pid])
+                    }
+                    Err(e) => {
+                        if WIN32_ERROR::from_error(&e) == Some(ERROR_ACCESS_DENIED) {
+                            ProcessActionResult::err(
+                                ProcessActionErrorCode::AccessDenied,
+                                "Недостаточно прав для завершения процесса",
+                            )
+                        } else {
+                            ProcessActionResult::err(
+                                ProcessActionErrorCode::IoError,
+                                format!("TerminateProcess({pid}) failed: {e}"),
+                            )
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if WIN32_ERROR::from_error(&e) == Some(ERROR_ACCESS_DENIED) {
+                    // Check if target is actually PPL protected before classifying as AccessDenied
+                    if let Ok(qh) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        let ppl = elevated_helper::query_process_is_ppl_safe(qh);
+                        let _ = CloseHandle(qh);
+                        if ppl {
+                            return ProcessActionResult::err(
+                                ProcessActionErrorCode::PplProtected,
+                                "Защищено ядром Windows / античитом",
+                            );
+                        }
+                    }
+                    ProcessActionResult::err(
+                        ProcessActionErrorCode::AccessDenied,
+                        "Недостаточно прав для завершения процесса",
+                    )
+                } else {
+                    ProcessActionResult::err(
+                        ProcessActionErrorCode::NotFound,
+                        format!("Процесс PID {pid} уже завершён"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn kill_process_tree_local(
+    root_pid: u32,
+    extra_pids: &[u32],
+    own_pid: u32,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> ProcessActionResult {
+    if let Err(r) = check_local_self_protection(root_pid, own_pid, helper_pid, watchdog_pid) {
+        return r;
+    }
+    let mut all_pids = collect_process_tree_pids(root_pid);
+    for &extra in extra_pids {
+        if extra != 0 {
+            for d in collect_process_tree_pids(extra) {
+                if !all_pids.contains(&d) {
+                    all_pids.push(d);
+                }
+            }
+        }
+    }
+
+    let mut killed = Vec::new();
+    let mut first_err: Option<ProcessActionResult> = None;
+    for pid in all_pids {
+        if check_local_self_protection(pid, own_pid, helper_pid, watchdog_pid).is_err() {
+            continue;
+        }
+        let r = kill_process_pid_local(pid, own_pid, helper_pid, watchdog_pid);
+        if r.ok {
+            killed.push(pid);
+        } else if first_err.is_none() && r.error_code != Some(ProcessActionErrorCode::NotFound) {
+            first_err = Some(r);
+        }
+    }
+    if !killed.is_empty() && first_err.is_none() {
+        invalidate_telemetry_cache();
+        ProcessActionResult::success(
+            format!("Снято процессов: {}", killed.len()),
+            killed,
+        )
+    } else if let Some(err) = first_err {
+        err
+    } else if !killed.is_empty() {
+        invalidate_telemetry_cache();
+        ProcessActionResult::success(format!("Снято процессов: {}", killed.len()), killed)
+    } else {
+        ProcessActionResult::err(
+            ProcessActionErrorCode::NotFound,
+            "Процессы уже завершены",
+        )
+    }
+}
+
+pub fn suspend_resume_local(
+    pid: u32,
+    suspend: bool,
+    own_pid: u32,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> ProcessActionResult {
+    if let Err(r) = check_local_self_protection(pid, own_pid, helper_pid, watchdog_pid) {
+        return r;
+    }
+    type NtProcFn = unsafe extern "system" fn(HANDLE) -> i32;
+    unsafe {
+        let handle = match OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) {
+            Ok(h) => h,
+            Err(e) => {
+                if WIN32_ERROR::from_error(&e) == Some(ERROR_ACCESS_DENIED) {
+                    if let Ok(qh) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        let ppl = elevated_helper::query_process_is_ppl_safe(qh);
+                        let _ = CloseHandle(qh);
+                        if ppl {
+                            return ProcessActionResult::err(
+                                ProcessActionErrorCode::PplProtected,
+                                "Защищено ядром Windows / античитом",
+                            );
+                        }
+                    }
+                    return ProcessActionResult::err(
+                        ProcessActionErrorCode::AccessDenied,
+                        "Недостаточно прав для изменения состояния процесса",
+                    );
+                }
+                return ProcessActionResult::err(
+                    ProcessActionErrorCode::NotFound,
+                    format!("Процесс PID {pid} не найден"),
+                );
+            }
+        };
+        let ntdll_w = wide("ntdll.dll");
+        let Ok(hmod) = LoadLibraryW(PCWSTR(ntdll_w.as_ptr())) else {
+            let _ = CloseHandle(handle);
+            return ProcessActionResult::err(
+                ProcessActionErrorCode::IoError,
+                "Не удалось загрузить ntdll.dll",
+            );
+        };
+        let fn_name = if suspend {
+            "NtSuspendProcess"
+        } else {
+            "NtResumeProcess"
+        };
+        let cs = CString::new(fn_name).expect("valid static cstr");
+        let Some(ptr) = GetProcAddress(hmod, PCSTR(cs.as_ptr() as *const u8)) else {
+            let _ = CloseHandle(handle);
+            return ProcessActionResult::err(
+                ProcessActionErrorCode::IoError,
+                format!("Не найдена функция {fn_name}"),
+            );
+        };
+        let func: NtProcFn = std::mem::transmute(ptr);
+        let status = func(handle);
+        let _ = CloseHandle(handle);
+        if status < 0 {
+            return ProcessActionResult::err(
+                ProcessActionErrorCode::AccessDenied,
+                format!("{fn_name}({pid}) отклонён системой"),
+            );
+        }
+    }
+    invalidate_telemetry_cache();
+    ProcessActionResult::success(
+        if suspend {
+            format!("Процесс PID {pid} приостановлен")
+        } else {
+            format!("Процесс PID {pid} возобновлён")
+        },
+        vec![pid],
+    )
+}
+
+pub fn set_priority_local(
+    pid: u32,
+    priority: SafeProcessPriority,
+    own_pid: u32,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> ProcessActionResult {
+    if let Err(r) = check_local_self_protection(pid, own_pid, helper_pid, watchdog_pid) {
+        return r;
+    }
+    let class = match priority {
+        SafeProcessPriority::Idle => IDLE_PRIORITY_CLASS,
+        SafeProcessPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+        SafeProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
+        SafeProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+        SafeProcessPriority::High => HIGH_PRIORITY_CLASS,
+    };
+    unsafe {
+        let handle = match OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(e) => {
+                if WIN32_ERROR::from_error(&e) == Some(ERROR_ACCESS_DENIED) {
+                    if let Ok(qh) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                        let ppl = elevated_helper::query_process_is_ppl_safe(qh);
+                        let _ = CloseHandle(qh);
+                        if ppl {
+                            return ProcessActionResult::err(
+                                ProcessActionErrorCode::PplProtected,
+                                "Защищено ядром Windows / античитом",
+                            );
+                        }
+                    }
+                    return ProcessActionResult::err(
+                        ProcessActionErrorCode::AccessDenied,
+                        "Недостаточно прав для смены приоритета",
+                    );
+                }
+                return ProcessActionResult::err(
+                    ProcessActionErrorCode::NotFound,
+                    format!("Процесс PID {pid} не найден"),
+                );
+            }
+        };
+        let res = SetPriorityClass(handle, class);
+        let _ = CloseHandle(handle);
+        match res {
+            Ok(()) => {
+                invalidate_telemetry_cache();
+                ProcessActionResult::success(
+                    format!("Приоритет процесса PID {pid} обновлён"),
+                    vec![pid],
+                )
+            }
+            Err(e) => ProcessActionResult::err(
+                ProcessActionErrorCode::AccessDenied,
+                format!("Не удалось изменить приоритет (PID {pid}): {e}"),
+            ),
+        }
+    }
+}
+
+/// Waits up to `timeout` for a process PID to exit (used between kill and relaunch during restart).
+pub fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let _ = WaitForSingleObject(h, ms);
+            let mut exit_code = 0u32;
+            let exited = GetExitCodeProcess(h, &mut exit_code).is_ok()
+                && exit_code != STILL_ACTIVE.0 as u32;
+            let _ = CloseHandle(h);
+            return exited;
+        }
+    }
+    while Instant::now() < deadline {
+        if !crate::windows_tracker::is_process_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    !crate::windows_tracker::is_process_alive(pid)
+}
+
+/// Launches a restarted process strictly at Medium IL inside PrismBar core (`AD-11` — NEVER via Helper)
+/// so restarted user apps and games never inherit administrator elevation.
+pub fn restart_process_medium_il(
+    exe_path: &str,
+    command_line: Option<&str>,
+    working_dir: Option<&str>,
+) -> Result<u32, String> {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).exists() {
+        return Err("Исполняемый файл процесса недоступен для перезапуска".to_string());
+    }
+    let app_w = wide(trimmed);
+    let mut cmd_w = command_line
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(wide);
+    let dir_w = working_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(wide);
+
+    unsafe {
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let created = CreateProcessW(
+            PCWSTR(app_w.as_ptr()),
+            cmd_w
+                .as_mut()
+                .map(|v| PWSTR(v.as_mut_ptr()))
+                .unwrap_or(PWSTR::null()),
+            None,
+            None,
+            false,
+            CREATE_NEW_PROCESS_GROUP,
+            None,
+            dir_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            &si,
+            &mut pi,
+        );
+        if created.is_ok() {
+            let new_pid = pi.dwProcessId;
+            if !pi.hThread.is_invalid() {
+                let _ = CloseHandle(pi.hThread);
+            }
+            if !pi.hProcess.is_invalid() {
+                let _ = CloseHandle(pi.hProcess);
+            }
+            return Ok(new_pid);
+        }
+
+        // Fallback to ShellExecuteW (still Medium IL in PrismBar core, with STA COM initialized)
+        let _com = crate::windows_tracker::ComGuard::init_sta();
+        let verb_w = wide("open");
+        let hinst = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(app_w.as_ptr()),
+            PCWSTR::null(),
+            dir_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            SW_SHOWNORMAL,
+        );
+        if (hinst.0 as isize) > 32 {
+            Ok(0)
+        } else {
+            Err(format!("Не удалось перезапустить «{trimmed}»"))
+        }
+    }
+}
+
+/// On-demand process details lookup for a single selected PID (never run across all 300+ rows).
+pub fn query_process_details_local(
+    pid: u32,
+    own_pid: u32,
+    helper_pid: Option<u32>,
+    watchdog_pid: u32,
+) -> Result<ProcessDetailsSnapshot, String> {
+    let base = elevated_helper::inspect_process_details_os(pid)
+        .map_err(|e| e.to_russian_message())?;
+    let window_meta = enumerate_window_process_meta();
+    let win = window_meta.get(&pid);
+    let ports_map = collect_process_ports();
+    let ports = ports_map.get(&pid).cloned().unwrap_or_default();
+
+    let raw_name = base
+        .exe_path
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if pid == 4 {
+                "System".to_string()
+            } else {
+                format!("PID {pid}")
+            }
+        });
+    let name = base
+        .exe_path
+        .as_deref()
+        .map(friendly_exe_name)
+        .unwrap_or_else(|| raw_name.clone());
+    let hpid = helper_pid.unwrap_or(0);
+    let is_self_protected =
+        pid == own_pid || (hpid != 0 && pid == hpid) || (watchdog_pid != 0 && pid == watchdog_pid);
+
+    Ok(ProcessDetailsSnapshot {
+        pid,
+        parent_pid: base.parent_pid,
+        name,
+        raw_name: raw_name.clone(),
+        exe_path: base.exe_path,
+        command_line: base.command_line,
+        working_dir: base.working_dir,
+        priority: base.priority,
+        threads: base.threads,
+        handles: base.handles,
+        is_suspended: base.suspended,
+        is_hung: win.map(|w| w.is_hung).unwrap_or(false),
+        is_critical: is_critical_os_process(&raw_name),
+        is_ppl: base.is_ppl,
+        is_self_protected,
+        elevated: base.elevated,
+        uptime_secs: base.uptime_secs,
+        window_title: win.map(|w| w.title.clone()),
+        hwnd: win.map(|w| w.hwnd),
+        ports,
+    })
+}
+
+pub fn current_process_pid() -> u32 {
+    unsafe { GetCurrentProcessId() }
 }
 
 fn extract_shell_icon_png(exe_path: &str) -> Option<String> {
@@ -1563,10 +3002,14 @@ mod tests {
     ) -> RawProcessSample {
         RawProcessSample {
             pid,
+            parent_pid: None,
             raw_name: raw_name.to_string(),
             exe_path: exe_path.map(str::to_string),
             mem_bytes: (mem_gib * GIB as f64) as u64,
             cpu_pct_normalized: cpu_pct,
+            disk_read_bytes_per_sec: 0,
+            disk_write_bytes_per_sec: 0,
+            start_time_secs: 0,
         }
     }
 
@@ -1868,5 +3311,131 @@ mod tests {
         assert_eq!(legacy.cpu_pct, unified.cpu_pct);
         assert_eq!(legacy.ram_pct, unified.ram_pct);
         CollectorService::invalidate();
+    }
+
+    #[test]
+    fn critical_os_process_ports_pdh_and_tree_descendants_work_accurately() {
+        // Critical OS classification
+        for critical in [
+            "System",
+            "csrss.exe",
+            "LSASS.EXE",
+            "wininit.exe",
+            "smss.exe",
+            "services.exe",
+            "winlogon.exe",
+            "dwm.exe",
+        ] {
+            assert!(is_critical_os_process(critical), "{critical} must be critical");
+        }
+        assert!(!is_critical_os_process("chrome.exe"));
+        assert!(!is_critical_os_process("pwsh.exe"));
+        assert!(!is_critical_os_process("notepad.exe"));
+
+        // Network-byte-order IP Helper port decoding (e.g. 3000 = 0x0BB8 -> LE bytes [0x0B, 0xB8] = 0xB80B)
+        assert_eq!(decode_iphelper_port(0xB80B), 3000);
+        assert_eq!(decode_iphelper_port(0xBB01), 443);
+        assert_eq!(decode_iphelper_port(0x5000), 80);
+        assert_eq!(tcp_state_label(2), Some("LISTEN"));
+        assert_eq!(tcp_state_label(5), Some("ESTABLISHED"));
+
+        // PDH GPU instance name parsing
+        assert_eq!(
+            parse_pdh_gpu_instance_pid("pid_14820_luid_0x00000000_0x00010b4c_phys_0_eng_0_engtype_3D"),
+            Some(14820)
+        );
+        assert_eq!(parse_pdh_gpu_instance_pid("pid_0_luid_0x0"), None);
+        assert_eq!(parse_pdh_gpu_instance_pid("_Total"), None);
+
+        // Process tree descendant ordering (leaf-first, cycle-safe)
+        let edges = vec![(10, 1), (20, 10), (21, 10), (30, 20), (10, 30)];
+        let tree = collect_descendants_from_edges(10, &edges);
+        assert_eq!(tree.len(), 4);
+        assert_eq!(*tree.last().unwrap(), 10, "root PID must be terminated last");
+        assert!(tree.contains(&30) && tree.contains(&20) && tree.contains(&21));
+
+        // LISTEN port retention across >24 ephemeral ESTABLISHED ports
+        let mut port_map: HashMap<u32, Vec<ProcessPortInfo>> = HashMap::new();
+        for p in 50_000u16..50_040u16 {
+            push_port_dedup(&mut port_map, 9001, "TCP", p, Some("ESTABLISHED"));
+        }
+        push_port_dedup(&mut port_map, 9001, "TCP", 3000, Some("LISTEN"));
+        finalize_process_ports(&mut port_map);
+        let retained = port_map.get(&9001).expect("ports for pid 9001");
+        assert_eq!(retained.len(), MAX_PORTS_PER_PID);
+        assert_eq!(retained[0].local_port, 3000);
+        assert_eq!(retained[0].state.as_deref(), Some("LISTEN"));
+    }
+
+    #[test]
+    fn kernel_info_processes_snapshot_and_self_protection_guards_hold() {
+        let my_pid = current_process_pid();
+        let kernel = query_system_process_kernel_info();
+        let mine = kernel
+            .get(&my_pid)
+            .expect("current test process must exist in SystemProcessInformation");
+        assert!(mine.threads >= 1);
+        assert!(mine.handles >= 1);
+        assert!(!mine.suspended);
+
+        // Local actions must reject own PID / helper PID / watchdog PID / System PID 4
+        for protected in [0u32, 4, my_pid, 77777, 88888] {
+            let res = kill_process_pid_local(protected, my_pid, 77777, 88888);
+            assert!(!res.ok);
+            assert_eq!(res.error_code, Some(ProcessActionErrorCode::SelfProtected));
+            let susp = suspend_resume_local(protected, true, my_pid, 77777, 88888);
+            assert_eq!(susp.error_code, Some(ProcessActionErrorCode::SelfProtected));
+            let prio = set_priority_local(
+                protected,
+                SafeProcessPriority::Normal,
+                my_pid,
+                77777,
+                88888,
+            );
+            assert_eq!(prio.error_code, Some(ProcessActionErrorCode::SelfProtected));
+        }
+
+        // Snapshot respects ETW None -> honest None and ETW Some -> populated B/s
+        let samples = vec![
+            sample(1001, "chrome.exe", Some(r"C:\Apps\Chrome\chrome.exe"), 0.5, 4.2),
+            sample(1002, "dwm.exe", Some(r"C:\Windows\System32\dwm.exe"), 0.1, 0.5),
+        ];
+        let (snap_no_etw, sources) = build_task_manager_processes_snapshot(
+            12345,
+            &samples,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            my_pid,
+            0,
+            0,
+        );
+        assert!(!snap_no_etw.etw_net_available);
+        assert_eq!(snap_no_etw.total_count, 2);
+        assert_eq!(sources.len(), 2);
+        assert!(snap_no_etw.processes.iter().all(|p| p.net_bytes_per_sec.is_none()));
+        assert!(snap_no_etw.processes.iter().any(|p| p.raw_name == "dwm.exe" && p.is_critical));
+
+        let mut etw_map = HashMap::new();
+        etw_map.insert(1001u32, 512_000u64);
+        let (snap_etw, _) = build_task_manager_processes_snapshot(
+            12346,
+            &samples,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            Some(&etw_map),
+            my_pid,
+            0,
+            0,
+        );
+        assert!(snap_etw.etw_net_available);
+        assert_eq!(snap_etw.processes[0].net_bytes_per_sec, Some(512_000));
+        assert_eq!(snap_etw.processes[1].net_bytes_per_sec, Some(0));
     }
 }
