@@ -15,6 +15,7 @@ import {
   isTauri,
   loadGameCover,
   movePinInSpace,
+  openTaskManager,
   pasteClipboardEntry,
   seekMedia,
   selectMediaSession,
@@ -1859,13 +1860,14 @@ function useSpaceWidgetCards({
               type="button"
               className="sec-act sec-act-ic"
               onClick={() =>
-                ipc('launch_item', {
-                  target: isMac
-                    ? '/System/Applications/Utilities/Activity Monitor.app'
-                    : 'C:\\Windows\\System32\\Taskmgr.exe',
-                  asAdmin: false,
-                  closeStart: true,
-                }).catch(() =>
+                (isMac
+                  ? ipc('launch_item', {
+                      target: '/System/Applications/Utilities/Activity Monitor.app',
+                      asAdmin: false,
+                      closeStart: true,
+                    })
+                  : openTaskManager('processes')
+                ).catch(() =>
                   onShowToast(
                     isMac
                       ? 'Не удалось открыть Мониторинг системы'

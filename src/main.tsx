@@ -7,8 +7,9 @@ import './styles/themes.css';
 import { TaskbarView } from './components/TaskbarView';
 import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';
-import { DesktopHostView, OverlayHostView } from './components/ShellHostFrame';
+import { OverlayHostView } from './components/ShellHostFrame';
 import { ExplorerView } from './components/explorer/ExplorerView';
+import { TaskManagerView } from './components/taskmanager/TaskManagerView';
 import './styles/obsidian-explorer.css';
 import {
   applyThemeProfileToDocument,
@@ -118,7 +119,7 @@ const Root: React.FC = () => {
     case 'explorer':
       return <ExplorerView />;
     case 'task_manager':
-      return <DesktopHostView label="task_manager" />;
+      return <TaskManagerView />;
     case 'alttab':
       return <OverlayHostView label="alttab" />;
     case 'osd':

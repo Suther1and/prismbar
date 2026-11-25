@@ -32,6 +32,7 @@ const NVML_TDR_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 const DISK_CACHE_TTL: Duration = Duration::from_secs(30);
 const TELEMETRY_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_PROCESS_LIMIT: usize = 5;
+const UNIFIED_PROCESS_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +85,38 @@ pub struct TelemetryState {
 
 /// Alias matching Wave 1B naming while preserving full compatibility with `TelemetryState`.
 pub type TelemetrySnapshot = TelemetryState;
+
+/// Consolidated single-source snapshot (`FR-25`, `AD-14`) unifying system telemetry,
+/// storage headroom + throughput + optional elevated NVMe temperature, and shared `NetworkSnapshot`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedTelemetrySnapshot {
+    pub timestamp_ms: u64,
+    pub cpu_name: String,
+    pub cpu_pct: u32,
+    pub cpu_freq_ghz: Option<f32>,
+    pub cpu_cores: u32,
+    pub cpu_temp_c: Option<f32>,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_pct: u32,
+    pub gpu_available: bool,
+    pub gpu_name: String,
+    pub gpu_pct: u32,
+    pub gpu_temp_c: Option<u32>,
+    pub vram_used_gb: f32,
+    pub vram_total_gb: f32,
+    pub vram_pct: u32,
+    pub disks: Vec<DiskHeadroomInfo>,
+    pub disk_read_bytes_per_sec: u64,
+    pub disk_write_bytes_per_sec: u64,
+    pub nvme_temp_c: Option<i32>,
+    pub network: crate::network_monitor::NetworkSnapshot,
+    pub uptime_secs: u64,
+    pub total_process_count: u32,
+    pub top_processes: Vec<TopProcessInfo>,
+    pub gpu_processes: Vec<TopProcessInfo>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawDiskSample {
@@ -263,8 +296,14 @@ struct CachedRawTelemetry {
     refreshed_at: Instant,
     cpu_name: String,
     cpu_pct: u32,
+    cpu_freq_ghz: Option<f32>,
+    cpu_cores: u32,
     ram_used_bytes: u64,
     ram_total_bytes: u64,
+    disk_read_bytes_per_sec: u64,
+    disk_write_bytes_per_sec: u64,
+    uptime_secs: u64,
+    total_process_count: u32,
     samples: Vec<RawProcessSample>,
     gpu: Option<GpuTelemetrySnapshot>,
 }
@@ -272,6 +311,7 @@ struct CachedRawTelemetry {
 struct TelemetrySamplerState {
     sys: System,
     cached: Option<CachedRawTelemetry>,
+    last_disk_io_at: Option<Instant>,
 }
 
 static NVML_STATE: OnceLock<Mutex<NvmlHolder>> = OnceLock::new();
@@ -1054,27 +1094,33 @@ fn lean_process_refresh_kind() -> ProcessRefreshKind {
     ProcessRefreshKind::nothing()
         .with_memory()
         .with_cpu()
+        .with_disk_usage()
         .with_exe(UpdateKind::OnlyIfNotSet)
 }
 
 fn lean_cpu_refresh_kind() -> CpuRefreshKind {
-    CpuRefreshKind::nothing().with_cpu_usage()
+    CpuRefreshKind::nothing().with_cpu_usage().with_frequency()
 }
 
 fn lean_memory_refresh_kind() -> MemoryRefreshKind {
     MemoryRefreshKind::nothing().with_ram()
 }
 
-/// Invalidates the 2-second raw telemetry cooldown cache (e.g. immediately after terminating
+/// Invalidates the shared telemetry + network cooldown cache (e.g. immediately after terminating
 /// a process group so the next sample reflects the exited process right away).
 pub fn invalidate_telemetry_cache() {
     if let Some(lock) = SYS_STATE.get() {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.cached = None;
     }
+    crate::network_monitor::invalidate_network_cache();
 }
 
 fn collect_raw_telemetry_cached() -> CachedRawTelemetry {
+    collect_raw_telemetry_with_ttl(TELEMETRY_SAMPLE_MIN_INTERVAL)
+}
+
+fn collect_raw_telemetry_with_ttl(min_interval: Duration) -> CachedRawTelemetry {
     let state_mutex = SYS_STATE.get_or_init(|| {
         let specifics = RefreshKind::nothing()
             .with_cpu(lean_cpu_refresh_kind())
@@ -1083,18 +1129,20 @@ fn collect_raw_telemetry_cached() -> CachedRawTelemetry {
         Mutex::new(TelemetrySamplerState {
             sys: System::new_with_specifics(specifics),
             cached: None,
+            last_disk_io_at: None,
         })
     });
 
-    // Coalesce concurrent/rapid callers (e.g. repeated Win taps + slow poller) behind a 2s
-    // cooldown so sysinfo never storms 300x OpenProcess + NVML kernel calls back-to-back.
+    // Coalesce concurrent/rapid callers behind a shared cooldown so sysinfo + NVML never storm
+    // the kernel across PrismBar taskbar, Start, and Obsidian Task Manager (`FR-25`, `AD-14`).
     let mut state = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref cached) = state.cached {
-        if cached.refreshed_at.elapsed() < TELEMETRY_SAMPLE_MIN_INTERVAL {
+        if cached.refreshed_at.elapsed() < min_interval {
             return cached.clone();
         }
     }
 
+    let now = Instant::now();
     state.sys.refresh_cpu_specifics(lean_cpu_refresh_kind());
     state.sys.refresh_memory_specifics(lean_memory_refresh_kind());
     state
@@ -1119,37 +1167,219 @@ fn collect_raw_telemetry_cached() -> CachedRawTelemetry {
         })
         .unwrap_or_else(|| "CPU".to_string());
 
+    let cpu_freq_ghz = state
+        .sys
+        .cpus()
+        .first()
+        .map(|c| c.frequency())
+        .filter(|&mhz| mhz > 0)
+        .map(|mhz| ((mhz as f64 / 1000.0) * 100.0).round() as f32 / 100.0);
+
     let cpu_pct = state.sys.global_cpu_usage().round().clamp(0.0, 100.0) as u32;
     let ram_total_bytes = state.sys.total_memory().max(1);
     let ram_used_bytes = state.sys.used_memory();
-    let cpu_count = state.sys.cpus().len().max(1) as f32;
+    let cpu_cores = state.sys.cpus().len().max(1) as u32;
+    let cpu_count = cpu_cores as f32;
+
+    let mut total_disk_read = 0u64;
+    let mut total_disk_write = 0u64;
+    let mut total_process_count = 0u32;
 
     let samples: Vec<RawProcessSample> = state
         .sys
         .processes()
         .iter()
-        .map(|(pid, proc_)| RawProcessSample {
-            pid: pid.as_u32(),
-            raw_name: proc_.name().to_string_lossy().to_string(),
-            exe_path: proc_.exe().map(|p| p.to_string_lossy().to_string()),
-            mem_bytes: proc_.memory(),
-            cpu_pct_normalized: proc_.cpu_usage() / cpu_count,
+        .map(|(pid, proc_)| {
+            total_process_count = total_process_count.saturating_add(1);
+            let du = proc_.disk_usage();
+            total_disk_read = total_disk_read.saturating_add(du.read_bytes);
+            total_disk_write = total_disk_write.saturating_add(du.written_bytes);
+            RawProcessSample {
+                pid: pid.as_u32(),
+                raw_name: proc_.name().to_string_lossy().to_string(),
+                exe_path: proc_.exe().map(|p| p.to_string_lossy().to_string()),
+                mem_bytes: proc_.memory(),
+                cpu_pct_normalized: proc_.cpu_usage() / cpu_count,
+            }
         })
         .collect();
 
+    let (disk_read_bytes_per_sec, disk_write_bytes_per_sec) = match state.last_disk_io_at {
+        Some(prev) => {
+            let secs = now.saturating_duration_since(prev).as_secs_f64();
+            if secs >= 0.05 {
+                (
+                    (total_disk_read as f64 / secs).round().max(0.0) as u64,
+                    (total_disk_write as f64 / secs).round().max(0.0) as u64,
+                )
+            } else {
+                (0, 0)
+            }
+        }
+        None => (0, 0),
+    };
+    state.last_disk_io_at = Some(now);
+
     let gpu = query_gpu();
+    let uptime_secs = System::uptime();
 
     let fresh = CachedRawTelemetry {
-        refreshed_at: Instant::now(),
+        refreshed_at: now,
         cpu_name,
         cpu_pct,
+        cpu_freq_ghz,
+        cpu_cores,
         ram_used_bytes,
         ram_total_bytes,
+        disk_read_bytes_per_sec,
+        disk_write_bytes_per_sec,
+        uptime_secs,
+        total_process_count,
         samples,
         gpu,
     };
     state.cached = Some(fresh.clone());
     fresh
+}
+
+/// Pure assembler building a `UnifiedTelemetrySnapshot` from cached raw samples + network snapshot.
+/// Guarantees honest `None` for unavailable temperatures (zero fake numbers, `AD-14` §2).
+#[allow(clippy::too_many_arguments)]
+pub fn build_unified_telemetry_snapshot<FKey>(
+    timestamp_ms: u64,
+    cpu_name: String,
+    cpu_pct: u32,
+    cpu_freq_ghz: Option<f32>,
+    cpu_cores: u32,
+    cpu_temp_c: Option<f32>,
+    ram_used_bytes: u64,
+    ram_total_bytes: u64,
+    gpu: Option<GpuTelemetrySnapshot>,
+    samples: &[RawProcessSample],
+    disks: Vec<DiskHeadroomInfo>,
+    disk_read_bytes_per_sec: u64,
+    disk_write_bytes_per_sec: u64,
+    nvme_temp_c: Option<i32>,
+    network: crate::network_monitor::NetworkSnapshot,
+    uptime_secs: u64,
+    total_process_count: u32,
+    pid_to_hwnd: &HashMap<u32, isize>,
+    resolve_icon_key: FKey,
+) -> (UnifiedTelemetrySnapshot, Vec<(String, String)>)
+where
+    FKey: FnMut(&str) -> Option<String>,
+{
+    let total_ram = ram_total_bytes.max(1);
+    let ram_total_gb = (total_ram as f64 / BYTES_PER_GIB).round() as f32;
+    let ram_used_gb = round_gb_1(ram_used_bytes);
+    let ram_pct = ((ram_used_bytes as f64 / total_ram as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u32;
+
+    let gpu_snap = gpu.unwrap_or_else(GpuTelemetrySnapshot::unavailable);
+    let (top_processes, gpu_processes, icon_sources) = aggregate_process_groups_with_icons(
+        samples,
+        &gpu_snap.per_pid_gpu,
+        pid_to_hwnd,
+        UNIFIED_PROCESS_LIMIT,
+        resolve_icon_key,
+    );
+
+    let gpu_temp_opt = if gpu_snap.available && gpu_snap.temp_c > 0 {
+        Some(gpu_snap.temp_c)
+    } else {
+        None
+    };
+
+    (
+        UnifiedTelemetrySnapshot {
+            timestamp_ms,
+            cpu_name,
+            cpu_pct: cpu_pct.min(100),
+            cpu_freq_ghz,
+            cpu_cores: cpu_cores.max(1),
+            cpu_temp_c,
+            ram_used_gb,
+            ram_total_gb,
+            ram_pct,
+            gpu_available: gpu_snap.available,
+            gpu_name: gpu_snap.name,
+            gpu_pct: gpu_snap.gpu_pct.min(100),
+            gpu_temp_c: gpu_temp_opt,
+            vram_used_gb: gpu_snap.vram_used_gb,
+            vram_total_gb: gpu_snap.vram_total_gb,
+            vram_pct: gpu_snap.vram_pct.min(100),
+            disks,
+            disk_read_bytes_per_sec,
+            disk_write_bytes_per_sec,
+            nvme_temp_c,
+            network,
+            uptime_secs,
+            total_process_count,
+            top_processes,
+            gpu_processes,
+        },
+        icon_sources,
+    )
+}
+
+/// Consolidated single-source telemetry + network collector (`FR-25`, `AD-14`).
+/// Both `get_telemetry` / `get_network_snapshot` and Obsidian Task Manager read from this shared cache.
+pub struct CollectorService;
+
+impl CollectorService {
+    pub fn sample_unified(
+        cache: &Mutex<IconCache>,
+        pid_to_hwnd: &HashMap<u32, isize>,
+        min_interval: Duration,
+        nvme_temp_c: Option<i32>,
+    ) -> (UnifiedTelemetrySnapshot, Vec<(String, String)>) {
+        let raw = collect_raw_telemetry_with_ttl(min_interval);
+        let disks = get_disks_headroom_cached();
+        let net_ttl = min_interval.min(Duration::from_millis(900));
+        let network = crate::network_monitor::get_network_snapshot_cached(false, net_ttl);
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        build_unified_telemetry_snapshot(
+            timestamp_ms,
+            raw.cpu_name,
+            raw.cpu_pct,
+            raw.cpu_freq_ghz,
+            raw.cpu_cores,
+            None, // Tier-2/3 CPU package temperature arrives in Story 3.3 (honest None -> "—")
+            raw.ram_used_bytes,
+            raw.ram_total_bytes,
+            raw.gpu,
+            &raw.samples,
+            disks,
+            raw.disk_read_bytes_per_sec,
+            raw.disk_write_bytes_per_sec,
+            nvme_temp_c,
+            network,
+            raw.uptime_secs,
+            raw.total_process_count,
+            pid_to_hwnd,
+            |exe| resolve_exe_icon_key_into_cache_mutex(exe, cache),
+        )
+    }
+
+    pub fn sample_legacy_telemetry(
+        cache: &Mutex<IconCache>,
+        pid_to_hwnd: &HashMap<u32, isize>,
+    ) -> (TelemetrySnapshot, Vec<(String, String)>) {
+        sample_telemetry_with_icons_mutex(cache, pid_to_hwnd)
+    }
+
+    pub fn sample_network(probe_ping: bool) -> crate::network_monitor::NetworkSnapshot {
+        crate::network_monitor::get_network_snapshot(probe_ping)
+    }
+
+    pub fn invalidate() {
+        invalidate_telemetry_cache();
+    }
 }
 
 fn extract_shell_icon_png(exe_path: &str) -> Option<String> {
@@ -1576,8 +1806,13 @@ mod tests {
         assert_eq!(sources.len(), 2);
     }
 
+    static TELEMETRY_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn telemetry_excludes_testbar_variants_and_coalesces_burst_samples() {
+        let _guard = TELEMETRY_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert!(is_excluded_telemetry_process("testbar.exe"));
         assert!(is_excluded_telemetry_process("TestBar-v2.exe"));
         assert!(is_excluded_telemetry_process("testbar_dev.exe"));
@@ -1599,5 +1834,39 @@ mod tests {
             elapsed
         );
         invalidate_telemetry_cache();
+    }
+
+    #[test]
+    fn collector_service_shares_single_cache_and_reports_honest_none_for_missing_sensors() {
+        let _guard = TELEMETRY_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        CollectorService::invalidate();
+        let cache = Mutex::new(IconCache::new(64));
+        let (unified, _) = CollectorService::sample_unified(
+            &cache,
+            &HashMap::new(),
+            Duration::from_millis(900),
+            None,
+        );
+        assert!(unified.ram_total_gb > 0.0);
+        assert!(unified.cpu_cores >= 1);
+        assert!(unified.cpu_temp_c.is_none());
+        assert!(unified.nvme_temp_c.is_none());
+        assert!(unified.total_process_count > 0);
+        assert!(matches!(
+            unified.network.kind.as_str(),
+            "ethernet" | "wifi" | "offline"
+        ));
+
+        let t0 = Instant::now();
+        let (legacy, _) = CollectorService::sample_legacy_telemetry(&cache, &HashMap::new());
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "legacy telemetry should reuse CollectorService cache without re-polling OS"
+        );
+        assert_eq!(legacy.cpu_pct, unified.cpu_pct);
+        assert_eq!(legacy.ram_pct, unified.ram_pct);
+        CollectorService::invalidate();
     }
 }

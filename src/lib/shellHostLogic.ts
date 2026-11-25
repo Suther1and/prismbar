@@ -29,7 +29,7 @@ export const DEFAULT_HOTKEY_SETTINGS: HotkeySettings = {
   winStart: true,
   winX: true,
   winE: true,
-  ctrlShiftEsc: false,
+  ctrlShiftEsc: true,
   altTab: false,
   winV: false,
 };

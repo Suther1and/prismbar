@@ -771,6 +771,19 @@ describe('searchLogic corpus, Raycast ranking, open windows, commands, clipboard
     // task_manager and settings commands are pinnable; lock / clipboard / audio_device / web are rejected
     const taskmgr = corpus.find((c) => c.commandId === 'task_manager')!;
     expect(buildPinFromSearchItem(taskmgr, 'pin-tm')?.target).toBe('C:\\Windows\\System32\\Taskmgr.exe');
+    expect(resolveSearchLaunchPayload(taskmgr, false, 'windows')).toEqual({
+      command: 'open_task_manager',
+      args: { section: 'processes', subsystem: null },
+    });
+    expect(resolveSearchLaunchPayload(taskmgr, true, 'windows')).toEqual({
+      command: 'launch_item',
+      args: {
+        target: 'C:\\Windows\\System32\\Taskmgr.exe',
+        args: null,
+        asAdmin: true,
+        closeStart: true,
+      },
+    });
     const tbSettings = corpus.find((c) => c.commandId === 'settings')!;
     expect(buildPinFromSearchItem(tbSettings, 'pin-tbs')?.target).toBe('cmd:settings');
 

@@ -192,6 +192,11 @@ pub enum PendingHandoff {
     },
     FocusProcess { pid: u32 },
     InspectLock { target: LockTarget },
+    OpenTaskManagerSection {
+        section: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subsystem: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1226,6 +1231,118 @@ fn set_hotkey_settings(
         config::set_hotkey_settings(cfg, patch.clone())
     })?;
     Ok(updated)
+}
+
+#[tauri::command]
+fn open_task_manager(
+    _section: Option<String>,
+    _subsystem: Option<String>,
+) -> Result<(), String> {
+    Err("Obsidian Task Manager доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn open_native_task_manager() -> Result<(), String> {
+    let _ = launcher::launch_item(
+        "/System/Applications/Utilities/Activity Monitor.app",
+        None,
+        false,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn set_task_manager_settings(
+    app: AppHandle,
+    state: State<MacAppState>,
+    patch: config::TaskManagerSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_task_manager_settings(cfg, patch.clone())
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn get_unified_telemetry(
+    state: State<MacAppState>,
+    _force_refresh: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let telem = telemetry::get_telemetry_cached(&state.icon_cache);
+    let net = network::get_network_snapshot(false);
+    Ok(serde_json::json!({
+        "timestampMs": now_ms(),
+        "cpuName": telem.cpu_name,
+        "cpuPct": telem.cpu_pct,
+        "cpuFreqGhz": serde_json::Value::Null,
+        "cpuCores": 1,
+        "cpuTempC": serde_json::Value::Null,
+        "ramUsedGb": telem.ram_used_gb,
+        "ramTotalGb": telem.ram_total_gb,
+        "ramPct": telem.ram_pct,
+        "gpuAvailable": telem.gpu_available,
+        "gpuName": telem.gpu_name,
+        "gpuPct": telem.gpu_pct,
+        "gpuTempC": if telem.gpu_available && telem.gpu_temp_c > 0 { serde_json::json!(telem.gpu_temp_c) } else { serde_json::Value::Null },
+        "vramUsedGb": telem.vram_used_gb,
+        "vramTotalGb": telem.vram_total_gb,
+        "vramPct": telem.vram_pct,
+        "disks": telem.disks,
+        "diskReadBytesPerSec": 0,
+        "diskWriteBytesPerSec": 0,
+        "nvmeTempC": serde_json::Value::Null,
+        "network": net,
+        "uptimeSecs": 0,
+        "totalProcessCount": telem.top_processes.len(),
+        "topProcesses": telem.top_processes,
+        "gpuProcesses": telem.gpu_processes,
+    }))
+}
+
+#[tauri::command]
+fn get_helper_status(app: AppHandle) -> serde_json::Value {
+    serde_json::json!({
+        "connected": false,
+        "mode": "none",
+        "taskRegistered": false,
+        "helperPid": serde_json::Value::Null,
+        "helperVersion": serde_json::Value::Null,
+        "appVersion": crate::updater::current_app_version(&app),
+        "versionMismatch": false,
+        "etwActive": false,
+        "elevatedRelayActive": false,
+        "lastError": serde_json::Value::Null,
+    })
+}
+
+#[tauri::command]
+fn register_elevated_helper() -> Result<serde_json::Value, String> {
+    Err("Привилегированный помощник доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn run_elevated_helper_once() -> Result<serde_json::Value, String> {
+    Err("Привилегированный помощник доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn unregister_elevated_helper() -> Result<serde_json::Value, String> {
+    Err("Привилегированный помощник доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn reconnect_elevated_helper(app: AppHandle) -> Result<serde_json::Value, String> {
+    Ok(get_helper_status(app))
+}
+
+#[tauri::command]
+fn focus_process(_pid: u32) -> Result<(), String> {
+    Err("Obsidian Task Manager доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn inspect_lock(_target: LockTarget) -> Result<(), String> {
+    Err("Инспектор блокировок доступен только на Windows".to_string())
 }
 
 #[tauri::command]
@@ -3094,6 +3211,17 @@ pub fn run() {
             set_shell_window_always_on_top,
             get_shell_window_state,
             set_hotkey_settings,
+            open_task_manager,
+            open_native_task_manager,
+            set_task_manager_settings,
+            get_unified_telemetry,
+            get_helper_status,
+            register_elevated_helper,
+            run_elevated_helper_once,
+            unregister_elevated_helper,
+            reconnect_elevated_helper,
+            focus_process,
+            inspect_lock,
             surface_commit_ack,
             surface_exit_ack,
             get_backdrop_mode,

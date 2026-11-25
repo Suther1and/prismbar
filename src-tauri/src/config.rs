@@ -765,7 +765,7 @@ pub struct HotkeySettings {
     pub win_x: bool,
     #[serde(default = "default_hotkey_enabled_true")]
     pub win_e: bool,
-    #[serde(default)]
+    #[serde(default = "default_hotkey_enabled_true")]
     pub ctrl_shift_esc: bool,
     #[serde(default)]
     pub alt_tab: bool,
@@ -779,11 +779,89 @@ impl Default for HotkeySettings {
             win_start: true,
             win_x: true,
             win_e: true,
-            ctrl_shift_esc: false,
+            ctrl_shift_esc: true,
             alt_tab: false,
             win_v: false,
         }
     }
+}
+
+pub const TM_POLL_INTERVAL_DEFAULT_MS: u32 = 1000;
+
+fn default_tm_repeat_press_hides() -> bool {
+    true
+}
+
+fn default_tm_poll_interval_ms() -> u32 {
+    TM_POLL_INTERVAL_DEFAULT_MS
+}
+
+/// Persisted behavioral preferences for Obsidian Task Manager (`AD-4`, Epic 3.1).
+/// `poll_interval_ms`: `0` (paused) | `500` | `1000` (default) | `2000`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskManagerSettings {
+    #[serde(default = "default_tm_repeat_press_hides")]
+    pub repeat_press_hides: bool,
+    #[serde(default = "default_tm_poll_interval_ms")]
+    pub poll_interval_ms: u32,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+}
+
+impl Default for TaskManagerSettings {
+    fn default() -> Self {
+        Self {
+            repeat_press_hides: true,
+            poll_interval_ms: TM_POLL_INTERVAL_DEFAULT_MS,
+            sidebar_collapsed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskManagerSettingsPatch {
+    pub repeat_press_hides: Option<bool>,
+    pub poll_interval_ms: Option<u32>,
+    pub sidebar_collapsed: Option<bool>,
+}
+
+pub fn normalize_tm_poll_interval_ms(raw: u32) -> u32 {
+    match raw {
+        0 => 0,
+        1..=750 => 500,
+        751..=1500 => 1000,
+        _ => 2000,
+    }
+}
+
+pub fn normalize_task_manager_settings(settings: &mut TaskManagerSettings) -> bool {
+    let norm = normalize_tm_poll_interval_ms(settings.poll_interval_ms);
+    if settings.poll_interval_ms != norm {
+        settings.poll_interval_ms = norm;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn set_task_manager_settings(
+    cfg: &mut TestBarConfig,
+    patch: TaskManagerSettingsPatch,
+) -> bool {
+    let before = cfg.task_manager.clone();
+    if let Some(v) = patch.repeat_press_hides {
+        cfg.task_manager.repeat_press_hides = v;
+    }
+    if let Some(v) = patch.poll_interval_ms {
+        cfg.task_manager.poll_interval_ms = normalize_tm_poll_interval_ms(v);
+    }
+    if let Some(v) = patch.sidebar_collapsed {
+        cfg.task_manager.sidebar_collapsed = v;
+    }
+    normalize_task_manager_settings(&mut cfg.task_manager);
+    cfg.task_manager != before
 }
 
 pub const EXPLORER_GRID_TILE_MIN_PX: u32 = 92;
@@ -1209,6 +1287,8 @@ pub struct TestBarConfig {
     pub hotkeys: HotkeySettings,
     #[serde(default)]
     pub explorer: ExplorerSessionConfig,
+    #[serde(default)]
+    pub task_manager: TaskManagerSettings,
 }
 
 fn find_first_existing(candidates: &[PathBuf]) -> Option<String> {
@@ -2618,6 +2698,10 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
         changed = true;
     }
 
+    if normalize_task_manager_settings(&mut cfg.task_manager) {
+        changed = true;
+    }
+
     for list in [
         &mut cfg.taskbar_pins,
         &mut cfg.personal_pins,
@@ -3486,6 +3570,7 @@ impl Default for TestBarConfig {
             shell_windows: HashMap::new(),
             hotkeys: HotkeySettings::default(),
             explorer: ExplorerSessionConfig::default(),
+            task_manager: TaskManagerSettings::default(),
         }
     }
 }
@@ -5922,10 +6007,13 @@ mod tests {
         assert!(cfg.hotkeys.win_start);
         assert!(cfg.hotkeys.win_x);
         assert!(cfg.hotkeys.win_e);
-        assert!(!cfg.hotkeys.ctrl_shift_esc);
+        assert!(cfg.hotkeys.ctrl_shift_esc);
         assert!(!cfg.hotkeys.alt_tab);
         assert!(!cfg.hotkeys.win_v);
         assert!(cfg.shell_windows.is_empty());
+        assert!(cfg.task_manager.repeat_press_hides);
+        assert_eq!(cfg.task_manager.poll_interval_ms, 1000);
+        assert!(!cfg.task_manager.sidebar_collapsed);
 
         // Reject non-desktop labels
         assert!(set_shell_window_bounds(
@@ -5977,14 +6065,44 @@ mod tests {
         ));
         assert!(!cfg.hotkeys.win_e);
         assert!(cfg.hotkeys.alt_tab);
-        assert!(!cfg.hotkeys.ctrl_shift_esc);
+        assert!(cfg.hotkeys.ctrl_shift_esc);
         assert!(!cfg.hotkeys.win_v);
+
+        // TaskManagerSettings mutation normalizes poll intervals atomically
+        assert!(set_task_manager_settings(
+            &mut cfg,
+            TaskManagerSettingsPatch {
+                repeat_press_hides: Some(false),
+                poll_interval_ms: Some(450),
+                sidebar_collapsed: Some(true),
+            }
+        ));
+        assert!(!cfg.task_manager.repeat_press_hides);
+        assert_eq!(cfg.task_manager.poll_interval_ms, 500);
+        assert!(cfg.task_manager.sidebar_collapsed);
+        assert!(set_task_manager_settings(
+            &mut cfg,
+            TaskManagerSettingsPatch {
+                poll_interval_ms: Some(0),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(cfg.task_manager.poll_interval_ms, 0);
+        assert!(set_task_manager_settings(
+            &mut cfg,
+            TaskManagerSettingsPatch {
+                poll_interval_ms: Some(3000),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(cfg.task_manager.poll_interval_ms, 2000);
 
         // Atomic JSON round-trip preserves new fields cleanly
         let raw = serde_json::to_string(&cfg).unwrap();
         let parsed: TestBarConfig = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.shell_windows, cfg.shell_windows);
         assert_eq!(parsed.hotkeys, cfg.hotkeys);
+        assert_eq!(parsed.task_manager, cfg.task_manager);
     }
 
     #[test]

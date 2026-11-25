@@ -269,6 +269,66 @@ export interface ExplorerSessionPatch {
   favorites?: ExplorerFavorite[];
 }
 
+export type TaskManagerPollIntervalMs = 0 | 500 | 1000 | 2000;
+
+export interface TaskManagerSettings {
+  repeatPressHides: boolean;
+  pollIntervalMs: TaskManagerPollIntervalMs | number;
+  sidebarCollapsed: boolean;
+}
+
+export interface TaskManagerSettingsPatch {
+  repeatPressHides?: boolean;
+  pollIntervalMs?: number;
+  sidebarCollapsed?: boolean;
+}
+
+export type TaskManagerSection = 'processes' | 'performance' | 'startup' | 'locks';
+export type TaskManagerSubsystem = 'cpu' | 'ram' | 'gpu' | 'disk' | 'net';
+
+export interface UnifiedTelemetrySnapshot {
+  timestampMs: number;
+  cpuName: string;
+  cpuPct: number;
+  cpuFreqGhz: number | null;
+  cpuCores: number;
+  cpuTempC: number | null;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  ramPct: number;
+  gpuAvailable: boolean;
+  gpuName: string;
+  gpuPct: number;
+  gpuTempC: number | null;
+  vramUsedGb: number;
+  vramTotalGb: number;
+  vramPct: number;
+  disks: DiskHeadroomInfo[];
+  diskReadBytesPerSec: number;
+  diskWriteBytesPerSec: number;
+  nvmeTempC: number | null;
+  network: NetworkSnapshot;
+  uptimeSecs: number;
+  totalProcessCount: number;
+  topProcesses: TopProcessInfo[];
+  gpuProcesses: TopProcessInfo[];
+}
+
+export type HelperMode = 'none' | 'scheduled' | 'once';
+
+export interface HelperStatusSnapshot {
+  connected: boolean;
+  mode: HelperMode | string;
+  taskRegistered: boolean;
+  helperPid: number | null;
+  helperVersion: string | null;
+  appVersion: string;
+  versionMismatch: boolean;
+  etwActive: boolean;
+  elevatedRelayActive: boolean;
+  lastError: string | null;
+}
+
 export interface TestBarConfig {
   schemaVersion: number;
   revision: number;
@@ -298,6 +358,7 @@ export interface TestBarConfig {
   shellWindows?: Record<string, SavedWindowBounds>;
   hotkeys?: HotkeySettings;
   explorer?: ExplorerSessionConfig;
+  taskManager?: TaskManagerSettings;
   taskbarPins: PinItem[];
   spaces: SpaceConfig[];
   taskbarWidgets?: TaskbarWidgetSettings;
@@ -1537,11 +1598,18 @@ export interface InspectLockHandoff {
   target: LockTarget;
 }
 
+export interface OpenTaskManagerSectionHandoff {
+  kind: 'open_task_manager_section';
+  section: TaskManagerSection | string;
+  subsystem?: TaskManagerSubsystem | string | null;
+}
+
 export type PendingHandoff =
   | OpenStyleStudioHandoff
   | OpenLocationHandoff
   | FocusProcessHandoff
-  | InspectLockHandoff;
+  | InspectLockHandoff
+  | OpenTaskManagerSectionHandoff;
 
 export function openStyleStudio(origin?: string): Promise<void> {
   return ipc<void>('open_style_studio', { origin: origin ?? null });
@@ -1584,6 +1652,58 @@ export function getShellWindowState(label: ShellWindowLabel): Promise<ShellWindo
 
 export function setHotkeySettings(patch: HotkeySettingsPatch): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('set_hotkey_settings', { patch });
+}
+
+export function openTaskManager(
+  section?: TaskManagerSection,
+  subsystem?: TaskManagerSubsystem | null,
+): Promise<void> {
+  return ipc<void>('open_task_manager', {
+    section: section ?? null,
+    subsystem: subsystem ?? null,
+  });
+}
+
+export function openNativeTaskManager(): Promise<void> {
+  return ipc<void>('open_native_task_manager');
+}
+
+export function setTaskManagerSettings(
+  patch: TaskManagerSettingsPatch,
+): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('set_task_manager_settings', { patch });
+}
+
+export function getUnifiedTelemetry(forceRefresh = false): Promise<UnifiedTelemetrySnapshot> {
+  return ipc<UnifiedTelemetrySnapshot>('get_unified_telemetry', { forceRefresh });
+}
+
+export function getHelperStatus(): Promise<HelperStatusSnapshot> {
+  return ipc<HelperStatusSnapshot>('get_helper_status');
+}
+
+export function registerElevatedHelper(): Promise<HelperStatusSnapshot> {
+  return ipc<HelperStatusSnapshot>('register_elevated_helper');
+}
+
+export function runElevatedHelperOnce(): Promise<HelperStatusSnapshot> {
+  return ipc<HelperStatusSnapshot>('run_elevated_helper_once');
+}
+
+export function unregisterElevatedHelper(): Promise<HelperStatusSnapshot> {
+  return ipc<HelperStatusSnapshot>('unregister_elevated_helper');
+}
+
+export function reconnectElevatedHelper(): Promise<HelperStatusSnapshot> {
+  return ipc<HelperStatusSnapshot>('reconnect_elevated_helper');
+}
+
+export function focusProcess(pid: number): Promise<void> {
+  return ipc<void>('focus_process', { pid });
+}
+
+export function inspectLock(target: LockTarget): Promise<void> {
+  return ipc<void>('inspect_lock', { target });
 }
 
 export function consumeThemeRecoveryNotice(): Promise<ThemeRecoveryNotice | null> {

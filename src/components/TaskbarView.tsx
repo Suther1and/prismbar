@@ -16,6 +16,7 @@ import {
   mergeTaskbarItems,
   normalizeStartStatePayload,
   onEvent,
+  openTaskManager,
   toggleStart,
   type AppWindowGroup,
   type AudioMasterState,
@@ -1384,15 +1385,21 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
               type="button"
               className={`tb-tray-btn tb-widget-pill tb-telem-pill ${activeFlyout === 'telemetry' ? 'open' : ''} ${telemHot ? 'hot' : telemWarm ? 'warm' : ''}`.trim()}
               aria-label={`Статус ПК: ${telemetryBadgeStr}`}
-              onClick={(e) =>
+              title="Открыть производительность в Диспетчере задач (ПКМ — сводка)"
+              onClick={() => {
+                void openTaskManager('performance').catch(() => {});
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
                 openFlyoutAt(
                   'telemetry',
                   e.currentTarget,
                   TELEMETRY_FLYOUT_WIDTH,
                   TELEMETRY_FLYOUT_HEIGHT,
                   false,
-                )
-              }
+                );
+              }}
             >
               <span className="tb-telem-dot" aria-hidden="true" />
               <span className="tb-telem-text">{telemetryBadgeStr}</span>

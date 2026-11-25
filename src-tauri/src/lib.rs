@@ -10,6 +10,8 @@ pub mod config;
 #[cfg(target_os = "windows")]
 pub mod coordinator;
 #[cfg(target_os = "windows")]
+pub mod elevated_helper;
+#[cfg(target_os = "windows")]
 pub mod file_explorer;
 #[cfg(target_os = "windows")]
 pub mod icon_cache;
@@ -53,24 +55,29 @@ mod windows_desktop {
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use apps_indexer::{IndexedApp, IndexedFile, SteamGame};
 use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
 use backdrop::{BackdropInsets, BackdropStyle};
-use config::{CustomSpace, HotkeySettingsPatch, PinItem, SpaceHeaderWidget, TestBarConfig};
+use config::{
+    CustomSpace, HotkeySettingsPatch, PinItem, SpaceHeaderWidget, TaskManagerSettingsPatch,
+    TestBarConfig,
+};
 use coordinator::{
-    BarMode, CoordinatorActions, FlyoutKind, ModalPickerGuard, PendingHandoff, PixelRect,
-    ResizeEdge, ShellWindowState, WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT,
+    BarMode, CoordinatorActions, FlyoutKind, HotkeyEventSource, HotkeyRelayKind, LockTarget,
+    ModalPickerGuard, PendingHandoff, PixelRect, ResizeEdge, ShellWindowState,
+    TaskManagerHotkeyAction, WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT,
     EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL,
 };
+use elevated_helper::{HelperPushEvent, HelperRelayAction, HelperRuntime, HelperStatusSnapshot};
 use icon_cache::IconCache;
 use media::MediaState;
 use network_monitor::NetworkSnapshot;
 use quick_toggles::QuickTogglesState;
 use system_widgets::{ClipboardEntry, NetworkInfo, PeripheralBattery, SessionAlert, TrayAppItem};
-use telemetry::TelemetryState;
+use telemetry::{CollectorService, TelemetryState, UnifiedTelemetrySnapshot};
 use theme_profile::{
     ResolvedTokens, ThemePatch, ThemeProfile, ThemeRecoveryNotice, ThemeService, ThemeWatchEvent,
     ThemeWatcherHandle,
@@ -218,6 +225,106 @@ pub struct StartSentSnapshot {
     pub audio: Option<AudioState>,
 }
 
+#[derive(Debug)]
+struct TmPollerState {
+    active: bool,
+    poll_interval_ms: u32,
+    force_tick_seq: u64,
+    stopped: bool,
+}
+
+/// Condvar-parked telemetry scheduler for `task_manager` (`AD-9` §5, `AD-14` §1):
+/// parks completely idle with ZERO polling when hidden or paused (`poll_interval_ms == 0`).
+pub struct TaskManagerPollerControl {
+    state: Mutex<TmPollerState>,
+    wake: Condvar,
+}
+
+impl TaskManagerPollerControl {
+    fn new(initial_poll_interval_ms: u32) -> Self {
+        Self {
+            state: Mutex::new(TmPollerState {
+                active: false,
+                poll_interval_ms: config::normalize_tm_poll_interval_ms(initial_poll_interval_ms),
+                force_tick_seq: 0,
+                stopped: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn set_active(&self, active: bool) {
+        let mut g = lock_unpoisoned(&self.state);
+        let changed = g.active != active;
+        g.active = active;
+        if active {
+            g.force_tick_seq = g.force_tick_seq.wrapping_add(1);
+        }
+        if changed || active {
+            self.wake.notify_all();
+        }
+    }
+
+    fn set_poll_interval_ms(&self, ms: u32) {
+        let mut g = lock_unpoisoned(&self.state);
+        g.poll_interval_ms = config::normalize_tm_poll_interval_ms(ms);
+        self.wake.notify_all();
+    }
+
+    fn request_immediate_tick(&self) {
+        let mut g = lock_unpoisoned(&self.state);
+        g.force_tick_seq = g.force_tick_seq.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut g = lock_unpoisoned(&self.state);
+        g.active = false;
+        g.stopped = true;
+        self.wake.notify_all();
+    }
+
+    fn wait_next_tick(&self, last_force_seq: &mut u64) -> Option<u32> {
+        let mut g = lock_unpoisoned(&self.state);
+        loop {
+            if g.stopped {
+                return None;
+            }
+            if !g.active {
+                g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if g.force_tick_seq != *last_force_seq {
+                *last_force_seq = g.force_tick_seq;
+                return Some(g.poll_interval_ms);
+            }
+            if g.poll_interval_ms == 0 {
+                g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let interval_ms = g.poll_interval_ms;
+            let (next_g, wait_res) = self
+                .wake
+                .wait_timeout(g, std::time::Duration::from_millis(interval_ms as u64))
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+            if g.stopped {
+                return None;
+            }
+            if !g.active {
+                continue;
+            }
+            if g.force_tick_seq != *last_force_seq {
+                *last_force_seq = g.force_tick_seq;
+                return Some(g.poll_interval_ms);
+            }
+            if wait_res.timed_out() && g.poll_interval_ms > 0 {
+                return Some(g.poll_interval_ms);
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub config: Mutex<TestBarConfig>,
     pub theme: Arc<Mutex<ThemeService>>,
@@ -266,6 +373,8 @@ pub struct AppState {
     pub index_refresh_running: Arc<AtomicBool>,
     pub start_hydration_running: Arc<AtomicBool>,
     pub explorer_services: Arc<file_explorer::ExplorerRuntimeServices>,
+    pub helper: Arc<HelperRuntime>,
+    pub tm_poller: Arc<TaskManagerPollerControl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -859,10 +968,24 @@ fn sample_telemetry_with_icon_sources(state: &AppState) -> TelemetryState {
         let groups = lock_unpoisoned(&state.last_window_groups);
         build_pid_to_hwnd_map(&groups)
     };
-    let (telem, sources) =
-        telemetry::sample_telemetry_with_icons_mutex(&state.icon_cache, &pid_to_hwnd);
+    let (telem, sources) = CollectorService::sample_legacy_telemetry(&state.icon_cache, &pid_to_hwnd);
     state.register_icon_sources(sources);
     telem
+}
+
+fn sample_unified_telemetry_with_icon_sources(
+    state: &AppState,
+    min_interval: std::time::Duration,
+    nvme_temp_c: Option<i32>,
+) -> UnifiedTelemetrySnapshot {
+    let pid_to_hwnd = {
+        let groups = lock_unpoisoned(&state.last_window_groups);
+        build_pid_to_hwnd_map(&groups)
+    };
+    let (snap, sources) =
+        CollectorService::sample_unified(&state.icon_cache, &pid_to_hwnd, min_interval, nvme_temp_c);
+    state.register_icon_sources(sources);
+    snap
 }
 
 fn now_ms() -> u64 {
@@ -3396,6 +3519,17 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         }
         if label == "explorer" {
             st.explorer_services.resume();
+        } else if label == "task_manager" {
+            st.tm_poller.set_active(true);
+            st.helper.set_desired_etw_active(true);
+            let helper_clone = Arc::clone(&st.helper);
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                helper_clone.reconcile_etw_active();
+            });
+            let cfg_snap = lock_unpoisoned(&st.config).clone();
+            let helper_snap = st.helper.status();
+            let _ = app.emit_to("task_manager", "config-updated", &cfg_snap);
+            let _ = app.emit_to("task_manager", "helper-status-updated", &helper_snap);
         }
         win_shell::set_window_bounds_atomic(
             hwnd,
@@ -3427,7 +3561,11 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
             },
         );
         let ws = emit_shell_window_state(app, &st, label);
-        win_shell::set_desktop_window_visible(hwnd, true, saved_aot);
+        if label == "task_manager" {
+            win_shell::bring_desktop_window_over_fullscreen(hwnd, saved_aot);
+        } else {
+            win_shell::set_desktop_window_visible(hwnd, true, saved_aot);
+        }
         backdrop::set_visible(label, true);
         backdrop::sync_z_order(label, hwnd);
         let _ = win.set_focus();
@@ -3485,6 +3623,11 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     }
     if label == "alttab" {
         win_shell::clear_alttab_session_active();
+        let helper_clone = Arc::clone(&st.helper);
+        let mask = win_shell::hotkey_router_mask();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            helper_clone.sync_hotkey_relay(mask, false);
+        });
     }
     {
         let mut coord = lock_unpoisoned(&st.coordinator);
@@ -3492,6 +3635,13 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     }
     if label == "explorer" {
         st.explorer_services.suspend_all();
+    } else if label == "task_manager" {
+        st.tm_poller.set_active(false);
+        st.helper.set_desired_etw_active(false);
+        let helper_clone = Arc::clone(&st.helper);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            helper_clone.reconcile_etw_active();
+        });
     }
     let _ = app.emit_to(
         label,
@@ -3884,8 +4034,273 @@ fn set_hotkey_settings(
     let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
         config::set_hotkey_settings(cfg, patch.clone())
     })?;
-    win_shell::set_hotkey_router_mask(win_shell::hotkey_mask_from_settings(&updated.hotkeys));
+    let mask = win_shell::hotkey_mask_from_settings(&updated.hotkeys);
+    win_shell::set_hotkey_router_mask(mask);
+    let helper_clone = Arc::clone(&state.helper);
+    let alttab_active = win_shell::is_alttab_session_active();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        helper_clone.sync_hotkey_relay(mask, alttab_active);
+    });
     Ok(updated)
+}
+
+fn normalize_tm_section(raw: Option<&str>) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("performance") => "performance".to_string(),
+        Some("startup") => "startup".to_string(),
+        Some("locks") => "locks".to_string(),
+        _ => "processes".to_string(),
+    }
+}
+
+fn normalize_tm_subsystem(raw: Option<&str>) -> Option<String> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("cpu") => Some("cpu".to_string()),
+        Some("ram") => Some("ram".to_string()),
+        Some("gpu") => Some("gpu".to_string()),
+        Some("disk") => Some("disk".to_string()),
+        Some("net") => Some("net".to_string()),
+        _ => None,
+    }
+}
+
+fn handle_task_manager_hotkey_trigger(
+    app: &AppHandle,
+    source: HotkeyEventSource,
+    relay_event_id: Option<u64>,
+) {
+    let st = app.state::<AppState>();
+    let repeat_hides = lock_unpoisoned(&st.config).task_manager.repeat_press_hides;
+    let is_minimized = app
+        .get_webview_window("task_manager")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| win_shell::is_window_iconic(h.0 as isize))
+        .unwrap_or(false);
+    let action = {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        if !coord.accept_hotkey_event(
+            source,
+            HotkeyRelayKind::ToggleTaskManager,
+            relay_event_id,
+            monotonic_ms(),
+        ) {
+            return;
+        }
+        if is_minimized {
+            TaskManagerHotkeyAction::Show
+        } else {
+            coord.decide_task_manager_hotkey_action(repeat_hides)
+        }
+    };
+    match action {
+        TaskManagerHotkeyAction::Show | TaskManagerHotkeyAction::Focus => {
+            close_start_and_flyout(app, true, true);
+            let _ = show_shell_window_internal(app, "task_manager");
+        }
+        TaskManagerHotkeyAction::Hide => {
+            let _ = hide_shell_window_internal(app, "task_manager");
+        }
+    }
+}
+
+fn open_task_manager_on_main(
+    app: &AppHandle,
+    section: Option<String>,
+    subsystem: Option<String>,
+) -> Result<(), String> {
+    let norm_sec = normalize_tm_section(section.as_deref());
+    let norm_sub = normalize_tm_subsystem(subsystem.as_deref());
+    let handoff = PendingHandoff::OpenTaskManagerSection {
+        section: norm_sec,
+        subsystem: norm_sub,
+    };
+    {
+        let st = app.state::<AppState>();
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        coord.queue_pending_handoff("task_manager", handoff.clone());
+    }
+    close_start_and_flyout(app, true, true);
+    show_shell_window_internal(app, "task_manager")?;
+    let _ = app.emit_to("task_manager", "tm-open-section", &handoff);
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_task_manager(
+    app: AppHandle,
+    section: Option<String>,
+    subsystem: Option<String>,
+) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let res = open_task_manager_on_main(&h, section, subsystem);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось открыть Obsidian Task Manager: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| "Не удалось открыть Obsidian Task Manager".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn open_native_task_manager() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| system_widgets::execute_winx_action("task_manager"))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn set_task_manager_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    patch: TaskManagerSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_task_manager_settings(cfg, patch.clone())
+    })?;
+    state
+        .tm_poller
+        .set_poll_interval_ms(updated.task_manager.poll_interval_ms);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn get_unified_telemetry(
+    app: AppHandle,
+    force_refresh: Option<bool>,
+) -> Result<UnifiedTelemetrySnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let ttl = if force_refresh.unwrap_or(false) {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(450)
+        };
+        let nvme_temp = state
+            .helper
+            .read_nvme_temps_if_connected()
+            .into_iter()
+            .next()
+            .map(|r| r.temp_c);
+        sample_unified_telemetry_with_icon_sources(&state, ttl, nvme_temp)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+fn get_helper_status(state: State<AppState>) -> HelperStatusSnapshot {
+    state.helper.status()
+}
+
+#[tauri::command]
+async fn register_elevated_helper(app: AppHandle) -> Result<HelperStatusSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let next = st.helper.register_via_uac()?;
+        let _ = app.emit_to("task_manager", "helper-status-updated", &next);
+        if next.connected && !next.version_mismatch {
+            st.tm_poller.request_immediate_tick();
+        }
+        Ok(next)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn run_elevated_helper_once(app: AppHandle) -> Result<HelperStatusSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let next = st.helper.run_once_via_uac()?;
+        let _ = app.emit_to("task_manager", "helper-status-updated", &next);
+        if next.connected && !next.version_mismatch {
+            st.tm_poller.request_immediate_tick();
+        }
+        Ok(next)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn unregister_elevated_helper(app: AppHandle) -> Result<HelperStatusSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let next = st.helper.unregister_via_uac()?;
+        let _ = app.emit_to("task_manager", "helper-status-updated", &next);
+        Ok(next)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn reconnect_elevated_helper(app: AppHandle) -> Result<HelperStatusSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let next = st.helper.try_connect_once();
+        let _ = app.emit_to("task_manager", "helper-status-updated", &next);
+        next
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn focus_process(app: AppHandle, pid: u32) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let handoff = PendingHandoff::FocusProcess { pid };
+        {
+            let st = h.state::<AppState>();
+            lock_unpoisoned(&st.coordinator).queue_pending_handoff("task_manager", handoff.clone());
+        }
+        close_start_and_flyout(&h, true, true);
+        let res = show_shell_window_internal(&h, "task_manager").map(|_| ());
+        if res.is_ok() {
+            let _ = h.emit_to("task_manager", "tm-focus-process", &handoff);
+        }
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось перейти к процессу: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| "Не удалось перейти к процессу".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn inspect_lock(app: AppHandle, target: LockTarget) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let handoff = PendingHandoff::InspectLock { target };
+        {
+            let st = h.state::<AppState>();
+            lock_unpoisoned(&st.coordinator).queue_pending_handoff("task_manager", handoff.clone());
+        }
+        close_start_and_flyout(&h, true, true);
+        let res = show_shell_window_internal(&h, "task_manager").map(|_| ());
+        if res.is_ok() {
+            let _ = h.emit_to("task_manager", "tm-inspect-lock", &handoff);
+        }
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось открыть Инспектор блокировок: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .map_err(|_| "Не удалось открыть Инспектор блокировок".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -7223,7 +7638,7 @@ async fn trigger_screenshot(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn get_network_snapshot(probe_ping: Option<bool>) -> Result<NetworkSnapshot, String> {
     let do_probe = probe_ping.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || network_monitor::get_network_snapshot(do_probe))
+    tauri::async_runtime::spawn_blocking(move || CollectorService::sample_network(do_probe))
         .await
         .map_err(|e| format!("task join error: {e}"))
 }
@@ -7286,8 +7701,14 @@ fn power_action(action: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn run_winx_action(app: AppHandle, action: String) -> Result<(), String> {
-    let route_to_obsidian_explorer = action.trim().eq_ignore_ascii_case("explorer")
-        && lock_unpoisoned(&app.state::<AppState>().config).hotkeys.win_e;
+    let action_trimmed = action.trim();
+    let (win_e_on, tm_on) = {
+        let st = app.state::<AppState>();
+        let cfg = lock_unpoisoned(&st.config);
+        (cfg.hotkeys.win_e, cfg.hotkeys.ctrl_shift_esc)
+    };
+    let route_to_obsidian_explorer = action_trimmed.eq_ignore_ascii_case("explorer") && win_e_on;
+    let route_to_obsidian_tm = action_trimmed.eq_ignore_ascii_case("task_manager") && tm_on;
 
     if route_to_obsidian_explorer {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
@@ -7306,6 +7727,10 @@ async fn run_winx_action(app: AppHandle, action: String) -> Result<(), String> {
         .map_err(|e| format!("task join error: {e}"))?;
     }
 
+    if route_to_obsidian_tm {
+        return open_task_manager(app, Some("processes".to_string()), None).await;
+    }
+
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
         close_start_and_flyout(&h, true, true);
@@ -7320,6 +7745,8 @@ async fn run_winx_action(app: AppHandle, action: String) -> Result<(), String> {
 
 #[tauri::command]
 fn restore_windows_taskbar_and_exit(app: AppHandle, state: State<AppState>) {
+    state.tm_poller.stop();
+    state.helper.detach_and_stop_relay();
     backdrop::shutdown();
     win_shell::stop_shell_hook_thread();
     if state.hide_native {
@@ -7352,7 +7779,13 @@ async fn check_for_updates(app: AppHandle) -> Result<crate::updater::UpdateCheck
 async fn install_update(app: AppHandle) -> Result<(), String> {
     let app_for_cleanup = app.clone();
     crate::updater::download_and_install_update(&app, move || {
-        let hide_native = app_for_cleanup.state::<AppState>().hide_native;
+        let st = app_for_cleanup.state::<AppState>();
+        let hide_native = st.hide_native;
+        st.tm_poller.stop();
+        // AD-11 §1: gracefully shut down Elevated Helper and wait <= 2s before binary replacement
+        let _ = st
+            .helper
+            .shutdown_helper_and_wait(std::time::Duration::from_secs(2));
         quick_toggles::shutdown();
         backdrop::shutdown();
         win_shell::stop_shell_hook_thread();
@@ -7365,6 +7798,10 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 pub fn run_watchdog_mode(args: WatchdogArgs) {
     win_shell::run_watchdog(args);
+}
+
+pub fn run_helper_cli_mode(cli: elevated_helper::HelperCli) -> i32 {
+    elevated_helper::run_helper_cli(cli)
 }
 
 pub fn run(hide_native: bool) {
@@ -7400,10 +7837,14 @@ pub fn run(hide_native: bool) {
     let initial_autostart = initial_cfg.autostart;
     let initial_pinned_clipboard = initial_cfg.pinned_clipboard.clone();
     let initial_hotkeys = initial_cfg.hotkeys.clone();
+    let initial_tm_poll_ms = initial_cfg.task_manager.poll_interval_ms;
+    let initial_hotkey_mask = win_shell::hotkey_mask_from_settings(&initial_hotkeys);
     win_shell::set_keep_native_secondary_taskbar(
         win_shell::secondary_native_taskbar_should_stay_visible(&initial_cfg.secondary_taskbar_mode),
     );
-    win_shell::set_hotkey_router_mask(win_shell::hotkey_mask_from_settings(&initial_hotkeys));
+    win_shell::set_hotkey_router_mask(initial_hotkey_mask);
+    let helper_runtime = HelperRuntime::new(elevated_helper::HELPER_VERSION, initial_hotkey_mask);
+    let tm_poller = Arc::new(TaskManagerPollerControl::new(initial_tm_poll_ms));
 
     let overlay_open = Arc::new(AtomicBool::new(false));
     let fullscreen_suppressed = Arc::new(AtomicBool::new(false));
@@ -7475,6 +7916,8 @@ pub fn run(hide_native: bool) {
         index_refresh_running: Arc::clone(&index_refresh_running),
         start_hydration_running: Arc::clone(&start_hydration_running),
         explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
+        helper: Arc::clone(&helper_runtime),
+        tm_poller: Arc::clone(&tm_poller),
     };
     let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
@@ -7553,6 +7996,17 @@ pub fn run(hide_native: bool) {
             set_shell_window_always_on_top,
             get_shell_window_state,
             set_hotkey_settings,
+            open_task_manager,
+            open_native_task_manager,
+            set_task_manager_settings,
+            get_unified_telemetry,
+            get_helper_status,
+            register_elevated_helper,
+            run_elevated_helper_once,
+            unregister_elevated_helper,
+            reconnect_elevated_helper,
+            focus_process,
+            inspect_lock,
             open_flyout,
             surface_commit_ack,
             surface_exit_ack,
@@ -8071,13 +8525,7 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::ToggleTaskManager => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
-                            .is_window_visible("task_manager");
-                        if visible {
-                            let _ = hide_shell_window_internal(&h, "task_manager");
-                        } else {
-                            let _ = show_shell_window_internal(&h, "task_manager");
-                        }
+                        handle_task_manager_hotkey_trigger(&h, HotkeyEventSource::LocalMediumIl, None);
                     });
                 }
                 ShellHookEvent::ToggleClipboard => {
@@ -8095,6 +8543,16 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::AltTabStep { reverse } => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
+                        let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                            .accept_hotkey_event(
+                                HotkeyEventSource::LocalMediumIl,
+                                HotkeyRelayKind::AltTabStep { reverse },
+                                None,
+                                monotonic_ms(),
+                            );
+                        if !accepted {
+                            return;
+                        }
                         let already_visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
                             .is_window_visible("alttab");
                         if !already_visible {
@@ -8189,15 +8647,194 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::EmergencyRestore => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
+                        let st = h.state::<AppState>();
+                        st.tm_poller.stop();
+                        st.helper.detach_and_stop_relay();
                         backdrop::shutdown();
                         win_shell::stop_shell_hook_thread();
-                        if h.state::<AppState>().hide_native {
+                        if st.hide_native {
                             win_shell::restore_native_taskbar();
                         }
                         h.exit(0);
                     });
                 }
             });
+
+            // Isolated Elevated Helper pipe client, auto-reconnect, & elevated hotkey relay dispatch (AD-11)
+            let h_helper_push = handle.clone();
+            let h_helper_status = handle.clone();
+            let prev_helper_conn: Mutex<(bool, Option<u32>)> = Mutex::new((false, None));
+            let helper_for_setup = Arc::clone(&app.state::<AppState>().helper);
+            helper_for_setup.set_callbacks(
+                move |push_ev| match push_ev {
+                    HelperPushEvent::HotkeyRelay { event_id, action } => {
+                        let h = h_helper_push.clone();
+                        let _ = h_helper_push.run_on_main_thread(move || match action {
+                            HelperRelayAction::ToggleTaskManager => {
+                                handle_task_manager_hotkey_trigger(
+                                    &h,
+                                    HotkeyEventSource::ElevatedHelperRelay,
+                                    Some(event_id),
+                                );
+                            }
+                            HelperRelayAction::AltTabStep { reverse } => {
+                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                                    .accept_hotkey_event(
+                                        HotkeyEventSource::ElevatedHelperRelay,
+                                        HotkeyRelayKind::AltTabStep { reverse },
+                                        Some(event_id),
+                                        monotonic_ms(),
+                                    );
+                                if !accepted {
+                                    return;
+                                }
+                                let already_visible =
+                                    lock_unpoisoned(&h.state::<AppState>().coordinator)
+                                        .is_window_visible("alttab");
+                                if !already_visible {
+                                    let _ = show_shell_window_internal(&h, "alttab");
+                                }
+                                let _ = h.emit_to("alttab", "alttab-show", AltTabShowEvent { reverse });
+                            }
+                            HelperRelayAction::AltTabNavigate { direction } => {
+                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                                    .accept_hotkey_event(
+                                        HotkeyEventSource::ElevatedHelperRelay,
+                                        HotkeyRelayKind::AltTabNavigate,
+                                        Some(event_id),
+                                        monotonic_ms(),
+                                    );
+                                if accepted {
+                                    let _ = h.emit_to(
+                                        "alttab",
+                                        "alttab-navigate",
+                                        AltTabNavigateEvent { direction },
+                                    );
+                                }
+                            }
+                            HelperRelayAction::AltTabCommit => {
+                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                                    .accept_hotkey_event(
+                                        HotkeyEventSource::ElevatedHelperRelay,
+                                        HotkeyRelayKind::AltTabCommit,
+                                        Some(event_id),
+                                        monotonic_ms(),
+                                    );
+                                if accepted {
+                                    let _ = h.emit_to("alttab", "alttab-commit", ());
+                                    let _ = hide_shell_window_internal(&h, "alttab");
+                                }
+                            }
+                            HelperRelayAction::AltTabCancel => {
+                                let accepted = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                                    .accept_hotkey_event(
+                                        HotkeyEventSource::ElevatedHelperRelay,
+                                        HotkeyRelayKind::AltTabCancel,
+                                        Some(event_id),
+                                        monotonic_ms(),
+                                    );
+                                if accepted {
+                                    let _ = h.emit_to("alttab", "alttab-cancel", ());
+                                    let _ = hide_shell_window_internal(&h, "alttab");
+                                }
+                            }
+                        });
+                    }
+                    HelperPushEvent::FileLockPartial {
+                        scan_id,
+                        done,
+                        holders,
+                    } => {
+                        let _ = h_helper_push.emit_to(
+                            "task_manager",
+                            "tm-lock-progress",
+                            serde_json::json!({
+                                "scanId": scan_id,
+                                "done": done,
+                                "holders": holders,
+                            }),
+                        );
+                    }
+                },
+                move |status| {
+                    let st = h_helper_status.state::<AppState>();
+                    let is_new_connection = {
+                        let mut prev = lock_unpoisoned(&prev_helper_conn);
+                        let cur = (status.connected, status.helper_pid);
+                        let fresh = status.connected && (!prev.0 || prev.1 != status.helper_pid);
+                        *prev = cur;
+                        fresh
+                    };
+                    if is_new_connection {
+                        lock_unpoisoned(&st.coordinator).reset_helper_relay_session();
+                        if lock_unpoisoned(&st.coordinator).is_window_visible("task_manager")
+                            && !status.version_mismatch
+                        {
+                            st.helper.set_desired_etw_active(true);
+                            let helper_etw = Arc::clone(&st.helper);
+                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                                helper_etw.reconcile_etw_active();
+                            });
+                            st.tm_poller.request_immediate_tick();
+                        }
+                    }
+                    let _ = h_helper_status.emit_to("task_manager", "helper-status-updated", &status);
+                },
+            );
+            helper_for_setup.start_reconnect_worker();
+
+            // Condvar-parked Task Manager unified telemetry emitter (ZERO polling when hidden/paused)
+            let h_tm = handle.clone();
+            let tm_poller_bg = Arc::clone(&app.state::<AppState>().tm_poller);
+            let _ = std::thread::Builder::new()
+                .name("prismbar-tm-poller".to_string())
+                .spawn(move || {
+                    let mut last_force_seq = 0u64;
+                    let mut cached_nvme: Option<(std::time::Instant, Option<i32>)> = None;
+                    while let Some(interval_ms) = tm_poller_bg.wait_next_tick(&mut last_force_seq) {
+                        let st = h_tm.state::<AppState>();
+                        if !lock_unpoisoned(&st.coordinator).is_window_visible("task_manager") {
+                            continue;
+                        }
+                        let helper_ready = {
+                            let hs = st.helper.status();
+                            hs.connected && !hs.version_mismatch
+                        };
+                        let nvme_temp = if helper_ready {
+                            let need_probe = cached_nvme
+                                .map(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(5))
+                                .unwrap_or(true);
+                            if need_probe {
+                                let reading = st
+                                    .helper
+                                    .read_nvme_temps_if_connected()
+                                    .into_iter()
+                                    .next()
+                                    .map(|r| r.temp_c);
+                                cached_nvme = Some((std::time::Instant::now(), reading));
+                                reading
+                            } else {
+                                cached_nvme.and_then(|(_, t)| t)
+                            }
+                        } else {
+                            cached_nvme = None;
+                            None
+                        };
+                        let ttl_ms = if interval_ms == 0 {
+                            450
+                        } else {
+                            (interval_ms as u64).saturating_sub(80).max(200)
+                        };
+                        let snap = sample_unified_telemetry_with_icon_sources(
+                            &st,
+                            std::time::Duration::from_millis(ttl_ms),
+                            nvme_temp,
+                        );
+                        if lock_unpoisoned(&st.coordinator).is_window_visible("task_manager") {
+                            let _ = h_tm.emit_to("task_manager", "tm-telemetry-tick", &snap);
+                        }
+                    }
+                });
 
             // Dedicated MTA WinRT SMTC worker thread (AD-5)
             media::start_media_worker();
@@ -8479,8 +9116,11 @@ pub fn run(hide_native: bool) {
         .build(tauri::generate_context!())
         .expect("error building TestBar");
 
-    app.run(move |_handle, event| {
+    app.run(move |app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            let st = app_handle.state::<AppState>();
+            st.tm_poller.stop();
+            st.helper.detach_and_stop_relay();
             quick_toggles::shutdown();
             backdrop::shutdown();
             win_shell::stop_shell_hook_thread();
@@ -8536,6 +9176,8 @@ mod integration_tests {
             theme: Arc::new(Mutex::new(ThemeService::in_memory_default_for_tests())),
             theme_watcher: Mutex::new(None),
             explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
+            helper: HelperRuntime::new(elevated_helper::HELPER_VERSION, win_shell::HOTKEY_MASK_DEFAULT),
+            tm_poller: Arc::new(TaskManagerPollerControl::new(config::TM_POLL_INTERVAL_DEFAULT_MS)),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
             last_window_groups: Mutex::new(Vec::new()),
@@ -10326,12 +10968,90 @@ mod integration_tests {
             "main.rs must keep msPdfOOUI disabled (AD-10 §3)"
         );
     }
+
+    #[test]
+    fn story31_elevated_helper_task_manager_and_collector_invariants() {
+        let src = include_str!("lib.rs");
+        for cmd in [
+            "open_task_manager",
+            "open_native_task_manager",
+            "set_task_manager_settings",
+            "get_unified_telemetry",
+            "get_helper_status",
+            "register_elevated_helper",
+            "run_elevated_helper_once",
+            "unregister_elevated_helper",
+            "reconnect_elevated_helper",
+            "focus_process",
+            "inspect_lock",
+        ] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 3.1 command `{cmd}`"
+            );
+        }
+        assert!(src.contains("shutdown_helper_and_wait"));
+        assert!(src.contains("stop_etw_if_active"));
+        assert!(src.contains("tm_poller.set_active(false)"));
+        assert!(src.contains("tm-telemetry-tick"));
+        assert!(src.contains("PendingHandoff::OpenTaskManagerSection"));
+
+        let main_src = include_str!("main.rs");
+        assert!(main_src.contains("parse_helper_cli_args"));
+        assert!(main_src.contains("run_helper_cli_mode"));
+
+        // Default hotkeys now enable Ctrl+Shift+Esc alongside Win / Win+X / Win+E
+        let defaults = config::HotkeySettings::default();
+        assert!(defaults.ctrl_shift_esc);
+        assert_ne!(
+            win_shell::hotkey_mask_from_settings(&defaults)
+                & win_shell::HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC,
+            0
+        );
+    }
+
+    #[test]
+    fn task_manager_poller_control_parks_when_hidden_or_paused_and_wakes_immediately_on_show() {
+        let poller = Arc::new(TaskManagerPollerControl::new(500));
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let bg = Arc::clone(&poller);
+        let handle = std::thread::spawn(move || {
+            let mut last_seq = 0u64;
+            while let Some(interval_ms) = bg.wait_next_tick(&mut last_seq) {
+                let _ = tx.send(interval_ms);
+            }
+        });
+
+        // Hidden by default -> ZERO ticks while parked
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(120)).is_err());
+
+        // Showing wakes immediately with a fresh tick
+        poller.set_active(true);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_millis(250)).ok(),
+            Some(500)
+        );
+
+        // Pausing (poll_interval_ms = 0) parks cleanly without emitting further ticks
+        poller.set_poll_interval_ms(0);
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(120)).is_err());
+
+        // Hiding parks cleanly even when poll interval is restored to 500 ms
+        poller.set_poll_interval_ms(500);
+        poller.set_active(false);
+        while rx.try_recv().is_ok() {}
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(180)).is_err());
+
+        // Clean shutdown terminates the parked thread immediately
+        poller.stop();
+        assert!(handle.join().is_ok());
+    }
 }
 }
 
 #[cfg(target_os = "windows")]
 pub use windows_desktop::{
-    compute_secondary_taskbar_bounds, run, run_watchdog_mode, ActiveSurfaceMetrics, AppState,
-    FlyoutHideEvent, FlyoutRequest, PatchArg, PendingSurfaceExit, StartSentSnapshot,
-    StartShownEvent, StartStateEvent,
+    compute_secondary_taskbar_bounds, run, run_helper_cli_mode, run_watchdog_mode,
+    ActiveSurfaceMetrics, AppState, FlyoutHideEvent, FlyoutRequest, PatchArg, PendingSurfaceExit,
+    StartSentSnapshot, StartShownEvent, StartStateEvent,
 };

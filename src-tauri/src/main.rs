@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "windows")]
 mod windows_entry {
+    use testbar_lib::elevated_helper::{parse_helper_cli_args, HelperCli};
     use testbar_lib::win_shell::{parse_watchdog_args, WatchdogCli};
 
     fn configure_webview2_browser_args() {
@@ -35,6 +36,22 @@ mod windows_entry {
                 std::process::exit(2);
             }
             WatchdogCli::NotWatchdog => {}
+        }
+
+        // Isolated single-binary Elevated Helper subcommands (AD-11 §1) before WebView2 & UI mutex
+        match parse_helper_cli_args(&args) {
+            HelperCli::NotHelper => {}
+            HelperCli::Invalid(reason) => {
+                eprintln!("Invalid helper arguments: {reason}");
+                std::process::exit(2);
+            }
+            helper_cli => {
+                let code = testbar_lib::run_helper_cli_mode(helper_cli);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
         }
 
         configure_webview2_browser_args();

@@ -1599,7 +1599,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           winStart: config?.hotkeys?.winStart ?? true,
           winX: config?.hotkeys?.winX ?? true,
           winE: config?.hotkeys?.winE ?? true,
-          ctrlShiftEsc: config?.hotkeys?.ctrlShiftEsc ?? false,
+          ctrlShiftEsc: config?.hotkeys?.ctrlShiftEsc ?? true,
           altTab: config?.hotkeys?.altTab ?? false,
           winV: config?.hotkeys?.winV ?? false,
         };

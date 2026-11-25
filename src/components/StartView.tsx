@@ -40,6 +40,7 @@ import {
   onEvent,
   openAccessibilitySettings,
   openScreenSnip,
+  openTaskManager,
   pasteClipboardEntry,
   pickCustomIconImage,
   quitApp,
@@ -1804,6 +1805,11 @@ export const StartView: React.FC = () => {
         case 'open_settings':
           setSettingsOpen(true);
           setDrawerOpen(false);
+          break;
+        case 'open_task_manager':
+          openTaskManager(payload.args.section, payload.args.subsystem)
+            .then(trackFrecency)
+            .catch((err) => showToast(formatIpcError(err)));
           break;
         case 'power_action':
           ipc('power_action', payload.args).catch((err) => showToast(formatIpcError(err)));

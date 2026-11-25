@@ -172,26 +172,27 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
     expect(mainSrc).not.toContain("'config-updated'");
   });
 
-  it('normalizes and merges hotkey settings with safe defaults (winStart/winX/winE on, Epic 3-4 chords opt-in)', () => {
+  it('normalizes and merges hotkey settings with safe defaults (winStart/winX/winE/ctrlShiftEsc on, Epic 4 chords opt-in)', () => {
     expect(DEFAULT_HOTKEY_SETTINGS).toEqual({
       winStart: true,
       winX: true,
       winE: true,
-      ctrlShiftEsc: false,
+      ctrlShiftEsc: true,
       altTab: false,
       winV: false,
     });
     const norm = normalizeHotkeySettings({ winE: false });
     expect(norm.winStart).toBe(true);
     expect(norm.winE).toBe(false);
+    expect(norm.ctrlShiftEsc).toBe(true);
     expect(norm.altTab).toBe(false);
 
-    const merged = mergeHotkeySettings(norm, { ctrlShiftEsc: true, winV: true, winX: false });
+    const merged = mergeHotkeySettings(norm, { ctrlShiftEsc: false, winV: true, winX: false });
     expect(merged).toEqual({
       winStart: true,
       winX: false,
       winE: false,
-      ctrlShiftEsc: true,
+      ctrlShiftEsc: false,
       altTab: false,
       winV: true,
     });

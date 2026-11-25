@@ -1,0 +1,4491 @@
+//! Isolated single-binary Elevated Helper (`AD-11`).
+//!
+//! Responsibilities:
+//! - CLI parsing (`--register-helper`, `--unregister-helper`, `--elevated-helper`,
+//!   `--elevated-helper --once --parent-pid <pid>`) before WebView2 initialization.
+//! - One-time UAC Task Scheduler logon task `\PrismBar\ElevatedHelper` (reusing `ComGuard` pattern).
+//! - Medium-IL-accessible User-SID SDDL Named Pipe (`\\.\pipe\ObsidianShell_ElevatedHelper_<sid>`,
+//!   `D:(A;;GA;;;SY)(A;;GA;;;<sid>)S:(ML;;NW;;;ME)`) with full-duplex `FILE_FLAG_OVERLAPPED` framing.
+//! - Client token User-SID + canonical `QueryFullProcessImageNameW == GetModuleFileNameW` check.
+//! - Closed allow-listed JSON-RPC (`u32 LE` length-prefixed, `<= 4 MiB`), Self-PID/UI/Watchdog guard,
+//!   version-mismatch restricted mode (`Ping` / `Shutdown` / `ManageTier3Sensor(status)`), and
+//!   immediate ETW / lock-scan / hook-relay cleanup on `ERROR_BROKEN_PIPE`.
+//! - Out-of-band `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` elevation tracking into an `AtomicBool`
+//!   (zero `OpenProcess`/IPC inside `WH_KEYBOARD_LL`) + off-hook `AllowSetForegroundWindow(uiPid)`
+//!   relay of `Ctrl+Shift+Esc` and `Alt+Tab` session keys over elevated windows.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_void, CString};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::core::{Interface, BSTR, HRESULT, PCSTR, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
+    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA,
+    ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, VARIANT_FALSE, VARIANT_TRUE,
+    WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceTemperatureProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+    STORAGE_PROPERTY_QUERY, STORAGE_TEMPERATURE_DATA_DESCRIPTOR,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    SetNamedPipeHandleState, WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_MESSAGE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+};
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, ILogonTrigger, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
+    TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+    GetExitCodeProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResetEvent,
+    SetEvent, SetPriorityClass, SetThreadPriority, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_PRIORITY_HIGHEST,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT,
+    VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_TAB,
+    VK_UP,
+};
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, IsWindow, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_HIDE,
+    WH_KEYBOARD_LL, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
+
+use crate::coordinator::LockTarget;
+use crate::win_shell::{
+    build_dummy_mask_inputs, build_masked_keyup_inputs, build_modifier_release_inputs, wide,
+    AltTabDirection, SingleInstanceGuard, HOTKEY_MASK_ALTTAB,
+    HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC, LATCHED_MOD_LALT, LATCHED_MOD_LCTRL,
+    LATCHED_MOD_LSHIFT, LATCHED_MOD_RALT, LATCHED_MOD_RCTRL, LATCHED_MOD_RSHIFT,
+    LLKHF_ALTDOWN_FLAG, LLKHF_EXTENDED_FLAG, LLKHF_INJECTED_FLAG, LLKHF_LOWER_IL_INJECTED_FLAG,
+    TESTBAR_INJECTED_EXTRA_INFO, VK_DUMMY_MASK,
+};
+
+pub const HELPER_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+pub const PIPE_PREFIX: &str = r"\\.\pipe\ObsidianShell_ElevatedHelper_";
+pub const HELPER_MUTEX_PREFIX: &str = r"Local\ObsidianShell_ElevatedHelper_";
+pub const HELPER_TASK_FOLDER: &str = r"\PrismBar";
+pub const HELPER_TASK_NAME: &str = "ElevatedHelper";
+pub const HELPER_TASK_FULL_PATH: &str = r"\PrismBar\ElevatedHelper";
+pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+const HELPER_RELAY_CHANNEL_CAP: usize = 64;
+const PIPE_CONNECT_RETRY_MS: u64 = 1200;
+const PIPE_CONNECT_MAX_BACKOFF_MS: u64 = 30_000;
+const PIPE_CALL_DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+
+// ======================= CLI PARSING (AD-11 §1) =======================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperCli {
+    NotHelper,
+    Register,
+    Unregister,
+    Serve { once: bool, parent_pid: Option<u32> },
+    Invalid(String),
+}
+
+fn parse_positive_pid(raw: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(pid) if pid > 0 => Ok(pid),
+        _ => Err(format!("invalid --parent-pid value '{raw}'")),
+    }
+}
+
+/// Parses single-binary Elevated Helper CLI flags before WebView2 initialization (`AD-11` §1).
+pub fn parse_helper_cli_args(args: &[String]) -> HelperCli {
+    let mut mode_register = false;
+    let mut mode_unregister = false;
+    let mut mode_serve = false;
+    let mut once = false;
+    let mut parent_pid: Option<u32> = None;
+
+    let has_any_helper_flag = args.iter().skip(1).any(|a| {
+        a == "--register-helper"
+            || a == "--unregister-helper"
+            || a == "--elevated-helper"
+            || a == "--once"
+            || a == "--parent-pid"
+            || a.starts_with("--parent-pid=")
+    });
+    if !has_any_helper_flag {
+        return HelperCli::NotHelper;
+    }
+
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--register-helper" => {
+                if mode_register {
+                    return HelperCli::Invalid("duplicate --register-helper flag".to_string());
+                }
+                mode_register = true;
+                i += 1;
+            }
+            "--unregister-helper" => {
+                if mode_unregister {
+                    return HelperCli::Invalid("duplicate --unregister-helper flag".to_string());
+                }
+                mode_unregister = true;
+                i += 1;
+            }
+            "--elevated-helper" => {
+                if mode_serve {
+                    return HelperCli::Invalid("duplicate --elevated-helper flag".to_string());
+                }
+                mode_serve = true;
+                i += 1;
+            }
+            "--once" => {
+                if once {
+                    return HelperCli::Invalid("duplicate --once flag".to_string());
+                }
+                once = true;
+                i += 1;
+            }
+            "--parent-pid" => {
+                if parent_pid.is_some() {
+                    return HelperCli::Invalid("duplicate --parent-pid flag".to_string());
+                }
+                let Some(val) = args.get(i + 1) else {
+                    return HelperCli::Invalid("missing PID after --parent-pid".to_string());
+                };
+                match parse_positive_pid(val) {
+                    Ok(pid) => parent_pid = Some(pid),
+                    Err(e) => return HelperCli::Invalid(e),
+                }
+                i += 2;
+            }
+            other if other.starts_with("--parent-pid=") => {
+                if parent_pid.is_some() {
+                    return HelperCli::Invalid("duplicate --parent-pid flag".to_string());
+                }
+                let val = &other["--parent-pid=".len()..];
+                match parse_positive_pid(val) {
+                    Ok(pid) => parent_pid = Some(pid),
+                    Err(e) => return HelperCli::Invalid(e),
+                }
+                i += 1;
+            }
+            other => {
+                return HelperCli::Invalid(format!("unexpected helper argument '{other}'"));
+            }
+        }
+    }
+
+    let mode_count = u8::from(mode_register) + u8::from(mode_unregister) + u8::from(mode_serve);
+    if mode_count == 0 {
+        return HelperCli::Invalid(
+            "--once / --parent-pid requires --elevated-helper".to_string(),
+        );
+    }
+    if mode_count > 1 {
+        return HelperCli::Invalid(
+            "conflicting helper mode flags; specify only one subcommand".to_string(),
+        );
+    }
+
+    if mode_register {
+        if once || parent_pid.is_some() {
+            return HelperCli::Invalid(
+                "--register-helper does not accept --once or --parent-pid".to_string(),
+            );
+        }
+        return HelperCli::Register;
+    }
+
+    if mode_unregister {
+        if once || parent_pid.is_some() {
+            return HelperCli::Invalid(
+                "--unregister-helper does not accept --once or --parent-pid".to_string(),
+            );
+        }
+        return HelperCli::Unregister;
+    }
+
+    if once && parent_pid.is_none() {
+        return HelperCli::Invalid(
+            "--elevated-helper --once requires --parent-pid <pid>".to_string(),
+        );
+    }
+    if !once && parent_pid.is_some() {
+        return HelperCli::Invalid("--parent-pid requires --once".to_string());
+    }
+
+    HelperCli::Serve { once, parent_pid }
+}
+
+// ======================= SID, SDDL & IDENTITY VALIDATION (AD-11 §2) =======================
+
+pub fn validate_windows_sid(sid: &str) -> Result<&str, String> {
+    let trimmed = sid.trim();
+    if !trimmed.starts_with("S-1-") || trimmed.len() < 7 || trimmed.len() > 180 {
+        return Err(format!("invalid Windows SID '{sid}'"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+    {
+        return Err(format!("Windows SID contains forbidden characters: '{sid}'"));
+    }
+    if trimmed.contains("--") || trimmed.ends_with('-') {
+        return Err(format!("malformed Windows SID '{sid}'"));
+    }
+    Ok(trimmed)
+}
+
+pub fn build_pipe_name(user_sid: &str) -> Result<String, String> {
+    let sid = validate_windows_sid(user_sid)?;
+    Ok(format!("{PIPE_PREFIX}{sid}"))
+}
+
+pub fn build_helper_mutex_name(user_sid: &str) -> Result<String, String> {
+    let sid = validate_windows_sid(user_sid)?;
+    Ok(format!("{HELPER_MUTEX_PREFIX}{sid}"))
+}
+
+/// Builds the mandatory `AD-11` §2 SDDL granting `GA` strictly to LocalSystem (`SY`) and the
+/// owning user SID (`<user_sid>`) with a Medium Integrity Label (`ML;;NW;;;ME`) so Medium-IL
+/// PrismBar can connect while Low-IL / AppContainer / other users are blocked at kernel level.
+pub fn build_pipe_sddl(user_sid: &str) -> Result<String, String> {
+    let sid = validate_windows_sid(user_sid)?;
+    Ok(format!("D:(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;ME)"))
+}
+
+pub fn normalize_canonical_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim().replace('/', "\\");
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| trimmed.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or(trimmed);
+    stripped.to_lowercase()
+}
+
+pub fn verify_client_identity_values(
+    client_sid: &str,
+    expected_sid: &str,
+    client_exe: &str,
+    helper_exe: &str,
+) -> Result<(), HelperError> {
+    let c_sid = validate_windows_sid(client_sid)
+        .map_err(|e| HelperError::AccessDenied(format!("некорректный SID клиента: {e}")))?;
+    let e_sid = validate_windows_sid(expected_sid)
+        .map_err(|e| HelperError::AccessDenied(format!("некорректный SID владельца: {e}")))?;
+    if !c_sid.eq_ignore_ascii_case(e_sid) {
+        return Err(HelperError::AccessDenied(
+            "SID клиента не совпадает с владельцем канала".to_string(),
+        ));
+    }
+
+    let c_exe = normalize_canonical_exe_path(client_exe);
+    let h_exe = normalize_canonical_exe_path(helper_exe);
+    if c_exe.is_empty() || h_exe.is_empty() || c_exe != h_exe {
+        return Err(HelperError::AccessDenied(
+            "Исполняемый файл клиента не совпадает с бинарём PrismBar".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates target PID against Self-PID, UI-PID, Watchdog-PID, and kernel pseudo-PIDs (`AD-11` §2).
+pub fn validate_target_pid(
+    target_pid: u32,
+    helper_pid: u32,
+    ui_pid: u32,
+    watchdog_pid: u32,
+) -> Result<(), HelperError> {
+    if target_pid == 0 || target_pid == 4 {
+        return Err(HelperError::SelfProtected(
+            "Системный процесс ядра Windows защищён от завершения".to_string(),
+        ));
+    }
+    if target_pid == helper_pid
+        || (ui_pid != 0 && target_pid == ui_pid)
+        || (watchdog_pid != 0 && target_pid == watchdog_pid)
+    {
+        return Err(HelperError::SelfProtected(
+            "Процесс PrismBar, Watchdog и Привилегированный помощник защищены от самозавершения"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+// ======================= CLOSED ALLOW-LISTED RPC SCHEMA (AD-11 §2) =======================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "code", content = "detail", rename_all = "snake_case")]
+pub enum HelperError {
+    AccessDenied(String),
+    PplProtected(String),
+    SelfProtected(String),
+    HelperUnavailable(String),
+    VersionMismatch {
+        #[serde(rename = "helperVersion")]
+        helper_version: String,
+        #[serde(rename = "appVersion")]
+        app_version: String,
+    },
+    RebootRequired(String),
+    Timeout(String),
+    Canceled(String),
+    InvalidRequest(String),
+    IoError(String),
+}
+
+impl HelperError {
+    pub fn to_russian_message(&self) -> String {
+        match self {
+            HelperError::AccessDenied(_) => {
+                "Недостаточно прав доступа. Включите режим администратора.".to_string()
+            }
+            HelperError::PplProtected(_) => {
+                "Защищено ядром Windows / античитом (PPL)".to_string()
+            }
+            HelperError::SelfProtected(msg) => msg.clone(),
+            HelperError::HelperUnavailable(_) => {
+                "Привилегированный помощник не запущен".to_string()
+            }
+            HelperError::VersionMismatch {
+                helper_version,
+                app_version,
+            } => format!(
+                "Версия помощника ({helper_version}) отличается от PrismBar ({app_version}). Обновите задачу помощника."
+            ),
+            HelperError::RebootRequired(_) => {
+                "Требуется перезагрузка Windows для завершения операции".to_string()
+            }
+            HelperError::Timeout(_) => "Превышено время ожидания ответа помощника".to_string(),
+            HelperError::Canceled(_) => "Операция отменена".to_string(),
+            HelperError::InvalidRequest(msg) => format!("Некорректный запрос: {msg}"),
+            HelperError::IoError(msg) => format!("Ошибка канала помощника: {msg}"),
+        }
+    }
+}
+
+/// Strictly 5 safe Windows process priority levels (`REALTIME_PRIORITY_CLASS` is forbidden by `AD-11` §2).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SafeProcessPriority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemStartupManageAction {
+    Delete,
+    EditArgs,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier3SensorAction {
+    Status,
+    Install,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NvmeTempReading {
+    pub drive_index: u32,
+    pub temp_c: i32,
+}
+
+/// Closed allow-list of Elevated Helper RPC methods (`AD-11` §2).
+/// Arbitrary shell / command execution is strictly absent and forbidden.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum HelperRpcRequest {
+    Ping,
+    Handshake {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u32,
+        #[serde(rename = "appVersion")]
+        app_version: String,
+        #[serde(rename = "uiPid")]
+        ui_pid: u32,
+        #[serde(rename = "watchdogPid")]
+        watchdog_pid: u32,
+    },
+    Shutdown,
+    SoftCloseWindow {
+        hwnd: isize,
+    },
+    KillPid {
+        pid: u32,
+    },
+    KillTree {
+        pid: u32,
+    },
+    SuspendResume {
+        pid: u32,
+        suspend: bool,
+    },
+    SetPriority {
+        pid: u32,
+        priority: SafeProcessPriority,
+    },
+    QueryProcessDetails {
+        pid: u32,
+    },
+    StartEtwNet,
+    StopEtwNet,
+    ScanFileLocks {
+        #[serde(rename = "scanId")]
+        scan_id: u64,
+        target: LockTarget,
+        #[serde(rename = "timeoutMs", default)]
+        timeout_ms: Option<u32>,
+    },
+    CancelFileLockScan {
+        #[serde(rename = "scanId")]
+        scan_id: u64,
+    },
+    ReadNvmeTemp,
+    ReadTier3CpuTemp,
+    ToggleSystemStartup {
+        id: String,
+        enabled: bool,
+    },
+    ManageSystemStartup {
+        id: String,
+        action: SystemStartupManageAction,
+        #[serde(default)]
+        args: Option<String>,
+    },
+    ManageTier3Sensor {
+        action: Tier3SensorAction,
+        #[serde(rename = "stagedPaths", default)]
+        staged_paths: Vec<String>,
+    },
+    SetElevatedHookRelay {
+        #[serde(rename = "hotkeyMask")]
+        hotkey_mask: u32,
+        #[serde(rename = "alttabSessionActive")]
+        alttab_session_active: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum HelperRpcResult {
+    Pong {
+        #[serde(rename = "helperPid")]
+        helper_pid: u32,
+        #[serde(rename = "helperVersion")]
+        helper_version: String,
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u32,
+    },
+    HandshakeAck {
+        #[serde(rename = "helperPid")]
+        helper_pid: u32,
+        #[serde(rename = "helperVersion")]
+        helper_version: String,
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u32,
+        ephemeral: bool,
+    },
+    Ack {
+        #[serde(rename = "helperPid", default, skip_serializing_if = "Option::is_none")]
+        helper_pid: Option<u32>,
+    },
+    ProcessDetails(serde_json::Value),
+    NvmeTemps(Vec<NvmeTempReading>),
+    Tier3CpuTemp {
+        #[serde(rename = "tempC")]
+        temp_c: Option<f32>,
+        source: String,
+    },
+    Tier3SensorStatus {
+        installed: bool,
+        active: bool,
+        detail: String,
+    },
+    FileLockScanStarted {
+        #[serde(rename = "scanId")]
+        scan_id: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HelperRpcResponse {
+    Ok { result: HelperRpcResult },
+    Err { error: HelperError },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HelperRelayAction {
+    ToggleTaskManager,
+    AltTabStep { reverse: bool },
+    AltTabNavigate { direction: AltTabDirection },
+    AltTabCommit,
+    AltTabCancel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum HelperPushEvent {
+    HotkeyRelay {
+        #[serde(rename = "eventId")]
+        event_id: u64,
+        action: HelperRelayAction,
+    },
+    FileLockPartial {
+        #[serde(rename = "scanId")]
+        scan_id: u64,
+        done: bool,
+        holders: Vec<serde_json::Value>,
+    },
+}
+
+/// Duplex wire frame carrying request/response RPC and asynchronous elevated hotkey push frames
+/// over the single `AD-11` Named Pipe without deadlocking reads against writes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum HelperWireFrame {
+    Request { id: u64, req: HelperRpcRequest },
+    Response { id: u64, resp: HelperRpcResponse },
+    Push { event: HelperPushEvent },
+}
+
+pub fn encode_wire_frame(frame: &HelperWireFrame) -> Result<Vec<u8>, HelperError> {
+    let payload = serde_json::to_vec(frame)
+        .map_err(|e| HelperError::InvalidRequest(format!("JSON serialize failed: {e}")))?;
+    if payload.is_empty() || payload.len() > MAX_RPC_FRAME_BYTES {
+        return Err(HelperError::InvalidRequest(format!(
+            "frame size {} exceeds 1..={MAX_RPC_FRAME_BYTES} byte limit",
+            payload.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub fn decode_wire_frame(payload: &[u8]) -> Result<HelperWireFrame, HelperError> {
+    if payload.is_empty() || payload.len() > MAX_RPC_FRAME_BYTES {
+        return Err(HelperError::InvalidRequest(format!(
+            "invalid frame payload length {}",
+            payload.len()
+        )));
+    }
+    serde_json::from_slice(payload)
+        .map_err(|e| HelperError::InvalidRequest(format!("unsupported RPC frame: {e}")))
+}
+
+// ======================= PURE SESSION STATE & POLICY ENGINE =======================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAuthState {
+    AwaitHandshake,
+    Ready {
+        ui_pid: u32,
+        watchdog_pid: u32,
+    },
+    VersionMismatch {
+        helper_version: String,
+        app_version: String,
+        ui_pid: u32,
+        watchdog_pid: u32,
+    },
+}
+
+#[derive(Debug)]
+pub struct HelperSessionState {
+    pub helper_pid: u32,
+    pub helper_version: String,
+    pub ephemeral: bool,
+    pub auth: SessionAuthState,
+    pub etw_active: bool,
+    pub active_lock_scans: HashSet<u64>,
+    pub relay_hotkey_mask: u32,
+    pub relay_alttab_active: bool,
+}
+
+impl HelperSessionState {
+    pub fn new(helper_pid: u32, helper_version: impl Into<String>, ephemeral: bool) -> Self {
+        Self {
+            helper_pid,
+            helper_version: helper_version.into(),
+            ephemeral,
+            auth: SessionAuthState::AwaitHandshake,
+            etw_active: false,
+            active_lock_scans: HashSet::new(),
+            relay_hotkey_mask: 0,
+            relay_alttab_active: false,
+        }
+    }
+
+    pub fn ui_pid(&self) -> u32 {
+        match &self.auth {
+            SessionAuthState::Ready { ui_pid, .. }
+            | SessionAuthState::VersionMismatch { ui_pid, .. } => *ui_pid,
+            SessionAuthState::AwaitHandshake => 0,
+        }
+    }
+
+    pub fn watchdog_pid(&self) -> u32 {
+        match &self.auth {
+            SessionAuthState::Ready { watchdog_pid, .. }
+            | SessionAuthState::VersionMismatch { watchdog_pid, .. } => *watchdog_pid,
+            SessionAuthState::AwaitHandshake => 0,
+        }
+    }
+
+    /// Resets session-scoped resources immediately on client disconnect / `ERROR_BROKEN_PIPE` (`AD-11` §2).
+    pub fn on_client_disconnected(&mut self) {
+        self.auth = SessionAuthState::AwaitHandshake;
+        self.etw_active = false;
+        self.active_lock_scans.clear();
+        self.relay_hotkey_mask = 0;
+        self.relay_alttab_active = false;
+    }
+
+    /// Evaluates handshake / restricted-mode / self-PID policy for an incoming request.
+    /// Returns `Ok(())` if execution is allowed or `Err(HelperError)` if policy rejects it.
+    pub fn check_request_policy(&self, req: &HelperRpcRequest) -> Result<(), HelperError> {
+        let allowed_in_restricted = matches!(
+            req,
+            HelperRpcRequest::Ping
+                | HelperRpcRequest::Shutdown
+                | HelperRpcRequest::ManageTier3Sensor {
+                    action: Tier3SensorAction::Status,
+                    ..
+                }
+        );
+
+        match &self.auth {
+            SessionAuthState::AwaitHandshake => {
+                if !allowed_in_restricted && !matches!(req, HelperRpcRequest::Handshake { .. }) {
+                    return Err(HelperError::AccessDenied(
+                        "Требуется Handshake перед выполнением привилегированного RPC".to_string(),
+                    ));
+                }
+            }
+            SessionAuthState::VersionMismatch {
+                helper_version,
+                app_version,
+                ..
+            } => {
+                if !allowed_in_restricted {
+                    return Err(HelperError::VersionMismatch {
+                        helper_version: helper_version.clone(),
+                        app_version: app_version.clone(),
+                    });
+                }
+            }
+            SessionAuthState::Ready { .. } => {}
+        }
+
+        match req {
+            HelperRpcRequest::KillPid { pid }
+            | HelperRpcRequest::KillTree { pid }
+            | HelperRpcRequest::SuspendResume { pid, .. }
+            | HelperRpcRequest::SetPriority { pid, .. } => {
+                validate_target_pid(*pid, self.helper_pid, self.ui_pid(), self.watchdog_pid())?;
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    /// Applies `Handshake` transition cleanly, returning `HandshakeAck` or `VersionMismatch`.
+    pub fn apply_handshake(
+        &mut self,
+        protocol_version: u32,
+        app_version: String,
+        ui_pid: u32,
+        watchdog_pid: u32,
+    ) -> HelperRpcResponse {
+        if protocol_version != HELPER_PROTOCOL_VERSION
+            || app_version.trim() != self.helper_version.trim()
+        {
+            self.auth = SessionAuthState::VersionMismatch {
+                helper_version: self.helper_version.clone(),
+                app_version: app_version.clone(),
+                ui_pid,
+                watchdog_pid,
+            };
+            return HelperRpcResponse::Err {
+                error: HelperError::VersionMismatch {
+                    helper_version: self.helper_version.clone(),
+                    app_version,
+                },
+            };
+        }
+
+        self.auth = SessionAuthState::Ready {
+            ui_pid,
+            watchdog_pid,
+        };
+        HelperRpcResponse::Ok {
+            result: HelperRpcResult::HandshakeAck {
+                helper_pid: self.helper_pid,
+                helper_version: self.helper_version.clone(),
+                protocol_version: HELPER_PROTOCOL_VERSION,
+                ephemeral: self.ephemeral,
+            },
+        }
+    }
+}
+
+// ======================= STATUS SNAPSHOT FOR UI =======================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HelperStatusSnapshot {
+    pub connected: bool,
+    /// `"none"` | `"scheduled"` | `"once"`
+    pub mode: String,
+    pub task_registered: bool,
+    pub helper_pid: Option<u32>,
+    pub helper_version: Option<String>,
+    pub app_version: String,
+    pub version_mismatch: bool,
+    pub etw_active: bool,
+    pub elevated_relay_active: bool,
+    pub last_error: Option<String>,
+}
+
+impl HelperStatusSnapshot {
+    pub fn disconnected(app_version: impl Into<String>, task_registered: bool) -> Self {
+        Self {
+            connected: false,
+            mode: if task_registered {
+                "scheduled".to_string()
+            } else {
+                "none".to_string()
+            },
+            task_registered,
+            helper_pid: None,
+            helper_version: None,
+            app_version: app_version.into(),
+            version_mismatch: false,
+            etw_active: false,
+            elevated_relay_active: false,
+            last_error: None,
+        }
+    }
+}
+
+// ======================= WIN32 SECURITY & TOKEN HELPERS =======================
+
+struct OwnedHandle(isize);
+
+impl OwnedHandle {
+    fn from_raw(h: HANDLE) -> Option<Self> {
+        if h.is_invalid() || h.0.is_null() {
+            None
+        } else {
+            Some(Self(h.0 as isize))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let h = HANDLE(self.0 as *mut c_void);
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+struct OwnedLocalMem(*mut c_void);
+
+impl Drop for OwnedLocalMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.0));
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn query_token_user_sid(token: HANDLE) -> Result<String, String> {
+    unsafe {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err("GetTokenInformation(TokenUser) returned zero length".to_string());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
+
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_w = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_w)
+            .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
+        let _guard = OwnedLocalMem(sid_w.0 as *mut c_void);
+        let sid_str = sid_w
+            .to_string()
+            .map_err(|e| format!("SID UTF-16 decode failed: {e}"))?;
+        validate_windows_sid(&sid_str)?;
+        Ok(sid_str)
+    }
+}
+
+pub fn current_user_sid_string() -> Result<String, String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("OpenProcessToken(current) failed: {e}"))?;
+        let _tok_guard = OwnedHandle::from_raw(token);
+        query_token_user_sid(token)
+    }
+}
+
+pub fn current_module_exe_path() -> Result<String, String> {
+    unsafe {
+        let mut buf = vec![0u16; 32_768];
+        let len = GetModuleFileNameW(None, &mut buf) as usize;
+        if len == 0 || len >= buf.len() {
+            return Err("GetModuleFileNameW failed".to_string());
+        }
+        Ok(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn query_process_sid_and_exe(pid: u32) -> Result<(String, String), HelperError> {
+    unsafe {
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| {
+            HelperError::AccessDenied(format!("OpenProcess({pid}) failed during pipe auth: {e}"))
+        })?;
+        let _proc_guard = OwnedHandle::from_raw(proc_h);
+
+        let mut token = HANDLE::default();
+        OpenProcessToken(proc_h, TOKEN_QUERY, &mut token).map_err(|e| {
+            HelperError::AccessDenied(format!("OpenProcessToken({pid}) failed: {e}"))
+        })?;
+        let _tok_guard = OwnedHandle::from_raw(token);
+        let sid = query_token_user_sid(token).map_err(HelperError::AccessDenied)?;
+
+        let mut buf = vec![0u16; 32_768];
+        let mut size = buf.len() as u32;
+        QueryFullProcessImageNameW(proc_h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size)
+            .map_err(|e| {
+                HelperError::AccessDenied(format!("QueryFullProcessImageNameW({pid}) failed: {e}"))
+            })?;
+        let exe = String::from_utf16_lossy(&buf[..size as usize]);
+        Ok((sid, exe))
+    }
+}
+
+fn verify_pipe_client_identity(
+    pipe: HANDLE,
+    expected_sid: &str,
+    helper_exe: &str,
+) -> Result<u32, HelperError> {
+    let mut client_pid = 0u32;
+    unsafe {
+        GetNamedPipeClientProcessId(pipe, &mut client_pid).map_err(|e| {
+            HelperError::AccessDenied(format!("GetNamedPipeClientProcessId failed: {e}"))
+        })?;
+    }
+    if client_pid == 0 {
+        return Err(HelperError::AccessDenied(
+            "GetNamedPipeClientProcessId returned PID 0".to_string(),
+        ));
+    }
+    let (client_sid, client_exe) = query_process_sid_and_exe(client_pid)?;
+    verify_client_identity_values(&client_sid, expected_sid, &client_exe, helper_exe)?;
+    Ok(client_pid)
+}
+
+fn build_security_descriptor_from_sddl(sddl: &str) -> Result<OwnedLocalMem, String> {
+    unsafe {
+        let w = wide(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"))?;
+        if sd.0.is_null() {
+            return Err("SDDL conversion returned null security descriptor".to_string());
+        }
+        Ok(OwnedLocalMem(sd.0))
+    }
+}
+
+// ======================= OVERLAPPED FULL-DUPLEX PIPE I/O =======================
+
+fn create_manual_event(initial: bool) -> Result<OwnedHandle, String> {
+    unsafe {
+        let h = CreateEventW(None, true, initial, PCWSTR::null())
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+        OwnedHandle::from_raw(h).ok_or_else(|| "CreateEventW returned invalid handle".to_string())
+    }
+}
+
+fn is_pipe_broken_error(code: WIN32_ERROR) -> bool {
+    code == ERROR_BROKEN_PIPE || code == ERROR_NO_DATA
+}
+
+unsafe fn overlapped_read_exact(
+    pipe: HANDLE,
+    buf: &mut [u8],
+    io_event: HANDLE,
+    cancel_event: Option<HANDLE>,
+) -> Result<(), HelperError> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let _ = ResetEvent(io_event);
+        let mut ov = OVERLAPPED::default();
+        ov.hEvent = io_event;
+
+        let slice = &mut buf[offset..];
+        let res = ReadFile(pipe, Some(slice), None, Some(&mut ov));
+        let mut transferred = 0u32;
+
+        match res {
+            Ok(()) => {
+                if GetOverlappedResult(pipe, &ov, &mut transferred, true).is_err() {
+                    let err = GetLastError();
+                    if is_pipe_broken_error(err) {
+                        return Err(HelperError::HelperUnavailable("broken pipe".to_string()));
+                    }
+                    return Err(HelperError::IoError(format!("GetOverlappedResult: {err:?}")));
+                }
+            }
+            Err(_) => {
+                let err = GetLastError();
+                if err == ERROR_IO_PENDING {
+                    let wait_res = if let Some(ce) = cancel_event {
+                        let handles = [io_event, ce];
+                        WaitForMultipleObjects(&handles, false, INFINITE)
+                    } else {
+                        WaitForSingleObject(io_event, INFINITE)
+                    };
+                    if cancel_event.is_some() && wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+                        let _ = CancelIoEx(pipe, Some(&ov));
+                        let mut dummy = 0u32;
+                        let _ = GetOverlappedResult(pipe, &ov, &mut dummy, true);
+                        return Err(HelperError::Canceled("pipe read canceled".to_string()));
+                    }
+                    if GetOverlappedResult(pipe, &ov, &mut transferred, true).is_err() {
+                        let gerr = GetLastError();
+                        if gerr != ERROR_MORE_DATA {
+                            if is_pipe_broken_error(gerr) {
+                                return Err(HelperError::HelperUnavailable(
+                                    "broken pipe".to_string(),
+                                ));
+                            }
+                            return Err(HelperError::IoError(format!(
+                                "GetOverlappedResult(read): {gerr:?}"
+                            )));
+                        }
+                    }
+                } else if err == ERROR_MORE_DATA {
+                    if GetOverlappedResult(pipe, &ov, &mut transferred, true).is_err() {
+                        let gerr = GetLastError();
+                        if gerr != ERROR_MORE_DATA {
+                            return Err(HelperError::IoError(format!(
+                                "GetOverlappedResult(more): {gerr:?}"
+                            )));
+                        }
+                    }
+                } else if is_pipe_broken_error(err) {
+                    return Err(HelperError::HelperUnavailable("broken pipe".to_string()));
+                } else {
+                    return Err(HelperError::IoError(format!("ReadFile failed: {err:?}")));
+                }
+            }
+        }
+
+        if transferred == 0 {
+            return Err(HelperError::HelperUnavailable("EOF on pipe".to_string()));
+        }
+        offset += transferred as usize;
+    }
+    Ok(())
+}
+
+unsafe fn overlapped_write_all(
+    pipe: HANDLE,
+    data: &[u8],
+    io_event: HANDLE,
+) -> Result<(), HelperError> {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let _ = ResetEvent(io_event);
+        let mut ov = OVERLAPPED::default();
+        ov.hEvent = io_event;
+
+        let res = WriteFile(pipe, Some(&data[offset..]), None, Some(&mut ov));
+        let mut transferred = 0u32;
+        match res {
+            Ok(()) => {
+                if GetOverlappedResult(pipe, &ov, &mut transferred, true).is_err() {
+                    let err = GetLastError();
+                    if is_pipe_broken_error(err) {
+                        return Err(HelperError::HelperUnavailable("broken pipe".to_string()));
+                    }
+                    return Err(HelperError::IoError(format!(
+                        "GetOverlappedResult(write): {err:?}"
+                    )));
+                }
+            }
+            Err(_) => {
+                let err = GetLastError();
+                if err == ERROR_IO_PENDING {
+                    let wait = WaitForSingleObject(io_event, 5000);
+                    if wait != WAIT_OBJECT_0 {
+                        let _ = CancelIoEx(pipe, Some(&ov));
+                        let mut dummy = 0u32;
+                        let _ = GetOverlappedResult(pipe, &ov, &mut dummy, true);
+                        return Err(HelperError::Timeout("pipe write timeout".to_string()));
+                    }
+                    if GetOverlappedResult(pipe, &ov, &mut transferred, true).is_err() {
+                        let gerr = GetLastError();
+                        if is_pipe_broken_error(gerr) {
+                            return Err(HelperError::HelperUnavailable("broken pipe".to_string()));
+                        }
+                        return Err(HelperError::IoError(format!(
+                            "GetOverlappedResult(write pending): {gerr:?}"
+                        )));
+                    }
+                } else if is_pipe_broken_error(err) {
+                    return Err(HelperError::HelperUnavailable("broken pipe".to_string()));
+                } else {
+                    return Err(HelperError::IoError(format!("WriteFile failed: {err:?}")));
+                }
+            }
+        }
+        if transferred == 0 {
+            return Err(HelperError::HelperUnavailable("zero-byte pipe write".to_string()));
+        }
+        offset += transferred as usize;
+    }
+    Ok(())
+}
+
+unsafe fn read_wire_frame_overlapped(
+    pipe: HANDLE,
+    read_event: HANDLE,
+    cancel_event: Option<HANDLE>,
+) -> Result<HelperWireFrame, HelperError> {
+    let mut len_buf = [0u8; 4];
+    overlapped_read_exact(pipe, &mut len_buf, read_event, cancel_event)?;
+    let frame_len = u32::from_le_bytes(len_buf) as usize;
+    if frame_len == 0 || frame_len > MAX_RPC_FRAME_BYTES {
+        return Err(HelperError::IoError(format!(
+            "invalid incoming RPC frame size {frame_len}"
+        )));
+    }
+    let mut payload = vec![0u8; frame_len];
+    overlapped_read_exact(pipe, &mut payload, read_event, cancel_event)?;
+    decode_wire_frame(&payload)
+}
+
+struct SyncPipeWriter {
+    pipe_raw: isize,
+    write_event_raw: isize,
+}
+
+impl SyncPipeWriter {
+    fn write_frame(&self, frame: &HelperWireFrame) -> Result<(), HelperError> {
+        let encoded = encode_wire_frame(frame)?;
+        unsafe {
+            overlapped_write_all(
+                HANDLE(self.pipe_raw as *mut c_void),
+                &encoded,
+                HANDLE(self.write_event_raw as *mut c_void),
+            )
+        }
+    }
+}
+
+// ======================= OUT-OF-BAND ELEVATED HOTKEY RELAY (AD-11 §3) =======================
+
+type WinEventProc = unsafe extern "system" fn(
+    h_win_event_hook: isize,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    id_event_thread: u32,
+    dwms_event_time: u32,
+);
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: isize,
+        pfn_win_event_proc: WinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(h_win_event_hook: isize) -> i32;
+}
+
+static HELPER_FG_ELEVATED: AtomicBool = AtomicBool::new(false);
+static HELPER_RELAY_MASK: AtomicU32 = AtomicU32::new(0);
+static HELPER_RELAY_ALTTAB_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HELPER_CTRL_SHIFT_ESC_HELD: AtomicBool = AtomicBool::new(false);
+static HELPER_LATCHED_MODS: AtomicU8 = AtomicU8::new(0);
+static HELPER_RELAY_UI_PID: AtomicU32 = AtomicU32::new(0);
+static HELPER_RELAY_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static HELPER_RELAY_TX: OnceLock<Mutex<Option<mpsc::SyncSender<HelperRelayAction>>>> =
+    OnceLock::new();
+
+#[inline]
+fn is_alt_vk(vk: u16) -> bool {
+    vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0
+}
+
+#[inline]
+fn is_shift_vk(vk: u16) -> bool {
+    vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 || vk == VK_SHIFT.0
+}
+
+#[inline]
+fn modifier_bit_for_vk(vk: u16) -> u8 {
+    match vk {
+        x if x == VK_LMENU.0 => LATCHED_MOD_LALT,
+        x if x == VK_RMENU.0 => LATCHED_MOD_RALT,
+        x if x == VK_MENU.0 => LATCHED_MOD_LALT | LATCHED_MOD_RALT,
+        x if x == VK_LCONTROL.0 => LATCHED_MOD_LCTRL,
+        x if x == VK_RCONTROL.0 => LATCHED_MOD_RCTRL,
+        x if x == VK_CONTROL.0 => LATCHED_MOD_LCTRL | LATCHED_MOD_RCTRL,
+        x if x == VK_LSHIFT.0 => LATCHED_MOD_LSHIFT,
+        x if x == VK_RSHIFT.0 => LATCHED_MOD_RSHIFT,
+        x if x == VK_SHIFT.0 => LATCHED_MOD_LSHIFT | LATCHED_MOD_RSHIFT,
+        _ => 0,
+    }
+}
+
+fn release_helper_latched_modifiers() {
+    let latched = HELPER_LATCHED_MODS.swap(0, Ordering::AcqRel);
+    let inputs = build_modifier_release_inputs(latched);
+    if !inputs.is_empty() {
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HelperHookDecision {
+    pub swallow: bool,
+    pub action: Option<HelperRelayAction>,
+    /// When `Some(vk)`, swallow physical `Alt UP` via `LRESULT(1)` and inject atomic
+    /// `[0xE8 DOWN, 0xE8 UP, vk UP]` via `SendInput` (`AGENTS.md`, `AD-11` §3).
+    pub masked_keyup_vk: Option<u16>,
+    /// When `true`, inject tagged `[0xE8 DOWN, 0xE8 UP]` to suppress app menu mnemonics.
+    pub suppress_alt_mask: bool,
+}
+
+fn helper_relay_tx() -> &'static Mutex<Option<mpsc::SyncSender<HelperRelayAction>>> {
+    HELPER_RELAY_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn query_hwnd_is_elevated_off_hook(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        let ui_pid = HELPER_RELAY_UI_PID.load(Ordering::Acquire);
+        if ui_pid != 0 && pid == ui_pid {
+            return false;
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let _proc_guard = OwnedHandle::from_raw(proc_h);
+        let mut token = HANDLE::default();
+        if OpenProcessToken(proc_h, TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let _tok_guard = OwnedHandle::from_raw(token);
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+unsafe extern "system" fn helper_fg_win_event_proc(
+    _hook: isize,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    // Runs strictly out-of-band on the dedicated WinEvent thread — NEVER inside WH_KEYBOARD_LL.
+    let elevated = query_hwnd_is_elevated_off_hook(hwnd);
+    HELPER_FG_ELEVATED.store(elevated, Ordering::Release);
+}
+
+#[inline]
+fn is_vk_down_async(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Pure lock-free decision function for Helper's elevated `WH_KEYBOARD_LL` callback (`AD-11` §3).
+/// Mirrors `win_shell.rs` hook semantics with ZERO `OpenProcess`, ZERO IPC, and ZERO `SetWindowPos`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_helper_ll_key_event(
+    msg: u32,
+    vk: u16,
+    flags: u32,
+    dw_extra_info: usize,
+    fg_elevated: bool,
+    relay_mask: u32,
+    alttab_session_active: &mut bool,
+    ctrl_shift_esc_held: &mut bool,
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+) -> HelperHookDecision {
+    let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
+    if vk == VK_DUMMY_MASK || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO || is_injected {
+        return HelperHookDecision::default();
+    }
+
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+    // Emergency recovery Ctrl+Alt+Shift+Esc MUST NEVER be swallowed, even during Alt+Tab session
+    if vk == VK_ESCAPE.0 && is_down && ctrl_down && shift_down && alt_down {
+        *alttab_session_active = false;
+        *ctrl_shift_esc_held = false;
+        return HelperHookDecision::default();
+    }
+
+    // Swallow the matching VK_ESCAPE key-up after an intercepted Ctrl+Shift+Esc press
+    if vk == VK_ESCAPE.0 && is_up && *ctrl_shift_esc_held {
+        *ctrl_shift_esc_held = false;
+        return HelperHookDecision {
+            swallow: true,
+            ..HelperHookDecision::default()
+        };
+    }
+
+    if relay_mask == 0 && !*alttab_session_active {
+        return HelperHookDecision::default();
+    }
+
+    // Active Alt+Tab session over elevated window: relay navigation/commit/cancel even if focus shifted
+    if *alttab_session_active && (relay_mask & HOTKEY_MASK_ALTTAB) != 0 {
+        if is_up && is_alt_vk(vk) {
+            *alttab_session_active = false;
+            return HelperHookDecision {
+                swallow: true,
+                action: Some(HelperRelayAction::AltTabCommit),
+                masked_keyup_vk: Some(vk),
+                suppress_alt_mask: false,
+            };
+        }
+        // Safety valve: if Alt UP was lost (e.g. UAC / Secure Desktop), auto-cancel without swallowing key
+        if !alt_down && !is_alt_vk(vk) && !is_shift_vk(vk) {
+            *alttab_session_active = false;
+            return HelperHookDecision {
+                swallow: false,
+                action: Some(HelperRelayAction::AltTabCancel),
+                masked_keyup_vk: None,
+                suppress_alt_mask: false,
+            };
+        }
+        if is_down {
+            if vk == VK_TAB.0 {
+                return HelperHookDecision {
+                    swallow: true,
+                    action: Some(HelperRelayAction::AltTabStep {
+                        reverse: shift_down,
+                    }),
+                    ..HelperHookDecision::default()
+                };
+            }
+            if vk == VK_ESCAPE.0 {
+                *alttab_session_active = false;
+                return HelperHookDecision {
+                    swallow: true,
+                    action: Some(HelperRelayAction::AltTabCancel),
+                    masked_keyup_vk: None,
+                    suppress_alt_mask: true,
+                };
+            }
+            let nav = match vk {
+                x if x == VK_LEFT.0 => Some(AltTabDirection::Left),
+                x if x == VK_RIGHT.0 => Some(AltTabDirection::Right),
+                x if x == VK_UP.0 => Some(AltTabDirection::Up),
+                x if x == VK_DOWN.0 => Some(AltTabDirection::Down),
+                _ => None,
+            };
+            if let Some(direction) = nav {
+                return HelperHookDecision {
+                    swallow: true,
+                    action: Some(HelperRelayAction::AltTabNavigate { direction }),
+                    ..HelperHookDecision::default()
+                };
+            }
+        }
+        // Swallow orphan Tab/Arrow key-ups while Alt+Tab session owns navigation
+        if is_up
+            && (vk == VK_TAB.0
+                || vk == VK_LEFT.0
+                || vk == VK_RIGHT.0
+                || vk == VK_UP.0
+                || vk == VK_DOWN.0)
+        {
+            return HelperHookDecision {
+                swallow: true,
+                ..HelperHookDecision::default()
+            };
+        }
+        return HelperHookDecision::default();
+    }
+
+    if !fg_elevated || !is_down {
+        return HelperHookDecision::default();
+    }
+
+    // Ctrl+Shift+Esc over an elevated window (never swallowing Ctrl+Alt+Shift+Esc emergency recovery)
+    if vk == VK_ESCAPE.0
+        && ctrl_down
+        && shift_down
+        && !alt_down
+        && (relay_mask & HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC) != 0
+    {
+        if *ctrl_shift_esc_held {
+            return HelperHookDecision {
+                swallow: true,
+                ..HelperHookDecision::default()
+            };
+        }
+        *ctrl_shift_esc_held = true;
+        return HelperHookDecision {
+            swallow: true,
+            action: Some(HelperRelayAction::ToggleTaskManager),
+            ..HelperHookDecision::default()
+        };
+    }
+
+    // Alt+Tab / Alt+Shift+Tab initiation over an elevated window
+    if vk == VK_TAB.0 && alt_down && !ctrl_down && (relay_mask & HOTKEY_MASK_ALTTAB) != 0 {
+        *alttab_session_active = true;
+        return HelperHookDecision {
+            swallow: true,
+            action: Some(HelperRelayAction::AltTabStep {
+                reverse: shift_down,
+            }),
+            masked_keyup_vk: None,
+            suppress_alt_mask: true,
+        };
+    }
+
+    HelperHookDecision::default()
+}
+
+unsafe extern "system" fn helper_ll_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam.0 != 0 {
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let msg = wparam.0 as u32;
+        let vk = kb.vkCode as u16;
+        let flags = kb.flags.0;
+        let extra = kb.dwExtraInfo;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+        // Clear latched modifier bit on physical release
+        if is_up && (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) == 0 {
+            let mod_bit = modifier_bit_for_vk(vk);
+            if mod_bit != 0 {
+                HELPER_LATCHED_MODS.fetch_and(!mod_bit, Ordering::AcqRel);
+            }
+        }
+
+        let fg_elevated = HELPER_FG_ELEVATED.load(Ordering::Acquire);
+        let mask = HELPER_RELAY_MASK.load(Ordering::Acquire);
+        let mut alttab_active = HELPER_RELAY_ALTTAB_ACTIVE.load(Ordering::Acquire);
+        let mut ctrl_shift_esc_held = HELPER_CTRL_SHIFT_ESC_HELD.load(Ordering::Acquire);
+
+        if mask != 0 || alttab_active || ctrl_shift_esc_held {
+            let lctrl = is_vk_down_async(VK_LCONTROL.0);
+            let rctrl = is_vk_down_async(VK_RCONTROL.0);
+            let ctrl = lctrl || rctrl || is_vk_down_async(VK_CONTROL.0);
+            let lshift = is_vk_down_async(VK_LSHIFT.0);
+            let rshift = is_vk_down_async(VK_RSHIFT.0);
+            let shift = lshift || rshift || is_vk_down_async(VK_SHIFT.0);
+            let lalt = is_vk_down_async(VK_LMENU.0);
+            let ralt = is_vk_down_async(VK_RMENU.0);
+            let alt = (flags & LLKHF_ALTDOWN_FLAG) != 0
+                || lalt
+                || ralt
+                || is_vk_down_async(VK_MENU.0);
+
+            let decision = evaluate_helper_ll_key_event(
+                msg,
+                vk,
+                flags,
+                extra,
+                fg_elevated,
+                mask,
+                &mut alttab_active,
+                &mut ctrl_shift_esc_held,
+                ctrl,
+                shift,
+                alt,
+            );
+            HELPER_RELAY_ALTTAB_ACTIVE.store(alttab_active, Ordering::Release);
+            HELPER_CTRL_SHIFT_ESC_HELD.store(ctrl_shift_esc_held, Ordering::Release);
+
+            if let Some(action) = decision.action {
+                match action {
+                    HelperRelayAction::AltTabStep { .. } => {
+                        let mut bits = 0u8;
+                        if lalt || (!ralt && alt) {
+                            bits |= LATCHED_MOD_LALT;
+                        }
+                        if ralt {
+                            bits |= LATCHED_MOD_RALT;
+                        }
+                        if lshift {
+                            bits |= LATCHED_MOD_LSHIFT;
+                        }
+                        if rshift {
+                            bits |= LATCHED_MOD_RSHIFT;
+                        }
+                        if bits != 0 {
+                            HELPER_LATCHED_MODS.fetch_or(bits, Ordering::AcqRel);
+                        }
+                    }
+                    HelperRelayAction::ToggleTaskManager => {
+                        let mut bits = 0u8;
+                        if lctrl || (!rctrl && ctrl) {
+                            bits |= LATCHED_MOD_LCTRL;
+                        }
+                        if rctrl {
+                            bits |= LATCHED_MOD_RCTRL;
+                        }
+                        if lshift || (!rshift && shift) {
+                            bits |= LATCHED_MOD_LSHIFT;
+                        }
+                        if rshift {
+                            bits |= LATCHED_MOD_RSHIFT;
+                        }
+                        if bits != 0 {
+                            HELPER_LATCHED_MODS.fetch_or(bits, Ordering::AcqRel);
+                        }
+                    }
+                    HelperRelayAction::AltTabCommit | HelperRelayAction::AltTabCancel => {
+                        HELPER_LATCHED_MODS
+                            .fetch_and(!(LATCHED_MOD_LALT | LATCHED_MOD_RALT), Ordering::AcqRel);
+                    }
+                    HelperRelayAction::AltTabNavigate { .. } => {}
+                }
+
+                if let Ok(guard) = helper_relay_tx().try_lock() {
+                    if let Some(tx) = guard.as_ref() {
+                        let _ = tx.try_send(action);
+                    }
+                }
+            }
+
+            if let Some(mk_vk) = decision.masked_keyup_vk {
+                let extended = (flags & LLKHF_EXTENDED_FLAG) != 0 || mk_vk == VK_RMENU.0;
+                let inputs = build_masked_keyup_inputs(mk_vk, extended);
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            } else if decision.suppress_alt_mask {
+                let inputs = build_dummy_mask_inputs();
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+
+            if decision.swallow {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+struct ElevatedRelayHooks {
+    kb_tid: Arc<AtomicU32>,
+    we_tid: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+impl ElevatedRelayHooks {
+    fn start(
+        active_writer: Arc<Mutex<Option<Arc<Mutex<SyncPipeWriter>>>>>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let kb_tid = Arc::new(AtomicU32::new(0));
+        let we_tid = Arc::new(AtomicU32::new(0));
+
+        let (tx, rx) = mpsc::sync_channel::<HelperRelayAction>(HELPER_RELAY_CHANNEL_CAP);
+        *helper_relay_tx()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+        // 1. Out-of-band WinEvent thread tracking foreground window elevation
+        let we_tid_clone = Arc::clone(&we_tid);
+        let stop_we = Arc::clone(&stop);
+        let _ = std::thread::Builder::new()
+            .name("prismbar-helper-winevent".to_string())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                we_tid_clone.store(tid, Ordering::Release);
+                HELPER_FG_ELEVATED.store(
+                    query_hwnd_is_elevated_off_hook(GetForegroundWindow()),
+                    Ordering::Release,
+                );
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    0,
+                    helper_fg_win_event_proc,
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                let mut msg = MSG::default();
+                while !stop_we.load(Ordering::Acquire) && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if hook != 0 {
+                    let _ = UnhookWinEvent(hook);
+                }
+            });
+
+        // 2. High-priority WH_KEYBOARD_LL thread (strictly lock-free & non-blocking)
+        let kb_tid_clone = Arc::clone(&kb_tid);
+        let stop_kb = Arc::clone(&stop);
+        let _ = std::thread::Builder::new()
+            .name("prismbar-helper-kbhook".to_string())
+            .spawn(move || unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                let tid = GetCurrentThreadId();
+                kb_tid_clone.store(tid, Ordering::Release);
+                let hmod = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(helper_ll_keyboard_proc), hmod, 0)
+                    .unwrap_or_default();
+                let mut msg = MSG::default();
+                while !stop_kb.load(Ordering::Acquire) && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if !hook.is_invalid() {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            });
+
+        // 3. Off-hook relay emitter thread: calls AllowSetForegroundWindow(uiPid) & writes Push frame
+        let stop_emit = Arc::clone(&stop);
+        let _ = std::thread::Builder::new()
+            .name("prismbar-helper-relay-emit".to_string())
+            .spawn(move || {
+                while !stop_emit.load(Ordering::Acquire) {
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(action) => {
+                            let ui_pid = HELPER_RELAY_UI_PID.load(Ordering::Acquire);
+                            if ui_pid != 0 {
+                                unsafe {
+                                    let _ = AllowSetForegroundWindow(ui_pid);
+                                }
+                            }
+                            let event_id =
+                                HELPER_RELAY_EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+                            let writer_opt = active_writer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(writer) = writer_opt {
+                                let frame = HelperWireFrame::Push {
+                                    event: HelperPushEvent::HotkeyRelay { event_id, action },
+                                };
+                                let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = guard.write_frame(&frame);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+
+        Self {
+            kb_tid,
+            we_tid,
+            stop,
+        }
+    }
+
+    fn disable_relay() {
+        HELPER_RELAY_MASK.store(0, Ordering::Release);
+        HELPER_RELAY_ALTTAB_ACTIVE.store(false, Ordering::Release);
+        HELPER_CTRL_SHIFT_ESC_HELD.store(false, Ordering::Release);
+        HELPER_RELAY_UI_PID.store(0, Ordering::Release);
+        release_helper_latched_modifiers();
+    }
+
+    fn shutdown(&self) {
+        Self::disable_relay();
+        self.stop.store(true, Ordering::Release);
+        *helper_relay_tx()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let ktid = self.kb_tid.load(Ordering::Acquire);
+        if ktid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(ktid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        let wtid = self.we_tid.load(Ordering::Acquire);
+        if wtid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(wtid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+impl Drop for ElevatedRelayHooks {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ======================= PRIVILEGED OPERATIONS =======================
+
+fn exec_soft_close_window(hwnd_raw: isize) -> Result<HelperRpcResult, HelperError> {
+    if hwnd_raw == 0 {
+        return Err(HelperError::InvalidRequest("hwnd is 0".to_string()));
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        if !IsWindow(hwnd).as_bool() {
+            return Err(HelperError::InvalidRequest(
+                "Окно уже закрыто".to_string(),
+            ));
+        }
+        PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| {
+            HelperError::AccessDenied(format!("PostMessageW(WM_CLOSE) failed: {e}"))
+        })?;
+    }
+    Ok(HelperRpcResult::Ack { helper_pid: None })
+}
+
+fn classify_open_process_err(err: windows::core::Error, pid: u32) -> HelperError {
+    if WIN32_ERROR::from_error(&err) == Some(ERROR_ACCESS_DENIED) {
+        HelperError::PplProtected(format!(
+            "Процесс PID {pid} защищён ядром Windows / античитом (PPL)"
+        ))
+    } else {
+        HelperError::IoError(format!("OpenProcess({pid}) failed: {err}"))
+    }
+}
+
+fn exec_kill_pid(pid: u32) -> Result<HelperRpcResult, HelperError> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
+            .map_err(|e| classify_open_process_err(e, pid))?;
+        let _guard = OwnedHandle::from_raw(handle);
+        TerminateProcess(handle, 1).map_err(|e| {
+            if WIN32_ERROR::from_error(&e) == Some(ERROR_ACCESS_DENIED) {
+                HelperError::PplProtected(format!("Невозможно завершить PID {pid}: {e}"))
+            } else {
+                HelperError::IoError(format!("TerminateProcess({pid}) failed: {e}"))
+            }
+        })?;
+    }
+    Ok(HelperRpcResult::Ack { helper_pid: None })
+}
+
+fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return vec![root_pid];
+        };
+        let _guard = OwnedHandle::from_raw(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                children_map
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_pid];
+    let mut order = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        order.push(pid);
+        if let Some(kids) = children_map.get(&pid) {
+            for &kid in kids {
+                if !visited.contains(&kid) {
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    order.reverse(); // Terminate leaf children first
+    order
+}
+
+fn exec_kill_tree(
+    root_pid: u32,
+    helper_pid: u32,
+    ui_pid: u32,
+    watchdog_pid: u32,
+) -> Result<HelperRpcResult, HelperError> {
+    let pids = collect_descendant_pids(root_pid);
+    let mut first_err: Option<HelperError> = None;
+    let mut killed_any = false;
+    for pid in pids {
+        if validate_target_pid(pid, helper_pid, ui_pid, watchdog_pid).is_err() {
+            continue;
+        }
+        match exec_kill_pid(pid) {
+            Ok(_) => killed_any = true,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if killed_any {
+        Ok(HelperRpcResult::Ack { helper_pid: None })
+    } else if let Some(err) = first_err {
+        Err(err)
+    } else {
+        Ok(HelperRpcResult::Ack { helper_pid: None })
+    }
+}
+
+fn exec_suspend_resume(pid: u32, suspend: bool) -> Result<HelperRpcResult, HelperError> {
+    type NtProcFn = unsafe extern "system" fn(HANDLE) -> i32;
+    unsafe {
+        let handle = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid)
+            .map_err(|e| classify_open_process_err(e, pid))?;
+        let _guard = OwnedHandle::from_raw(handle);
+        let ntdll_w = wide("ntdll.dll");
+        let hmod = LoadLibraryW(PCWSTR(ntdll_w.as_ptr()))
+            .map_err(|e| HelperError::IoError(format!("LoadLibraryW(ntdll.dll): {e}")))?;
+        let fn_name = if suspend {
+            "NtSuspendProcess"
+        } else {
+            "NtResumeProcess"
+        };
+        let cs = CString::new(fn_name).expect("valid static cstr");
+        let Some(ptr) = GetProcAddress(hmod, PCSTR(cs.as_ptr() as *const u8)) else {
+            return Err(HelperError::IoError(format!(
+                "missing export {fn_name} in ntdll.dll"
+            )));
+        };
+        let func: NtProcFn = std::mem::transmute(ptr);
+        let status = func(handle);
+        if status < 0 {
+            return Err(HelperError::PplProtected(format!(
+                "{fn_name}({pid}) returned NTSTATUS 0x{:08X}",
+                status as u32
+            )));
+        }
+    }
+    Ok(HelperRpcResult::Ack { helper_pid: None })
+}
+
+fn exec_set_priority(pid: u32, priority: SafeProcessPriority) -> Result<HelperRpcResult, HelperError> {
+    let class = match priority {
+        SafeProcessPriority::Idle => IDLE_PRIORITY_CLASS,
+        SafeProcessPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+        SafeProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
+        SafeProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+        SafeProcessPriority::High => HIGH_PRIORITY_CLASS,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_SET_INFORMATION, false, pid)
+            .map_err(|e| classify_open_process_err(e, pid))?;
+        let _guard = OwnedHandle::from_raw(handle);
+        SetPriorityClass(handle, class)
+            .map_err(|e| HelperError::AccessDenied(format!("SetPriorityClass({pid}): {e}")))?;
+    }
+    Ok(HelperRpcResult::Ack { helper_pid: None })
+}
+
+/// Tier-1 zero-driver NVMe/SATA storage temperature query via `IOCTL_STORAGE_QUERY_PROPERTY` (`AD-14` §2).
+fn exec_read_nvme_temps() -> Vec<NvmeTempReading> {
+    let mut out = Vec::new();
+    for idx in 0..4u32 {
+        let path = format!(r"\\.\PhysicalDrive{idx}");
+        let w = wide(&path);
+        unsafe {
+            let Ok(handle) = CreateFileW(
+                PCWSTR(w.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                HANDLE::default(),
+            ) else {
+                continue;
+            };
+            let _guard = OwnedHandle::from_raw(handle);
+            let query = STORAGE_PROPERTY_QUERY {
+                PropertyId: StorageDeviceTemperatureProperty,
+                QueryType: PropertyStandardQuery,
+                AdditionalParameters: [0],
+            };
+            let mut desc = STORAGE_TEMPERATURE_DATA_DESCRIPTOR::default();
+            let mut bytes_returned = 0u32;
+            let ok = DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some(&query as *const _ as *const c_void),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(&mut desc as *mut _ as *mut c_void),
+                std::mem::size_of::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>() as u32,
+                Some(&mut bytes_returned),
+                None,
+            )
+            .is_ok();
+            if ok && desc.InfoCount > 0 {
+                let temp = desc.TemperatureInfo[0].Temperature as i32;
+                if (1..=125).contains(&temp) {
+                    out.push(NvmeTempReading {
+                        drive_index: idx,
+                        temp_c: temp,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn probe_pawnio_status() -> (bool, bool, String) {
+    let device_w = wide(r"\\.\PawnIO");
+    let active = unsafe {
+        match CreateFileW(
+            PCWSTR(device_w.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            HANDLE::default(),
+        ) {
+            Ok(h) => {
+                let _g = OwnedHandle::from_raw(h);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let installed = active || Path::new(r"C:\Program Files\PawnIO\uninstall.exe").exists();
+    let detail = if active {
+        "PawnIO активен".to_string()
+    } else if installed {
+        "PawnIO установлен, служба не запущена".to_string()
+    } else {
+        "Уровень 3 не установлен (античит-совместимый режим)".to_string()
+    };
+    (installed, active, detail)
+}
+
+// ======================= TASK SCHEDULER MANAGEMENT (AD-11 §1) =======================
+
+fn is_task_not_found(hr: HRESULT) -> bool {
+    hr == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+        || hr == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+}
+
+fn format_helper_exec_path(exe_path: &Path) -> Result<(String, Option<String>), String> {
+    let raw = exe_path.to_string_lossy();
+    let trimmed = raw
+        .trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw.trim())
+        .trim();
+    if trimmed.is_empty() || trimmed.contains('"') || trimmed.contains('\0') {
+        return Err("invalid PrismBar executable path for helper registration".to_string());
+    }
+    let wd = Path::new(trimmed)
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((trimmed.to_string(), wd))
+}
+
+/// Checks whether `\PrismBar\ElevatedHelper` exists in Windows Task Scheduler (works at Medium IL).
+pub fn query_helper_task_registered() -> bool {
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return false;
+    }
+    unsafe {
+        let Ok(service): Result<ITaskService, _> =
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let empty = VARIANT::default();
+        if service.Connect(&empty, &empty, &empty, &empty).is_err() {
+            return false;
+        }
+        let Ok(folder) = service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) else {
+            return false;
+        };
+        match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+            Ok(task) => task
+                .Enabled()
+                .map(|v| v != VARIANT_FALSE)
+                .unwrap_or(true),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Registers `\PrismBar\ElevatedHelper` with `TASK_TRIGGER_LOGON` (current user SID),
+/// `TASK_RUNLEVEL_HIGHEST`, `DisallowStartIfOnBatteries = false`, `ExecutionTimeLimit = PT0S`,
+/// 3 restart retries, and launches it immediately (`AD-11` §1).
+pub fn register_helper_scheduled_task() -> Result<(), String> {
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err("COM initialization failed for Task Scheduler".to_string());
+    }
+    let user_sid = current_user_sid_string()?;
+    let exe_path = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let (exec_path, working_dir) = format_helper_exec_path(&exe_path)?;
+
+    // Gracefully stop any stale running helper binary before re-registering/starting.
+    let _ = shutdown_helper_and_wait(Duration::from_secs(2));
+
+    unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
+        let empty = VARIANT::default();
+        service
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
+
+        let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+            Ok(f) => f,
+            Err(err) if is_task_not_found(err.code()) => {
+                let root = service
+                    .GetFolder(&BSTR::from("\\"))
+                    .map_err(|e| format!("ITaskService::GetFolder(\\) failed: {e}"))?;
+                root.CreateFolder(&BSTR::from("PrismBar"), &empty)
+                    .map_err(|e| format!("ITaskFolder::CreateFolder(PrismBar) failed: {e}"))?
+            }
+            Err(err) => {
+                return Err(format!("ITaskService::GetFolder({HELPER_TASK_FOLDER}) failed: {err}"));
+            }
+        };
+
+        let td = service
+            .NewTask(0)
+            .map_err(|e| format!("ITaskService::NewTask failed: {e}"))?;
+
+        let principal = td
+            .Principal()
+            .map_err(|e| format!("ITaskDefinition::Principal failed: {e}"))?;
+        principal
+            .SetUserId(&BSTR::from(&user_sid))
+            .map_err(|e| format!("IPrincipal::SetUserId failed: {e}"))?;
+        principal
+            .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
+            .map_err(|e| format!("IPrincipal::SetLogonType failed: {e}"))?;
+        principal
+            .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
+            .map_err(|e| format!("IPrincipal::SetRunLevel failed: {e}"))?;
+
+        let settings = td
+            .Settings()
+            .map_err(|e| format!("ITaskDefinition::Settings failed: {e}"))?;
+        settings
+            .SetEnabled(VARIANT_TRUE)
+            .map_err(|e| format!("ITaskSettings::SetEnabled failed: {e}"))?;
+        settings
+            .SetDisallowStartIfOnBatteries(VARIANT_FALSE)
+            .map_err(|e| format!("ITaskSettings::SetDisallowStartIfOnBatteries failed: {e}"))?;
+        settings
+            .SetStopIfGoingOnBatteries(VARIANT_FALSE)
+            .map_err(|e| format!("ITaskSettings::SetStopIfGoingOnBatteries failed: {e}"))?;
+        settings
+            .SetExecutionTimeLimit(&BSTR::from("PT0S"))
+            .map_err(|e| format!("ITaskSettings::SetExecutionTimeLimit failed: {e}"))?;
+        settings
+            .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
+            .map_err(|e| format!("ITaskSettings::SetMultipleInstances failed: {e}"))?;
+        settings
+            .SetRestartCount(3)
+            .map_err(|e| format!("ITaskSettings::SetRestartCount failed: {e}"))?;
+        settings
+            .SetRestartInterval(&BSTR::from("PT1M"))
+            .map_err(|e| format!("ITaskSettings::SetRestartInterval failed: {e}"))?;
+
+        let triggers = td
+            .Triggers()
+            .map_err(|e| format!("ITaskDefinition::Triggers failed: {e}"))?;
+        let trig = triggers
+            .Create(TASK_TRIGGER_LOGON)
+            .map_err(|e| format!("ITriggerCollection::Create(LOGON) failed: {e}"))?;
+        let logon_trig: ILogonTrigger = trig
+            .cast()
+            .map_err(|e| format!("ITrigger -> ILogonTrigger cast failed: {e}"))?;
+        logon_trig
+            .SetUserId(&BSTR::from(&user_sid))
+            .map_err(|e| format!("ILogonTrigger::SetUserId failed: {e}"))?;
+
+        let actions = td
+            .Actions()
+            .map_err(|e| format!("ITaskDefinition::Actions failed: {e}"))?;
+        let action = actions
+            .Create(TASK_ACTION_EXEC)
+            .map_err(|e| format!("IActionCollection::Create(EXEC) failed: {e}"))?;
+        let exec: IExecAction = action
+            .cast()
+            .map_err(|e| format!("IAction -> IExecAction cast failed: {e}"))?;
+        exec.SetPath(&BSTR::from(&exec_path))
+            .map_err(|e| format!("IExecAction::SetPath failed: {e}"))?;
+        exec.SetArguments(&BSTR::from("--elevated-helper"))
+            .map_err(|e| format!("IExecAction::SetArguments failed: {e}"))?;
+        if let Some(wd) = working_dir {
+            let _ = exec.SetWorkingDirectory(&BSTR::from(&wd));
+        }
+
+        if let Ok(existing) = folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+            let _ = existing.Stop(0);
+        }
+
+        let reg_task = folder
+            .RegisterTaskDefinition(
+                &BSTR::from(HELPER_TASK_NAME),
+                &td,
+                TASK_CREATE_OR_UPDATE.0,
+                &empty,
+                &empty,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &empty,
+            )
+            .map_err(|e| format!("ITaskFolder::RegisterTaskDefinition failed: {e}"))?;
+
+        let _ = reg_task.Run(&empty);
+        Ok(())
+    }
+}
+
+/// Stops any running Elevated Helper over its pipe and deletes `\PrismBar\ElevatedHelper` (`AD-11` §1).
+pub fn unregister_helper_scheduled_task() -> Result<(), String> {
+    let _ = shutdown_helper_and_wait(Duration::from_secs(2));
+
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err("COM initialization failed for Task Scheduler".to_string());
+    }
+    unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
+        let empty = VARIANT::default();
+        service
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
+
+        match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+            Ok(folder) => {
+                if let Ok(existing) = folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+                    let _ = existing.Stop(0);
+                }
+                if let Err(err) = folder.DeleteTask(&BSTR::from(HELPER_TASK_NAME), 0) {
+                    if !is_task_not_found(err.code()) {
+                        return Err(format!("DeleteTask({HELPER_TASK_FULL_PATH}) failed: {err}"));
+                    }
+                }
+                if let Ok(root) = service.GetFolder(&BSTR::from("\\")) {
+                    let _ = root.DeleteFolder(&BSTR::from("PrismBar"), 0);
+                }
+            }
+            Err(err) if is_task_not_found(err.code()) => {}
+            Err(err) => {
+                return Err(format!("GetFolder({HELPER_TASK_FOLDER}) failed: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Launches the current PrismBar binary elevated (`runas`) with explicit helper CLI args.
+/// Returns `Ok(())` if started (and exited 0 when `wait_for_exit` is true), or `Err` on UAC cancel/failure.
+pub fn launch_self_elevated(args: &str, wait_for_exit: bool) -> Result<(), HelperError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| HelperError::IoError(format!("current_exe: {e}")))?;
+    let (exe_str, wd) = format_helper_exec_path(&exe).map_err(HelperError::IoError)?;
+
+    let verb_w = wide("runas");
+    let file_w = wide(&exe_str);
+    let params_w = wide(args);
+    let dir_w = wd.as_deref().map(wide);
+
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb_w.as_ptr()),
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: PCWSTR(params_w.as_ptr()),
+            lpDirectory: dir_w
+                .as_ref()
+                .map(|w| PCWSTR(w.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if let Err(e) = ShellExecuteExW(&mut sei) {
+            if WIN32_ERROR::from_error(&e) == Some(ERROR_CANCELLED) {
+                return Err(HelperError::Canceled(
+                    "Запрос UAC отменён пользователем".to_string(),
+                ));
+            }
+            return Err(HelperError::AccessDenied(format!(
+                "ShellExecuteExW(runas) failed: {e}"
+            )));
+        }
+        let proc_guard = OwnedHandle::from_raw(sei.hProcess);
+        if wait_for_exit {
+            if let Some(ref pg) = proc_guard {
+                let wait = WaitForSingleObject(pg.raw(), 15_000);
+                if wait != WAIT_OBJECT_0 {
+                    return Err(HelperError::Timeout(
+                        "Превышено время ожидания регистрации помощника".to_string(),
+                    ));
+                }
+                let mut exit_code: u32 = 0;
+                if GetExitCodeProcess(pg.raw(), &mut exit_code).is_ok() && exit_code != 0 {
+                    return Err(HelperError::IoError(format!(
+                        "Операция помощника завершилась с кодом {exit_code}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ======================= NAMED PIPE SERVER =======================
+
+struct ServerConfig {
+    pipe_name: String,
+    expected_sid: String,
+    helper_exe: String,
+    helper_version: String,
+    ephemeral: bool,
+    parent_pid: Option<u32>,
+    install_hooks: bool,
+}
+
+fn dispatch_rpc_request(
+    session: &mut HelperSessionState,
+    req: HelperRpcRequest,
+    shutdown_flag: &AtomicBool,
+    cancel_event: HANDLE,
+) -> HelperRpcResponse {
+    if let Err(err) = session.check_request_policy(&req) {
+        return HelperRpcResponse::Err { error: err };
+    }
+
+    match req {
+        HelperRpcRequest::Ping => HelperRpcResponse::Ok {
+            result: HelperRpcResult::Pong {
+                helper_pid: session.helper_pid,
+                helper_version: session.helper_version.clone(),
+                protocol_version: HELPER_PROTOCOL_VERSION,
+            },
+        },
+        HelperRpcRequest::Handshake {
+            protocol_version,
+            app_version,
+            ui_pid,
+            watchdog_pid,
+        } => {
+            let resp = session.apply_handshake(protocol_version, app_version, ui_pid, watchdog_pid);
+            if matches!(session.auth, SessionAuthState::Ready { .. }) {
+                HELPER_RELAY_UI_PID.store(session.ui_pid(), Ordering::Release);
+            }
+            resp
+        }
+        HelperRpcRequest::Shutdown => {
+            session.on_client_disconnected();
+            ElevatedRelayHooks::disable_relay();
+            shutdown_flag.store(true, Ordering::Release);
+            unsafe {
+                let _ = SetEvent(cancel_event);
+            }
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::Ack {
+                    helper_pid: Some(session.helper_pid),
+                },
+            }
+        }
+        HelperRpcRequest::SoftCloseWindow { hwnd } => match exec_soft_close_window(hwnd) {
+            Ok(result) => HelperRpcResponse::Ok { result },
+            Err(error) => HelperRpcResponse::Err { error },
+        },
+        HelperRpcRequest::KillPid { pid } => match exec_kill_pid(pid) {
+            Ok(result) => HelperRpcResponse::Ok { result },
+            Err(error) => HelperRpcResponse::Err { error },
+        },
+        HelperRpcRequest::KillTree { pid } => {
+            match exec_kill_tree(
+                pid,
+                session.helper_pid,
+                session.ui_pid(),
+                session.watchdog_pid(),
+            ) {
+                Ok(result) => HelperRpcResponse::Ok { result },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
+        HelperRpcRequest::SuspendResume { pid, suspend } => {
+            match exec_suspend_resume(pid, suspend) {
+                Ok(result) => HelperRpcResponse::Ok { result },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
+        HelperRpcRequest::SetPriority { pid, priority } => match exec_set_priority(pid, priority) {
+            Ok(result) => HelperRpcResponse::Ok { result },
+            Err(error) => HelperRpcResponse::Err { error },
+        },
+        HelperRpcRequest::QueryProcessDetails { pid } => HelperRpcResponse::Ok {
+            result: HelperRpcResult::ProcessDetails(serde_json::json!({
+                "pid": pid,
+                "elevated": true,
+            })),
+        },
+        HelperRpcRequest::StartEtwNet => {
+            session.etw_active = true;
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::Ack { helper_pid: None },
+            }
+        }
+        HelperRpcRequest::StopEtwNet => {
+            session.etw_active = false;
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::Ack { helper_pid: None },
+            }
+        }
+        HelperRpcRequest::ScanFileLocks { scan_id, .. } => {
+            session.active_lock_scans.insert(scan_id);
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::FileLockScanStarted { scan_id },
+            }
+        }
+        HelperRpcRequest::CancelFileLockScan { scan_id } => {
+            session.active_lock_scans.remove(&scan_id);
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::Ack { helper_pid: None },
+            }
+        }
+        HelperRpcRequest::ReadNvmeTemp => HelperRpcResponse::Ok {
+            result: HelperRpcResult::NvmeTemps(exec_read_nvme_temps()),
+        },
+        HelperRpcRequest::ReadTier3CpuTemp => HelperRpcResponse::Ok {
+            result: HelperRpcResult::Tier3CpuTemp {
+                temp_c: None,
+                source: "unavailable".to_string(),
+            },
+        },
+        HelperRpcRequest::ToggleSystemStartup { .. }
+        | HelperRpcRequest::ManageSystemStartup { .. } => HelperRpcResponse::Ok {
+            result: HelperRpcResult::Ack { helper_pid: None },
+        },
+        HelperRpcRequest::ManageTier3Sensor { action, .. } => match action {
+            Tier3SensorAction::Status => {
+                let (installed, active, detail) = probe_pawnio_status();
+                HelperRpcResponse::Ok {
+                    result: HelperRpcResult::Tier3SensorStatus {
+                        installed,
+                        active,
+                        detail,
+                    },
+                }
+            }
+            Tier3SensorAction::Install | Tier3SensorAction::Uninstall => HelperRpcResponse::Err {
+                error: HelperError::InvalidRequest(
+                    "Установка и удаление Уровня 3 подключаются в модуле датчиков".to_string(),
+                ),
+            },
+        },
+        HelperRpcRequest::SetElevatedHookRelay {
+            hotkey_mask,
+            alttab_session_active,
+        } => {
+            let safe_mask =
+                hotkey_mask & (HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC | HOTKEY_MASK_ALTTAB);
+            session.relay_hotkey_mask = safe_mask;
+            session.relay_alttab_active = alttab_session_active;
+            HELPER_RELAY_MASK.store(safe_mask, Ordering::Release);
+            HELPER_RELAY_ALTTAB_ACTIVE.store(alttab_session_active, Ordering::Release);
+            HELPER_RELAY_UI_PID.store(session.ui_pid(), Ordering::Release);
+            if safe_mask == 0 && !alttab_session_active {
+                HELPER_CTRL_SHIFT_ESC_HELD.store(false, Ordering::Release);
+                release_helper_latched_modifiers();
+            }
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::Ack { helper_pid: None },
+            }
+        }
+    }
+}
+
+fn run_pipe_server_loop(
+    cfg: ServerConfig,
+    shutdown_flag: Arc<AtomicBool>,
+    ready_tx: Option<mpsc::Sender<Result<(), String>>>,
+    disconnect_observer: Option<Arc<Mutex<Option<(bool, usize, u32)>>>>,
+) -> Result<(), String> {
+    let sddl = build_pipe_sddl(&cfg.expected_sid)?;
+    let sd_mem = build_security_descriptor_from_sddl(&sddl)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_mem.0,
+        bInheritHandle: BOOL(0),
+    };
+
+    let cancel_event = create_manual_event(false)?;
+    let cancel_raw = cancel_event.raw().0 as isize;
+
+    // Ephemeral --once watcher: exit automatically when parent_pid terminates (`AD-11` §1)
+    if cfg.ephemeral {
+        if let Some(parent_pid) = cfg.parent_pid {
+            let shut_watch = Arc::clone(&shutdown_flag);
+            let _ = std::thread::Builder::new()
+                .name("prismbar-helper-parent-watch".to_string())
+                .spawn(move || unsafe {
+                    if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
+                        let _g = OwnedHandle::from_raw(proc_h);
+                        let _ = WaitForSingleObject(proc_h, INFINITE);
+                    }
+                    shut_watch.store(true, Ordering::Release);
+                    let _ = SetEvent(HANDLE(cancel_raw as *mut c_void));
+                });
+        }
+    }
+
+    let active_writer: Arc<Mutex<Option<Arc<Mutex<SyncPipeWriter>>>>> =
+        Arc::new(Mutex::new(None));
+    let _hooks = if cfg.install_hooks {
+        Some(ElevatedRelayHooks::start(Arc::clone(&active_writer)))
+    } else {
+        None
+    };
+
+    let pipe_w = wide(&cfg.pipe_name);
+    let connect_event = create_manual_event(false)?;
+    let read_event = create_manual_event(false)?;
+    let write_event = create_manual_event(false)?;
+    let helper_pid = unsafe { GetCurrentProcessId() };
+
+    // Create the single-instance Named Pipe ONCE before the accept loop so the kernel
+    // endpoint never vanishes between DisconnectNamedPipe and the next ConnectNamedPipe.
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_w.as_ptr()),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            NAMED_PIPE_MODE(
+                PIPE_TYPE_MESSAGE.0
+                    | PIPE_READMODE_MESSAGE.0
+                    | PIPE_WAIT.0
+                    | PIPE_REJECT_REMOTE_CLIENTS.0,
+            ),
+            1,
+            PIPE_BUFFER_BYTES,
+            PIPE_BUFFER_BYTES,
+            0,
+            Some(&sa),
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE || pipe.is_invalid() {
+        let err = format!("CreateNamedPipeW({}) failed: {:?}", cfg.pipe_name, unsafe {
+            GetLastError()
+        });
+        if let Some(ref tx) = ready_tx {
+            let _ = tx.send(Err(err.clone()));
+        }
+        return Err(err);
+    }
+    let pipe_guard = OwnedHandle::from_raw(pipe).unwrap();
+
+    if let Some(ref tx) = ready_tx {
+        let _ = tx.send(Ok(()));
+    }
+
+    while !shutdown_flag.load(Ordering::Acquire) {
+        // Overlapped ConnectNamedPipe wait (interruptible by shutdown cancel_event)
+        let connected = unsafe {
+            let _ = ResetEvent(connect_event.raw());
+            let mut ov = OVERLAPPED::default();
+            ov.hEvent = connect_event.raw();
+            match ConnectNamedPipe(pipe_guard.raw(), Some(&mut ov)) {
+                Ok(()) => true,
+                Err(_) => {
+                    let err = GetLastError();
+                    if err == ERROR_PIPE_CONNECTED {
+                        true
+                    } else if err == ERROR_IO_PENDING {
+                        let handles = [connect_event.raw(), cancel_event.raw()];
+                        let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                        if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                            let _ = CancelIoEx(pipe_guard.raw(), Some(&ov));
+                            let mut dummy = 0u32;
+                            let _ = GetOverlappedResult(pipe_guard.raw(), &ov, &mut dummy, true);
+                            false
+                        } else {
+                            let mut dummy = 0u32;
+                            GetOverlappedResult(pipe_guard.raw(), &ov, &mut dummy, true).is_ok()
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+
+        if !connected || shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Authenticate client PID token SID & canonical executable path BEFORE reading any RPC bytes
+        if verify_pipe_client_identity(pipe_guard.raw(), &cfg.expected_sid, &cfg.helper_exe)
+            .is_err()
+        {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe_guard.raw());
+            }
+            continue;
+        }
+
+        let writer = Arc::new(Mutex::new(SyncPipeWriter {
+            pipe_raw: pipe_guard.raw().0 as isize,
+            write_event_raw: write_event.raw().0 as isize,
+        }));
+        *active_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&writer));
+
+        let mut session =
+            HelperSessionState::new(helper_pid, cfg.helper_version.clone(), cfg.ephemeral);
+
+        while !shutdown_flag.load(Ordering::Acquire) {
+            let frame_res = unsafe {
+                read_wire_frame_overlapped(
+                    pipe_guard.raw(),
+                    read_event.raw(),
+                    Some(cancel_event.raw()),
+                )
+            };
+            match frame_res {
+                Ok(HelperWireFrame::Request { id, req }) => {
+                    let is_shutdown = matches!(req, HelperRpcRequest::Shutdown);
+                    let resp = dispatch_rpc_request(
+                        &mut session,
+                        req,
+                        &shutdown_flag,
+                        cancel_event.raw(),
+                    );
+                    let reply = HelperWireFrame::Response { id, resp };
+                    let write_res = writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_frame(&reply);
+                    if write_res.is_ok() && is_shutdown {
+                        // Give the client a bounded window (<= 150ms) to read the Shutdown Ack
+                        // and close its handle before DisconnectNamedPipe discards buffered data.
+                        unsafe {
+                            let _ = ResetEvent(read_event.raw());
+                            let mut ov = OVERLAPPED::default();
+                            ov.hEvent = read_event.raw();
+                            let mut drain_buf = [0u8; 1];
+                            if ReadFile(
+                                pipe_guard.raw(),
+                                Some(&mut drain_buf),
+                                None,
+                                Some(&mut ov),
+                            )
+                            .is_err()
+                                && GetLastError() == ERROR_IO_PENDING
+                            {
+                                let wait = WaitForSingleObject(read_event.raw(), 150);
+                                if wait != WAIT_OBJECT_0 {
+                                    let _ = CancelIoEx(pipe_guard.raw(), Some(&ov));
+                                }
+                                let mut dummy = 0u32;
+                                let _ = GetOverlappedResult(pipe_guard.raw(), &ov, &mut dummy, true);
+                            }
+                        }
+                    }
+                    if write_res.is_err() || is_shutdown {
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    let reply = HelperWireFrame::Response {
+                        id: 0,
+                        resp: HelperRpcResponse::Err {
+                            error: HelperError::InvalidRequest(
+                                "unexpected non-request frame from client".to_string(),
+                            ),
+                        },
+                    };
+                    let _ = writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_frame(&reply);
+                }
+                Err(HelperError::InvalidRequest(msg)) => {
+                    let reply = HelperWireFrame::Response {
+                        id: 0,
+                        resp: HelperRpcResponse::Err {
+                            error: HelperError::InvalidRequest(msg),
+                        },
+                    };
+                    if writer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_frame(&reply)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // ERROR_BROKEN_PIPE / cancel / disconnect
+                    break;
+                }
+            }
+        }
+
+        // Immediate disconnect cleanup (`AD-11` §2): tear down ETW, lock scans, & elevated relay
+        *active_writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        session.on_client_disconnected();
+        ElevatedRelayHooks::disable_relay();
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe_guard.raw());
+        }
+        if let Some(ref obs) = disconnect_observer {
+            *obs.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                session.etw_active,
+                session.active_lock_scans.len(),
+                session.relay_hotkey_mask,
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Entrypoint for `--register-helper`, `--unregister-helper`, and `--elevated-helper [--once]`.
+pub fn run_helper_cli(cli: HelperCli) -> i32 {
+    match cli {
+        HelperCli::Register => match register_helper_scheduled_task() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Elevated helper registration failed: {e}");
+                1
+            }
+        },
+        HelperCli::Unregister => match unregister_helper_scheduled_task() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Elevated helper unregistration failed: {e}");
+                1
+            }
+        },
+        HelperCli::Serve { once, parent_pid } => {
+            let Ok(user_sid) = current_user_sid_string() else {
+                eprintln!("Elevated helper failed to resolve user SID");
+                return 1;
+            };
+            let Ok(mutex_name) = build_helper_mutex_name(&user_sid) else {
+                return 1;
+            };
+            let _mutex_guard = match SingleInstanceGuard::acquire_named(&mutex_name) {
+                Ok(Some(g)) => g,
+                Ok(None) => return 0, // Another helper instance is already serving
+                Err(e) => {
+                    eprintln!("Elevated helper mutex error: {e}");
+                    return 1;
+                }
+            };
+            let Ok(pipe_name) = build_pipe_name(&user_sid) else {
+                return 1;
+            };
+            let Ok(helper_exe) = current_module_exe_path() else {
+                eprintln!("Elevated helper failed to resolve executable path");
+                return 1;
+            };
+            let cfg = ServerConfig {
+                pipe_name,
+                expected_sid: user_sid,
+                helper_exe,
+                helper_version: HELPER_VERSION.to_string(),
+                ephemeral: once,
+                parent_pid,
+                install_hooks: true,
+            };
+            let shutdown = Arc::new(AtomicBool::new(false));
+            match run_pipe_server_loop(cfg, shutdown, None, None) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Elevated helper server error: {e}");
+                    1
+                }
+            }
+        }
+        HelperCli::Invalid(reason) => {
+            eprintln!("Invalid helper arguments: {reason}");
+            2
+        }
+        HelperCli::NotHelper => 0,
+    }
+}
+
+// ======================= OVERLAPPED FULL-DUPLEX PIPE CLIENT =======================
+
+pub struct HelperPipeClient {
+    pipe_raw: isize,
+    write_lock: Mutex<()>,
+    write_event: OwnedHandle,
+    cancel_event: OwnedHandle,
+    next_id: AtomicU64,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<HelperRpcResponse>>>>,
+    alive: Arc<AtomicBool>,
+    reader_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl HelperPipeClient {
+    pub fn connect(
+        pipe_name: &str,
+        on_push: Option<Arc<dyn Fn(HelperPushEvent) + Send + Sync>>,
+        on_disconnect: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Arc<Self>, HelperError> {
+        let pipe_w = wide(pipe_name);
+        let handle = unsafe {
+            let mut attempt = 0u8;
+            loop {
+                match CreateFileW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    HANDLE::default(),
+                ) {
+                    Ok(h) if !h.is_invalid() => break h,
+                    Ok(_) => {
+                        return Err(HelperError::HelperUnavailable(
+                            "CreateFileW returned invalid handle".to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        let win_err = WIN32_ERROR::from_error(&e);
+                        if win_err == Some(ERROR_PIPE_BUSY) && attempt < 3 {
+                            attempt += 1;
+                            let _ = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 250);
+                            continue;
+                        }
+                        if win_err == Some(ERROR_ACCESS_DENIED) {
+                            return Err(HelperError::AccessDenied(format!(
+                                "Доступ к каналу помощника запрещён: {e}"
+                            )));
+                        }
+                        return Err(HelperError::HelperUnavailable(format!(
+                            "Канал помощника недоступен: {e}"
+                        )));
+                    }
+                }
+            }
+        };
+
+        unsafe {
+            let mode = PIPE_READMODE_MESSAGE;
+            let _ = SetNamedPipeHandleState(handle, Some(&mode), None, None);
+        }
+
+        let write_event = create_manual_event(false).map_err(HelperError::IoError)?;
+        let read_event = create_manual_event(false).map_err(HelperError::IoError)?;
+        let cancel_event = create_manual_event(false).map_err(HelperError::IoError)?;
+
+        let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<HelperRpcResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let client = Arc::new(Self {
+            pipe_raw: handle.0 as isize,
+            write_lock: Mutex::new(()),
+            write_event,
+            cancel_event,
+            next_id: AtomicU64::new(1),
+            pending: Arc::clone(&pending),
+            alive: Arc::clone(&alive),
+            reader_join: Mutex::new(None),
+        });
+
+        let pipe_raw = client.pipe_raw;
+        let cancel_raw = client.cancel_event.raw().0 as isize;
+        let pending_reader = Arc::clone(&pending);
+        let alive_reader = Arc::clone(&alive);
+
+        let reader = std::thread::Builder::new()
+            .name("prismbar-helper-client-reader".to_string())
+            .spawn(move || {
+                let _read_ev = read_event;
+                loop {
+                    let frame = unsafe {
+                        read_wire_frame_overlapped(
+                            HANDLE(pipe_raw as *mut c_void),
+                            _read_ev.raw(),
+                            Some(HANDLE(cancel_raw as *mut c_void)),
+                        )
+                    };
+                    match frame {
+                        Ok(HelperWireFrame::Response { id, resp }) => {
+                            let waiter = pending_reader
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(resp);
+                            }
+                        }
+                        Ok(HelperWireFrame::Push { event }) => {
+                            if let Some(ref cb) = on_push {
+                                cb(event);
+                            }
+                        }
+                        Ok(HelperWireFrame::Request { .. }) => {}
+                        Err(_) => break,
+                    }
+                }
+                alive_reader.store(false, Ordering::Release);
+                let drained: Vec<_> = pending_reader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain()
+                    .collect();
+                for (_, tx) in drained {
+                    let _ = tx.send(HelperRpcResponse::Err {
+                        error: HelperError::HelperUnavailable("Соединение с помощником закрыто".to_string()),
+                    });
+                }
+                if let Some(ref cb) = on_disconnect {
+                    cb();
+                }
+            })
+            .map_err(|e| HelperError::IoError(format!("spawn reader thread: {e}")))?;
+
+        *client
+            .reader_join
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reader);
+
+        Ok(client)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn call(
+        &self,
+        req: HelperRpcRequest,
+        timeout: Duration,
+    ) -> Result<HelperRpcResult, HelperError> {
+        if !self.is_alive() {
+            return Err(HelperError::HelperUnavailable(
+                "Соединение с помощником потеряно".to_string(),
+            ));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = mpsc::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+
+        let encoded = match encode_wire_frame(&HelperWireFrame::Request { id, req }) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                return Err(e);
+            }
+        };
+
+        let write_res = {
+            let _wg = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                overlapped_write_all(
+                    HANDLE(self.pipe_raw as *mut c_void),
+                    &encoded,
+                    self.write_event.raw(),
+                )
+            }
+        };
+        if let Err(e) = write_res {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            self.alive.store(false, Ordering::Release);
+            return Err(e);
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(HelperRpcResponse::Ok { result }) => Ok(result),
+            Ok(HelperRpcResponse::Err { error }) => Err(error),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                Err(HelperError::Timeout(
+                    "Таймаут ожидания ответа от помощника".to_string(),
+                ))
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        self.alive.store(false, Ordering::Release);
+        unsafe {
+            let _ = SetEvent(self.cancel_event.raw());
+        }
+        if let Some(join) = self
+            .reader_join
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if join.thread().id() != std::thread::current().id() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+impl Drop for HelperPipeClient {
+    fn drop(&mut self) {
+        self.close();
+        if self.pipe_raw != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.pipe_raw as *mut c_void));
+            }
+            self.pipe_raw = 0;
+        }
+    }
+}
+
+/// Waits for an Elevated Helper process to exit cleanly up to `timeout`.
+/// Uses `OpenProcess(PROCESS_SYNCHRONIZE)` when accessible; when cross-IL access returns
+/// `ERROR_ACCESS_DENIED` (Medium-IL UI targeting High-IL helper under UAC split-token), polls
+/// `WaitNamedPipeW` until `ERROR_FILE_NOT_FOUND` confirms the pipe endpoint closed, plus a brief
+/// bounded settle window within `timeout`. Returns `false` if the pipe/process is still alive at deadline.
+fn wait_for_helper_exit(pipe_name: &str, helper_pid: Option<u32>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    if let Some(pid) = helper_pid.filter(|&p| p != 0) {
+        unsafe {
+            if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _guard = OwnedHandle::from_raw(proc_h);
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32;
+                return WaitForSingleObject(proc_h, ms) == WAIT_OBJECT_0;
+            }
+        }
+    }
+
+    let pipe_w = wide(pipe_name);
+    loop {
+        let pipe_gone = unsafe {
+            let ok = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 25).as_bool();
+            !ok && GetLastError() == ERROR_FILE_NOT_FOUND
+        };
+        if pipe_gone {
+            let settle = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(60));
+            if !settle.is_zero() {
+                std::thread::sleep(settle);
+            }
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return unsafe {
+                let ok = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 0).as_bool();
+                !ok && GetLastError() == ERROR_FILE_NOT_FOUND
+            };
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
+/// Sends `Shutdown` to any running Elevated Helper over its User-SID Named Pipe and waits up to
+/// `timeout` (e.g. `2 s` in `updater.rs` `before_install()`) for the helper process to exit cleanly.
+/// Returns `true` if helper was absent or exited cleanly within `timeout`.
+pub fn shutdown_helper_and_wait(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let Ok(sid) = current_user_sid_string() else {
+        return true;
+    };
+    let Ok(pipe_name) = build_pipe_name(&sid) else {
+        return true;
+    };
+    let Ok(client) = HelperPipeClient::connect(&pipe_name, None, None) else {
+        return true;
+    };
+
+    let call_timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(800));
+    let helper_pid = match client.call(HelperRpcRequest::Shutdown, call_timeout) {
+        Ok(HelperRpcResult::Ack { helper_pid }) => helper_pid,
+        _ => None,
+    };
+    client.close();
+    drop(client);
+
+    wait_for_helper_exit(
+        &pipe_name,
+        helper_pid,
+        deadline.saturating_duration_since(Instant::now()),
+    )
+}
+
+// ======================= HELPER RUNTIME MANAGER (UI CORE) =======================
+
+struct HelperRuntimeInner {
+    client: Option<Arc<HelperPipeClient>>,
+    status: HelperStatusSnapshot,
+    desired_hotkey_mask: u32,
+    desired_alttab_active: bool,
+    desired_etw_active: bool,
+    detaching: bool,
+    stopped: bool,
+}
+
+pub struct HelperRuntime {
+    app_version: String,
+    inner: Arc<Mutex<HelperRuntimeInner>>,
+    connect_lock: Mutex<()>,
+    rpc_ctrl_lock: Mutex<()>,
+    wake: Arc<Condvar>,
+    on_push: Arc<Mutex<Option<Arc<dyn Fn(HelperPushEvent) + Send + Sync>>>>,
+    on_status_change: Arc<Mutex<Option<Arc<dyn Fn(HelperStatusSnapshot) + Send + Sync>>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectWaitDecision {
+    Stop,
+    ParkIndefinitely,
+    RetryAfterMs { wait_ms: u64, next_backoff_ms: u64 },
+}
+
+fn compute_reconnect_wait_decision(
+    stopped: bool,
+    connected_alive: bool,
+    task_registered: bool,
+    current_backoff_ms: u64,
+) -> ReconnectWaitDecision {
+    if stopped {
+        return ReconnectWaitDecision::Stop;
+    }
+    if connected_alive || !task_registered {
+        return ReconnectWaitDecision::ParkIndefinitely;
+    }
+    let wait_ms = current_backoff_ms.clamp(PIPE_CONNECT_RETRY_MS, PIPE_CONNECT_MAX_BACKOFF_MS);
+    let next_backoff_ms = wait_ms
+        .saturating_mul(2)
+        .min(PIPE_CONNECT_MAX_BACKOFF_MS);
+    ReconnectWaitDecision::RetryAfterMs {
+        wait_ms,
+        next_backoff_ms,
+    }
+}
+
+impl HelperRuntime {
+    pub fn new(app_version: impl Into<String>, initial_hotkey_mask: u32) -> Arc<Self> {
+        let ver = app_version.into();
+        let task_registered = query_helper_task_registered();
+        Arc::new(Self {
+            app_version: ver.clone(),
+            inner: Arc::new(Mutex::new(HelperRuntimeInner {
+                client: None,
+                status: HelperStatusSnapshot::disconnected(ver, task_registered),
+                desired_hotkey_mask: initial_hotkey_mask,
+                desired_alttab_active: false,
+                desired_etw_active: false,
+                detaching: false,
+                stopped: false,
+            })),
+            connect_lock: Mutex::new(()),
+            rpc_ctrl_lock: Mutex::new(()),
+            wake: Arc::new(Condvar::new()),
+            on_push: Arc::new(Mutex::new(None)),
+            on_status_change: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn set_callbacks<FPush, FStatus>(
+        &self,
+        on_push: FPush,
+        on_status_change: FStatus,
+    ) where
+        FPush: Fn(HelperPushEvent) + Send + Sync + 'static,
+        FStatus: Fn(HelperStatusSnapshot) + Send + Sync + 'static,
+    {
+        *self.on_push.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(on_push));
+        *self
+            .on_status_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(on_status_change));
+    }
+
+    pub fn status(&self) -> HelperStatusSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
+    }
+
+    fn emit_status_if_changed(&self, next: HelperStatusSnapshot) -> HelperStatusSnapshot {
+        let changed = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.status != next {
+                g.status = next.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            if let Some(cb) = self
+                .on_status_change
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                cb(next.clone());
+            }
+        }
+        next
+    }
+
+    fn update_status_field<F>(&self, mutate: F) -> HelperStatusSnapshot
+    where
+        F: FnOnce(&mut HelperStatusSnapshot),
+    {
+        let (changed, next) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidate = g.status.clone();
+            mutate(&mut candidate);
+            if candidate != g.status {
+                g.status = candidate.clone();
+                (true, candidate)
+            } else {
+                (false, g.status.clone())
+            }
+        };
+        if changed {
+            if let Some(cb) = self
+                .on_status_change
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                cb(next.clone());
+            }
+        }
+        next
+    }
+
+    fn update_status_if_connected<F>(&self, client: &Arc<HelperPipeClient>, mutate: F)
+    where
+        F: FnOnce(&mut HelperStatusSnapshot),
+    {
+        let emit_next = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let same_live = g
+                .client
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, client) && c.is_alive());
+            if !same_live || !g.status.connected || g.status.version_mismatch {
+                None
+            } else {
+                let mut candidate = g.status.clone();
+                mutate(&mut candidate);
+                if candidate != g.status {
+                    g.status = candidate.clone();
+                    Some(candidate)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(next) = emit_next {
+            if let Some(cb) = self
+                .on_status_change
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                cb(next);
+            }
+        }
+    }
+
+    pub fn start_reconnect_worker(self: &Arc<Self>) {
+        let rt = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("prismbar-helper-reconnect".to_string())
+            .spawn(move || {
+                // Single startup probe in case the scheduled helper is already serving.
+                let initial_stopped = rt
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stopped;
+                if initial_stopped {
+                    return;
+                }
+                let _ = rt.try_connect_with_task_flag(false);
+
+                let mut backoff_ms = PIPE_CONNECT_RETRY_MS;
+                loop {
+                    let guard = rt.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let connected_alive = guard.client.as_ref().is_some_and(|c| c.is_alive());
+                    let decision = compute_reconnect_wait_decision(
+                        guard.stopped,
+                        connected_alive,
+                        guard.status.task_registered,
+                        backoff_ms,
+                    );
+                    match decision {
+                        ReconnectWaitDecision::Stop => break,
+                        ReconnectWaitDecision::ParkIndefinitely => {
+                            // Zero CPU / zero COM polling while connected or when helper is not installed.
+                            backoff_ms = PIPE_CONNECT_RETRY_MS;
+                            let next_guard = rt.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            if next_guard.stopped {
+                                break;
+                            }
+                            let should_probe = !next_guard
+                                .client
+                                .as_ref()
+                                .is_some_and(|c| c.is_alive())
+                                && next_guard.status.task_registered;
+                            drop(next_guard);
+                            if should_probe {
+                                let st = rt.try_connect_with_task_flag(false);
+                                if st.connected {
+                                    backoff_ms = PIPE_CONNECT_RETRY_MS;
+                                }
+                            }
+                        }
+                        ReconnectWaitDecision::RetryAfterMs {
+                            wait_ms,
+                            next_backoff_ms,
+                        } => {
+                            let (next_guard, wait_res) = rt
+                                .wake
+                                .wait_timeout(guard, Duration::from_millis(wait_ms))
+                                .unwrap_or_else(|e| e.into_inner());
+                            if next_guard.stopped {
+                                break;
+                            }
+                            let already_alive = next_guard
+                                .client
+                                .as_ref()
+                                .is_some_and(|c| c.is_alive());
+                            let still_registered = next_guard.status.task_registered;
+                            drop(next_guard);
+                            if already_alive || !still_registered {
+                                backoff_ms = PIPE_CONNECT_RETRY_MS;
+                                continue;
+                            }
+                            let st = rt.try_connect_with_task_flag(false);
+                            if st.connected || !wait_res.timed_out() {
+                                backoff_ms = PIPE_CONNECT_RETRY_MS;
+                            } else {
+                                backoff_ms = next_backoff_ms;
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    pub fn wake_reconnect(&self) {
+        self.wake.notify_all();
+    }
+
+    pub fn try_connect_once(self: &Arc<Self>) -> HelperStatusSnapshot {
+        self.try_connect_with_task_flag(true)
+    }
+
+    fn try_connect_with_task_flag(
+        self: &Arc<Self>,
+        refresh_task_registered: bool,
+    ) -> HelperStatusSnapshot {
+        let _conn_guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.try_connect_with_task_flag_locked(refresh_task_registered)
+    }
+
+    fn try_connect_with_task_flag_locked(
+        self: &Arc<Self>,
+        refresh_task_registered: bool,
+    ) -> HelperStatusSnapshot {
+        let already_live = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.client.as_ref().is_some_and(|c| c.is_alive())
+        };
+        if already_live {
+            if refresh_task_registered {
+                let tr = query_helper_task_registered();
+                return self.update_status_field(|st| st.task_registered = tr);
+            }
+            return self.status();
+        }
+
+        let task_registered = if refresh_task_registered {
+            query_helper_task_registered()
+        } else {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .status
+                .task_registered
+        };
+        let Ok(sid) = current_user_sid_string() else {
+            return self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
+                self.app_version.clone(),
+                task_registered,
+            ));
+        };
+        let Ok(pipe_name) = build_pipe_name(&sid) else {
+            return self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
+                self.app_version.clone(),
+                task_registered,
+            ));
+        };
+
+        let on_push_cb = self.on_push.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rt_disc = Arc::clone(self);
+        let on_disc = Arc::new(move || {
+            let mut g = rt_disc.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.stopped || g.detaching {
+                return;
+            }
+            if g.client.as_ref().is_some_and(|c| c.is_alive()) {
+                return;
+            }
+            g.client = None;
+            let prev_registered = g.status.task_registered;
+            drop(g);
+            let tr = if prev_registered {
+                query_helper_task_registered()
+            } else {
+                false
+            };
+            let next = HelperStatusSnapshot::disconnected(rt_disc.app_version.clone(), tr);
+            let _ = rt_disc.emit_status_if_changed(next);
+            rt_disc.wake.notify_all();
+        });
+
+        let client = match HelperPipeClient::connect(&pipe_name, on_push_cb, Some(on_disc)) {
+            Ok(c) => c,
+            Err(_) => {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.client.as_ref().is_some_and(|c| c.is_alive()) {
+                    g.client = None;
+                }
+                drop(g);
+                return self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
+                    self.app_version.clone(),
+                    task_registered,
+                ));
+            }
+        };
+
+        let ui_pid = unsafe { GetCurrentProcessId() };
+        let watchdog_pid = crate::win_shell::watchdog_pid();
+        let handshake_res = client.call(
+            HelperRpcRequest::Handshake {
+                protocol_version: HELPER_PROTOCOL_VERSION,
+                app_version: self.app_version.clone(),
+                ui_pid,
+                watchdog_pid,
+            },
+            Duration::from_millis(1200),
+        );
+
+        match handshake_res {
+            Ok(HelperRpcResult::HandshakeAck {
+                helper_pid,
+                helper_version,
+                ephemeral,
+                ..
+            }) => {
+                let (mask, alttab) = {
+                    let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.client = Some(Arc::clone(&client));
+                    (g.desired_hotkey_mask, g.desired_alttab_active)
+                };
+                let relay_ok = client
+                    .call(
+                        HelperRpcRequest::SetElevatedHookRelay {
+                            hotkey_mask: mask,
+                            alttab_session_active: alttab,
+                        },
+                        Duration::from_millis(800),
+                    )
+                    .is_ok();
+                let next = HelperStatusSnapshot {
+                    connected: true,
+                    mode: if ephemeral {
+                        "once".to_string()
+                    } else {
+                        "scheduled".to_string()
+                    },
+                    task_registered,
+                    helper_pid: Some(helper_pid),
+                    helper_version: Some(helper_version),
+                    app_version: self.app_version.clone(),
+                    version_mismatch: false,
+                    etw_active: false,
+                    elevated_relay_active: relay_ok
+                        && (mask & (HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC | HOTKEY_MASK_ALTTAB))
+                            != 0,
+                    last_error: None,
+                };
+                self.emit_status_if_changed(next)
+            }
+            Err(HelperError::VersionMismatch {
+                helper_version,
+                app_version,
+            }) => {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.client = Some(Arc::clone(&client));
+                drop(g);
+                let next = HelperStatusSnapshot {
+                    connected: true,
+                    mode: if task_registered {
+                        "scheduled".to_string()
+                    } else {
+                        "once".to_string()
+                    },
+                    task_registered,
+                    helper_pid: None,
+                    helper_version: Some(helper_version.clone()),
+                    app_version: app_version.clone(),
+                    version_mismatch: true,
+                    etw_active: false,
+                    elevated_relay_active: false,
+                    last_error: Some(
+                        HelperError::VersionMismatch {
+                            helper_version,
+                            app_version,
+                        }
+                        .to_russian_message(),
+                    ),
+                };
+                self.emit_status_if_changed(next)
+            }
+            Err(err) => {
+                client.close();
+                let mut next =
+                    HelperStatusSnapshot::disconnected(self.app_version.clone(), task_registered);
+                next.last_error = Some(err.to_russian_message());
+                self.emit_status_if_changed(next)
+            }
+            Ok(_) => {
+                client.close();
+                self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
+                    self.app_version.clone(),
+                    task_registered,
+                ))
+            }
+        }
+    }
+
+    pub fn call(&self, req: HelperRpcRequest) -> Result<HelperRpcResult, HelperError> {
+        let client = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client
+            .clone();
+        let Some(client) = client else {
+            return Err(HelperError::HelperUnavailable(
+                "Привилегированный помощник не подключён".to_string(),
+            ));
+        };
+        client.call(req, PIPE_CALL_DEFAULT_TIMEOUT)
+    }
+
+    pub fn sync_hotkey_relay(&self, hotkey_mask: u32, alttab_session_active: bool) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.desired_hotkey_mask = hotkey_mask;
+            g.desired_alttab_active = alttab_session_active;
+        }
+        let _ctrl = self.rpc_ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mask, alttab, client) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.status.connected || g.status.version_mismatch {
+                return;
+            }
+            (
+                g.desired_hotkey_mask,
+                g.desired_alttab_active,
+                g.client.clone(),
+            )
+        };
+        if let Some(client) = client {
+            let ok = client
+                .call(
+                    HelperRpcRequest::SetElevatedHookRelay {
+                        hotkey_mask: mask,
+                        alttab_session_active: alttab,
+                    },
+                    Duration::from_millis(600),
+                )
+                .is_ok();
+            let relay_active = ok
+                && (mask & (HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC | HOTKEY_MASK_ALTTAB)) != 0;
+            self.update_status_if_connected(&client, |st| {
+                st.elevated_relay_active = relay_active;
+            });
+        }
+    }
+
+    /// Synchronously records the desired ETW active state (called on the UI/main thread
+    /// before spawning `reconcile_etw_active` so quick show->hide transitions converge cleanly).
+    pub fn set_desired_etw_active(&self, active: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.desired_etw_active = active;
+    }
+
+    /// Reconciles the helper's ETW session under `rpc_ctrl_lock` to match `desired_etw_active`.
+    pub fn reconcile_etw_active(&self) {
+        let _ctrl = self.rpc_ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (desired, current, client) = {
+                let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.status.connected || g.status.version_mismatch {
+                    return;
+                }
+                (g.desired_etw_active, g.status.etw_active, g.client.clone())
+            };
+            if desired == current {
+                return;
+            }
+            let Some(client) = client else {
+                return;
+            };
+            let req = if desired {
+                HelperRpcRequest::StartEtwNet
+            } else {
+                HelperRpcRequest::StopEtwNet
+            };
+            if client.call(req, Duration::from_millis(600)).is_err() {
+                return;
+            }
+            self.update_status_if_connected(&client, |st| {
+                st.etw_active = desired;
+            });
+        }
+    }
+
+    pub fn set_etw_active(&self, active: bool) {
+        self.set_desired_etw_active(active);
+        self.reconcile_etw_active();
+    }
+
+    pub fn stop_etw_if_active(&self) {
+        self.set_etw_active(false);
+    }
+
+    pub fn read_nvme_temps_if_connected(&self) -> Vec<NvmeTempReading> {
+        let connected = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !connected {
+            return Vec::new();
+        }
+        match self.call(HelperRpcRequest::ReadNvmeTemp) {
+            Ok(HelperRpcResult::NvmeTemps(list)) => list,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Stops elevated relay & closes client pipe cleanly on PrismBar exit or `Ctrl+Alt+Shift+Esc`.
+    pub fn detach_and_stop_relay(&self) {
+        let client = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.stopped = true;
+            g.desired_hotkey_mask = 0;
+            g.desired_alttab_active = false;
+            g.desired_etw_active = false;
+            g.client.take()
+        };
+        self.wake.notify_all();
+        if let Some(client) = client {
+            let _ = client.call(
+                HelperRpcRequest::SetElevatedHookRelay {
+                    hotkey_mask: 0,
+                    alttab_session_active: false,
+                },
+                Duration::from_millis(250),
+            );
+            let _ = client.call(HelperRpcRequest::StopEtwNet, Duration::from_millis(250));
+            client.close();
+        }
+    }
+
+    /// Temporarily detaches and closes `HelperRuntime`'s pipe client WITHOUT sending `Shutdown`
+    /// so an elevated `--register-helper` / `--unregister-helper` child can connect to the
+    /// single-instance pipe cleanly while keeping the existing helper alive if UAC is cancelled.
+    fn detach_client_without_shutdown(&self) -> bool {
+        let client = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = g.client.take();
+            if taken.is_some() {
+                g.detaching = true;
+            }
+            taken
+        };
+        if let Some(c) = client {
+            c.close();
+            drop(c);
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.detaching = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Gracefully shuts down the running Elevated Helper process and waits up to `timeout`
+    /// (`updater.rs` `before_install()` <= 2 s contract, `AD-11` §1).
+    pub fn shutdown_helper_and_wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let client = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.stopped = true;
+            g.desired_etw_active = false;
+            g.client.take()
+        };
+        self.wake.notify_all();
+        if let Some(client) = client {
+            let call_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(800));
+            let helper_pid = match client.call(HelperRpcRequest::Shutdown, call_timeout) {
+                Ok(HelperRpcResult::Ack { helper_pid }) => helper_pid,
+                _ => None,
+            };
+            client.close();
+            drop(client);
+            if let Ok(sid) = current_user_sid_string() {
+                if let Ok(pipe_name) = build_pipe_name(&sid) {
+                    return wait_for_helper_exit(
+                        &pipe_name,
+                        helper_pid,
+                        deadline.saturating_duration_since(Instant::now()),
+                    );
+                }
+            }
+            return true;
+        }
+        shutdown_helper_and_wait(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Sends `Shutdown` over the currently held pipe client (without stopping `HelperRuntime`),
+    /// avoiding `ERROR_PIPE_BUSY` on the single-instance pipe when replacing or unregistering the helper.
+    fn shutdown_active_client_and_wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let client = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.client.take()
+        };
+        if let Some(client) = client {
+            let call_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(800));
+            let helper_pid = match client.call(HelperRpcRequest::Shutdown, call_timeout) {
+                Ok(HelperRpcResult::Ack { helper_pid }) => helper_pid,
+                _ => None,
+            };
+            client.close();
+            drop(client);
+            if let Ok(sid) = current_user_sid_string() {
+                if let Ok(pipe_name) = build_pipe_name(&sid) {
+                    return wait_for_helper_exit(
+                        &pipe_name,
+                        helper_pid,
+                        deadline.saturating_duration_since(Instant::now()),
+                    );
+                }
+            }
+            return true;
+        }
+        shutdown_helper_and_wait(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Triggers 1-time UAC registration of `\PrismBar\ElevatedHelper` and reconnects cleanly.
+    pub fn register_via_uac(self: &Arc<Self>) -> Result<HelperStatusSnapshot, String> {
+        let _conn_guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let had_client = self.detach_client_without_shutdown();
+        if let Err(e) = launch_self_elevated("--register-helper", true) {
+            if had_client {
+                let _ = self.try_connect_with_task_flag_locked(true);
+            }
+            return Err(e.to_russian_message());
+        }
+        // Wait briefly for the newly started scheduled task helper pipe to accept connections
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < deadline {
+            let st = self.try_connect_with_task_flag_locked(true);
+            if st.connected {
+                self.wake_reconnect();
+                return Ok(st);
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let st = self.try_connect_with_task_flag_locked(true);
+        self.wake_reconnect();
+        Ok(st)
+    }
+
+    /// Launches ephemeral `--elevated-helper --once --parent-pid <ui_pid>` without creating a scheduled task.
+    pub fn run_once_via_uac(self: &Arc<Self>) -> Result<HelperStatusSnapshot, String> {
+        let _conn_guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let had_client = self.detach_client_without_shutdown();
+        let ui_pid = unsafe { GetCurrentProcessId() };
+        let args = format!("--elevated-helper --once --parent-pid {ui_pid}");
+        if let Err(e) = launch_self_elevated(&args, false) {
+            if had_client {
+                let _ = self.try_connect_with_task_flag_locked(true);
+            }
+            return Err(e.to_russian_message());
+        }
+        let deadline = Instant::now() + Duration::from_millis(3000);
+        while Instant::now() < deadline {
+            let st = self.try_connect_with_task_flag_locked(true);
+            if st.connected {
+                return Ok(st);
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        Ok(self.try_connect_with_task_flag_locked(true))
+    }
+
+    /// Unregisters `\PrismBar\ElevatedHelper` via UAC and disconnects cleanly.
+    pub fn unregister_via_uac(self: &Arc<Self>) -> Result<HelperStatusSnapshot, String> {
+        let _conn_guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Detach our pipe handle (without Shutdown) so --unregister-helper can gracefully
+        // shut down the running scheduled helper without ERROR_PIPE_BUSY, while preserving
+        // any active session if the user cancels UAC.
+        let had_client = self.detach_client_without_shutdown();
+        if let Err(e) = launch_self_elevated("--unregister-helper", true) {
+            if had_client {
+                let _ = self.try_connect_with_task_flag_locked(true);
+            }
+            return Err(e.to_russian_message());
+        }
+        // Clean up any remaining ephemeral --once helper if still running
+        let _ = self.shutdown_active_client_and_wait(Duration::from_secs(1));
+        let next = HelperStatusSnapshot::disconnected(
+            self.app_version.clone(),
+            query_helper_task_registered(),
+        );
+        self.wake_reconnect();
+        Ok(self.emit_status_if_changed(next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(list: &[&str]) -> Vec<String> {
+        list.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_helper_cli_subcommands_and_rejects_invalid_combinations() {
+        assert_eq!(
+            parse_helper_cli_args(&s(&["prismbar.exe"])),
+            HelperCli::NotHelper
+        );
+        assert_eq!(
+            parse_helper_cli_args(&s(&["prismbar.exe", "--no-hide-native"])),
+            HelperCli::NotHelper
+        );
+        assert_eq!(
+            parse_helper_cli_args(&s(&["prismbar.exe", "--register-helper"])),
+            HelperCli::Register
+        );
+        assert_eq!(
+            parse_helper_cli_args(&s(&["prismbar.exe", "--unregister-helper"])),
+            HelperCli::Unregister
+        );
+        assert_eq!(
+            parse_helper_cli_args(&s(&["prismbar.exe", "--elevated-helper"])),
+            HelperCli::Serve {
+                once: false,
+                parent_pid: None
+            }
+        );
+        assert_eq!(
+            parse_helper_cli_args(&s(&[
+                "prismbar.exe",
+                "--elevated-helper",
+                "--once",
+                "--parent-pid",
+                "4242"
+            ])),
+            HelperCli::Serve {
+                once: true,
+                parent_pid: Some(4242)
+            }
+        );
+        assert_eq!(
+            parse_helper_cli_args(&s(&[
+                "prismbar.exe",
+                "--elevated-helper",
+                "--once",
+                "--parent-pid=9001"
+            ])),
+            HelperCli::Serve {
+                once: true,
+                parent_pid: Some(9001)
+            }
+        );
+
+        // Invalid combinations
+        assert!(matches!(
+            parse_helper_cli_args(&s(&["prismbar.exe", "--elevated-helper", "--once"])),
+            HelperCli::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_helper_cli_args(&s(&[
+                "prismbar.exe",
+                "--elevated-helper",
+                "--once",
+                "--parent-pid",
+                "0"
+            ])),
+            HelperCli::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_helper_cli_args(&s(&[
+                "prismbar.exe",
+                "--elevated-helper",
+                "--once",
+                "--parent-pid",
+                "abc"
+            ])),
+            HelperCli::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_helper_cli_args(&s(&[
+                "prismbar.exe",
+                "--register-helper",
+                "--elevated-helper"
+            ])),
+            HelperCli::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_helper_cli_args(&s(&["prismbar.exe", "--once", "--parent-pid", "123"])),
+            HelperCli::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn builds_valid_sddl_pipe_name_and_verifies_client_identity() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
+        assert_eq!(
+            build_pipe_name(sid).unwrap(),
+            r"\\.\pipe\ObsidianShell_ElevatedHelper_S-1-5-21-3623811015-3361044348-30300820-1001"
+        );
+        assert_eq!(
+            build_helper_mutex_name(sid).unwrap(),
+            r"Local\ObsidianShell_ElevatedHelper_S-1-5-21-3623811015-3361044348-30300820-1001"
+        );
+        let sddl = build_pipe_sddl(sid).unwrap();
+        assert_eq!(
+            sddl,
+            "D:(A;;GA;;;SY)(A;;GA;;;S-1-5-21-3623811015-3361044348-30300820-1001)S:(ML;;NW;;;ME)"
+        );
+        // Real Win32 SDDL parser accepts the generated descriptor
+        let _sd = build_security_descriptor_from_sddl(&sddl).expect("valid Win32 SDDL");
+
+        // Reject malformed / injection SIDs
+        assert!(build_pipe_sddl("WD").is_err());
+        assert!(build_pipe_sddl("S-1-5-21-1)(A;;GA;;;WD").is_err());
+
+        // Identity check: matching SID + canonical exe path (case-insensitive, Unicode Cyrillic & \\?\ tolerant) passes
+        assert!(verify_client_identity_values(
+            sid,
+            sid,
+            r"\\?\C:\Program Files\PrismBar\prismbar.exe",
+            r"c:\program files\prismbar\PrismBar.exe"
+        )
+        .is_ok());
+        assert!(verify_client_identity_values(
+            sid,
+            sid,
+            r"\\?\C:\Users\Алексей\AppData\Local\PrismBar\prismbar.exe",
+            r"c:\users\АЛЕКСЕЙ\appdata\local\prismbar\PrismBar.exe"
+        )
+        .is_ok());
+
+        // Mismatched SID rejected
+        assert!(matches!(
+            verify_client_identity_values(
+                "S-1-5-21-999-999-999-1002",
+                sid,
+                r"C:\Program Files\PrismBar\prismbar.exe",
+                r"C:\Program Files\PrismBar\prismbar.exe"
+            ),
+            Err(HelperError::AccessDenied(_))
+        ));
+
+        // Different executable rejected
+        assert!(matches!(
+            verify_client_identity_values(
+                sid,
+                sid,
+                r"C:\Temp\evil.exe",
+                r"C:\Program Files\PrismBar\prismbar.exe"
+            ),
+            Err(HelperError::AccessDenied(_))
+        ));
+    }
+
+    #[test]
+    fn closed_rpc_allow_list_rejects_unknown_methods_realtime_priority_and_oversized_frames() {
+        // Unknown method rejected at deserialization
+        let bad_method = br#"{"frame":"request","id":1,"req":{"method":"exec_shell","params":{"cmd":"calc.exe"}}}"#;
+        assert!(matches!(
+            decode_wire_frame(bad_method),
+            Err(HelperError::InvalidRequest(_))
+        ));
+
+        // Realtime priority strictly forbidden
+        let bad_prio = br#"{"frame":"request","id":2,"req":{"method":"set_priority","params":{"pid":1234,"priority":"realtime"}}}"#;
+        assert!(matches!(
+            decode_wire_frame(bad_prio),
+            Err(HelperError::InvalidRequest(_))
+        ));
+
+        // All 5 safe priorities round-trip cleanly
+        for prio in ["idle", "below_normal", "normal", "above_normal", "high"] {
+            let raw = format!(
+                r#"{{"frame":"request","id":3,"req":{{"method":"set_priority","params":{{"pid":1234,"priority":"{prio}"}}}}}}"#
+            );
+            assert!(decode_wire_frame(raw.as_bytes()).is_ok(), "priority {prio} should parse");
+        }
+
+        // Oversized > 4 MiB payload rejected
+        let huge = vec![b' '; MAX_RPC_FRAME_BYTES + 1];
+        assert!(matches!(
+            decode_wire_frame(&huge),
+            Err(HelperError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn self_pid_guard_and_version_mismatch_restricted_mode_enforce_ad11() {
+        let mut session = HelperSessionState::new(5000, "3.3.2", false);
+
+        // Before handshake, KillPid is rejected while Ping is allowed
+        assert!(session.check_request_policy(&HelperRpcRequest::Ping).is_ok());
+        assert!(matches!(
+            session.check_request_policy(&HelperRpcRequest::KillPid { pid: 1234 }),
+            Err(HelperError::AccessDenied(_))
+        ));
+
+        // Version mismatch enters restricted mode: allows Ping, Shutdown, ManageTier3Sensor(Status) only
+        let mismatch = session.apply_handshake(1, "3.4.0".to_string(), 6000, 7000);
+        assert!(matches!(
+            mismatch,
+            HelperRpcResponse::Err {
+                error: HelperError::VersionMismatch { .. }
+            }
+        ));
+        assert!(session.check_request_policy(&HelperRpcRequest::Ping).is_ok());
+        assert!(session
+            .check_request_policy(&HelperRpcRequest::Shutdown)
+            .is_ok());
+        assert!(session
+            .check_request_policy(&HelperRpcRequest::ManageTier3Sensor {
+                action: Tier3SensorAction::Status,
+                staged_paths: vec![],
+            })
+            .is_ok());
+        assert!(matches!(
+            session.check_request_policy(&HelperRpcRequest::KillPid { pid: 1234 }),
+            Err(HelperError::VersionMismatch { .. })
+        ));
+        assert!(matches!(
+            session.check_request_policy(&HelperRpcRequest::StartEtwNet),
+            Err(HelperError::VersionMismatch { .. })
+        ));
+        assert!(matches!(
+            session.check_request_policy(&HelperRpcRequest::SetElevatedHookRelay {
+                hotkey_mask: HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC,
+                alttab_session_active: false,
+            }),
+            Err(HelperError::VersionMismatch { .. })
+        ));
+
+        // Valid handshake unlocks ready mode & enforces Self-PID / UI-PID / Watchdog-PID protection
+        let ok = session.apply_handshake(1, "3.3.2".to_string(), 6000, 7000);
+        assert!(matches!(
+            ok,
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::HandshakeAck { .. }
+            }
+        ));
+        for protected_pid in [0u32, 4, 5000, 6000, 7000] {
+            assert!(
+                matches!(
+                    session.check_request_policy(&HelperRpcRequest::KillPid { pid: protected_pid }),
+                    Err(HelperError::SelfProtected(_))
+                ),
+                "PID {protected_pid} must be protected"
+            );
+            assert!(matches!(
+                session.check_request_policy(&HelperRpcRequest::KillTree { pid: protected_pid }),
+                Err(HelperError::SelfProtected(_))
+            ));
+            assert!(matches!(
+                session.check_request_policy(&HelperRpcRequest::SuspendResume {
+                    pid: protected_pid,
+                    suspend: true
+                }),
+                Err(HelperError::SelfProtected(_))
+            ));
+        }
+        assert!(session
+            .check_request_policy(&HelperRpcRequest::KillPid { pid: 9999 })
+            .is_ok());
+    }
+
+    #[test]
+    fn create_manual_event_produces_true_manual_reset_events() {
+        let ev_sig = create_manual_event(true).expect("signaled manual event");
+        unsafe {
+            // A true manual-reset event remains signaled across repeated waits until ResetEvent.
+            assert_eq!(WaitForSingleObject(ev_sig.raw(), 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(ev_sig.raw(), 0), WAIT_OBJECT_0);
+            let _ = ResetEvent(ev_sig.raw());
+            assert_ne!(WaitForSingleObject(ev_sig.raw(), 0), WAIT_OBJECT_0);
+        }
+        let ev_unsig = create_manual_event(false).expect("unsignaled manual event");
+        unsafe {
+            assert_ne!(WaitForSingleObject(ev_unsig.raw(), 0), WAIT_OBJECT_0);
+            let _ = SetEvent(ev_unsig.raw());
+            assert_eq!(WaitForSingleObject(ev_unsig.raw(), 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(ev_unsig.raw(), 0), WAIT_OBJECT_0);
+        }
+    }
+
+    #[test]
+    fn helper_ll_key_evaluator_mirrors_win_shell_hook_safety_invariants() {
+        let mask = HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC | HOTKEY_MASK_ALTTAB;
+        let mut alttab = false;
+        let mut cse_held = false;
+
+        // 1. Medium-IL foreground -> never intercepts Ctrl+Shift+Esc
+        assert_eq!(
+            evaluate_helper_ll_key_event(
+                WM_KEYDOWN, VK_ESCAPE.0, 0, 0, false, mask, &mut alttab, &mut cse_held,
+                true, true, false
+            ),
+            HelperHookDecision::default()
+        );
+        assert!(!cse_held);
+
+        // 2. Elevated foreground + Ctrl+Shift+Esc -> relays once, suppresses repeat, swallows matching Esc UP
+        let d1 = evaluate_helper_ll_key_event(
+            WM_KEYDOWN, VK_ESCAPE.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
+            true, true, false
+        );
+        assert!(d1.swallow);
+        assert_eq!(d1.action, Some(HelperRelayAction::ToggleTaskManager));
+        assert!(cse_held);
+
+        // Auto-repeat while held swallows without re-emitting ToggleTaskManager
+        let d_rep = evaluate_helper_ll_key_event(
+            WM_KEYDOWN, VK_ESCAPE.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
+            true, true, false
+        );
+        assert!(d_rep.swallow);
+        assert_eq!(d_rep.action, None);
+        assert!(cse_held);
+
+        // Matching VK_ESCAPE key-up is swallowed cleanly and clears held latch
+        let d_up = evaluate_helper_ll_key_event(
+            WM_KEYUP, VK_ESCAPE.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
+            true, true, false
+        );
+        assert!(d_up.swallow);
+        assert_eq!(d_up.action, None);
+        assert!(!cse_held);
+
+        // 3. Emergency Ctrl+Alt+Shift+Esc is NEVER swallowed — even while alttab_session_active == true
+        alttab = true;
+        cse_held = true;
+        let d_emerg = evaluate_helper_ll_key_event(
+            WM_SYSKEYDOWN, VK_ESCAPE.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
+            true, true, true
+        );
+        assert_eq!(d_emerg, HelperHookDecision::default());
+        assert!(!alttab);
+        assert!(!cse_held);
+
+        // 4. Elevated Alt+Tab initiation -> arrows -> Alt UP commit with atomic [0xE8, 0xE8 UP, Alt UP]
+        let d_at = evaluate_helper_ll_key_event(
+            WM_SYSKEYDOWN, VK_TAB.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
+            false, false, true
+        );
+        assert!(d_at.swallow);
+        assert!(d_at.suppress_alt_mask);
+        assert_eq!(d_at.action, Some(HelperRelayAction::AltTabStep { reverse: false }));
+        assert!(alttab);
+
+        let d_nav = evaluate_helper_ll_key_event(
+            WM_SYSKEYDOWN, VK_RIGHT.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
+            false, false, true
+        );
+        assert!(d_nav.swallow);
+        assert_eq!(
+            d_nav.action,
+            Some(HelperRelayAction::AltTabNavigate {
+                direction: AltTabDirection::Right
+            })
+        );
+
+        let d_commit = evaluate_helper_ll_key_event(
+            WM_KEYUP, VK_LMENU.0, 0, 0, true, mask, &mut alttab, &mut cse_held,
+            false, false, false
+        );
+        assert!(d_commit.swallow);
+        assert_eq!(d_commit.action, Some(HelperRelayAction::AltTabCommit));
+        assert_eq!(d_commit.masked_keyup_vk, Some(VK_LMENU.0));
+        assert!(!alttab);
+        let batch = build_masked_keyup_inputs(VK_LMENU.0, false);
+        assert_eq!(batch.len(), 3);
+        unsafe {
+            assert_eq!(batch[0].Anonymous.ki.wVk.0, VK_DUMMY_MASK);
+            assert_eq!(batch[1].Anonymous.ki.wVk.0, VK_DUMMY_MASK);
+            assert_eq!(batch[2].Anonymous.ki.wVk.0, VK_LMENU.0);
+        }
+
+        // 5. Safety valve: !alt_down while alttab_session_active == true (e.g. UAC ate Alt UP)
+        // auto-cancels session without swallowing the user's key
+        alttab = true;
+        let d_valve = evaluate_helper_ll_key_event(
+            WM_KEYDOWN, 0x41, 0, 0, true, mask, &mut alttab, &mut cse_held,
+            false, false, false
+        );
+        assert!(!d_valve.swallow);
+        assert_eq!(d_valve.action, Some(HelperRelayAction::AltTabCancel));
+        assert!(!alttab);
+
+        // 6. Active Alt+Tab Esc cancel sets suppress_alt_mask and clears session
+        alttab = true;
+        let d_cancel = evaluate_helper_ll_key_event(
+            WM_SYSKEYDOWN, VK_ESCAPE.0, LLKHF_ALTDOWN_FLAG, 0, true, mask, &mut alttab, &mut cse_held,
+            false, false, true
+        );
+        assert!(d_cancel.swallow);
+        assert!(d_cancel.suppress_alt_mask);
+        assert_eq!(d_cancel.action, Some(HelperRelayAction::AltTabCancel));
+        assert!(!alttab);
+
+        // 7. disable_relay() clears mask, alttab, ctrl_shift_esc_held, and latched modifier state
+        HELPER_RELAY_MASK.store(mask, Ordering::Release);
+        HELPER_RELAY_ALTTAB_ACTIVE.store(true, Ordering::Release);
+        HELPER_CTRL_SHIFT_ESC_HELD.store(true, Ordering::Release);
+        HELPER_LATCHED_MODS.store(0, Ordering::Release);
+        ElevatedRelayHooks::disable_relay();
+        assert_eq!(HELPER_RELAY_MASK.load(Ordering::Acquire), 0);
+        assert!(!HELPER_RELAY_ALTTAB_ACTIVE.load(Ordering::Acquire));
+        assert!(!HELPER_CTRL_SHIFT_ESC_HELD.load(Ordering::Acquire));
+        assert_eq!(HELPER_LATCHED_MODS.load(Ordering::Acquire), 0);
+        // Verify modifier release batch includes Alt/Ctrl/Shift cleanly
+        let rel = build_modifier_release_inputs(LATCHED_MOD_LALT | LATCHED_MOD_LCTRL | LATCHED_MOD_LSHIFT);
+        assert_eq!(rel.len(), 3);
+    }
+
+    #[test]
+    fn wait_for_helper_exit_cross_il_pipe_poll_handles_absent_and_still_alive_pipes() {
+        let nonexistent = format!(
+            r"\\.\pipe\ObsidianShell_ElevatedHelper_Absent_{}",
+            std::process::id()
+        );
+        assert!(wait_for_helper_exit(
+            &nonexistent,
+            None,
+            Duration::from_millis(100)
+        ));
+
+        // Create a real open pipe and confirm wait_for_helper_exit returns false past timeout when still alive
+        let sid = current_user_sid_string().expect("current user SID");
+        let sddl = build_pipe_sddl(&sid).expect("sddl");
+        let sd_mem = build_security_descriptor_from_sddl(&sddl).expect("sd");
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_mem.0,
+            bInheritHandle: BOOL(0),
+        };
+        let alive_pipe = format!(
+            r"\\.\pipe\ObsidianShell_ElevatedHelper_WaitAlive_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_w = wide(&alive_pipe);
+        let pipe_h = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                NAMED_PIPE_MODE(
+                    PIPE_TYPE_MESSAGE.0
+                        | PIPE_READMODE_MESSAGE.0
+                        | PIPE_WAIT.0
+                        | PIPE_REJECT_REMOTE_CLIENTS.0,
+                ),
+                1,
+                PIPE_BUFFER_BYTES,
+                PIPE_BUFFER_BYTES,
+                0,
+                Some(&sa),
+            )
+        };
+        let pipe_guard = OwnedHandle::from_raw(pipe_h).expect("valid pipe");
+        // Pipe stays open -> wait_for_helper_exit(None) must return false at deadline
+        assert!(!wait_for_helper_exit(
+            &alive_pipe,
+            None,
+            Duration::from_millis(80)
+        ));
+        drop(pipe_guard);
+        // Once pipe closes -> wait_for_helper_exit returns true immediately
+        assert!(wait_for_helper_exit(
+            &alive_pipe,
+            None,
+            Duration::from_millis(200)
+        ));
+    }
+
+    #[test]
+    fn real_overlapped_duplex_named_pipe_round_trip_self_pid_disconnect_cleanup_and_shutdown() {
+        let sid = current_user_sid_string().expect("current user SID");
+        let exe = current_module_exe_path().expect("current exe path");
+        let unique_pipe = format!(
+            r"\\.\pipe\ObsidianShell_ElevatedHelper_Test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let disc_obs: Arc<Mutex<Option<(bool, usize, u32)>>> = Arc::new(Mutex::new(None));
+
+        let cfg = ServerConfig {
+            pipe_name: unique_pipe.clone(),
+            expected_sid: sid,
+            helper_exe: exe,
+            helper_version: "3.3.2".to_string(),
+            ephemeral: true,
+            parent_pid: None,
+            install_hooks: false,
+        };
+        let shut_srv = Arc::clone(&shutdown);
+        let obs_srv = Arc::clone(&disc_obs);
+        let srv_thread = std::thread::spawn(move || {
+            run_pipe_server_loop(cfg, shut_srv, Some(ready_tx), Some(obs_srv))
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server ready signal")
+            .expect("pipe server started cleanly");
+
+        // 1. Connect client, activate ETW + lock scan + hook relay, then abruptly close (broken pipe)
+        {
+            let client = HelperPipeClient::connect(&unique_pipe, None, None)
+                .expect("client connect #1");
+            let hs = client
+                .call(
+                    HelperRpcRequest::Handshake {
+                        protocol_version: 1,
+                        app_version: "3.3.2".to_string(),
+                        ui_pid: std::process::id(),
+                        watchdog_pid: 424242,
+                    },
+                    Duration::from_secs(2),
+                )
+                .expect("handshake ok");
+            assert!(matches!(hs, HelperRpcResult::HandshakeAck { ephemeral: true, .. }));
+
+            // Self-PID protection over real pipe
+            let self_kill = client.call(
+                HelperRpcRequest::KillPid {
+                    pid: std::process::id(),
+                },
+                Duration::from_secs(2),
+            );
+            assert!(matches!(self_kill, Err(HelperError::SelfProtected(_))));
+
+            let wd_kill = client.call(
+                HelperRpcRequest::KillPid { pid: 424242 },
+                Duration::from_secs(2),
+            );
+            assert!(matches!(wd_kill, Err(HelperError::SelfProtected(_))));
+
+            // Turn on ETW, lock scan, and relay then drop connection without stopping them
+            assert!(client
+                .call(HelperRpcRequest::StartEtwNet, Duration::from_secs(2))
+                .is_ok());
+            assert!(client
+                .call(
+                    HelperRpcRequest::ScanFileLocks {
+                        scan_id: 77,
+                        target: LockTarget::Port(3000),
+                        timeout_ms: Some(1000),
+                    },
+                    Duration::from_secs(2),
+                )
+                .is_ok());
+            assert!(client
+                .call(
+                    HelperRpcRequest::SetElevatedHookRelay {
+                        hotkey_mask: HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC,
+                        alttab_session_active: false,
+                    },
+                    Duration::from_secs(2),
+                )
+                .is_ok());
+        }
+
+        // Wait for server disconnect cleanup to observe zeroed ETW / lock scans / relay mask
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if disc_obs.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            *disc_obs.lock().unwrap(),
+            Some((false, 0, 0)),
+            "ERROR_BROKEN_PIPE must immediately clear ETW, active lock scans, and relay mask"
+        );
+
+        // 2. Reconnect with version mismatch -> restricted mode -> Ping & Shutdown succeed
+        let client2 =
+            HelperPipeClient::connect(&unique_pipe, None, None).expect("client connect #2");
+        let mm = client2.call(
+            HelperRpcRequest::Handshake {
+                protocol_version: 1,
+                app_version: "9.9.9".to_string(),
+                ui_pid: 1111,
+                watchdog_pid: 2222,
+            },
+            Duration::from_secs(2),
+        );
+        assert!(matches!(mm, Err(HelperError::VersionMismatch { .. })));
+
+        assert!(matches!(
+            client2.call(HelperRpcRequest::Ping, Duration::from_secs(2)),
+            Ok(HelperRpcResult::Pong { .. })
+        ));
+        assert!(matches!(
+            client2.call(
+                HelperRpcRequest::ManageTier3Sensor {
+                    action: Tier3SensorAction::Status,
+                    staged_paths: vec![],
+                },
+                Duration::from_secs(2),
+            ),
+            Ok(HelperRpcResult::Tier3SensorStatus { .. })
+        ));
+        assert!(matches!(
+            client2.call(HelperRpcRequest::StartEtwNet, Duration::from_secs(2)),
+            Err(HelperError::VersionMismatch { .. })
+        ));
+
+        // Graceful Shutdown terminates server loop cleanly
+        assert!(matches!(
+            client2.call(HelperRpcRequest::Shutdown, Duration::from_secs(2)),
+            Ok(HelperRpcResult::Ack { helper_pid: Some(_) })
+        ));
+        drop(client2);
+
+        let srv_res = srv_thread.join().expect("server thread joined");
+        assert!(srv_res.is_ok());
+    }
+
+    #[test]
+    fn reconnect_worker_decision_parks_idle_when_uninstalled_or_connected_and_backs_off_when_registered()
+    {
+        assert_eq!(
+            compute_reconnect_wait_decision(true, false, true, PIPE_CONNECT_RETRY_MS),
+            ReconnectWaitDecision::Stop
+        );
+        assert_eq!(
+            compute_reconnect_wait_decision(false, true, true, PIPE_CONNECT_RETRY_MS),
+            ReconnectWaitDecision::ParkIndefinitely
+        );
+        // Critical <0.5% idle CPU invariant: zero background polling when helper is not installed
+        assert_eq!(
+            compute_reconnect_wait_decision(false, false, false, PIPE_CONNECT_RETRY_MS),
+            ReconnectWaitDecision::ParkIndefinitely
+        );
+        // Bounded exponential backoff when helper task IS registered but pipe is disconnected
+        assert_eq!(
+            compute_reconnect_wait_decision(false, false, true, PIPE_CONNECT_RETRY_MS),
+            ReconnectWaitDecision::RetryAfterMs {
+                wait_ms: 1200,
+                next_backoff_ms: 2400
+            }
+        );
+        assert_eq!(
+            compute_reconnect_wait_decision(false, false, true, 20_000),
+            ReconnectWaitDecision::RetryAfterMs {
+                wait_ms: 20_000,
+                next_backoff_ms: PIPE_CONNECT_MAX_BACKOFF_MS
+            }
+        );
+    }
+}

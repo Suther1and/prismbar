@@ -1369,6 +1369,7 @@ export type SearchLaunchDispatch =
   | { command: 'refresh_indexes'; args: Record<string, never> }
   | { command: 'power_action'; args: { action: 'lock' | 'sleep' | 'reboot' | 'shutdown' } }
   | { command: 'open_settings'; args: Record<string, never> }
+  | { command: 'open_task_manager'; args: { section: 'processes'; subsystem: null } }
   | { command: 'paste_clipboard_entry'; args: { text: string } };
 
 export function resolveSearchLaunchPayload(
@@ -1415,6 +1416,12 @@ export function resolveSearchLaunchPayload(
       case 'shutdown':
         return { command: 'power_action', args: { action: item.commandId } };
       case 'task_manager':
+        if (platform !== 'macos' && !ctrlKey) {
+          return {
+            command: 'open_task_manager',
+            args: { section: 'processes', subsystem: null },
+          };
+        }
         return {
           command: 'launch_item',
           args: {

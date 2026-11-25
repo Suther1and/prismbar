@@ -70,6 +70,7 @@ import {
   launchNewWindow,
   minimizeOtherWindows,
   onEvent,
+  openTaskManager,
   refreshPeripheralBatteries,
   searchWeatherCities,
   seekMedia,
@@ -2956,12 +2957,7 @@ export const FlyoutView: React.FC = () => {
                 title="Диспетчер задач"
                 aria-label="Диспетчер задач"
                 onClick={() => {
-                  ipc('launch_item', {
-                    target: 'C:\\Windows\\System32\\Taskmgr.exe',
-                    args: null,
-                    asAdmin: false,
-                    closeStart: false,
-                  }).catch(() => {});
+                  openTaskManager('performance').catch(() => {});
                   close();
                 }}
               >
@@ -3548,15 +3544,7 @@ export const FlyoutView: React.FC = () => {
         key: 'taskmgr',
         label: 'Диспетчер задач',
         icon: <TaskmgrIcon />,
-        onActivate: () =>
-          runActionAndClose(
-            ipc('launch_item', {
-              target: 'C:\\Windows\\System32\\Taskmgr.exe',
-              args: null,
-              asAdmin: false,
-              closeStart: false,
-            }),
-          ),
+        onActivate: () => runActionAndClose(openTaskManager('processes')),
       },
       {
         key: 'bar-mode',

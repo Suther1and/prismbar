@@ -18,6 +18,7 @@ const IF_TYPE_WWANPP2: u32 = 244;
 
 const PING_COOLDOWN: Duration = Duration::from_secs(3);
 const PING_TIMEOUT: Duration = Duration::from_millis(1000);
+const NETWORK_CACHE_DEFAULT_TTL: Duration = Duration::from_millis(450);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -50,12 +51,18 @@ struct MonitorState {
     last_ping_at: Option<Instant>,
     cached_ping_ms: Option<u32>,
     cached_ping_host: String,
+    cached_snapshot: Option<(Instant, NetworkSnapshot)>,
 }
 
 static MONITOR_STATE: OnceLock<Mutex<MonitorState>> = OnceLock::new();
 
 fn state_lock() -> &'static Mutex<MonitorState> {
     MONITOR_STATE.get_or_init(|| Mutex::new(MonitorState::default()))
+}
+
+pub fn invalidate_network_cache() {
+    let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    st.cached_snapshot = None;
 }
 
 struct MibTableGuard(*mut MIB_IF_TABLE2);
@@ -260,6 +267,29 @@ fn measure_tcp_ping() -> Option<(u32, &'static str)> {
 }
 
 pub fn get_network_snapshot(probe_ping: bool) -> NetworkSnapshot {
+    get_network_snapshot_cached(probe_ping, NETWORK_CACHE_DEFAULT_TTL)
+}
+
+/// Shared single-source network sampler (`FR-25`, `AD-14`): serves cached `GetIfTable2` snapshot
+/// when another consumer (Task Manager, PrismBar taskbar, or Network flyout) already sampled
+/// within `max_age` and no fresh TCP ping probe is due.
+pub fn get_network_snapshot_cached(probe_ping: bool, max_age: Duration) -> NetworkSnapshot {
+    let now = Instant::now();
+    {
+        let st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let ping_due = probe_ping
+            && st
+                .last_ping_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= PING_COOLDOWN);
+        if !ping_due {
+            if let Some((captured_at, ref snap)) = st.cached_snapshot {
+                if now.saturating_duration_since(captured_at) < max_age {
+                    return snap.clone();
+                }
+            }
+        }
+    }
+
     let samples = collect_adapter_samples();
     let (online, kind, adapter_name, total_in, total_out) = summarize_adapter_samples(&samples);
     let now = Instant::now();
@@ -313,7 +343,7 @@ pub fn get_network_snapshot(probe_ping: bool) -> NetworkSnapshot {
         String::new()
     };
 
-    NetworkSnapshot {
+    let snapshot = NetworkSnapshot {
         online,
         kind: kind.to_string(),
         adapter_name: if adapter_name.is_empty() {
@@ -330,7 +360,13 @@ pub fn get_network_snapshot(probe_ping: bool) -> NetworkSnapshot {
         tx_bytes_per_sec,
         ping_ms,
         ping_host,
+    };
+
+    {
+        let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        st.cached_snapshot = Some((Instant::now(), snapshot.clone()));
     }
+    snapshot
 }
 
 #[cfg(test)]
@@ -408,8 +444,13 @@ mod tests {
 
     #[test]
     fn live_network_snapshot_non_probe_does_not_panic() {
+        invalidate_network_cache();
         let snap = get_network_snapshot(false);
         assert!(matches!(snap.kind.as_str(), "ethernet" | "wifi" | "offline"));
         assert!(!snap.ping_host.is_empty());
+
+        // Second call within TTL hits shared cache without re-querying GetIfTable2
+        let cached = get_network_snapshot_cached(false, Duration::from_secs(5));
+        assert_eq!(snap, cached);
     }
 }

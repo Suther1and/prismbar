@@ -816,6 +816,93 @@ pub enum PendingHandoff {
     InspectLock {
         target: LockTarget,
     },
+    OpenTaskManagerSection {
+        section: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subsystem: Option<String>,
+    },
+}
+
+/// Source of a global hotkey trigger for deduplication between Medium-IL hook and Elevated Helper relay (`AD-11` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyEventSource {
+    LocalMediumIl,
+    ElevatedHelperRelay,
+}
+
+/// Normalized hotkey trigger class participating in cross-source deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyRelayKind {
+    ToggleTaskManager,
+    AltTabStep { reverse: bool },
+    AltTabNavigate,
+    AltTabCommit,
+    AltTabCancel,
+}
+
+/// Action to take when `Ctrl+Shift+Esc` fires while evaluating current `task_manager` visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskManagerHotkeyAction {
+    Show,
+    Hide,
+    Focus,
+}
+
+/// Cross-source dedup window (ms) preventing duplicate fires when foreground elevation transitions
+/// between Medium-IL `WH_KEYBOARD_LL` and Elevated Helper relay.
+pub const HOTKEY_RELAY_DEDUP_WINDOW_MS: u64 = 140;
+
+#[derive(Debug, Default, Clone)]
+pub struct HotkeyRelayDeduplicator {
+    last_relay_event_id: u64,
+    last_toggle_tm: Option<(HotkeyEventSource, u64)>,
+    last_alttab_step: Option<(HotkeyEventSource, u64)>,
+}
+
+impl HotkeyRelayDeduplicator {
+    pub fn reset_relay_session(&mut self) {
+        self.last_relay_event_id = 0;
+    }
+
+    pub fn accept(
+        &mut self,
+        source: HotkeyEventSource,
+        kind: HotkeyRelayKind,
+        relay_event_id: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        if source == HotkeyEventSource::ElevatedHelperRelay {
+            let Some(eid) = relay_event_id else {
+                return false;
+            };
+            if eid == 0 || eid <= self.last_relay_event_id {
+                return false;
+            }
+            self.last_relay_event_id = eid;
+        }
+
+        let slot = match kind {
+            HotkeyRelayKind::ToggleTaskManager => Some(&mut self.last_toggle_tm),
+            HotkeyRelayKind::AltTabStep { .. } => Some(&mut self.last_alttab_step),
+            HotkeyRelayKind::AltTabNavigate
+            | HotkeyRelayKind::AltTabCommit
+            | HotkeyRelayKind::AltTabCancel => None,
+        };
+
+        if let Some(slot) = slot {
+            if let Some((prev_src, prev_ms)) = *slot {
+                if prev_src != source
+                    && now_ms >= prev_ms
+                    && now_ms.saturating_sub(prev_ms) < HOTKEY_RELAY_DEDUP_WINDOW_MS
+                {
+                    return false;
+                }
+            }
+            *slot = Some((source, now_ms));
+        }
+
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -859,6 +946,7 @@ pub struct WindowCoordinator {
     start_target_monitor: Option<String>,
     pending_handoffs: HashMap<String, PendingHandoff>,
     managed_windows: HashMap<String, ManagedWindowRecord>,
+    hotkey_relay_dedup: HotkeyRelayDeduplicator,
 }
 
 impl WindowCoordinator {
@@ -1065,6 +1153,34 @@ impl WindowCoordinator {
 
     pub fn peek_pending_handoff(&self, label: &str) -> Option<&PendingHandoff> {
         self.pending_handoffs.get(label)
+    }
+
+    pub fn reset_helper_relay_session(&mut self) {
+        self.hotkey_relay_dedup.reset_relay_session();
+    }
+
+    pub fn accept_hotkey_event(
+        &mut self,
+        source: HotkeyEventSource,
+        kind: HotkeyRelayKind,
+        relay_event_id: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        self.hotkey_relay_dedup
+            .accept(source, kind, relay_event_id, now_ms)
+    }
+
+    pub fn decide_task_manager_hotkey_action(
+        &self,
+        repeat_press_hides: bool,
+    ) -> TaskManagerHotkeyAction {
+        if !self.is_window_visible("task_manager") {
+            TaskManagerHotkeyAction::Show
+        } else if repeat_press_hides {
+            TaskManagerHotkeyAction::Hide
+        } else {
+            TaskManagerHotkeyAction::Focus
+        }
     }
 
     pub fn is_start_open(&self) -> bool {
@@ -3703,5 +3819,78 @@ mod tests {
             serde_json::from_value::<PendingHandoff>(lock_path_json).unwrap(),
             lock_path
         );
+
+        let open_tm = PendingHandoff::OpenTaskManagerSection {
+            section: "performance".to_string(),
+            subsystem: Some("gpu".to_string()),
+        };
+        let open_tm_json = serde_json::to_value(&open_tm).unwrap();
+        assert_eq!(open_tm_json["kind"], "open_task_manager_section");
+        assert_eq!(open_tm_json["section"], "performance");
+        assert_eq!(open_tm_json["subsystem"], "gpu");
+        assert_eq!(
+            serde_json::from_value::<PendingHandoff>(open_tm_json).unwrap(),
+            open_tm
+        );
+    }
+
+    #[test]
+    fn helper_hotkey_relay_dedup_and_task_manager_repeat_press_rules() {
+        let mut coord = WindowCoordinator::new();
+        assert_eq!(
+            coord.decide_task_manager_hotkey_action(true),
+            TaskManagerHotkeyAction::Show
+        );
+        coord.show_shell_window("task_manager").unwrap();
+        assert_eq!(
+            coord.decide_task_manager_hotkey_action(true),
+            TaskManagerHotkeyAction::Hide
+        );
+        assert_eq!(
+            coord.decide_task_manager_hotkey_action(false),
+            TaskManagerHotkeyAction::Focus
+        );
+
+        // Reject zero or replayed monotonic helper event IDs
+        assert!(!coord.accept_hotkey_event(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::ToggleTaskManager,
+            Some(0),
+            1000,
+        ));
+        assert!(coord.accept_hotkey_event(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::ToggleTaskManager,
+            Some(1),
+            1000,
+        ));
+        assert!(!coord.accept_hotkey_event(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::ToggleTaskManager,
+            Some(1),
+            1500,
+        ));
+        // Cross-source local duplicate within 140ms is dropped
+        assert!(!coord.accept_hotkey_event(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::ToggleTaskManager,
+            None,
+            1050,
+        ));
+        // After dedup window, local fires cleanly
+        assert!(coord.accept_hotkey_event(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::ToggleTaskManager,
+            None,
+            1200,
+        ));
+        // Reconnecting helper resets monotonic ID sequence cleanly
+        coord.reset_helper_relay_session();
+        assert!(coord.accept_hotkey_event(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::ToggleTaskManager,
+            Some(1),
+            1500,
+        ));
     }
 }

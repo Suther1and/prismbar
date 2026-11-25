@@ -113,8 +113,10 @@ pub const HOTKEY_MASK_ANY_WIN_CHORD: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
     | HOTKEY_MASK_CLIPBOARD_WIN_V;
-pub const HOTKEY_MASK_DEFAULT: u32 =
-    HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X | HOTKEY_MASK_EXPLORER_WIN_E;
+pub const HOTKEY_MASK_DEFAULT: u32 = HOTKEY_MASK_START_WIN
+    | HOTKEY_MASK_WIN_X
+    | HOTKEY_MASK_EXPLORER_WIN_E
+    | HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC;
 pub const HOTKEY_MASK_ALL: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_WIN_X
     | HOTKEY_MASK_EXPLORER_WIN_E
@@ -174,7 +176,13 @@ static ALTTAB_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LATCHED_MODIFIERS_MASK: AtomicU8 = AtomicU8::new(0);
 static EMERGENCY_LL_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static WINDOW_GLIDE_GEN: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_PID: AtomicU32 = AtomicU32::new(0);
 static CLEAN_EXIT_EVENT: Mutex<Option<CleanExitEventGuard>> = Mutex::new(None);
+
+/// Returns the PID of the spawned `--watchdog` companion process (0 if not spawned).
+pub fn watchdog_pid() -> u32 {
+    WATCHDOG_PID.load(Ordering::Acquire)
+}
 
 fn overlay_orig_wndprocs() -> &'static Mutex<HashMap<isize, isize>> {
     OVERLAY_ORIG_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1305,6 +1313,46 @@ pub fn set_desktop_window_visible(hwnd_raw: isize, visible: bool, always_on_top:
         } else {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+    }
+}
+
+/// Surfaces a desktop window cleanly above fullscreen/borderless apps (`Ctrl+Shift+Esc` over games)
+/// without leaving a non-Always-on-Top window permanently pinned topmost (`AD-9`, `AD-11`).
+pub fn bring_desktop_window_over_fullscreen(hwnd_raw: isize, always_on_top: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
+        );
+        if !always_on_top {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+        }
+        force_focus_window(hwnd_raw);
     }
 }
 
@@ -2732,7 +2780,9 @@ pub fn spawn_watchdog(work_area: Option<PixelRect>) {
         if let Some(rect) = work_area.filter(|r| is_valid_rect(*r)) {
             cmd.arg("--workarea").arg(format_workarea_arg(rect));
         }
-        let _ = cmd.creation_flags(CREATE_NO_WINDOW).spawn();
+        if let Ok(child) = cmd.creation_flags(CREATE_NO_WINDOW).spawn() {
+            WATCHDOG_PID.store(child.id(), Ordering::Release);
+        }
     }
 }
 
