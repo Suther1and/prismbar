@@ -22,6 +22,8 @@ pub mod network_monitor;
 #[cfg(target_os = "windows")]
 pub mod quick_toggles;
 #[cfg(target_os = "windows")]
+pub mod sensors;
+#[cfg(target_os = "windows")]
 pub mod system_widgets;
 #[cfg(target_os = "windows")]
 pub mod telemetry;
@@ -981,17 +983,198 @@ fn sample_telemetry_with_icon_sources(state: &AppState) -> TelemetryState {
     telem
 }
 
+#[derive(Default)]
+struct SensorPollCache {
+    nvme: Option<(std::time::Instant, Vec<sensors::NvmeDriveTemp>)>,
+    acpi: Option<(std::time::Instant, Option<f32>)>,
+    tier2: Option<(std::time::Instant, Option<sensors::Tier2BridgeReading>)>,
+    tier3_status: Option<(std::time::Instant, sensors::Tier3SensorStatusInfo)>,
+    tier3_cpu: Option<(std::time::Instant, Option<(f32, String)>)>,
+}
+
+static SENSOR_POLL_CACHE: std::sync::OnceLock<Mutex<SensorPollCache>> = std::sync::OnceLock::new();
+
+fn invalidate_sensor_poll_cache() {
+    if let Some(lock) = SENSOR_POLL_CACHE.get() {
+        *lock_unpoisoned(lock) = SensorPollCache::default();
+    }
+}
+
+fn sample_sensor_layer_cached(
+    state: &AppState,
+    force_refresh: bool,
+) -> sensors::SensorLayerSnapshot {
+    let requested_tier = {
+        let cfg = lock_unpoisoned(&state.config);
+        sensors::SensorTierMode::parse(&cfg.task_manager.sensor_tier)
+    };
+    let helper_ready = helper_ready_for_rpc(state);
+    let cache_lock = SENSOR_POLL_CACHE.get_or_init(|| Mutex::new(SensorPollCache::default()));
+
+    let (need_nvme, cached_nvme, need_acpi, cached_acpi, need_t2, cached_t2, need_t3_st, cached_t3_st) = {
+        let g = lock_unpoisoned(cache_lock);
+        let need_nvme = helper_ready
+            && (force_refresh
+                || g.nvme
+                    .as_ref()
+                    .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(5)));
+        let need_acpi = force_refresh
+            || g.acpi
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(2));
+        let need_t2 = requested_tier != sensors::SensorTierMode::Tier1
+            && (force_refresh
+                || g.tier2
+                    .as_ref()
+                    .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(900)));
+        let need_t3_st = helper_ready
+            && (force_refresh
+                || g.tier3_status
+                    .as_ref()
+                    .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(8)));
+        (
+            need_nvme,
+            if helper_ready {
+                g.nvme.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            need_acpi,
+            g.acpi.as_ref().and_then(|(_, v)| *v),
+            need_t2,
+            g.tier2.as_ref().and_then(|(_, v)| v.clone()),
+            need_t3_st,
+            if helper_ready {
+                g.tier3_status
+                    .as_ref()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default()
+            } else {
+                sensors::Tier3SensorStatusInfo::default()
+            },
+        )
+    };
+
+    let nvme_temps = if !helper_ready {
+        Vec::new()
+    } else if need_nvme {
+        state
+            .helper
+            .read_nvme_temps_if_connected()
+            .into_iter()
+            .map(|r| sensors::NvmeDriveTemp {
+                drive_index: r.drive_index,
+                model: if r.model.is_empty() {
+                    format!("NVMe #{}", r.drive_index)
+                } else {
+                    r.model
+                },
+                temp_c: r.temp_c,
+            })
+            .collect()
+    } else {
+        cached_nvme
+    };
+
+    let acpi_cpu = if need_acpi {
+        sensors::probe_acpi_cpu_temp()
+    } else {
+        cached_acpi
+    };
+
+    let tier2_reading = if requested_tier == sensors::SensorTierMode::Tier1 {
+        None
+    } else if need_t2 {
+        sensors::probe_tier2_bridges()
+    } else {
+        cached_t2
+    };
+
+    let tier3_status = if need_t3_st {
+        if helper_ready {
+            state
+                .helper
+                .manage_tier3_sensor(elevated_helper::Tier3SensorAction::Status, Vec::new())
+                .unwrap_or_default()
+        } else {
+            sensors::Tier3SensorStatusInfo::default()
+        }
+    } else {
+        cached_t3_st
+    };
+
+    let tier3_cpu = if requested_tier == sensors::SensorTierMode::Tier3
+        && helper_ready
+        && tier3_status.active
+    {
+        let need_t3_cpu = {
+            let g = lock_unpoisoned(cache_lock);
+            force_refresh
+                || g.tier3_cpu
+                    .as_ref()
+                    .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(850))
+        };
+        if need_t3_cpu {
+            let read = state.helper.read_tier3_cpu_temp_if_connected();
+            lock_unpoisoned(cache_lock).tier3_cpu = Some((std::time::Instant::now(), read.clone()));
+            read
+        } else {
+            lock_unpoisoned(cache_lock)
+                .tier3_cpu
+                .as_ref()
+                .and_then(|(_, v)| v.clone())
+        }
+    } else {
+        None
+    };
+
+    {
+        let mut g = lock_unpoisoned(cache_lock);
+        let now = std::time::Instant::now();
+        if !helper_ready {
+            g.nvme = None;
+            g.tier3_cpu = None;
+            g.tier3_status = None;
+        } else if need_nvme {
+            g.nvme = Some((now, nvme_temps.clone()));
+        }
+        if need_acpi {
+            g.acpi = Some((now, acpi_cpu));
+        }
+        if need_t2 {
+            g.tier2 = Some((now, tier2_reading.clone()));
+        }
+        if helper_ready && need_t3_st {
+            g.tier3_status = Some((now, tier3_status.clone()));
+        }
+    }
+
+    sensors::assemble_sensor_layer_snapshot(
+        requested_tier,
+        acpi_cpu,
+        nvme_temps,
+        tier2_reading,
+        tier3_cpu,
+        tier3_status,
+    )
+}
+
 fn sample_unified_telemetry_with_icon_sources(
     state: &AppState,
     min_interval: std::time::Duration,
-    nvme_temp_c: Option<i32>,
+    force_sensors: bool,
 ) -> UnifiedTelemetrySnapshot {
     let pid_to_hwnd = {
         let groups = lock_unpoisoned(&state.last_window_groups);
         build_pid_to_hwnd_map(&groups)
     };
-    let (snap, sources) =
-        CollectorService::sample_unified(&state.icon_cache, &pid_to_hwnd, min_interval, nvme_temp_c);
+    let sensor_snap = sample_sensor_layer_cached(state, force_sensors);
+    let (snap, sources) = CollectorService::sample_unified_with_sensors(
+        &state.icon_cache,
+        &pid_to_hwnd,
+        min_interval,
+        sensor_snap,
+    );
     state.register_icon_sources(sources);
     snap
 }
@@ -3673,6 +3856,7 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         st.explorer_services.suspend_all();
     } else if label == "task_manager" {
         st.tm_poller.set_active(false);
+        telemetry::clear_performance_history();
         sync_task_manager_etw_desired(&st);
     }
     let _ = app.emit_to(
@@ -4191,12 +4375,17 @@ fn set_task_manager_settings(
     state: State<AppState>,
     patch: TaskManagerSettingsPatch,
 ) -> Result<TestBarConfig, String> {
+    let sensor_tier_changed = patch.sensor_tier.is_some();
     let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
         config::set_task_manager_settings(cfg, patch.clone())
     })?;
     state
         .tm_poller
         .set_poll_interval_ms(updated.task_manager.poll_interval_ms);
+    if sensor_tier_changed {
+        invalidate_sensor_poll_cache();
+        state.tm_poller.request_immediate_tick();
+    }
     sync_task_manager_etw_desired(&state);
     Ok(updated)
 }
@@ -4208,21 +4397,121 @@ async fn get_unified_telemetry(
 ) -> Result<UnifiedTelemetrySnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let ttl = if force_refresh.unwrap_or(false) {
+        let force = force_refresh.unwrap_or(false);
+        let ttl = if force {
             std::time::Duration::ZERO
         } else {
             std::time::Duration::from_millis(450)
         };
-        let nvme_temp = state
-            .helper
-            .read_nvme_temps_if_connected()
-            .into_iter()
-            .next()
-            .map(|r| r.temp_c);
-        sample_unified_telemetry_with_icon_sources(&state, ttl, nvme_temp)
+        let snap = sample_unified_telemetry_with_icon_sources(&state, ttl, force);
+        if lock_unpoisoned(&state.coordinator).is_window_visible("task_manager")
+            && telemetry::get_performance_history_snapshot().is_empty()
+        {
+            telemetry::push_performance_history(snap.clone());
+        }
+        snap
     })
     .await
     .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+fn get_performance_history() -> Vec<UnifiedTelemetrySnapshot> {
+    telemetry::get_performance_history_snapshot()
+}
+
+#[tauri::command]
+async fn reset_network_session(app: AppHandle) -> Result<network_monitor::NetworkSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap = network_monitor::reset_network_session();
+        app.state::<AppState>().tm_poller.request_immediate_tick();
+        snap
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn get_sensor_layer_status(app: AppHandle) -> Result<sensors::SensorLayerSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        sample_sensor_layer_cached(&state, true)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn install_tier3_sensor(app: AppHandle) -> Result<sensors::Tier3SensorStatusInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if !helper_ready_for_rpc(&state) {
+            return Err(
+                "Для установки модуля PawnIO требуется запущенный Привилегированный помощник"
+                    .to_string(),
+            );
+        }
+        // Medium-IL downloads pinned official PawnIO v2.2.0 & PawnIO.Modules v0.2.12 via HTTPS WinHTTP
+        let artifacts = sensors::download_tier3_artifacts_to_temp()?;
+        let paths = vec![
+            artifacts.setup_path.to_string_lossy().to_string(),
+            artifacts.modules_zip_path.to_string_lossy().to_string(),
+        ];
+        // Elevated Helper copies into admin-ACL staging, re-verifies SHA-256 + WinVerifyTrust, installs silently
+        let status = state
+            .helper
+            .manage_tier3_sensor(elevated_helper::Tier3SensorAction::Install, paths)
+            .map_err(|e| e.to_russian_message())?;
+        drop(artifacts);
+
+        if status.active || status.installed {
+            let _ = mutate_config_and_emit(&app, &state, |cfg| {
+                config::set_task_manager_settings(
+                    cfg,
+                    config::TaskManagerSettingsPatch {
+                        sensor_tier: Some("tier3".to_string()),
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+        invalidate_sensor_poll_cache();
+        state.tm_poller.request_immediate_tick();
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn uninstall_tier3_sensor(app: AppHandle) -> Result<sensors::Tier3SensorStatusInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if !helper_ready_for_rpc(&state) {
+            return Err(
+                "Для удаления модуля PawnIO требуется запущенный Привилегированный помощник"
+                    .to_string(),
+            );
+        }
+        let status = state
+            .helper
+            .manage_tier3_sensor(elevated_helper::Tier3SensorAction::Uninstall, Vec::new())
+            .map_err(|e| e.to_russian_message())?;
+        let _ = mutate_config_and_emit(&app, &state, |cfg| {
+            config::set_task_manager_settings(
+                cfg,
+                config::TaskManagerSettingsPatch {
+                    sensor_tier: Some("tier2".to_string()),
+                    ..Default::default()
+                },
+            )
+        });
+        invalidate_sensor_poll_cache();
+        state.tm_poller.request_immediate_tick();
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 fn helper_error_to_action_result(err: HelperError) -> ProcessActionResult {
@@ -8486,6 +8775,11 @@ pub fn run(hide_native: bool) {
             open_native_task_manager,
             set_task_manager_settings,
             get_unified_telemetry,
+            get_performance_history,
+            reset_network_session,
+            get_sensor_layer_status,
+            install_tier3_sensor,
+            uninstall_tier3_sensor,
             get_task_manager_processes,
             get_process_details,
             tm_soft_close_process,
@@ -9256,13 +9550,17 @@ pub fn run(hide_native: bool) {
                 },
                 move |status| {
                     let st = h_helper_status.state::<AppState>();
-                    let is_new_connection = {
+                    let (is_new_connection, conn_changed) = {
                         let mut prev = lock_unpoisoned(&prev_helper_conn);
                         let cur = (status.connected, status.helper_pid);
+                        let changed = prev.0 != cur.0 || prev.1 != cur.1;
                         let fresh = status.connected && (!prev.0 || prev.1 != status.helper_pid);
                         *prev = cur;
-                        fresh
+                        (fresh, changed)
                     };
+                    if conn_changed {
+                        invalidate_sensor_poll_cache();
+                    }
                     if is_new_connection {
                         lock_unpoisoned(&st.coordinator).reset_helper_relay_session();
                         sync_task_manager_etw_desired(&st);
@@ -9284,36 +9582,11 @@ pub fn run(hide_native: bool) {
                 .name("prismbar-tm-poller".to_string())
                 .spawn(move || {
                     let mut last_force_seq = 0u64;
-                    let mut cached_nvme: Option<(std::time::Instant, Option<i32>)> = None;
                     while let Some(interval_ms) = tm_poller_bg.wait_next_tick(&mut last_force_seq) {
                         let st = h_tm.state::<AppState>();
                         if !lock_unpoisoned(&st.coordinator).is_window_visible("task_manager") {
                             continue;
                         }
-                        let helper_ready = {
-                            let hs = st.helper.status();
-                            hs.connected && !hs.version_mismatch
-                        };
-                        let nvme_temp = if helper_ready {
-                            let need_probe = cached_nvme
-                                .map(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(5))
-                                .unwrap_or(true);
-                            if need_probe {
-                                let reading = st
-                                    .helper
-                                    .read_nvme_temps_if_connected()
-                                    .into_iter()
-                                    .next()
-                                    .map(|r| r.temp_c);
-                                cached_nvme = Some((std::time::Instant::now(), reading));
-                                reading
-                            } else {
-                                cached_nvme.and_then(|(_, t)| t)
-                            }
-                        } else {
-                            cached_nvme = None;
-                            None
-                        };
                         let ttl_ms = if interval_ms == 0 {
                             450
                         } else {
@@ -9322,8 +9595,9 @@ pub fn run(hide_native: bool) {
                         let snap = sample_unified_telemetry_with_icon_sources(
                             &st,
                             std::time::Duration::from_millis(ttl_ms),
-                            nvme_temp,
+                            false,
                         );
+                        telemetry::push_performance_history(snap.clone());
                         let procs_snap = sample_processes_with_icon_sources(
                             &st,
                             std::time::Duration::from_millis(ttl_ms),

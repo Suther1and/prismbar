@@ -3,15 +3,28 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { TaskManagerView } from '../components/taskmanager/TaskManagerView';
 import {
+  PerformanceWorkspace,
+  Tier3OptInModal,
+} from '../components/taskmanager/PerformanceWorkspace';
+import {
+  buildPerformanceChartSeries,
   buildProcessRows,
   buildTelemetryStripCells,
+  buildTopConsumersForSubsystem,
   createMockHelperStatus,
+  createMockPerformanceHistory,
   createMockProcessesSnapshot,
+  createMockSensorLayer,
   createMockUnifiedTelemetry,
   cycleTaskManagerSection,
   deriveHelperViewModel,
+  deriveSensorTierSummary,
   filterTopProcesses,
+  formatBytesTotalRu,
+  formatClockMhzRu,
   formatDiskThroughput,
+  formatFanRpmRu,
+  formatLinkSpeedRu,
   formatMemoryMbRu,
   formatNetworkSpeedRu,
   formatPollIntervalLabel,
@@ -22,17 +35,21 @@ import {
   formatRamPairRu,
   formatTempHonest,
   formatUptimeRu,
+  formatWattsRu,
   isCriticalOsProcess,
   isUngroupedCliProcess,
   normalizePollIntervalMs,
   normalizeProcessesViewMode,
+  normalizeSensorTierMode,
   normalizeTaskManagerSection,
   normalizeTaskManagerSubsystem,
   reconcileFrozenProcessRows,
   reduceTaskManagerHandoff,
+  resolveChartCrosshair,
   resolveProcessTargetForFocus,
   resolveTaskManagerShortcut,
   SAFE_PROCESS_PRIORITIES,
+  selectPrimaryGpuIndex,
   TASK_MANAGER_SECTIONS,
 } from './taskManagerLogic';
 import { computeVirtualListRange } from './fileExplorerLogic';
@@ -554,5 +571,365 @@ describe('Story 3.2 — Processes workspace groups, CLI ungrouping, :port search
       'TCP :3000',
     );
     expect(formatPortsSummary([])).toBe('—');
+  });
+});
+
+describe('Story 3.3 — Performance workspace, 60s crosshair charts, multi-GPU & 3-tier Sensor Layer', () => {
+  it('shows primary dGPU % + VRAM + temp in the flat 5-metric strip and selects dGPU before iGPU', () => {
+    const tel = createMockUnifiedTelemetry(true, 'tier2_hwinfo');
+    expect(tel.gpus && tel.gpus.length).toBeGreaterThanOrEqual(2);
+    expect(selectPrimaryGpuIndex(tel.gpus)).toBe(0);
+    // Even if iGPU appears first, selectPrimaryGpuIndex chooses the discrete GPU
+    const reversed = [...(tel.gpus ?? [])].reverse();
+    expect(selectPrimaryGpuIndex(reversed)).toBe(reversed.length - 1);
+
+    const cells = buildTelemetryStripCells(tel, true);
+    expect(cells).toHaveLength(5);
+    // GPU cell includes load %, VRAM pair, and temperature
+    expect(cells[2].value).toContain('%');
+    expect(cells[2].value).toContain('ГБ');
+    expect(cells[2].value).toContain('°C');
+    // CPU cell reflects real Tier 2 HWiNFO temp when present
+    expect(cells[0].value).toContain('°C');
+    // Disk cell shows NVMe temp when elevated
+    expect(cells[3].value).toContain('41°C');
+  });
+
+  it('builds 1-sample and 60-sample crosshair chart series with zero NaN and clamped tooltips', () => {
+    const hist = createMockPerformanceHistory(true, 'tier2_hwinfo', 60);
+    const single = [hist[hist.length - 1]];
+
+    for (const sub of ['cpu', 'ram', 'gpu', 'disk', 'net'] as const) {
+      const s60 = buildPerformanceChartSeries({ history: hist, subsystem: sub, gpuIndex: 0 });
+      expect(s60.points).toHaveLength(60);
+      expect(s60.linePath).not.toContain('NaN');
+      expect(s60.areaPath).not.toContain('NaN');
+      if (s60.secondaryLinePath) {
+        expect(s60.secondaryLinePath).not.toContain('NaN');
+      }
+
+      // Single sample stays valid and renders flat line without NaN
+      const s1 = buildPerformanceChartSeries({ history: single, subsystem: sub, gpuIndex: 0 });
+      expect(s1.points).toHaveLength(1);
+      expect(s1.linePath).not.toContain('NaN');
+      expect(s1.areaPath).not.toContain('NaN');
+
+      // Crosshair at far left (0.0), middle (0.5), and far right (1.0) clamps strictly within bounds
+      for (const rel of [0, 0.5, 1]) {
+        const hit = resolveChartCrosshair(s60, rel, 640, 168);
+        expect(hit).not.toBeNull();
+        expect(hit!.tooltipLeftPx).toBeGreaterThanOrEqual(8);
+        expect(hit!.tooltipLeftPx).toBeLessThanOrEqual(640 - 168 - 8);
+      }
+    }
+
+    // Empty history stays safe
+    const empty = buildPerformanceChartSeries({ history: [], subsystem: 'cpu' });
+    expect(empty.points).toHaveLength(0);
+    expect(resolveChartCrosshair(empty, 0.5, 600)).toBeNull();
+
+    // Disk & Net include dual secondary series
+    const diskSeries = buildPerformanceChartSeries({ history: hist, subsystem: 'disk' });
+    expect(diskSeries.secondaryLabel).toBe('Запись');
+    expect(diskSeries.secondaryLinePath).toBeTruthy();
+
+    const netSeries = buildPerformanceChartSeries({ history: hist, subsystem: 'net' });
+    expect(netSeries.secondaryLabel).toBe('Отдача');
+    expect(netSeries.secondaryLinePath).toBeTruthy();
+  });
+
+  it('computes grouped Top-3 consumers per subsystem while keeping CLI tools ungrouped', () => {
+    const tel = createMockUnifiedTelemetry(true, 'tier2_hwinfo');
+    const procs = createMockProcessesSnapshot(true, 180).processes;
+
+    const cpuTop = buildTopConsumersForSubsystem('cpu', tel, procs, 3);
+    expect(cpuTop).toHaveLength(3);
+    expect(cpuTop[0].pid).toBeGreaterThan(0);
+
+    const ramTop = buildTopConsumersForSubsystem('ram', tel, procs, 3);
+    expect(ramTop).toHaveLength(3);
+    // Chrome processes are grouped together with count > 1
+    const chromeGroup = ramTop.find((c) => c.name.toLowerCase().includes('chrome'));
+    expect(chromeGroup?.count).toBeGreaterThan(1);
+
+    // CLI node.exe processes remain ungrouped (count === 1)
+    const cliOnly = procs.filter((p) => p.rawName.toLowerCase() === 'node.exe');
+    const cliTop = buildTopConsumersForSubsystem('cpu', tel, cliOnly, 3);
+    expect(cliTop.length).toBeGreaterThanOrEqual(2);
+    expect(cliTop.every((c) => c.count === 1)).toBe(true);
+
+    const gpuTop = buildTopConsumersForSubsystem('gpu', tel, procs, 3);
+    expect(gpuTop.length).toBeGreaterThan(0);
+    const diskTop = buildTopConsumersForSubsystem('disk', tel, procs, 3);
+    expect(diskTop.length).toBeGreaterThan(0);
+    const netTop = buildTopConsumersForSubsystem('net', tel, procs, 3);
+    expect(netTop.length).toBeGreaterThan(0);
+  });
+
+  it('formats RU telemetry units and derives honest 3-tier sensor summaries', () => {
+    expect(normalizeSensorTierMode('TIER3')).toBe('tier3');
+    expect(normalizeSensorTierMode('invalid')).toBe('tier2');
+    expect(formatLinkSpeedRu(2_500_000_000)).toBe('2.5 Гбит/с');
+    expect(formatLinkSpeedRu(100_000_000)).toBe('100 Мбит/с');
+    expect(formatLinkSpeedRu(null)).toBe('—');
+    expect(formatBytesTotalRu(0)).toBe('0 Б');
+    expect(formatBytesTotalRu(1_536 * 1024 * 1024)).toBe('1.50 ГБ');
+    expect(formatFanRpmRu(1120)).toBe('1 120 об/мин');
+    expect(formatFanRpmRu(null)).toBe('—');
+    expect(formatWattsRu(142.4)).toBe('142 Вт');
+    expect(formatWattsRu(null)).toBe('—');
+    expect(formatClockMhzRu(2580)).toBe('2 580 МГц');
+    expect(formatClockMhzRu(null)).toBe('—');
+
+    const sTier1 = deriveSensorTierSummary(createMockSensorLayer(false, 'tier1'), 'tier1', false);
+    expect(sTier1.badgeLabel).toBe('Штатные (Уровень 1)');
+    expect(sTier1.showCpuSourceLink).toBe(true);
+
+    const sTier2Absent = deriveSensorTierSummary(
+      createMockSensorLayer(false, 'tier2_absent'),
+      'tier2',
+      false,
+    );
+    expect(sTier2Absent.showCpuSourceLink).toBe(true);
+    expect(sTier2Absent.showUninstallPawnIo).toBe(false);
+
+    const sTier2Hwinfo = deriveSensorTierSummary(
+      createMockSensorLayer(true, 'tier2_hwinfo'),
+      'tier2',
+      true,
+    );
+    expect(sTier2Hwinfo.badgeLabel).toContain('HWiNFO');
+    expect(sTier2Hwinfo.showCpuSourceLink).toBe(false);
+
+    const sTier3 = deriveSensorTierSummary(
+      createMockSensorLayer(true, 'tier3_pawnio'),
+      'tier3',
+      true,
+    );
+    expect(sTier3.badgeLabel).toContain('PawnIO');
+    expect(sTier3.showUninstallPawnIo).toBe(true);
+    expect(sTier3.showRebootRequired).toBe(false);
+
+    const sTier3Reboot = deriveSensorTierSummary(
+      createMockSensorLayer(true, 'tier3_reboot'),
+      'tier3',
+      true,
+    );
+    expect(sTier3Reboot.showRebootRequired).toBe(true);
+    expect(sTier3Reboot.showUninstallPawnIo).toBe(true);
+  });
+
+  it('SSR renders PerformanceWorkspace (all subsystems) & Tier3OptInModal with zero WinRing0 and zero emoji', () => {
+    const hist = createMockPerformanceHistory(true, 'tier2_hwinfo', 60);
+    const tel = hist[hist.length - 1];
+    const procs = createMockProcessesSnapshot(true, 120).processes;
+    const noop = () => {};
+
+    const cpuHtml = renderToStaticMarkup(
+      React.createElement(PerformanceWorkspace, {
+        subsystem: 'cpu',
+        onSelectSubsystem: noop,
+        pollIntervalMs: 1000,
+        onChangePollInterval: noop,
+        telemetry: tel,
+        history: hist,
+        processes: procs,
+        elevatedReady: true,
+        windowVisible: true,
+        sensorTierSetting: 'tier2',
+        sensorBusy: false,
+        tier3ModalOpen: false,
+        tier3Error: null,
+        onOpenTier3Modal: noop,
+        onCloseTier3Modal: noop,
+        onSelectSensorTier: noop,
+        onConfirmInstallTier3: noop,
+        onUninstallTier3: noop,
+        onResetNetworkSession: noop,
+        onFocusProcess: noop,
+        onOpenHelperPanel: noop,
+      }),
+    );
+    expect(cpuHtml).toContain('data-testid="cpu-core-grid"');
+    expect(cpuHtml).toContain('Слой датчиков');
+    expect(cpuHtml).toContain('Штатные');
+    expect(cpuHtml).toContain('Расширенные');
+    expect(cpuHtml).toContain('Полные');
+    expect(cpuHtml.toLowerCase()).not.toContain('winring0');
+    expect(cpuHtml).not.toMatch(/\p{Extended_Pictographic}/u);
+
+    const gpuHtml = renderToStaticMarkup(
+      React.createElement(PerformanceWorkspace, {
+        subsystem: 'gpu',
+        onSelectSubsystem: noop,
+        pollIntervalMs: 1000,
+        onChangePollInterval: noop,
+        telemetry: tel,
+        history: hist,
+        processes: procs,
+        elevatedReady: true,
+        windowVisible: true,
+        sensorTierSetting: 'tier2',
+        sensorBusy: false,
+        tier3ModalOpen: false,
+        tier3Error: null,
+        onOpenTier3Modal: noop,
+        onCloseTier3Modal: noop,
+        onSelectSensorTier: noop,
+        onConfirmInstallTier3: noop,
+        onUninstallTier3: noop,
+        onResetNetworkSession: noop,
+        onFocusProcess: noop,
+        onOpenHelperPanel: noop,
+      }),
+    );
+    expect(gpuHtml).toContain('data-testid="multi-gpu-selector"');
+    expect(gpuHtml).toContain('RTX 4080');
+    expect(gpuHtml).toContain('Radeon Graphics');
+
+    const netHtml = renderToStaticMarkup(
+      React.createElement(PerformanceWorkspace, {
+        subsystem: 'net',
+        onSelectSubsystem: noop,
+        pollIntervalMs: 1000,
+        onChangePollInterval: noop,
+        telemetry: tel,
+        history: hist,
+        processes: procs,
+        elevatedReady: true,
+        windowVisible: true,
+        sensorTierSetting: 'tier2',
+        sensorBusy: false,
+        tier3ModalOpen: false,
+        tier3Error: null,
+        onOpenTier3Modal: noop,
+        onCloseTier3Modal: noop,
+        onSelectSensorTier: noop,
+        onConfirmInstallTier3: noop,
+        onUninstallTier3: noop,
+        onResetNetworkSession: noop,
+        onFocusProcess: noop,
+        onOpenHelperPanel: noop,
+      }),
+    );
+    expect(netHtml).toContain('Сбросить счётчик');
+    expect(netHtml).toContain('2.5 Гбит/с');
+
+    const modalHtml = renderToStaticMarkup(
+      React.createElement(Tier3OptInModal, {
+        open: true,
+        elevatedReady: true,
+        busy: false,
+        errorMessage: null,
+        onCancel: noop,
+        onConfirmInstall: noop,
+      }),
+    );
+    expect(modalHtml).toContain('role="alertdialog"');
+    expect(modalHtml).toContain('FACEIT Anti-Cheat');
+    expect(modalHtml).toContain('Riot Vanguard');
+    expect(modalHtml).toContain('Easy Anti-Cheat (EAC)');
+    expect(modalHtml).toContain('Отмена');
+    expect(modalHtml.toLowerCase()).not.toContain('winring0');
+  });
+
+  it('covers review fixes: external PawnIO without modules, stale >65s filtering, sub-0.5GB VRAM, disk/net empty fallback, primary NVML tile & scaleX RAM bar', () => {
+    // 1. External PawnIO active without PrismBar verified modules must NOT report active Tier 3 or hide CPU CTA
+    const extPawnIoSensors = {
+      ...createMockSensorLayer(true, 'tier2_absent'),
+      requestedTier: 'tier3' as const,
+      activeTier: 'tier1' as const,
+      cpuTempC: null,
+      tier3Status: {
+        installed: true,
+        active: true,
+        rebootRequired: false,
+        moduleLoaded: null,
+        detail: 'PawnIO активен, но подписанные модули не установлены в staging',
+      },
+    };
+    const extSummary = deriveSensorTierSummary(extPawnIoSensors, 'tier3', true);
+    expect(extSummary.activeTier).not.toBe('tier3');
+    expect(extSummary.showCpuSourceLink).toBe(true);
+
+    // 2. Stale >65s samples are excluded so 60s crosshair never displays multi-hour ages
+    const now = Date.now();
+    const base = createMockUnifiedTelemetry(true, 'tier2_hwinfo');
+    const staleAndFresh = [
+      { ...base, timestampMs: now - 3_600_000, cpuPct: 90 }, // 1 hour old (must drop)
+      { ...base, timestampMs: now - 20_000, cpuPct: 30 },
+      { ...base, timestampMs: now - 10_000, cpuPct: 40 },
+      { ...base, timestampMs: now, cpuPct: 50 },
+    ];
+    const filteredSeries = buildPerformanceChartSeries({
+      history: staleAndFresh,
+      subsystem: 'cpu',
+    });
+    expect(filteredSeries.points).toHaveLength(3);
+    expect(filteredSeries.points.every((p) => p.ageSecs <= 65)).toBe(true);
+
+    // 3. Sub-0.5 GB iGPU VRAM formats with 1 decimal instead of rounding down to "0 ГБ"
+    const igpuOnlyTel = {
+      ...base,
+      gpus: [
+        {
+          id: 'igpu-0',
+          name: 'Intel UHD',
+          vendor: 'Intel',
+          isDiscrete: false,
+          luidHigh: 0,
+          luidLow: 1,
+          utilizationPct: 8,
+          tempC: null,
+          vramUsedGb: 0.1,
+          vramTotalGb: 0.4,
+          vramPct: 25,
+          sharedVramUsedGb: 0.5,
+          sharedVramTotalGb: 16,
+          powerW: null,
+          clockMhz: null,
+          encodePct: 0,
+          decodePct: 0,
+        },
+      ],
+    };
+    const igpuCells = buildTelemetryStripCells(igpuOnlyTel, true);
+    expect(igpuCells[2].value).toContain('0.1/0.4 ГБ');
+    expect(igpuCells[2].value).not.toContain('/0 ГБ');
+
+    // 4. Empty processes list returns [] for disk and net instead of falling back to topCpuProcesses
+    expect(buildTopConsumersForSubsystem('disk', base, [], 3)).toEqual([]);
+    expect(buildTopConsumersForSubsystem('net', base, [], 3)).toEqual([]);
+    expect(buildTopConsumersForSubsystem('cpu', base, [], 3).length).toBeGreaterThan(0);
+
+    // 5. RAM bar uses GPU-composited scaleX transform (not layout width), and NVML tile stays bound to primary dGPU
+    const ramHtml = renderToStaticMarkup(
+      React.createElement(PerformanceWorkspace, {
+        subsystem: 'ram',
+        onSelectSubsystem: () => {},
+        pollIntervalMs: 1000,
+        onChangePollInterval: () => {},
+        telemetry: base,
+        history: [base],
+        processes: [],
+        elevatedReady: true,
+        windowVisible: true,
+        sensorTierSetting: 'tier2',
+        sensorBusy: false,
+        tier3ModalOpen: false,
+        tier3Error: null,
+        onOpenTier3Modal: () => {},
+        onCloseTier3Modal: () => {},
+        onSelectSensorTier: () => {},
+        onConfirmInstallTier3: () => {},
+        onUninstallTier3: () => {},
+        onResetNetworkSession: () => {},
+        onFocusProcess: () => {},
+        onOpenHelperPanel: () => {},
+      }),
+    );
+    expect(ramHtml).toContain('transform:scaleX(');
+    expect(ramHtml).toContain('ГП Ядро (NVML)');
+    expect(ramHtml).toContain('52°C');
   });
 });

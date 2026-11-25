@@ -1,4 +1,5 @@
 import type {
+  GpuAdapterMetrics,
   HelperStatusSnapshot,
   PendingHandoff,
   ProcessActionErrorCode,
@@ -7,6 +8,8 @@ import type {
   ProcessPortInfo,
   ProcessPriorityLevel,
   ProcessesViewMode,
+  SensorLayerSnapshot,
+  SensorTierMode,
   TaskManagerPollIntervalMs,
   TaskManagerProcessesSnapshot,
   TaskManagerSection,
@@ -63,7 +66,21 @@ export const DEFAULT_TASK_MANAGER_SETTINGS: TaskManagerSettings = {
   sidebarCollapsed: false,
   processesViewMode: 'grouped',
   backgroundCollapsed: false,
+  sensorTier: 'tier2',
 };
+
+export function normalizeSensorTierMode(raw: string | null | undefined): SensorTierMode {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'tier1':
+    case '1':
+      return 'tier1';
+    case 'tier3':
+    case '3':
+      return 'tier3';
+    default:
+      return 'tier2';
+  }
+}
 
 export function normalizeProcessesViewMode(
   raw: string | null | undefined,
@@ -119,6 +136,7 @@ export function normalizeTaskManagerSettings(
     processesViewMode: normalizeProcessesViewMode(raw?.processesViewMode),
     backgroundCollapsed:
       raw?.backgroundCollapsed ?? DEFAULT_TASK_MANAGER_SETTINGS.backgroundCollapsed,
+    sensorTier: normalizeSensorTierMode(raw?.sensorTier),
   };
 }
 
@@ -428,6 +446,25 @@ function usageTone(pct: number): 'normal' | 'warn' | 'danger' {
   return 'normal';
 }
 
+export function selectPrimaryGpuIndex(
+  gpus: readonly GpuAdapterMetrics[] | null | undefined,
+): number {
+  if (!gpus || gpus.length === 0) return 0;
+  let bestIdx = 0;
+  for (let i = 1; i < gpus.length; i += 1) {
+    const cand = gpus[i];
+    const best = gpus[bestIdx];
+    if (cand.isDiscrete !== best.isDiscrete) {
+      if (cand.isDiscrete) bestIdx = i;
+      continue;
+    }
+    if (cand.vramTotalGb > best.vramTotalGb) {
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
 /**
  * Builds the flat 5-metric tonal strip cells (`ЦП`, `ОЗУ`, `ГП`, `Диск`, `Сеть`) matching `DESIGN.md`.
  * Strictly displays honest `—` for unavailable or elevated-only sensors when Helper is not ready.
@@ -446,18 +483,31 @@ export function buildTelemetryStripCells(
     ];
   }
 
-  const cpuTemp = formatTempHonest(snap.cpuTempC);
-  const gpuLabel = snap.gpuAvailable ? `ГП · ${snap.gpuName}` : 'ГП';
-  const gpuVal = snap.gpuAvailable
-    ? `${snap.gpuPct}% · ${formatTempHonest(snap.gpuTempC)}`
+  const cpuTemp = formatTempHonest(snap.cpuTempC ?? snap.sensors?.cpuTempC);
+  const gpus = snap.gpus ?? [];
+  const primaryGpu = gpus.length > 0 ? gpus[selectPrimaryGpuIndex(gpus)] : null;
+  const gpuAvail = Boolean(primaryGpu) || snap.gpuAvailable;
+  const gpuName = primaryGpu?.name ?? snap.gpuName;
+  const gpuPct = primaryGpu?.utilizationPct ?? snap.gpuPct;
+  const gpuTemp = formatTempHonest(primaryGpu ? primaryGpu.tempC : snap.gpuTempC);
+  const vramUsed = primaryGpu?.vramUsedGb ?? snap.vramUsedGb;
+  const vramTotal = primaryGpu?.vramTotalGb ?? snap.vramTotalGb;
+  const gpuLabel = gpuAvail ? `ГП · ${gpuName}` : 'ГП';
+  const vramTotalStr = vramTotal < 2 ? vramTotal.toFixed(1) : String(Math.round(vramTotal));
+  const gpuVal = gpuAvail
+    ? vramTotal > 0
+      ? `${gpuPct}% · ${vramUsed.toFixed(1)}/${vramTotalStr} ГБ · ${gpuTemp}`
+      : `${gpuPct}% · ${gpuTemp}`
     : '—';
+
   const primaryDisk = snap.disks[0];
   const diskLabel = primaryDisk ? `Диск ${primaryDisk.mount}` : 'Диск';
   const diskThroughput = formatDiskThroughput(
     snap.diskReadBytesPerSec,
     snap.diskWriteBytesPerSec,
   );
-  const diskTemp = elevatedReady ? formatTempHonest(snap.nvmeTempC) : '—';
+  const rawDiskTemp = primaryDisk?.tempC ?? snap.nvmeTempC ?? snap.sensors?.nvmeTemps?.[0]?.tempC;
+  const diskTemp = elevatedReady ? formatTempHonest(rawDiskTemp) : '—';
   const netKind =
     snap.network.kind === 'wifi'
       ? 'Wi-Fi'
@@ -487,7 +537,7 @@ export function buildTelemetryStripCells(
       subsystem: 'gpu',
       label: gpuLabel,
       value: gpuVal,
-      tone: snap.gpuAvailable ? usageTone(snap.gpuPct) : 'normal',
+      tone: gpuAvail ? usageTone(gpuPct) : 'normal',
     },
     {
       subsystem: 'disk',
@@ -578,17 +628,233 @@ export function createMockHelperStatus(
   }
 }
 
-export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelemetrySnapshot {
+export type MockSensorPreset = 'tier1' | 'tier2_absent' | 'tier2_hwinfo' | 'tier3_pawnio' | 'tier3_reboot';
+
+export function createMockSensorLayer(
+  elevatedReady: boolean,
+  preset: MockSensorPreset = 'tier2_absent',
+): SensorLayerSnapshot {
+  const nvmeTemps = elevatedReady
+    ? [
+        { driveIndex: 0, model: 'Samsung 990 PRO 1TB', tempC: 41 },
+        { driveIndex: 1, model: 'WD_BLACK SN850X 2TB', tempC: 38 },
+      ]
+    : [];
+
+  switch (preset) {
+    case 'tier1':
+      return {
+        requestedTier: 'tier1',
+        activeTier: 'tier1',
+        cpuTempC: null,
+        cpuTempSource: 'unavailable',
+        cpuCoreTempsC: [],
+        fans: [],
+        nvmeTemps,
+        tier2Bridge: null,
+        tier3Status: {
+          installed: false,
+          active: false,
+          rebootRequired: false,
+          moduleLoaded: null,
+          detail: 'Уровень 3 не установлен (античит-совместимый режим)',
+        },
+        antiCheatWarning: false,
+      };
+    case 'tier2_hwinfo':
+      return {
+        requestedTier: 'tier2',
+        activeTier: 'tier2',
+        cpuTempC: 58.4,
+        cpuTempSource: 'HWiNFO',
+        cpuCoreTempsC: [54, 56, 59, 55, 57, 60, 54, 53],
+        fans: [
+          { name: 'CPU Fan', rpm: 1240, source: 'HWiNFO' },
+          { name: 'Корпус 1', rpm: 890, source: 'HWiNFO' },
+          { name: 'Корпус 2', rpm: 860, source: 'HWiNFO' },
+        ],
+        nvmeTemps,
+        tier2Bridge: 'HWiNFO',
+        tier3Status: {
+          installed: false,
+          active: false,
+          rebootRequired: false,
+          moduleLoaded: null,
+          detail: 'Уровень 3 не установлен (античит-совместимый режим)',
+        },
+        antiCheatWarning: false,
+      };
+    case 'tier3_pawnio':
+      return {
+        requestedTier: 'tier3',
+        activeTier: 'tier3',
+        cpuTempC: 59.2,
+        cpuTempSource: 'PawnIO',
+        cpuCoreTempsC: [],
+        fans: [],
+        nvmeTemps,
+        tier2Bridge: null,
+        tier3Status: {
+          installed: true,
+          active: true,
+          rebootRequired: false,
+          moduleLoaded: 'AMDFamily17.bin',
+          detail: 'PawnIO активен (AMDFamily17.bin)',
+        },
+        antiCheatWarning: true,
+      };
+    case 'tier3_reboot':
+      return {
+        requestedTier: 'tier2',
+        activeTier: 'tier1',
+        cpuTempC: null,
+        cpuTempSource: 'unavailable',
+        cpuCoreTempsC: [],
+        fans: [],
+        nvmeTemps,
+        tier2Bridge: null,
+        tier3Status: {
+          installed: true,
+          active: false,
+          rebootRequired: true,
+          moduleLoaded: null,
+          detail: 'Требуется перезагрузка Windows для завершения операции с PawnIO',
+        },
+        antiCheatWarning: true,
+      };
+    case 'tier2_absent':
+    default:
+      return {
+        requestedTier: 'tier2',
+        activeTier: 'tier1',
+        cpuTempC: null,
+        cpuTempSource: 'unavailable',
+        cpuCoreTempsC: [],
+        fans: [],
+        nvmeTemps,
+        tier2Bridge: null,
+        tier3Status: {
+          installed: false,
+          active: false,
+          rebootRequired: false,
+          moduleLoaded: null,
+          detail: 'Уровень 3 не установлен (античит-совместимый режим)',
+        },
+        antiCheatWarning: false,
+      };
+  }
+}
+
+export function createMockUnifiedTelemetry(
+  elevatedReady: boolean,
+  sensorPreset: MockSensorPreset = 'tier2_absent',
+): UnifiedTelemetrySnapshot {
+  const now = Date.now();
+  const sensors = createMockSensorLayer(elevatedReady, sensorPreset);
+  const perCore = [
+    42.4, 31.8, 56.2, 24.0, 38.6, 19.5, 48.1, 27.3,
+    22.0, 35.4, 18.2, 41.7, 15.6, 28.9, 14.2, 21.4,
+  ];
+  const gpus: GpuAdapterMetrics[] = [
+    {
+      id: 'luid:0x00000000_0x00010b4c',
+      name: 'RTX 4080',
+      vendor: 'NVIDIA',
+      isDiscrete: true,
+      luidHigh: 0,
+      luidLow: 0x00010b4c,
+      utilizationPct: 19,
+      tempC: 52,
+      vramUsedGb: 4.2,
+      vramTotalGb: 16,
+      vramPct: 26,
+      sharedVramUsedGb: 0.4,
+      sharedVramTotalGb: 32,
+      powerW: 138.4,
+      clockMhz: 2520,
+      encodePct: 11,
+      decodePct: 4,
+    },
+    {
+      id: 'luid:0x00000000_0x00011c02',
+      name: 'Radeon Graphics',
+      vendor: 'AMD',
+      isDiscrete: false,
+      luidHigh: 0,
+      luidLow: 0x00011c02,
+      utilizationPct: 4,
+      tempC: null,
+      vramUsedGb: 0.2,
+      vramTotalGb: 0.5,
+      vramPct: 40,
+      sharedVramUsedGb: 0.6,
+      sharedVramTotalGb: 32,
+      powerW: null,
+      clockMhz: null,
+      encodePct: 0,
+      decodePct: 2,
+    },
+  ];
+  const topCpu: TopProcessInfo[] = [
+    {
+      pid: 14820,
+      pids: [14820],
+      name: 'Adobe Premiere Pro',
+      memGb: 4.8,
+      vramGb: 3.1,
+      usesGpu: true,
+      cpuPct: 18,
+      cpuPctExact: 18.4,
+      gpuPct: 14.0,
+      hwnd: 0x3030,
+    },
+    {
+      pid: 8412,
+      pids: [8412, 8416, 8422, 8501, 8612],
+      name: 'Google Chrome',
+      memGb: 3.1,
+      vramGb: 0.6,
+      usesGpu: true,
+      cpuPct: 8,
+      cpuPctExact: 7.8,
+      gpuPct: 3.8,
+      hwnd: 0x1010,
+    },
+    {
+      pid: 10240,
+      pids: [10240, 10288, 10312],
+      name: 'VS Code',
+      memGb: 1.9,
+      vramGb: 0.2,
+      usesGpu: true,
+      cpuPct: 4,
+      cpuPctExact: 4.2,
+      gpuPct: 1.2,
+      hwnd: 0x2020,
+    },
+  ];
+
   return {
-    timestampMs: Date.now(),
+    timestampMs: now,
     cpuName: 'Ryzen 9',
+    cpuModelFull: 'AMD Ryzen 9 7950X 16-Core Processor',
     cpuPct: 28,
     cpuFreqGhz: 4.85,
-    cpuCores: 32,
-    cpuTempC: null,
+    cpuCores: 16,
+    cpuPhysicalCores: 16,
+    cpuPerCorePct: perCore,
+    cpuTempC: sensors.cpuTempC,
+    totalThreadCount: 3184,
+    totalHandleCount: 112_480,
     ramUsedGb: 18.4,
     ramTotalGb: 64,
     ramPct: 29,
+    ramAvailableGb: 45.6,
+    ramCachedGb: 14.2,
+    ramCommitUsedGb: 23.8,
+    ramCommitLimitGb: 72.0,
+    ramPagedPoolGb: 0.7,
+    ramNonPagedPoolGb: 0.5,
     gpuAvailable: true,
     gpuName: 'RTX 4080',
     gpuPct: 19,
@@ -596,9 +862,36 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
     vramUsedGb: 4.2,
     vramTotalGb: 16,
     vramPct: 26,
+    gpus,
     disks: [
-      { mount: 'C:', name: 'System NVMe', usedGb: 412.5, totalGb: 953.0, freeGb: 540.5, usedPct: 43 },
-      { mount: 'D:', name: 'Projects', usedGb: 620.0, totalGb: 1862.0, freeGb: 1242.0, usedPct: 33 },
+      {
+        mount: 'C:',
+        name: 'System NVMe',
+        usedGb: 412.5,
+        totalGb: 953.0,
+        freeGb: 540.5,
+        usedPct: 43,
+        kind: 'NVMe',
+        readBytesPerSec: 34_600_000,
+        writeBytesPerSec: 13_900_000,
+        activePct: 19.4,
+        tempC: elevatedReady ? 41 : null,
+        physicalDriveIndex: 0,
+      },
+      {
+        mount: 'D:',
+        name: 'Projects',
+        usedGb: 620.0,
+        totalGb: 1862.0,
+        freeGb: 1242.0,
+        usedPct: 33,
+        kind: 'NVMe',
+        readBytesPerSec: 6_200_000,
+        writeBytesPerSec: 2_400_000,
+        activePct: 4.2,
+        tempC: elevatedReady ? 38 : null,
+        physicalDriveIndex: 1,
+      },
     ],
     diskReadBytesPerSec: 34_600_000,
     diskWriteBytesPerSec: 13_900_000,
@@ -606,12 +899,16 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
     network: {
       online: true,
       kind: 'ethernet',
-      adapterName: 'Ethernet',
+      adapterName: 'Ethernet · Realtek 2.5GbE',
       localIp: '192.168.1.42',
       rxBytesPerSec: 1_450_000,
       txBytesPerSec: 180_000,
       pingMs: 12,
       pingHost: '1.1.1.1',
+      linkSpeedBps: 2_500_000_000,
+      sessionRxBytes: 1_942_000_000,
+      sessionTxBytes: 318_000_000,
+      sessionStartedAtMs: now - 3_600_000,
     },
     uptimeSecs: 24_138,
     totalProcessCount: 164,
@@ -624,6 +921,8 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
         vramGb: 0.6,
         usesGpu: true,
         cpuPct: 8,
+        cpuPctExact: 7.8,
+        gpuPct: 3.8,
         hwnd: 0x1010,
       },
       {
@@ -634,6 +933,8 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
         vramGb: 0.2,
         usesGpu: true,
         cpuPct: 5,
+        cpuPctExact: 4.2,
+        gpuPct: 1.2,
         hwnd: 0x2020,
       },
       {
@@ -644,6 +945,8 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
         vramGb: 3.1,
         usesGpu: true,
         cpuPct: 11,
+        cpuPctExact: 11.4,
+        gpuPct: 14.0,
         hwnd: 0x3030,
       },
       {
@@ -654,6 +957,8 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
         vramGb: 0.1,
         usesGpu: true,
         cpuPct: 1,
+        cpuPctExact: 1.4,
+        gpuPct: 0.4,
         hwnd: 0x4040,
       },
       {
@@ -664,6 +969,8 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
         vramGb: 0.0,
         usesGpu: false,
         cpuPct: 1,
+        cpuPctExact: 0.8,
+        gpuPct: 0,
         hwnd: 0x5050,
       },
     ],
@@ -676,6 +983,8 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
         vramGb: 3.1,
         usesGpu: true,
         cpuPct: 11,
+        cpuPctExact: 11.4,
+        gpuPct: 14.0,
         hwnd: 0x3030,
       },
       {
@@ -686,10 +995,85 @@ export function createMockUnifiedTelemetry(elevatedReady: boolean): UnifiedTelem
         vramGb: 0.6,
         usesGpu: true,
         cpuPct: 8,
+        cpuPctExact: 7.8,
+        gpuPct: 3.8,
         hwnd: 0x1010,
       },
     ],
+    topCpuProcesses: topCpu,
+    topRamProcesses: [topCpu[0], topCpu[1], topCpu[2]],
+    topGpuProcesses: [topCpu[0], topCpu[1], topCpu[2]],
+    sensors,
   };
+}
+
+export function createMockPerformanceHistory(
+  elevatedReady: boolean,
+  sensorPreset: MockSensorPreset = 'tier2_absent',
+  count = 60,
+): UnifiedTelemetrySnapshot[] {
+  const base = createMockUnifiedTelemetry(elevatedReady, sensorPreset);
+  const n = Math.max(1, Math.min(60, Math.floor(count)));
+  return Array.from({ length: n }, (_, i) => {
+    const wave1 = Math.sin(i * 0.28);
+    const wave2 = Math.cos(i * 0.19);
+    const cpuPct = Math.max(8, Math.min(92, Math.round(base.cpuPct + wave1 * 11 + wave2 * 4)));
+    const ramPct = Math.max(18, Math.min(95, Math.round(base.ramPct + Math.sin(i * 0.08) * 2)));
+    const gpu0Pct = Math.max(4, Math.min(95, Math.round(base.gpuPct + wave2 * 9 + wave1 * 5)));
+    const gpu1Pct = Math.max(1, Math.min(35, Math.round(4 + Math.abs(Math.sin(i * 0.22)) * 6)));
+    const diskRead = Math.max(
+      2_000_000,
+      Math.round(base.diskReadBytesPerSec * (0.45 + Math.abs(Math.sin(i * 0.34)) * 1.15)),
+    );
+    const diskWrite = Math.max(
+      1_000_000,
+      Math.round(base.diskWriteBytesPerSec * (0.35 + Math.abs(Math.cos(i * 0.27)) * 1.1)),
+    );
+    const netRx = Math.max(
+      120_000,
+      Math.round(base.network.rxBytesPerSec * (0.4 + Math.abs(Math.sin(i * 0.31)) * 1.2)),
+    );
+    const netTx = Math.max(
+      40_000,
+      Math.round(base.network.txBytesPerSec * (0.5 + Math.abs(Math.cos(i * 0.24)) * 1.4)),
+    );
+    const gpus = (base.gpus ?? []).map((g, idx) =>
+      idx === 0
+        ? {
+            ...g,
+            utilizationPct: gpu0Pct,
+            vramPct: Math.max(10, Math.min(95, g.vramPct + (i % 7 === 0 ? 1 : 0))),
+          }
+        : {
+            ...g,
+            utilizationPct: gpu1Pct,
+          },
+    );
+    return {
+      ...base,
+      timestampMs: base.timestampMs - (n - 1 - i) * 1000,
+      cpuPct,
+      ramPct,
+      gpuPct: gpu0Pct,
+      gpus,
+      diskReadBytesPerSec: diskRead,
+      diskWriteBytesPerSec: diskWrite,
+      disks: base.disks.map((d, idx) =>
+        idx === 0
+          ? { ...d, readBytesPerSec: diskRead, writeBytesPerSec: diskWrite }
+          : {
+              ...d,
+              readBytesPerSec: Math.round(diskRead * 0.18),
+              writeBytesPerSec: Math.round(diskWrite * 0.16),
+            },
+      ),
+      network: {
+        ...base.network,
+        rxBytesPerSec: netRx,
+        txBytesPerSec: netTx,
+      },
+    };
+  });
 }
 
 // ======================= STORY 3.2: PROCESSES WORKSPACE DOMAIN ENGINE =======================
@@ -2226,5 +2610,640 @@ export function createMockProcessesSnapshot(
     totalCount: list.length,
     etwNetAvailable: elevatedReady,
     processes: list,
+  };
+}
+
+// ======================= STORY 3.3: PERFORMANCE WORKSPACE & 3-TIER SENSOR LOGIC =======================
+
+export function formatLinkSpeedRu(bps: number | null | undefined): string {
+  if (typeof bps !== 'number' || !Number.isFinite(bps) || bps <= 0) return '—';
+  const gbps = bps / 1_000_000_000;
+  if (gbps >= 1) {
+    const rounded = Number.isInteger(gbps) ? String(gbps) : gbps.toFixed(1).replace(/\.0$/, '');
+    return `${rounded} Гбит/с`;
+  }
+  const mbps = bps / 1_000_000;
+  if (mbps >= 1) return `${Math.round(mbps)} Мбит/с`;
+  const kbps = bps / 1_000;
+  return `${Math.round(kbps)} Кбит/с`;
+}
+
+export function formatBytesTotalRu(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes === 0) return '0 Б';
+  const kb = 1024;
+  const mb = kb * 1024;
+  const gb = mb * 1024;
+  const tb = gb * 1024;
+  if (bytes >= tb) return `${(bytes / tb).toFixed(2)} ТБ`;
+  if (bytes >= gb) return `${(bytes / gb).toFixed(2)} ГБ`;
+  if (bytes >= mb) return `${(bytes / mb).toFixed(1)} МБ`;
+  if (bytes >= kb) return `${Math.round(bytes / kb)} КБ`;
+  return `${Math.round(bytes)} Б`;
+}
+
+export function formatFanRpmRu(rpm: number | null | undefined): string {
+  if (typeof rpm !== 'number' || !Number.isFinite(rpm) || rpm <= 0) return '—';
+  return `${Math.round(rpm).toLocaleString('ru-RU').replace(/\u00A0/g, ' ')} об/мин`;
+}
+
+export function formatWattsRu(watts: number | null | undefined): string {
+  if (typeof watts !== 'number' || !Number.isFinite(watts) || watts <= 0) return '—';
+  return watts >= 100 ? `${Math.round(watts)} Вт` : `${watts.toFixed(1)} Вт`;
+}
+
+export function formatClockMhzRu(mhz: number | null | undefined): string {
+  if (typeof mhz !== 'number' || !Number.isFinite(mhz) || mhz <= 0) return '—';
+  return `${Math.round(mhz).toLocaleString('ru-RU').replace(/\u00A0/g, ' ')} МГц`;
+}
+
+export function formatSessionStartTimeRu(startedAtMs: number | null | undefined): string {
+  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs) || startedAtMs <= 0) {
+    return '—';
+  }
+  const d = new Date(startedAtMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export interface PerformanceChartPoint {
+  x: number;
+  y: number;
+  value: number;
+  secondaryY: number | null;
+  secondaryValue: number | null;
+  ageSecs: number;
+  ageLabel: string;
+  primaryFormatted: string;
+  secondaryFormatted: string | null;
+}
+
+export interface PerformanceChartTick {
+  label: string;
+  y: number;
+}
+
+export interface PerformanceChartSeries {
+  subsystem: TaskManagerSubsystem;
+  title: string;
+  primaryLabel: string;
+  secondaryLabel: string | null;
+  currentLabel: string;
+  secondaryCurrentLabel: string | null;
+  maxScale: number;
+  unitLabel: string;
+  width: number;
+  height: number;
+  linePath: string;
+  areaPath: string;
+  secondaryLinePath: string | null;
+  points: PerformanceChartPoint[];
+  yTicks: PerformanceChartTick[];
+}
+
+export interface BuildPerformanceChartParams {
+  history: readonly UnifiedTelemetrySnapshot[];
+  subsystem: TaskManagerSubsystem;
+  gpuIndex?: number;
+  diskMount?: string | null;
+  width?: number;
+  height?: number;
+}
+
+const NICE_SCALE_CEILINGS = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000];
+
+function chooseDynamicScale(peak: number): number {
+  const safe = Number.isFinite(peak) && peak > 0 ? peak * 1.15 : 10;
+  for (const ceil of NICE_SCALE_CEILINGS) {
+    if (safe <= ceil) return ceil;
+  }
+  return Math.ceil(safe / 1000) * 1000;
+}
+
+function formatSeriesValue(value: number, unit: '%' | 'МБ/с' | 'Мбит/с'): string {
+  const safe = Number.isFinite(value) ? Math.max(0, value) : 0;
+  if (unit === '%') return `${Math.round(safe)}%`;
+  if (safe >= 100) return `${Math.round(safe)} ${unit}`;
+  return `${safe.toFixed(1)} ${unit}`;
+}
+
+export function buildPerformanceChartSeries(
+  params: BuildPerformanceChartParams,
+): PerformanceChartSeries {
+  const width = params.width ?? 600;
+  const height = params.height ?? 176;
+  const padX = 2;
+  const padTop = 12;
+  const padBottom = 10;
+  const plotW = Math.max(1, width - padX * 2);
+  const plotH = Math.max(1, height - padTop - padBottom);
+  const sliced = params.history.slice(-60);
+  const latestSampleTs = sliced.length > 0 ? sliced[sliced.length - 1].timestampMs : 0;
+  // Drop stale samples older than 65s relative to the newest sample so the 60s axis never renders multi-hour ages
+  const samples =
+    latestSampleTs > 0
+      ? sliced.filter((s) => !(s.timestampMs > 0 && latestSampleTs - s.timestampMs > 65_000))
+      : sliced;
+  const sub = params.subsystem;
+
+  let title = 'Нагрузка ЦП (60 секунд)';
+  let primaryLabel = 'ЦП';
+  let secondaryLabel: string | null = null;
+  let unit: '%' | 'МБ/с' | 'Мбит/с' = '%';
+  let fixedPercent = true;
+
+  if (sub === 'ram') {
+    title = 'Использование ОЗУ (60 секунд)';
+    primaryLabel = 'ОЗУ';
+  } else if (sub === 'gpu') {
+    title = 'Нагрузка ГП и VRAM (60 секунд)';
+    primaryLabel = 'ГП 3D';
+    secondaryLabel = 'VRAM';
+  } else if (sub === 'disk') {
+    title = params.diskMount
+      ? `Активность диска ${params.diskMount} (60 секунд)`
+      : 'Дисковый ввод-вывод (60 секунд)';
+    primaryLabel = 'Чтение';
+    secondaryLabel = 'Запись';
+    unit = 'МБ/с';
+    fixedPercent = false;
+  } else if (sub === 'net') {
+    title = 'Сетевой трафик (60 секунд)';
+    primaryLabel = 'Приём';
+    secondaryLabel = 'Отдача';
+    unit = 'Мбит/с';
+    fixedPercent = false;
+  }
+
+  const rawPairs: Array<{ primary: number; secondary: number | null; ts: number }> = samples.map(
+    (s) => {
+      if (sub === 'cpu') {
+        return { primary: Math.max(0, Math.min(100, s.cpuPct)), secondary: null, ts: s.timestampMs };
+      }
+      if (sub === 'ram') {
+        return { primary: Math.max(0, Math.min(100, s.ramPct)), secondary: null, ts: s.timestampMs };
+      }
+      if (sub === 'gpu') {
+        const gpus = s.gpus ?? [];
+        const selIdx =
+          typeof params.gpuIndex === 'number' && params.gpuIndex >= 0 && params.gpuIndex < gpus.length
+            ? params.gpuIndex
+            : selectPrimaryGpuIndex(gpus);
+        const gpu = gpus[selIdx];
+        const util = gpu ? gpu.utilizationPct : s.gpuPct;
+        const vram = gpu ? gpu.vramPct : s.vramPct;
+        return {
+          primary: Math.max(0, Math.min(100, util)),
+          secondary: Math.max(0, Math.min(100, vram)),
+          ts: s.timestampMs,
+        };
+      }
+      if (sub === 'disk') {
+        const matchedDisk = params.diskMount
+          ? s.disks.find((d) => d.mount.toLowerCase() === params.diskMount?.toLowerCase())
+          : null;
+        const readBps =
+          matchedDisk && typeof matchedDisk.readBytesPerSec === 'number'
+            ? matchedDisk.readBytesPerSec
+            : s.diskReadBytesPerSec;
+        const writeBps =
+          matchedDisk && typeof matchedDisk.writeBytesPerSec === 'number'
+            ? matchedDisk.writeBytesPerSec
+            : s.diskWriteBytesPerSec;
+        return {
+          primary: Math.max(0, readBps / (1024 * 1024)),
+          secondary: Math.max(0, writeBps / (1024 * 1024)),
+          ts: s.timestampMs,
+        };
+      }
+      const rxMbps = s.network.online ? Math.max(0, (s.network.rxBytesPerSec * 8) / 1_000_000) : 0;
+      const txMbps = s.network.online ? Math.max(0, (s.network.txBytesPerSec * 8) / 1_000_000) : 0;
+      return { primary: rxMbps, secondary: txMbps, ts: s.timestampMs };
+    },
+  );
+
+  let maxScale = 100;
+  if (!fixedPercent) {
+    let peak = 0;
+    for (const r of rawPairs) {
+      peak = Math.max(peak, r.primary, r.secondary ?? 0);
+    }
+    maxScale = chooseDynamicScale(peak);
+  }
+
+  const yFor = (val: number): number => {
+    const ratio = maxScale > 0 ? Math.max(0, Math.min(1, val / maxScale)) : 0;
+    return Number((padTop + (1 - ratio) * plotH).toFixed(2));
+  };
+
+  const latestTs = rawPairs.length > 0 ? rawPairs[rawPairs.length - 1].ts : 0;
+  const count = rawPairs.length;
+
+  const points: PerformanceChartPoint[] = rawPairs.map((r, i) => {
+    const x =
+      count <= 1
+        ? Number((width - padX).toFixed(2))
+        : Number((padX + (i / (count - 1)) * plotW).toFixed(2));
+    const y = yFor(r.primary);
+    const secondaryY = r.secondary !== null ? yFor(r.secondary) : null;
+    const rawDeltaSecs =
+      latestTs > 0 && r.ts > 0 && latestTs >= r.ts
+        ? Math.round((latestTs - r.ts) / 1000)
+        : count - 1 - i;
+    const ageSecs = i === count - 1 ? 0 : Math.max(1, rawDeltaSecs);
+    return {
+      x,
+      y,
+      value: r.primary,
+      secondaryY,
+      secondaryValue: r.secondary,
+      ageSecs,
+      ageLabel: ageSecs === 0 ? 'Сейчас' : `-${ageSecs} с`,
+      primaryFormatted: formatSeriesValue(r.primary, unit),
+      secondaryFormatted: r.secondary !== null ? formatSeriesValue(r.secondary, unit) : null,
+    };
+  });
+
+  let linePath = '';
+  let areaPath = '';
+  let secondaryLinePath: string | null = null;
+  const baseLineY = Number((height - padBottom).toFixed(2));
+
+  if (points.length === 1) {
+    const p = points[0];
+    linePath = `M ${padX.toFixed(2)} ${p.y.toFixed(2)} L ${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+    areaPath = `${linePath} L ${p.x.toFixed(2)} ${baseLineY} L ${padX.toFixed(2)} ${baseLineY} Z`;
+    if (p.secondaryY !== null) {
+      secondaryLinePath = `M ${padX.toFixed(2)} ${p.secondaryY.toFixed(2)} L ${p.x.toFixed(2)} ${p.secondaryY.toFixed(2)}`;
+    }
+  } else if (points.length > 1) {
+    linePath =
+      'M ' + points.map((p) => `${p.x.toFixed(2)} ${p.y.toFixed(2)}`).join(' L ');
+    const first = points[0];
+    const last = points[points.length - 1];
+    areaPath = `${linePath} L ${last.x.toFixed(2)} ${baseLineY} L ${first.x.toFixed(2)} ${baseLineY} Z`;
+    if (secondaryLabel !== null) {
+      secondaryLinePath =
+        'M ' +
+        points
+          .map((p) => `${p.x.toFixed(2)} ${(p.secondaryY ?? baseLineY).toFixed(2)}`)
+          .join(' L ');
+    }
+  }
+
+  const lastPoint = points.length > 0 ? points[points.length - 1] : null;
+  const currentLabel = lastPoint ? lastPoint.primaryFormatted : '—';
+  const secondaryCurrentLabel = lastPoint?.secondaryFormatted ?? null;
+
+  const midScale = maxScale / 2;
+  const tickFmt = (v: number) =>
+    unit === '%' ? `${Math.round(v)}%` : `${Number.isInteger(v) ? v : v.toFixed(1)} ${unit}`;
+
+  const yTicks: PerformanceChartTick[] = [
+    { label: tickFmt(maxScale), y: padTop },
+    { label: tickFmt(midScale), y: Number((padTop + plotH * 0.5).toFixed(2)) },
+    { label: tickFmt(0), y: baseLineY },
+  ];
+
+  return {
+    subsystem: sub,
+    title,
+    primaryLabel,
+    secondaryLabel,
+    currentLabel,
+    secondaryCurrentLabel,
+    maxScale,
+    unitLabel: unit,
+    width,
+    height,
+    linePath,
+    areaPath,
+    secondaryLinePath,
+    points,
+    yTicks,
+  };
+}
+
+export interface ChartCrosshairState {
+  index: number;
+  point: PerformanceChartPoint;
+  xRatio: number;
+  tooltipLeftPx: number;
+}
+
+export function resolveChartCrosshair(
+  series: PerformanceChartSeries,
+  relX: number,
+  containerWidthPx: number,
+  tooltipWidthPx = 156,
+): ChartCrosshairState | null {
+  const count = series.points.length;
+  if (count === 0 || !Number.isFinite(relX)) return null;
+  const clampedRel = Math.max(0, Math.min(1, relX));
+  const index =
+    count === 1 ? 0 : Math.max(0, Math.min(count - 1, Math.round(clampedRel * (count - 1))));
+  const point = series.points[index];
+  const xRatio = series.width > 0 ? Math.max(0, Math.min(1, point.x / series.width)) : 0;
+  const pointerX = xRatio * Math.max(0, containerWidthPx);
+  const preferredLeft =
+    pointerX + tooltipWidthPx + 18 > containerWidthPx
+      ? pointerX - tooltipWidthPx - 12
+      : pointerX + 12;
+  const maxLeft = Math.max(8, containerWidthPx - tooltipWidthPx - 8);
+  const tooltipLeftPx = Math.round(Math.max(8, Math.min(maxLeft, preferredLeft)));
+
+  return {
+    index,
+    point,
+    xRatio,
+    tooltipLeftPx,
+  };
+}
+
+export interface TopConsumerItem {
+  pid: number;
+  pids: number[];
+  name: string;
+  count: number;
+  metricLabel: string;
+  secondaryLabel: string;
+}
+
+/**
+ * Builds subsystem-scoped grouped Top-3 consumers (`ЦП`, `ОЗУ`, `ГП`, `Диски`, `Сеть`)
+ * matching Story 3.2's CLI ungrouping rule and resolving stable primary PIDs for `focus_process`.
+ */
+export function buildTopConsumersForSubsystem(
+  subsystem: TaskManagerSubsystem,
+  telemetry: UnifiedTelemetrySnapshot | null | undefined,
+  processes: readonly ProcessEntry[],
+  limit = 3,
+): TopConsumerItem[] {
+  if (processes.length > 0) {
+    interface Acc {
+      name: string;
+      primaryPid: number;
+      primaryScore: number;
+      pids: number[];
+      cpuPct: number;
+      memBytes: number;
+      gpuPct: number;
+      vramBytes: number;
+      usesGpu: boolean;
+      diskBps: number;
+      netBps: number | null;
+    }
+    const map = new Map<string, Acc>();
+    for (const p of processes) {
+      if (p.pid <= 4 || p.isSelfProtected) continue;
+      const stem = normalizeExeStem(p.rawName);
+      if (stem === 'system' || stem === 'idle' || stem === 'svchost' || stem === 'dwm') {
+        continue;
+      }
+      const ungrouped = isUngroupedCliProcess(p.rawName);
+      const key = ungrouped ? `pid:${p.pid}` : `grp:${(p.rawName || p.name).toLowerCase()}`;
+      const score =
+        (p.hasVisibleWindow ? 1_000_000 : 0) +
+        p.cpuPct * 100 +
+        p.memBytes / (1024 * 1024);
+      const diskBps = Math.max(0, p.diskReadBytesPerSec) + Math.max(0, p.diskWriteBytesPerSec);
+      const existing = map.get(key);
+      if (existing) {
+        existing.pids.push(p.pid);
+        existing.cpuPct = Math.min(100, existing.cpuPct + Math.max(0, p.cpuPct));
+        existing.memBytes += Math.max(0, p.memBytes);
+        existing.gpuPct = Math.min(100, existing.gpuPct + Math.max(0, p.gpuPct));
+        existing.vramBytes += Math.max(0, p.vramBytes);
+        existing.usesGpu = existing.usesGpu || p.usesGpu;
+        existing.diskBps += diskBps;
+        if (p.netBytesPerSec !== null) {
+          existing.netBps = (existing.netBps ?? 0) + Math.max(0, p.netBytesPerSec);
+        }
+        if (score > existing.primaryScore) {
+          existing.primaryScore = score;
+          existing.primaryPid = p.pid;
+        }
+      } else {
+        map.set(key, {
+          name: p.name,
+          primaryPid: p.pid,
+          primaryScore: score,
+          pids: [p.pid],
+          cpuPct: Math.max(0, p.cpuPct),
+          memBytes: Math.max(0, p.memBytes),
+          gpuPct: Math.max(0, p.gpuPct),
+          vramBytes: Math.max(0, p.vramBytes),
+          usesGpu: p.usesGpu,
+          diskBps,
+          netBps: p.netBytesPerSec !== null ? Math.max(0, p.netBytesPerSec) : null,
+        });
+      }
+    }
+
+    const list = Array.from(map.values());
+    if (subsystem === 'cpu') {
+      return list
+        .filter((x) => x.cpuPct >= 0.05)
+        .sort((a, b) => b.cpuPct - a.cpuPct || b.memBytes - a.memBytes)
+        .slice(0, limit)
+        .map((x) => ({
+          pid: x.primaryPid,
+          pids: x.pids,
+          name: x.name,
+          count: x.pids.length,
+          metricLabel: `${x.cpuPct.toFixed(1)}%`,
+          secondaryLabel: formatMemoryMbRu(x.memBytes),
+        }));
+    }
+    if (subsystem === 'ram') {
+      return list
+        .filter((x) => x.memBytes > 0)
+        .sort((a, b) => b.memBytes - a.memBytes || b.cpuPct - a.cpuPct)
+        .slice(0, limit)
+        .map((x) => ({
+          pid: x.primaryPid,
+          pids: x.pids,
+          name: x.name,
+          count: x.pids.length,
+          metricLabel: formatMemoryMbRu(x.memBytes),
+          secondaryLabel: `${x.cpuPct.toFixed(1)}% ЦП`,
+        }));
+    }
+    if (subsystem === 'gpu') {
+      return list
+        .filter((x) => x.usesGpu || x.gpuPct >= 0.1 || x.vramBytes > 0)
+        .sort((a, b) => b.gpuPct - a.gpuPct || b.vramBytes - a.vramBytes)
+        .slice(0, limit)
+        .map((x) => ({
+          pid: x.primaryPid,
+          pids: x.pids,
+          name: x.name,
+          count: x.pids.length,
+          metricLabel:
+            x.vramBytes > 0
+              ? `${x.gpuPct.toFixed(1)}% · ${formatVramShortRu(x.vramBytes)}`
+              : `${x.gpuPct.toFixed(1)}%`,
+          secondaryLabel: formatMemoryMbRu(x.memBytes),
+        }));
+    }
+    if (subsystem === 'disk') {
+      return list
+        .filter((x) => x.diskBps >= 1024)
+        .sort((a, b) => b.diskBps - a.diskBps || b.memBytes - a.memBytes)
+        .slice(0, limit)
+        .map((x) => ({
+          pid: x.primaryPid,
+          pids: x.pids,
+          name: x.name,
+          count: x.pids.length,
+          metricLabel: formatDiskThroughput(x.diskBps, 0),
+          secondaryLabel: `${x.cpuPct.toFixed(1)}% ЦП`,
+        }));
+    }
+    // net
+    return list
+      .filter((x) => x.netBps !== null && x.netBps >= 1024)
+      .sort((a, b) => (b.netBps ?? 0) - (a.netBps ?? 0))
+      .slice(0, limit)
+      .map((x) => ({
+        pid: x.primaryPid,
+        pids: x.pids,
+        name: x.name,
+        count: x.pids.length,
+        metricLabel: formatProcessNetRu(x.netBps),
+        secondaryLabel: `${x.cpuPct.toFixed(1)}% ЦП`,
+      }));
+  }
+
+  // Fallback to backend consolidated Top-3 snapshots before process list hydrates
+  if (!telemetry || subsystem === 'disk' || subsystem === 'net') return [];
+  const source =
+    subsystem === 'gpu'
+      ? telemetry.topGpuProcesses ?? telemetry.gpuProcesses
+      : subsystem === 'ram'
+        ? telemetry.topRamProcesses ?? telemetry.topProcesses
+        : telemetry.topCpuProcesses ?? telemetry.topProcesses;
+
+  return source.slice(0, limit).map((p) => {
+    const cpuExact = p.cpuPctExact ?? p.cpuPct;
+    const gpuPct = p.gpuPct ?? 0;
+    const metricLabel =
+      subsystem === 'gpu'
+        ? p.vramGb > 0
+          ? `${gpuPct.toFixed(1)}% · ${p.vramGb.toFixed(1)} ГБ`
+          : `${gpuPct.toFixed(1)}%`
+        : subsystem === 'ram'
+          ? `${p.memGb.toFixed(1)} ГБ`
+          : `${cpuExact.toFixed(1)}%`;
+    const secondaryLabel =
+      subsystem === 'ram' ? `${cpuExact.toFixed(1)}% ЦП` : `${p.memGb.toFixed(1)} ГБ`;
+    return {
+      pid: p.pid,
+      pids: p.pids,
+      name: p.name,
+      count: p.pids.length,
+      metricLabel,
+      secondaryLabel,
+    };
+  });
+}
+
+export interface SensorTierSummary {
+  requestedTier: SensorTierMode;
+  activeTier: SensorTierMode;
+  badgeLabel: string;
+  badgeTone: 'ok' | 'warn' | 'info' | 'neutral';
+  statusNote: string;
+  cpuSourceLabel: string;
+  showCpuSourceLink: boolean;
+  showUninstallPawnIo: boolean;
+  showRebootRequired: boolean;
+}
+
+export function deriveSensorTierSummary(
+  sensors: SensorLayerSnapshot | null | undefined,
+  requestedSetting: SensorTierMode,
+  elevatedReady: boolean,
+): SensorTierSummary {
+  const activeTier = normalizeSensorTierMode(sensors?.activeTier ?? 'tier1');
+  const requestedTier = normalizeSensorTierMode(sensors?.requestedTier ?? requestedSetting);
+  const t3 = sensors?.tier3Status;
+  const showRebootRequired = Boolean(t3?.rebootRequired);
+  const showUninstallPawnIo = Boolean(t3?.installed || t3?.active);
+
+  if (showRebootRequired) {
+    return {
+      requestedTier,
+      activeTier,
+      badgeLabel: 'Нужна перезагрузка',
+      badgeTone: 'warn',
+      statusNote:
+        t3?.detail || 'Требуется перезагрузка Windows для завершения операции с драйвером PawnIO.',
+      cpuSourceLabel: sensors?.cpuTempC ? sensors.cpuTempSource : '—',
+      showCpuSourceLink: sensors?.cpuTempC == null,
+      showUninstallPawnIo,
+      showRebootRequired: true,
+    };
+  }
+
+  const tier3Ready = Boolean(t3?.active && t3?.moduleLoaded);
+  if (activeTier === 'tier3' || (requestedTier === 'tier3' && tier3Ready)) {
+    return {
+      requestedTier,
+      activeTier: 'tier3',
+      badgeLabel: t3?.moduleLoaded ? `PawnIO · ${t3.moduleLoaded}` : 'PawnIO активен',
+      badgeTone: 'warn',
+      statusNote:
+        'Уровень 3 (PawnIO): прямое чтение датчиков ЦП. Возможен конфликт с FACEIT AC / Vanguard / EAC.',
+      cpuSourceLabel: 'PawnIO',
+      showCpuSourceLink: false,
+      showUninstallPawnIo: true,
+      showRebootRequired: false,
+    };
+  }
+
+  if (activeTier === 'tier2' && sensors?.tier2Bridge) {
+    return {
+      requestedTier,
+      activeTier: 'tier2',
+      badgeLabel: `Мост: ${sensors.tier2Bridge}`,
+      badgeTone: 'ok',
+      statusNote: `Уровень 2: датчики ЦП и вентиляторов подхвачены из ${sensors.tier2Bridge} без стороннего драйвера.`,
+      cpuSourceLabel: sensors.tier2Bridge,
+      showCpuSourceLink: false,
+      showUninstallPawnIo,
+      showRebootRequired: false,
+    };
+  }
+
+  if (requestedTier === 'tier1') {
+    return {
+      requestedTier,
+      activeTier: 'tier1',
+      badgeLabel: 'Штатные (Уровень 1)',
+      badgeTone: 'neutral',
+      statusNote: elevatedReady
+        ? 'Уровень 1: NVML и NVMe без сторонних драйверов и конфликтов с античитами.'
+        : 'Уровень 1: NVML активен; температуры NVMe требуют Привилегированный помощник.',
+      cpuSourceLabel: sensors?.cpuTempC ? sensors.cpuTempSource : 'Нет источника',
+      showCpuSourceLink: sensors?.cpuTempC == null,
+      showUninstallPawnIo,
+      showRebootRequired: false,
+    };
+  }
+
+  return {
+    requestedTier,
+    activeTier: 'tier1',
+    badgeLabel: 'Автомост (ожидание)',
+    badgeTone: 'info',
+    statusNote:
+      'Запустите HWiNFO64 (Shared Memory) или LibreHardwareMonitor для чтения ЦП °C и вентиляторов, либо подключите PawnIO.',
+    cpuSourceLabel: sensors?.cpuTempC ? sensors.cpuTempSource : 'Нет источника',
+    showCpuSourceLink: sensors?.cpuTempC == null,
+    showUninstallPawnIo,
+    showRebootRequired: false,
   };
 }

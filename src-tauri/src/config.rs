@@ -801,8 +801,13 @@ fn default_tm_processes_view_mode() -> String {
     "grouped".to_string()
 }
 
+fn default_tm_sensor_tier() -> String {
+    "tier2".to_string()
+}
+
 /// `poll_interval_ms`: `0` (paused) | `500` | `1000` (default) | `2000`.
 /// `processes_view_mode`: `"grouped"` (default) | `"flat"`.
+/// `sensor_tier`: `"tier1"` | `"tier2"` (default) | `"tier3"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskManagerSettings {
@@ -816,6 +821,8 @@ pub struct TaskManagerSettings {
     pub processes_view_mode: String,
     #[serde(default)]
     pub background_collapsed: bool,
+    #[serde(default = "default_tm_sensor_tier")]
+    pub sensor_tier: String,
 }
 
 impl Default for TaskManagerSettings {
@@ -826,6 +833,7 @@ impl Default for TaskManagerSettings {
             sidebar_collapsed: false,
             processes_view_mode: default_tm_processes_view_mode(),
             background_collapsed: false,
+            sensor_tier: default_tm_sensor_tier(),
         }
     }
 }
@@ -838,6 +846,7 @@ pub struct TaskManagerSettingsPatch {
     pub sidebar_collapsed: Option<bool>,
     pub processes_view_mode: Option<String>,
     pub background_collapsed: Option<bool>,
+    pub sensor_tier: Option<String>,
 }
 
 pub fn normalize_tm_poll_interval_ms(raw: u32) -> u32 {
@@ -857,6 +866,14 @@ pub fn normalize_tm_processes_view_mode(raw: &str) -> String {
     }
 }
 
+pub fn normalize_tm_sensor_tier(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tier1" => "tier1".to_string(),
+        "tier3" => "tier3".to_string(),
+        _ => "tier2".to_string(),
+    }
+}
+
 pub fn normalize_task_manager_settings(settings: &mut TaskManagerSettings) -> bool {
     let mut changed = false;
     let norm = normalize_tm_poll_interval_ms(settings.poll_interval_ms);
@@ -867,6 +884,11 @@ pub fn normalize_task_manager_settings(settings: &mut TaskManagerSettings) -> bo
     let norm_mode = normalize_tm_processes_view_mode(&settings.processes_view_mode);
     if settings.processes_view_mode != norm_mode {
         settings.processes_view_mode = norm_mode;
+        changed = true;
+    }
+    let norm_tier = normalize_tm_sensor_tier(&settings.sensor_tier);
+    if settings.sensor_tier != norm_tier {
+        settings.sensor_tier = norm_tier;
         changed = true;
     }
     changed
@@ -891,6 +913,9 @@ pub fn set_task_manager_settings(
     }
     if let Some(v) = patch.background_collapsed {
         cfg.task_manager.background_collapsed = v;
+    }
+    if let Some(v) = patch.sensor_tier {
+        cfg.task_manager.sensor_tier = normalize_tm_sensor_tier(&v);
     }
     normalize_task_manager_settings(&mut cfg.task_manager);
     cfg.task_manager != before
@@ -6100,7 +6125,7 @@ mod tests {
         assert!(cfg.hotkeys.ctrl_shift_esc);
         assert!(!cfg.hotkeys.win_v);
 
-        // TaskManagerSettings mutation normalizes poll intervals and view modes atomically
+        // TaskManagerSettings mutation normalizes poll intervals, view modes, and sensor tier atomically
         assert!(set_task_manager_settings(
             &mut cfg,
             TaskManagerSettingsPatch {
@@ -6109,6 +6134,7 @@ mod tests {
                 sidebar_collapsed: Some(true),
                 processes_view_mode: Some("FLAT".to_string()),
                 background_collapsed: Some(true),
+                sensor_tier: Some("TIER3".to_string()),
             }
         ));
         assert!(!cfg.task_manager.repeat_press_hides);
@@ -6116,6 +6142,15 @@ mod tests {
         assert!(cfg.task_manager.sidebar_collapsed);
         assert_eq!(cfg.task_manager.processes_view_mode, "flat");
         assert!(cfg.task_manager.background_collapsed);
+        assert_eq!(cfg.task_manager.sensor_tier, "tier3");
+        assert!(set_task_manager_settings(
+            &mut cfg,
+            TaskManagerSettingsPatch {
+                sensor_tier: Some("invalid_tier".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(cfg.task_manager.sensor_tier, "tier2");
         assert!(set_task_manager_settings(
             &mut cfg,
             TaskManagerSettingsPatch {

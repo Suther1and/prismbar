@@ -1270,16 +1270,28 @@ fn get_unified_telemetry(
 ) -> Result<serde_json::Value, String> {
     let telem = telemetry::get_telemetry_cached(&state.icon_cache);
     let net = network::get_network_snapshot(false);
+    let ram_avail = (telem.ram_total_gb - telem.ram_used_gb).max(0.0);
     Ok(serde_json::json!({
         "timestampMs": now_ms(),
         "cpuName": telem.cpu_name,
+        "cpuModelFull": telem.cpu_name,
         "cpuPct": telem.cpu_pct,
         "cpuFreqGhz": serde_json::Value::Null,
         "cpuCores": 1,
+        "cpuPhysicalCores": 1,
+        "cpuPerCorePct": [],
         "cpuTempC": serde_json::Value::Null,
+        "totalThreadCount": 0,
+        "totalHandleCount": 0,
         "ramUsedGb": telem.ram_used_gb,
         "ramTotalGb": telem.ram_total_gb,
         "ramPct": telem.ram_pct,
+        "ramAvailableGb": ram_avail,
+        "ramCachedGb": 0.0,
+        "ramCommitUsedGb": telem.ram_used_gb,
+        "ramCommitLimitGb": telem.ram_total_gb,
+        "ramPagedPoolGb": 0.0,
+        "ramNonPagedPoolGb": 0.0,
         "gpuAvailable": telem.gpu_available,
         "gpuName": telem.gpu_name,
         "gpuPct": telem.gpu_pct,
@@ -1287,6 +1299,7 @@ fn get_unified_telemetry(
         "vramUsedGb": telem.vram_used_gb,
         "vramTotalGb": telem.vram_total_gb,
         "vramPct": telem.vram_pct,
+        "gpus": [],
         "disks": telem.disks,
         "diskReadBytesPerSec": 0,
         "diskWriteBytesPerSec": 0,
@@ -1296,7 +1309,70 @@ fn get_unified_telemetry(
         "totalProcessCount": telem.top_processes.len(),
         "topProcesses": telem.top_processes,
         "gpuProcesses": telem.gpu_processes,
+        "topCpuProcesses": [],
+        "topRamProcesses": telem.top_processes.iter().take(3).cloned().collect::<Vec<_>>(),
+        "topGpuProcesses": telem.gpu_processes.iter().take(3).cloned().collect::<Vec<_>>(),
+        "sensors": {
+            "requestedTier": "tier2",
+            "activeTier": "tier1",
+            "cpuTempC": serde_json::Value::Null,
+            "cpuTempSource": "unavailable",
+            "cpuCoreTempsC": [],
+            "fans": [],
+            "nvmeTemps": [],
+            "tier2Bridge": serde_json::Value::Null,
+            "tier3Status": {
+                "installed": false,
+                "active": false,
+                "rebootRequired": false,
+                "moduleLoaded": serde_json::Value::Null,
+                "detail": "Уровень 3 доступен только на Windows",
+            },
+            "antiCheatWarning": false,
+        },
     }))
+}
+
+#[tauri::command]
+fn get_performance_history() -> Vec<serde_json::Value> {
+    Vec::new()
+}
+
+#[tauri::command]
+fn reset_network_session() -> Result<NetworkSnapshot, String> {
+    Ok(network::reset_network_session())
+}
+
+#[tauri::command]
+fn get_sensor_layer_status() -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "requestedTier": "tier2",
+        "activeTier": "tier1",
+        "cpuTempC": serde_json::Value::Null,
+        "cpuTempSource": "unavailable",
+        "cpuCoreTempsC": [],
+        "fans": [],
+        "nvmeTemps": [],
+        "tier2Bridge": serde_json::Value::Null,
+        "tier3Status": {
+            "installed": false,
+            "active": false,
+            "rebootRequired": false,
+            "moduleLoaded": serde_json::Value::Null,
+            "detail": "Уровень 3 доступен только на Windows",
+        },
+        "antiCheatWarning": false,
+    }))
+}
+
+#[tauri::command]
+fn install_tier3_sensor() -> Result<serde_json::Value, String> {
+    Err("Слой датчиков Уровня 3 (PawnIO) доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn uninstall_tier3_sensor() -> Result<serde_json::Value, String> {
+    Err("Слой датчиков Уровня 3 (PawnIO) доступен только на Windows".to_string())
 }
 
 #[tauri::command]
@@ -3300,6 +3376,11 @@ pub fn run() {
             open_native_task_manager,
             set_task_manager_settings,
             get_unified_telemetry,
+            get_performance_history,
+            reset_network_session,
+            get_sensor_layer_status,
+            install_tier3_sensor,
+            uninstall_tier3_sensor,
             get_task_manager_processes,
             get_process_details,
             tm_soft_close_process,

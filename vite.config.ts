@@ -28,6 +28,9 @@ export default defineConfig({
           if (normalized.includes('/src/components/explorer/')) {
             return 'view-explorer';
           }
+          if (normalized.includes('/src/components/taskmanager/')) {
+            return 'view-task-manager';
+          }
           if (normalized.includes('/node_modules/pdfjs-dist/')) {
             return 'vendor-pdfjs';
           }

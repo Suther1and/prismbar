@@ -92,6 +92,10 @@ export interface NetworkSnapshot {
   txBytesPerSec: number;
   pingMs: number | null;
   pingHost: string;
+  linkSpeedBps?: number | null;
+  sessionRxBytes?: number;
+  sessionTxBytes?: number;
+  sessionStartedAtMs?: number;
 }
 
 export type PowerPlanKind = 'balanced' | 'high_performance' | 'power_saver' | 'custom';
@@ -271,6 +275,7 @@ export interface ExplorerSessionPatch {
 
 export type TaskManagerPollIntervalMs = 0 | 500 | 1000 | 2000;
 export type ProcessesViewMode = 'grouped' | 'flat';
+export type SensorTierMode = 'tier1' | 'tier2' | 'tier3';
 
 export interface TaskManagerSettings {
   repeatPressHides: boolean;
@@ -278,6 +283,7 @@ export interface TaskManagerSettings {
   sidebarCollapsed: boolean;
   processesViewMode: ProcessesViewMode | string;
   backgroundCollapsed: boolean;
+  sensorTier?: SensorTierMode | string;
 }
 
 export interface TaskManagerSettingsPatch {
@@ -286,6 +292,7 @@ export interface TaskManagerSettingsPatch {
   sidebarCollapsed?: boolean;
   processesViewMode?: ProcessesViewMode | string;
   backgroundCollapsed?: boolean;
+  sensorTier?: SensorTierMode | string;
 }
 
 export interface ProcessPortInfo {
@@ -386,16 +393,80 @@ export interface RestartExplorerResult {
 export type TaskManagerSection = 'processes' | 'performance' | 'startup' | 'locks';
 export type TaskManagerSubsystem = 'cpu' | 'ram' | 'gpu' | 'disk' | 'net';
 
+export interface GpuAdapterMetrics {
+  id: string;
+  name: string;
+  vendor: string;
+  isDiscrete: boolean;
+  luidHigh: number;
+  luidLow: number;
+  utilizationPct: number;
+  tempC: number | null;
+  vramUsedGb: number;
+  vramTotalGb: number;
+  vramPct: number;
+  sharedVramUsedGb: number;
+  sharedVramTotalGb: number;
+  powerW: number | null;
+  clockMhz: number | null;
+  encodePct: number | null;
+  decodePct: number | null;
+}
+
+export interface FanSensorReading {
+  name: string;
+  rpm: number;
+  source: string;
+}
+
+export interface NvmeDriveTemp {
+  driveIndex: number;
+  model: string;
+  tempC: number;
+}
+
+export interface Tier3SensorStatusInfo {
+  installed: boolean;
+  active: boolean;
+  rebootRequired: boolean;
+  moduleLoaded: string | null;
+  detail: string;
+}
+
+export interface SensorLayerSnapshot {
+  requestedTier: SensorTierMode | string;
+  activeTier: SensorTierMode | string;
+  cpuTempC: number | null;
+  cpuTempSource: string;
+  cpuCoreTempsC: number[];
+  fans: FanSensorReading[];
+  nvmeTemps: NvmeDriveTemp[];
+  tier2Bridge: string | null;
+  tier3Status: Tier3SensorStatusInfo;
+  antiCheatWarning: boolean;
+}
+
 export interface UnifiedTelemetrySnapshot {
   timestampMs: number;
   cpuName: string;
+  cpuModelFull?: string;
   cpuPct: number;
   cpuFreqGhz: number | null;
   cpuCores: number;
+  cpuPhysicalCores?: number;
+  cpuPerCorePct?: number[];
   cpuTempC: number | null;
+  totalThreadCount?: number;
+  totalHandleCount?: number;
   ramUsedGb: number;
   ramTotalGb: number;
   ramPct: number;
+  ramAvailableGb?: number;
+  ramCachedGb?: number;
+  ramCommitUsedGb?: number;
+  ramCommitLimitGb?: number;
+  ramPagedPoolGb?: number;
+  ramNonPagedPoolGb?: number;
   gpuAvailable: boolean;
   gpuName: string;
   gpuPct: number;
@@ -403,6 +474,7 @@ export interface UnifiedTelemetrySnapshot {
   vramUsedGb: number;
   vramTotalGb: number;
   vramPct: number;
+  gpus?: GpuAdapterMetrics[];
   disks: DiskHeadroomInfo[];
   diskReadBytesPerSec: number;
   diskWriteBytesPerSec: number;
@@ -412,6 +484,10 @@ export interface UnifiedTelemetrySnapshot {
   totalProcessCount: number;
   topProcesses: TopProcessInfo[];
   gpuProcesses: TopProcessInfo[];
+  topCpuProcesses?: TopProcessInfo[];
+  topRamProcesses?: TopProcessInfo[];
+  topGpuProcesses?: TopProcessInfo[];
+  sensors?: SensorLayerSnapshot;
 }
 
 export type HelperMode = 'none' | 'scheduled' | 'once';
@@ -603,6 +679,12 @@ export interface DiskHeadroomInfo {
   totalGb: number;
   freeGb: number;
   usedPct: number;
+  kind?: string;
+  readBytesPerSec?: number;
+  writeBytesPerSec?: number;
+  activePct?: number;
+  tempC?: number | null;
+  physicalDriveIndex?: number | null;
 }
 
 export interface TopProcessInfo {
@@ -613,6 +695,8 @@ export interface TopProcessInfo {
   vramGb: number;
   usesGpu: boolean;
   cpuPct: number;
+  cpuPctExact?: number;
+  gpuPct?: number;
   iconKey?: string | null;
   hwnd?: number | null;
   iconData?: string | null;
@@ -1776,6 +1860,26 @@ export function setTaskManagerSettings(
 
 export function getUnifiedTelemetry(forceRefresh = false): Promise<UnifiedTelemetrySnapshot> {
   return ipc<UnifiedTelemetrySnapshot>('get_unified_telemetry', { forceRefresh });
+}
+
+export function getPerformanceHistory(): Promise<UnifiedTelemetrySnapshot[]> {
+  return ipc<UnifiedTelemetrySnapshot[]>('get_performance_history');
+}
+
+export function resetNetworkSession(): Promise<NetworkSnapshot> {
+  return ipc<NetworkSnapshot>('reset_network_session');
+}
+
+export function getSensorLayerStatus(): Promise<SensorLayerSnapshot> {
+  return ipc<SensorLayerSnapshot>('get_sensor_layer_status');
+}
+
+export function installTier3Sensor(): Promise<Tier3SensorStatusInfo> {
+  return ipc<Tier3SensorStatusInfo>('install_tier3_sensor');
+}
+
+export function uninstallTier3Sensor(): Promise<Tier3SensorStatusInfo> {
+  return ipc<Tier3SensorStatusInfo>('uninstall_tier3_sensor');
 }
 
 export function getTaskManagerProcesses(

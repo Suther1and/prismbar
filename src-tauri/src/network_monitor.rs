@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
@@ -31,6 +31,14 @@ pub struct NetworkSnapshot {
     pub tx_bytes_per_sec: u64,
     pub ping_ms: Option<u32>,
     pub ping_host: String,
+    #[serde(default)]
+    pub link_speed_bps: Option<u64>,
+    #[serde(default)]
+    pub session_rx_bytes: u64,
+    #[serde(default)]
+    pub session_tx_bytes: u64,
+    #[serde(default)]
+    pub session_started_at_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -45,13 +53,34 @@ pub struct AdapterSample {
     pub name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterSummary {
+    pub online: bool,
+    pub kind: &'static str,
+    pub adapter_name: String,
+    pub total_in: u64,
+    pub total_out: u64,
+    pub link_speed_bps: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 struct MonitorState {
     last_counters: Option<(Instant, u64, u64)>,
+    last_adapter_name: String,
+    session_rx_bytes: u64,
+    session_tx_bytes: u64,
+    session_started_at_ms: u64,
     last_ping_at: Option<Instant>,
     cached_ping_ms: Option<u32>,
     cached_ping_host: String,
     cached_snapshot: Option<(Instant, NetworkSnapshot)>,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 static MONITOR_STATE: OnceLock<Mutex<MonitorState>> = OnceLock::new();
@@ -112,8 +141,35 @@ pub fn compute_throughput_rates(
     (rx, tx)
 }
 
-/// Aggregates active non-loopback network adapters into `(online, kind, adapter_name, total_in, total_out)`.
-pub fn summarize_adapter_samples(samples: &[AdapterSample]) -> (bool, &'static str, String, u64, u64) {
+/// Computes safe cumulative session byte deltas across adapter switches or counter resets.
+pub fn compute_session_byte_delta(
+    prev_adapter: &str,
+    cur_adapter: &str,
+    prev: Option<(Instant, u64, u64)>,
+    cur_in: u64,
+    cur_out: u64,
+) -> (u64, u64) {
+    let Some((_, prev_in, prev_out)) = prev else {
+        return (0, 0);
+    };
+    if prev_adapter.is_empty()
+        || !prev_adapter.eq_ignore_ascii_case(cur_adapter)
+        || cur_in < prev_in
+        || cur_out < prev_out
+    {
+        return (0, 0);
+    }
+    const MAX_SANE_TICK_DELTA: u64 = 100 * 1024 * 1024 * 1024;
+    let dx = cur_in.saturating_sub(prev_in);
+    let dy = cur_out.saturating_sub(prev_out);
+    if dx > MAX_SANE_TICK_DELTA || dy > MAX_SANE_TICK_DELTA {
+        return (0, 0);
+    }
+    (dx, dy)
+}
+
+/// Aggregates active non-loopback network adapters with primary link speed (`bps`).
+pub fn summarize_adapter_samples_detailed(samples: &[AdapterSample]) -> AdapterSummary {
     let mut best_hw: Option<&AdapterSample> = None;
     let mut hw_in = 0u64;
     let mut hw_out = 0u64;
@@ -146,7 +202,15 @@ pub fn summarize_adapter_samples(samples: &[AdapterSample]) -> (bool, &'static s
         } else {
             "ethernet"
         };
-        return (true, kind, primary.name.clone(), hw_in, hw_out);
+        let speed = known_finite_speed(primary.link_speed);
+        return AdapterSummary {
+            online: true,
+            kind,
+            adapter_name: primary.name.clone(),
+            total_in: hw_in,
+            total_out: hw_out,
+            link_speed_bps: (speed > 0).then_some(speed),
+        };
     }
 
     let mut best_fb: Option<&AdapterSample> = None;
@@ -169,7 +233,6 @@ pub fn summarize_adapter_samples(samples: &[AdapterSample]) -> (bool, &'static s
         if !supported {
             continue;
         }
-        // Skip idle synthetic/virtual interfaces with zero transferred octets when picking traffic
         if !s.is_hardware && s.in_octets == 0 && s.out_octets == 0 {
             continue;
         }
@@ -196,10 +259,31 @@ pub fn summarize_adapter_samples(samples: &[AdapterSample]) -> (bool, &'static s
         } else {
             "ethernet"
         };
-        return (true, kind, fb.name.clone(), fb_in, fb_out);
+        let speed = known_finite_speed(fb.link_speed);
+        return AdapterSummary {
+            online: true,
+            kind,
+            adapter_name: fb.name.clone(),
+            total_in: fb_in,
+            total_out: fb_out,
+            link_speed_bps: (speed > 0).then_some(speed),
+        };
     }
 
-    (false, "offline", "Нет подключения".to_string(), 0, 0)
+    AdapterSummary {
+        online: false,
+        kind: "offline",
+        adapter_name: "Нет подключения".to_string(),
+        total_in: 0,
+        total_out: 0,
+        link_speed_bps: None,
+    }
+}
+
+/// Aggregates active non-loopback network adapters into `(online, kind, adapter_name, total_in, total_out)`.
+pub fn summarize_adapter_samples(samples: &[AdapterSample]) -> (bool, &'static str, String, u64, u64) {
+    let s = summarize_adapter_samples_detailed(samples);
+    (s.online, s.kind, s.adapter_name, s.total_in, s.total_out)
 }
 
 fn collect_adapter_samples() -> Vec<AdapterSample> {
@@ -291,13 +375,42 @@ pub fn get_network_snapshot_cached(probe_ping: bool, max_age: Duration) -> Netwo
     }
 
     let samples = collect_adapter_samples();
-    let (online, kind, adapter_name, total_in, total_out) = summarize_adapter_samples(&samples);
+    let summary = summarize_adapter_samples_detailed(&samples);
+    let online = summary.online;
+    let kind = summary.kind;
+    let adapter_name = summary.adapter_name;
+    let total_in = summary.total_in;
+    let total_out = summary.total_out;
+    let link_speed_bps = summary.link_speed_bps;
     let now = Instant::now();
+    let now_ms = now_unix_ms();
 
-    let (rx_bytes_per_sec, tx_bytes_per_sec, should_probe_ping, cached_ping_ms, cached_ping_host) = {
+    let (
+        rx_bytes_per_sec,
+        tx_bytes_per_sec,
+        session_rx_bytes,
+        session_tx_bytes,
+        session_started_at_ms,
+        should_probe_ping,
+        cached_ping_ms,
+        cached_ping_host,
+    ) = {
         let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if st.session_started_at_ms == 0 {
+            st.session_started_at_ms = now_ms;
+        }
         let (rx, tx) = if online {
-            compute_throughput_rates(st.last_counters, now, total_in, total_out)
+            let rates = compute_throughput_rates(st.last_counters, now, total_in, total_out);
+            let (drx, dtx) = compute_session_byte_delta(
+                &st.last_adapter_name,
+                &adapter_name,
+                st.last_counters,
+                total_in,
+                total_out,
+            );
+            st.session_rx_bytes = st.session_rx_bytes.saturating_add(drx);
+            st.session_tx_bytes = st.session_tx_bytes.saturating_add(dtx);
+            rates
         } else {
             (0, 0)
         };
@@ -306,12 +419,20 @@ pub fn get_network_snapshot_cached(probe_ping: bool, max_age: Duration) -> Netwo
         } else {
             None
         };
+        st.last_adapter_name = if online {
+            adapter_name.clone()
+        } else {
+            String::new()
+        };
         let cooldown_ok = st
             .last_ping_at
             .is_none_or(|t| now.saturating_duration_since(t) >= PING_COOLDOWN);
         (
             rx,
             tx,
+            st.session_rx_bytes,
+            st.session_tx_bytes,
+            st.session_started_at_ms,
             online && probe_ping && cooldown_ok,
             if online { st.cached_ping_ms } else { None },
             if online && !st.cached_ping_host.is_empty() {
@@ -360,6 +481,10 @@ pub fn get_network_snapshot_cached(probe_ping: bool, max_age: Duration) -> Netwo
         tx_bytes_per_sec,
         ping_ms,
         ping_host,
+        link_speed_bps,
+        session_rx_bytes,
+        session_tx_bytes,
+        session_started_at_ms,
     };
 
     {
@@ -367,6 +492,50 @@ pub fn get_network_snapshot_cached(probe_ping: bool, max_age: Duration) -> Netwo
         st.cached_snapshot = Some((Instant::now(), snapshot.clone()));
     }
     snapshot
+}
+
+fn apply_session_reset_state(
+    st: &mut MonitorState,
+    summary: &AdapterSummary,
+    now: Instant,
+    now_ms: u64,
+) -> Option<NetworkSnapshot> {
+    st.session_rx_bytes = 0;
+    st.session_tx_bytes = 0;
+    st.session_started_at_ms = now_ms;
+    st.last_counters = if summary.online {
+        Some((now, summary.total_in, summary.total_out))
+    } else {
+        None
+    };
+    st.last_adapter_name = if summary.online {
+        summary.adapter_name.clone()
+    } else {
+        String::new()
+    };
+    if let Some((_, ref mut snap)) = st.cached_snapshot {
+        snap.session_rx_bytes = 0;
+        snap.session_tx_bytes = 0;
+        snap.session_started_at_ms = now_ms;
+        Some(snap.clone())
+    } else {
+        None
+    }
+}
+
+/// Zeroes cumulative PrismBar session RX/TX counters, advances the counter baseline to current
+/// adapter octets so pre-reset bytes are never re-accumulated, and updates `session_started_at_ms`
+/// without resetting live adapter throughput (`FR-19`).
+pub fn reset_network_session() -> NetworkSnapshot {
+    let samples = collect_adapter_samples();
+    let summary = summarize_adapter_samples_detailed(&samples);
+    let now = Instant::now();
+    let now_ms = now_unix_ms();
+    let updated_cached = {
+        let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        apply_session_reset_state(&mut st, &summary, now, now_ms)
+    };
+    updated_cached.unwrap_or_else(|| get_network_snapshot(false))
 }
 
 #[cfg(test)]
@@ -452,5 +621,78 @@ mod tests {
         // Second call within TTL hits shared cache without re-querying GetIfTable2
         let cached = get_network_snapshot_cached(false, Duration::from_secs(5));
         assert_eq!(snap, cached);
+    }
+
+    #[test]
+    fn link_speed_session_traffic_accumulation_and_reset_work_safely() {
+        let summary = summarize_adapter_samples_detailed(&[AdapterSample {
+            is_up: true,
+            is_hardware: true,
+            is_filter: false,
+            if_type: IF_TYPE_ETHERNET,
+            link_speed: 2_500_000_000,
+            in_octets: 10_000,
+            out_octets: 5_000,
+            name: "Ethernet 2.5G".into(),
+        }]);
+        assert!(summary.online);
+        assert_eq!(summary.link_speed_bps, Some(2_500_000_000));
+
+        let t0 = Instant::now();
+        // Same adapter normal counter advance -> exact delta
+        assert_eq!(
+            compute_session_byte_delta("Ethernet", "Ethernet", Some((t0, 1000, 500)), 3500, 1500),
+            (2500, 1000)
+        );
+        // Adapter switch -> 0 delta (prevents bogus jump across adapters)
+        assert_eq!(
+            compute_session_byte_delta("Ethernet", "Wi-Fi", Some((t0, 1000, 500)), 99999, 88888),
+            (0, 0)
+        );
+        // Counter wrap / rollback -> 0 delta
+        assert_eq!(
+            compute_session_byte_delta("Ethernet", "Ethernet", Some((t0, 5000, 5000)), 100, 6000),
+            (0, 0)
+        );
+
+        // Reset zeroes session RX/TX and advances baseline so pre-reset octets are never added back
+        let mut st = MonitorState {
+            last_counters: Some((t0, 100_000, 50_000)),
+            last_adapter_name: "Ethernet 2.5G".into(),
+            session_rx_bytes: 25_000,
+            session_tx_bytes: 12_000,
+            session_started_at_ms: 1_000,
+            ..Default::default()
+        };
+        let reset_at = t0 + Duration::from_secs(5);
+        // Adapter accumulated 50_000 RX / 20_000 TX between last poll and reset
+        let reset_summary = AdapterSummary {
+            online: true,
+            kind: "ethernet",
+            adapter_name: "Ethernet 2.5G".into(),
+            total_in: 150_000,
+            total_out: 70_000,
+            link_speed_bps: Some(2_500_000_000),
+        };
+        apply_session_reset_state(&mut st, &reset_summary, reset_at, 6_000);
+        assert_eq!(st.session_rx_bytes, 0);
+        assert_eq!(st.session_tx_bytes, 0);
+        assert_eq!(st.session_started_at_ms, 6_000);
+        assert_eq!(st.last_counters, Some((reset_at, 150_000, 70_000)));
+        // Next poll after reset at 152_000 / 71_500 must ONLY accumulate post-reset delta (2_000 / 1_500)
+        let (post_rx, post_tx) = compute_session_byte_delta(
+            &st.last_adapter_name,
+            "Ethernet 2.5G",
+            st.last_counters,
+            152_000,
+            71_500,
+        );
+        assert_eq!((post_rx, post_tx), (2_000, 1_500));
+
+        let _ = get_network_snapshot(false);
+        let reset = reset_network_session();
+        assert_eq!(reset.session_rx_bytes, 0);
+        assert_eq!(reset.session_tx_bytes, 0);
+        assert!(reset.session_started_at_ms > 0);
     }
 }

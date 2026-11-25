@@ -1,17 +1,20 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::{
-    CpuRefreshKind, Disks, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
-    System, UpdateKind,
+    CpuRefreshKind, DiskKind, Disks, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate,
+    RefreshKind, System, UpdateKind,
 };
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HMODULE,
     HWND, LPARAM, STILL_ACTIVE, WIN32_ERROR, WPARAM,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -26,6 +29,8 @@ use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
 };
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, SetPriorityClass,
     TerminateProcess, WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS,
@@ -62,6 +67,8 @@ const TELEMETRY_SAMPLE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_PROCESS_LIMIT: usize = 5;
 const UNIFIED_PROCESS_LIMIT: usize = 16;
 
+pub const PERFORMANCE_HISTORY_CAPACITY: usize = 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskHeadroomInfo {
@@ -71,6 +78,40 @@ pub struct DiskHeadroomInfo {
     pub total_gb: f32,
     pub free_gb: f32,
     pub used_pct: u8,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub read_bytes_per_sec: u64,
+    #[serde(default)]
+    pub write_bytes_per_sec: u64,
+    #[serde(default)]
+    pub active_pct: f32,
+    #[serde(default)]
+    pub temp_c: Option<i32>,
+    #[serde(default)]
+    pub physical_drive_index: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuAdapterMetrics {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub is_discrete: bool,
+    pub luid_high: i32,
+    pub luid_low: u32,
+    pub utilization_pct: u32,
+    pub temp_c: Option<u32>,
+    pub vram_used_gb: f32,
+    pub vram_total_gb: f32,
+    pub vram_pct: u32,
+    pub shared_vram_used_gb: f32,
+    pub shared_vram_total_gb: f32,
+    pub power_w: Option<f32>,
+    pub clock_mhz: Option<u32>,
+    pub encode_pct: Option<u32>,
+    pub decode_pct: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -83,6 +124,10 @@ pub struct TopProcessInfo {
     pub vram_gb: f32,
     pub uses_gpu: bool,
     pub cpu_pct: u32,
+    #[serde(default)]
+    pub cpu_pct_exact: f32,
+    #[serde(default)]
+    pub gpu_pct: f32,
     pub icon_data: Option<String>,
     #[serde(default)]
     pub icon_key: Option<String>,
@@ -115,19 +160,42 @@ pub struct TelemetryState {
 pub type TelemetrySnapshot = TelemetryState;
 
 /// Consolidated single-source snapshot (`FR-25`, `AD-14`) unifying system telemetry,
-/// storage headroom + throughput + optional elevated NVMe temperature, and shared `NetworkSnapshot`.
+/// multi-GPU metrics, per-core CPU, RAM commit/cache, per-disk I/O + NVMe temps,
+/// 3-tier Sensor Layer, group-aggregated Top-3 consumers, and shared `NetworkSnapshot`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifiedTelemetrySnapshot {
     pub timestamp_ms: u64,
     pub cpu_name: String,
+    #[serde(default)]
+    pub cpu_model_full: String,
     pub cpu_pct: u32,
     pub cpu_freq_ghz: Option<f32>,
     pub cpu_cores: u32,
+    #[serde(default)]
+    pub cpu_physical_cores: u32,
+    #[serde(default)]
+    pub cpu_per_core_pct: Vec<f32>,
     pub cpu_temp_c: Option<f32>,
+    #[serde(default)]
+    pub total_thread_count: u32,
+    #[serde(default)]
+    pub total_handle_count: u32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
     pub ram_pct: u32,
+    #[serde(default)]
+    pub ram_available_gb: f32,
+    #[serde(default)]
+    pub ram_cached_gb: f32,
+    #[serde(default)]
+    pub ram_commit_used_gb: f32,
+    #[serde(default)]
+    pub ram_commit_limit_gb: f32,
+    #[serde(default)]
+    pub ram_paged_pool_gb: f32,
+    #[serde(default)]
+    pub ram_non_paged_pool_gb: f32,
     pub gpu_available: bool,
     pub gpu_name: String,
     pub gpu_pct: u32,
@@ -135,6 +203,8 @@ pub struct UnifiedTelemetrySnapshot {
     pub vram_used_gb: f32,
     pub vram_total_gb: f32,
     pub vram_pct: u32,
+    #[serde(default)]
+    pub gpus: Vec<GpuAdapterMetrics>,
     pub disks: Vec<DiskHeadroomInfo>,
     pub disk_read_bytes_per_sec: u64,
     pub disk_write_bytes_per_sec: u64,
@@ -144,6 +214,75 @@ pub struct UnifiedTelemetrySnapshot {
     pub total_process_count: u32,
     pub top_processes: Vec<TopProcessInfo>,
     pub gpu_processes: Vec<TopProcessInfo>,
+    #[serde(default)]
+    pub top_cpu_processes: Vec<TopProcessInfo>,
+    #[serde(default)]
+    pub top_ram_processes: Vec<TopProcessInfo>,
+    #[serde(default)]
+    pub top_gpu_processes: Vec<TopProcessInfo>,
+    #[serde(default)]
+    pub sensors: crate::sensors::SensorLayerSnapshot,
+}
+
+/// Bounded 60-sample backend telemetry ring buffer so opening Performance hydrates immediately.
+#[derive(Debug, Clone)]
+pub struct TelemetryHistoryRing {
+    capacity: usize,
+    entries: VecDeque<UnifiedTelemetrySnapshot>,
+}
+
+impl TelemetryHistoryRing {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            entries: VecDeque::with_capacity(cap),
+        }
+    }
+
+    pub fn push(&mut self, snap: UnifiedTelemetrySnapshot) {
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(snap);
+    }
+
+    pub fn snapshot_vec(&self) -> Vec<UnifiedTelemetrySnapshot> {
+        self.entries.iter().cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+static PERF_HISTORY_RING: OnceLock<Mutex<TelemetryHistoryRing>> = OnceLock::new();
+
+fn perf_history_lock() -> &'static Mutex<TelemetryHistoryRing> {
+    PERF_HISTORY_RING.get_or_init(|| Mutex::new(TelemetryHistoryRing::new(PERFORMANCE_HISTORY_CAPACITY)))
+}
+
+pub fn push_performance_history(snap: UnifiedTelemetrySnapshot) {
+    let mut ring = perf_history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    ring.push(snap);
+}
+
+pub fn get_performance_history_snapshot() -> Vec<UnifiedTelemetrySnapshot> {
+    let ring = perf_history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    ring.snapshot_vec()
+}
+
+pub fn clear_performance_history() {
+    let mut ring = perf_history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    ring.clear();
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,11 +372,15 @@ struct NvmlProcessInfoV2 {
 type NvmlDevice = *mut std::ffi::c_void;
 type FnInit = unsafe extern "C" fn() -> i32;
 type FnShutdown = unsafe extern "C" fn() -> i32;
+type FnGetDeviceCount = unsafe extern "C" fn(*mut u32) -> i32;
 type FnGetHandle = unsafe extern "C" fn(u32, *mut NvmlDevice) -> i32;
 type FnGetName = unsafe extern "C" fn(NvmlDevice, *mut u8, u32) -> i32;
 type FnGetUtil = unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> i32;
 type FnGetTemp = unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32;
 type FnGetMem = unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> i32;
+type FnGetPower = unsafe extern "C" fn(NvmlDevice, *mut u32) -> i32;
+type FnGetClock = unsafe extern "C" fn(NvmlDevice, u32, *mut u32) -> i32;
+type FnGetEncDecUtil = unsafe extern "C" fn(NvmlDevice, *mut u32, *mut u32) -> i32;
 type FnGetRunningProcsV2 = unsafe extern "C" fn(NvmlDevice, *mut u32, *mut NvmlProcessInfoV2) -> i32;
 type FnGetRunningProcsV1 = unsafe extern "C" fn(NvmlDevice, *mut u32, *mut NvmlProcessInfoV1) -> i32;
 
@@ -247,16 +390,41 @@ enum NvmlProcQueryFn {
     V1(FnGetRunningProcsV1),
 }
 
+struct NvmlDeviceSlot {
+    handle: NvmlDevice,
+    gpu_name: String,
+    raw_name: String,
+}
+
 struct NvmlApi {
     hmod: HMODULE,
     shutdown: Option<FnShutdown>,
-    device: NvmlDevice,
-    gpu_name: String,
+    devices: Vec<NvmlDeviceSlot>,
     get_util: FnGetUtil,
     get_temp: FnGetTemp,
     get_mem: FnGetMem,
+    get_power: Option<FnGetPower>,
+    get_clock: Option<FnGetClock>,
+    get_encoder_util: Option<FnGetEncDecUtil>,
+    get_decoder_util: Option<FnGetEncDecUtil>,
     get_graphics_procs: Option<NvmlProcQueryFn>,
     get_compute_procs: Option<NvmlProcQueryFn>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NvmlDeviceMetrics {
+    pub index: u32,
+    pub name: String,
+    pub raw_name: String,
+    pub gpu_pct: u32,
+    pub temp_c: Option<u32>,
+    pub vram_used_gb: f32,
+    pub vram_total_gb: f32,
+    pub vram_pct: u32,
+    pub power_w: Option<f32>,
+    pub clock_mhz: Option<u32>,
+    pub encode_pct: Option<u32>,
+    pub decode_pct: Option<u32>,
 }
 
 impl NvmlApi {
@@ -327,17 +495,29 @@ struct CachedDiskHeadroom {
 struct CachedRawTelemetry {
     refreshed_at: Instant,
     cpu_name: String,
+    cpu_model_full: String,
     cpu_pct: u32,
     cpu_freq_ghz: Option<f32>,
     cpu_cores: u32,
+    cpu_physical_cores: u32,
+    cpu_per_core_pct: Vec<f32>,
+    total_thread_count: u32,
+    total_handle_count: u32,
     ram_used_bytes: u64,
     ram_total_bytes: u64,
+    ram_available_bytes: u64,
+    ram_cached_bytes: u64,
+    ram_commit_used_bytes: u64,
+    ram_commit_limit_bytes: u64,
+    ram_paged_pool_bytes: u64,
+    ram_non_paged_pool_bytes: u64,
     disk_read_bytes_per_sec: u64,
     disk_write_bytes_per_sec: u64,
     uptime_secs: u64,
     total_process_count: u32,
     samples: Vec<RawProcessSample>,
     gpu: Option<GpuTelemetrySnapshot>,
+    nvml_devices: Vec<NvmlDeviceMetrics>,
 }
 
 struct TelemetrySamplerState {
@@ -401,6 +581,12 @@ pub fn build_disk_headroom_list(raw: &[RawDiskSample]) -> Vec<DiskHeadroomInfo> 
             total_gb: round_gb_1(sample.total_bytes),
             free_gb: round_gb_1(free_bytes),
             used_pct,
+            kind: String::new(),
+            read_bytes_per_sec: 0,
+            write_bytes_per_sec: 0,
+            active_pct: 0.0,
+            temp_c: None,
+            physical_drive_index: None,
         });
     }
 
@@ -427,16 +613,34 @@ pub fn get_disks_headroom_cached() -> Vec<DiskHeadroomInfo> {
     }
 
     let disks = Disks::new_with_refreshed_list();
+    let mut kind_by_mount: HashMap<String, String> = HashMap::new();
     let samples: Vec<RawDiskSample> = disks
         .iter()
-        .map(|d| RawDiskSample {
-            mount: d.mount_point().to_string_lossy().to_string(),
-            name: d.name().to_string_lossy().to_string(),
-            total_bytes: d.total_space(),
-            available_bytes: d.available_space(),
+        .map(|d| {
+            let mount_raw = d.mount_point().to_string_lossy().to_string();
+            let norm = normalize_disk_mount(&mount_raw);
+            let kind_str = match d.kind() {
+                DiskKind::SSD => "SSD",
+                DiskKind::HDD => "HDD",
+                DiskKind::Unknown(_) => "Диск",
+            };
+            if !norm.is_empty() {
+                kind_by_mount.insert(norm.to_ascii_lowercase(), kind_str.to_string());
+            }
+            RawDiskSample {
+                mount: mount_raw,
+                name: d.name().to_string_lossy().to_string(),
+                total_bytes: d.total_space(),
+                available_bytes: d.available_space(),
+            }
         })
         .collect();
-    let built = build_disk_headroom_list(&samples);
+    let mut built = build_disk_headroom_list(&samples);
+    for d in &mut built {
+        if let Some(k) = kind_by_mount.get(&d.mount.to_ascii_lowercase()) {
+            d.kind = k.clone();
+        }
+    }
 
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(CachedDiskHeadroom {
@@ -603,6 +807,8 @@ where
                     vram_gb: round_gb_1(acc.total_vram),
                     uses_gpu: acc.uses_gpu,
                     cpu_pct: acc.total_cpu.round().clamp(0.0, 100.0) as u32,
+                    cpu_pct_exact: ((acc.total_cpu * 10.0).round() / 10.0).clamp(0.0, 100.0),
+                    gpu_pct: 0.0,
                     icon_data: None,
                     icon_key: None,
                     hwnd: None,
@@ -915,6 +1121,17 @@ fn init_nvml() -> NvmlInitOutcome {
         let get_util: FnGetUtil = std::mem::transmute(util_ptr);
         let get_temp: FnGetTemp = std::mem::transmute(temp_ptr);
         let get_mem: FnGetMem = std::mem::transmute(mem_ptr);
+        let get_count: Option<FnGetDeviceCount> = get_fn("nvmlDeviceGetCount_v2")
+            .or_else(|| get_fn("nvmlDeviceGetCount"))
+            .map(|p| std::mem::transmute(p));
+        let get_power: Option<FnGetPower> =
+            get_fn("nvmlDeviceGetPowerUsage").map(|p| std::mem::transmute(p));
+        let get_clock: Option<FnGetClock> =
+            get_fn("nvmlDeviceGetClockInfo").map(|p| std::mem::transmute(p));
+        let get_encoder_util: Option<FnGetEncDecUtil> =
+            get_fn("nvmlDeviceGetEncoderUtilization").map(|p| std::mem::transmute(p));
+        let get_decoder_util: Option<FnGetEncDecUtil> =
+            get_fn("nvmlDeviceGetDecoderUtilization").map(|p| std::mem::transmute(p));
 
         let get_graphics_procs = get_fn("nvmlDeviceGetGraphicsRunningProcesses_v3")
             .or_else(|| get_fn("nvmlDeviceGetGraphicsRunningProcesses_v2"))
@@ -932,33 +1149,60 @@ fn init_nvml() -> NvmlInitOutcome {
                     .map(|p| NvmlProcQueryFn::V1(std::mem::transmute(p)))
             });
 
-        let mut dev: NvmlDevice = std::ptr::null_mut();
-        if get_handle(0, &mut dev) != NVML_SUCCESS || dev.is_null() {
+        let mut dev_count = 1u32;
+        if let Some(f_cnt) = get_count {
+            let mut n = 0u32;
+            if f_cnt(&mut n) == NVML_SUCCESS && n > 0 {
+                dev_count = n.min(8);
+            }
+        }
+
+        let mut devices = Vec::with_capacity(dev_count as usize);
+        for idx in 0..dev_count {
+            let mut dev: NvmlDevice = std::ptr::null_mut();
+            if get_handle(idx, &mut dev) != NVML_SUCCESS || dev.is_null() {
+                continue;
+            }
+            let mut name_buf = [0u8; 96];
+            let (raw_name, gpu_name) =
+                if get_name(dev, name_buf.as_mut_ptr(), name_buf.len() as u32) == NVML_SUCCESS {
+                    let end = name_buf
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(name_buf.len());
+                    let raw = String::from_utf8_lossy(&name_buf[..end]).trim().to_string();
+                    let short = raw
+                        .replace("NVIDIA GeForce ", "")
+                        .replace("NVIDIA ", "")
+                        .trim()
+                        .to_string();
+                    (raw, short)
+                } else {
+                    ("NVIDIA GPU".to_string(), "GPU".to_string())
+                };
+            devices.push(NvmlDeviceSlot {
+                handle: dev,
+                gpu_name,
+                raw_name,
+            });
+        }
+
+        if devices.is_empty() {
             cleanup(true);
             return NvmlInitOutcome::TransientFailure;
         }
 
-        let mut name_buf = [0u8; 96];
-        let gpu_name =
-            if get_name(dev, name_buf.as_mut_ptr(), name_buf.len() as u32) == NVML_SUCCESS {
-                let end = name_buf
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(name_buf.len());
-                let raw = String::from_utf8_lossy(&name_buf[..end]).to_string();
-                raw.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
-            } else {
-                "GPU".to_string()
-            };
-
         NvmlInitOutcome::Ready(NvmlApi {
             hmod,
             shutdown,
-            device: dev,
-            gpu_name,
+            devices,
             get_util,
             get_temp,
             get_mem,
+            get_power,
+            get_clock,
+            get_encoder_util,
+            get_decoder_util,
             get_graphics_procs,
             get_compute_procs,
         })
@@ -1015,17 +1259,17 @@ unsafe fn query_nvml_running_procs(
     }
 }
 
-fn query_gpu() -> Option<GpuTelemetrySnapshot> {
+fn query_gpu_with_devices() -> (Option<GpuTelemetrySnapshot>, Vec<NvmlDeviceMetrics>) {
     let lock = NVML_STATE.get_or_init(|| Mutex::new(NvmlHolder::default()));
     let mut holder = lock.lock().unwrap_or_else(|e| e.into_inner());
     if holder.permanently_unavailable {
-        return None;
+        return (None, Vec::new());
     }
 
     if holder.api.is_none() {
         if let Some(last) = holder.last_init_attempt {
             if last.elapsed() < NVML_TDR_RETRY_COOLDOWN {
-                return None;
+                return (None, Vec::new());
             }
         }
         holder.last_init_attempt = Some(Instant::now());
@@ -1035,78 +1279,130 @@ fn query_gpu() -> Option<GpuTelemetrySnapshot> {
             }
             NvmlInitOutcome::NotInstalled => {
                 holder.permanently_unavailable = true;
-                return None;
+                return (None, Vec::new());
             }
             NvmlInitOutcome::TransientFailure => {
-                return None;
+                return (None, Vec::new());
             }
         }
     }
 
-    let (snapshot, needs_reset) = {
-        let api = holder.api.as_ref()?;
+    let (snapshot, devices_out, needs_reset) = {
+        let Some(api) = holder.api.as_ref() else {
+            return (None, Vec::new());
+        };
         unsafe {
-            let mut util = NvmlUtilization { gpu: 0, memory: 0 };
-            let mut temp = 0u32;
-            let mut mem = NvmlMemory {
-                total: 0,
-                free: 0,
-                used: 0,
-            };
-            let rc_util = (api.get_util)(api.device, &mut util);
-            let rc_temp = (api.get_temp)(api.device, 0, &mut temp);
-            let rc_mem = (api.get_mem)(api.device, &mut mem);
+            let mut all_graphics: Vec<(u32, u64)> = Vec::new();
+            let mut all_compute: Vec<(u32, u64)> = Vec::new();
+            let mut per_dev: Vec<NvmlDeviceMetrics> = Vec::with_capacity(api.devices.len());
+            let mut lost = false;
 
-            if classify_nvml_query_codes(rc_util, rc_temp, rc_mem) == NvmlQueryHealth::LostNeedsReset
-            {
-                (None, true)
-            } else {
+            for (idx, slot) in api.devices.iter().enumerate() {
+                let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+                let mut temp = 0u32;
+                let mut mem = NvmlMemory {
+                    total: 0,
+                    free: 0,
+                    used: 0,
+                };
+                let rc_util = (api.get_util)(slot.handle, &mut util);
+                let rc_temp = (api.get_temp)(slot.handle, 0, &mut temp);
+                let rc_mem = (api.get_mem)(slot.handle, &mut mem);
+
+                if classify_nvml_query_codes(rc_util, rc_temp, rc_mem)
+                    == NvmlQueryHealth::LostNeedsReset
+                {
+                    lost = true;
+                    break;
+                }
+
                 let (graphics, gfx_lost) = api
                     .get_graphics_procs
-                    .map(|f| query_nvml_running_procs(api.device, f))
+                    .map(|f| query_nvml_running_procs(slot.handle, f))
                     .unwrap_or_else(|| (Vec::new(), false));
                 let (compute, cmp_lost) = api
                     .get_compute_procs
-                    .map(|f| query_nvml_running_procs(api.device, f))
+                    .map(|f| query_nvml_running_procs(slot.handle, f))
                     .unwrap_or_else(|| (Vec::new(), false));
-
                 if gfx_lost || cmp_lost {
-                    (None, true)
-                } else {
-                    let per_pid_gpu = merge_nvml_process_lists(&graphics, &compute);
-                    let (used_gb, total_gb, pct) = if rc_mem == NVML_SUCCESS {
-                        let used_gb = round_gb_1(mem.used);
-                        let total_gb = (mem.total as f64 / BYTES_PER_GIB).round() as f32;
-                        let pct = if mem.total > 0 {
-                            ((mem.used as f64 / mem.total as f64) * 100.0)
-                                .round()
-                                .clamp(0.0, 100.0) as u32
-                        } else {
-                            0
-                        };
-                        (used_gb, total_gb, pct)
-                    } else {
-                        (0.0, 0.0, 0)
-                    };
-
-                    (
-                        Some(GpuTelemetrySnapshot {
-                            available: true,
-                            name: api.gpu_name.clone(),
-                            gpu_pct: if rc_util == NVML_SUCCESS {
-                                util.gpu.min(100)
-                            } else {
-                                0
-                            },
-                            temp_c: if rc_temp == NVML_SUCCESS { temp } else { 0 },
-                            vram_used_gb: used_gb,
-                            vram_total_gb: total_gb,
-                            vram_pct: pct,
-                            per_pid_gpu,
-                        }),
-                        false,
-                    )
+                    lost = true;
+                    break;
                 }
+                all_graphics.extend(graphics);
+                all_compute.extend(compute);
+
+                let (used_gb, total_gb, pct) = if rc_mem == NVML_SUCCESS {
+                    let used_gb = round_gb_1(mem.used);
+                    let total_gb = (mem.total as f64 / BYTES_PER_GIB).round() as f32;
+                    let pct = if mem.total > 0 {
+                        ((mem.used as f64 / mem.total as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u32
+                    } else {
+                        0
+                    };
+                    (used_gb, total_gb, pct)
+                } else {
+                    (0.0, 0.0, 0)
+                };
+
+                let power_w = api.get_power.and_then(|f| {
+                    let mut mw = 0u32;
+                    (f(slot.handle, &mut mw) == NVML_SUCCESS && mw > 0)
+                        .then(|| ((mw as f64 / 1000.0) * 10.0).round() as f32 / 10.0)
+                });
+                let clock_mhz = api.get_clock.and_then(|f| {
+                    let mut mhz = 0u32;
+                    // NVML_CLOCK_GRAPHICS = 0
+                    (f(slot.handle, 0, &mut mhz) == NVML_SUCCESS && mhz > 0).then_some(mhz)
+                });
+                let encode_pct = api.get_encoder_util.and_then(|f| {
+                    let mut u = 0u32;
+                    let mut period = 0u32;
+                    (f(slot.handle, &mut u, &mut period) == NVML_SUCCESS).then(|| u.min(100))
+                });
+                let decode_pct = api.get_decoder_util.and_then(|f| {
+                    let mut u = 0u32;
+                    let mut period = 0u32;
+                    (f(slot.handle, &mut u, &mut period) == NVML_SUCCESS).then(|| u.min(100))
+                });
+
+                per_dev.push(NvmlDeviceMetrics {
+                    index: idx as u32,
+                    name: slot.gpu_name.clone(),
+                    raw_name: slot.raw_name.clone(),
+                    gpu_pct: if rc_util == NVML_SUCCESS {
+                        util.gpu.min(100)
+                    } else {
+                        0
+                    },
+                    temp_c: (rc_temp == NVML_SUCCESS && temp > 0).then_some(temp),
+                    vram_used_gb: used_gb,
+                    vram_total_gb: total_gb,
+                    vram_pct: pct,
+                    power_w,
+                    clock_mhz,
+                    encode_pct,
+                    decode_pct,
+                });
+            }
+
+            if lost || per_dev.is_empty() {
+                (None, Vec::new(), true)
+            } else {
+                let per_pid_gpu = merge_nvml_process_lists(&all_graphics, &all_compute);
+                let primary = &per_dev[0];
+                let snap = GpuTelemetrySnapshot {
+                    available: true,
+                    name: primary.name.clone(),
+                    gpu_pct: primary.gpu_pct,
+                    temp_c: primary.temp_c.unwrap_or(0),
+                    vram_used_gb: primary.vram_used_gb,
+                    vram_total_gb: primary.vram_total_gb,
+                    vram_pct: primary.vram_pct,
+                    per_pid_gpu,
+                };
+                (Some(snap), per_dev, false)
             }
         }
     };
@@ -1116,10 +1412,746 @@ fn query_gpu() -> Option<GpuTelemetrySnapshot> {
             old.teardown();
         }
         holder.last_init_attempt = Some(Instant::now());
-        return None;
+        return (None, Vec::new());
     }
 
-    snapshot
+    (snapshot, devices_out)
+}
+
+// ======================= SYSTEM MEMORY COUNTERS, MULTI-GPU DXGI & PER-DISK PDH =======================
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemMemoryPerfCounters {
+    ram_available_bytes: u64,
+    ram_cached_bytes: u64,
+    ram_commit_used_bytes: u64,
+    ram_commit_limit_bytes: u64,
+    ram_paged_pool_bytes: u64,
+    ram_non_paged_pool_bytes: u64,
+    total_thread_count: u32,
+    total_handle_count: u32,
+}
+
+fn query_system_memory_perf_counters(
+    fallback_total_bytes: u64,
+    fallback_used_bytes: u64,
+) -> SystemMemoryPerfCounters {
+    let mut out = SystemMemoryPerfCounters {
+        ram_available_bytes: fallback_total_bytes.saturating_sub(fallback_used_bytes),
+        ..Default::default()
+    };
+    unsafe {
+        let mut ms = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut ms).is_ok() {
+            out.ram_available_bytes = ms.ullAvailPhys;
+            out.ram_commit_limit_bytes = ms.ullTotalPageFile;
+            out.ram_commit_used_bytes = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
+        }
+
+        let mut pi = PERFORMANCE_INFORMATION {
+            cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+            ..Default::default()
+        };
+        if GetPerformanceInfo(&mut pi, pi.cb).is_ok() {
+            let page = pi.PageSize as u64;
+            if page > 0 {
+                out.ram_available_bytes = (pi.PhysicalAvailable as u64).saturating_mul(page);
+                out.ram_cached_bytes = (pi.SystemCache as u64).saturating_mul(page);
+                out.ram_commit_used_bytes = (pi.CommitTotal as u64).saturating_mul(page);
+                out.ram_commit_limit_bytes = (pi.CommitLimit as u64).saturating_mul(page);
+                out.ram_paged_pool_bytes = (pi.KernelPaged as u64).saturating_mul(page);
+                out.ram_non_paged_pool_bytes = (pi.KernelNonpaged as u64).saturating_mul(page);
+            }
+            out.total_thread_count = pi.ThreadCount;
+            out.total_handle_count = pi.HandleCount;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct DxgiAdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub dedicated_vram_bytes: u64,
+    pub shared_vram_bytes: u64,
+    pub luid_high: i32,
+    pub luid_low: u32,
+    pub is_software: bool,
+}
+
+fn classify_gpu_vendor(vendor_id: u32, name: &str) -> &'static str {
+    match vendor_id {
+        0x10DE => "NVIDIA",
+        0x1002 | 0x1022 => "AMD",
+        0x8086 => "Intel",
+        0x1414 => "Microsoft",
+        _ => {
+            let low = name.to_ascii_lowercase();
+            if low.contains("nvidia") || low.contains("geforce") || low.contains("rtx") {
+                "NVIDIA"
+            } else if low.contains("amd") || low.contains("radeon") {
+                "AMD"
+            } else if low.contains("intel") {
+                "Intel"
+            } else {
+                "GPU"
+            }
+        }
+    }
+}
+
+fn shorten_gpu_name(raw: &str) -> String {
+    raw.replace("NVIDIA GeForce ", "")
+        .replace("NVIDIA ", "")
+        .replace("AMD Radeon(TM) ", "Radeon ")
+        .replace("AMD Radeon ", "Radeon ")
+        .replace("Intel(R) ", "Intel ")
+        .trim()
+        .to_string()
+}
+
+pub fn classify_gpu_is_discrete(
+    vendor_id: u32,
+    name: &str,
+    dedicated_vram_bytes: u64,
+    is_software: bool,
+) -> bool {
+    if is_software {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    if low.contains("uhd graphics")
+        || low.contains("iris")
+        || low.contains("hd graphics")
+        || low.contains("radeon(tm) graphics")
+        || low.contains("vega 8")
+        || low.contains("vega 7")
+        || low.contains("vega 11")
+    {
+        return false;
+    }
+    if vendor_id == 0x10DE {
+        return true;
+    }
+    if vendor_id == 0x8086 {
+        return low.contains("arc") && dedicated_vram_bytes >= 2 * 1_073_741_824;
+    }
+    dedicated_vram_bytes >= 2 * 1_073_741_824
+}
+
+fn enumerate_dxgi_adapters() -> Vec<DxgiAdapterInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(factory): Result<IDXGIFactory1, _> = CreateDXGIFactory1() else {
+            return out;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            if let Ok(desc) = adapter.GetDesc1() {
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end])
+                    .trim()
+                    .to_string();
+                let is_software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+                    || desc.VendorId == 0x1414;
+                if is_software {
+                    continue;
+                }
+                out.push(DxgiAdapterInfo {
+                    name,
+                    vendor_id: desc.VendorId,
+                    dedicated_vram_bytes: desc.DedicatedVideoMemory as u64,
+                    shared_vram_bytes: desc.SharedSystemMemory as u64,
+                    luid_high: desc.AdapterLuid.HighPart,
+                    luid_low: desc.AdapterLuid.LowPart,
+                    is_software,
+                });
+            }
+            if idx >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PdhGpuAdapterSample {
+    pub util_3d_pct: f32,
+    pub util_max_pct: f32,
+    pub encode_pct: f32,
+    pub decode_pct: f32,
+    pub dedicated_vram_used_bytes: u64,
+    pub shared_vram_used_bytes: u64,
+}
+
+/// Parses `luid_0xHHHHHHHH_0xLLLLLLLL` from a Windows PDH GPU counter instance name.
+pub fn parse_pdh_gpu_instance_luid(instance_name: &str) -> Option<(i32, u32)> {
+    let lower = instance_name.trim().to_ascii_lowercase();
+    let idx = lower.find("luid_0x")?;
+    let rest = &lower[idx + "luid_0x".len()..];
+    let mut parts = rest.split('_');
+    let high_hex = parts.next()?;
+    let low_part = parts.next()?.strip_prefix("0x")?;
+    let high = u32::from_str_radix(high_hex, 16).ok()? as i32;
+    let low = u32::from_str_radix(low_part, 16).ok()?;
+    Some((high, low))
+}
+
+pub fn parse_pdh_gpu_engine_type(instance_name: &str) -> &str {
+    let lower = instance_name.trim();
+    if let Some(pos) = lower.rfind("engtype_") {
+        &lower[pos + "engtype_".len()..]
+    } else {
+        ""
+    }
+}
+
+/// Pure multi-GPU merger combining DXGI hardware adapters, NVML telemetry, and PDH per-LUID counters,
+/// sorting discrete GPUs first (highest VRAM first) so `gpus[0]` is always the primary dGPU.
+pub fn merge_and_sort_gpu_adapters(
+    dxgi: &[DxgiAdapterInfo],
+    nvml: &[NvmlDeviceMetrics],
+    pdh_by_luid: &HashMap<(i32, u32), PdhGpuAdapterSample>,
+) -> Vec<GpuAdapterMetrics> {
+    let mut used_nvml = vec![false; nvml.len()];
+    let mut out: Vec<GpuAdapterMetrics> = Vec::new();
+
+    for adapter in dxgi {
+        if adapter.is_software {
+            continue;
+        }
+        let vendor = classify_gpu_vendor(adapter.vendor_id, &adapter.name);
+        let is_discrete = classify_gpu_is_discrete(
+            adapter.vendor_id,
+            &adapter.name,
+            adapter.dedicated_vram_bytes,
+            adapter.is_software,
+        );
+        let short_name = shorten_gpu_name(&adapter.name);
+        let pdh = pdh_by_luid
+            .get(&(adapter.luid_high, adapter.luid_low))
+            .copied()
+            .unwrap_or_default();
+
+        // Match NVML device strictly onto NVIDIA adapters by normalized name or first unused slot
+        let matched_nvml = if vendor == "NVIDIA" {
+            let norm_adapter = adapter.name.to_ascii_lowercase();
+            let exact_idx = nvml.iter().enumerate().find_map(|(i, n)| {
+                if !used_nvml[i]
+                    && (n.raw_name.to_ascii_lowercase() == norm_adapter
+                        || norm_adapter.contains(&n.name.to_ascii_lowercase())
+                        || n.raw_name.to_ascii_lowercase().contains(&short_name.to_ascii_lowercase()))
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            });
+            let idx = exact_idx.or_else(|| used_nvml.iter().position(|&u| !u));
+            idx.map(|i| {
+                used_nvml[i] = true;
+                &nvml[i]
+            })
+        } else {
+            None
+        };
+
+        let pdh_util = pdh.util_3d_pct.max(pdh.util_max_pct).round().clamp(0.0, 100.0) as u32;
+        let utilization_pct = matched_nvml
+            .map(|n| n.gpu_pct.max(pdh_util).min(100))
+            .unwrap_or(pdh_util);
+
+        let vram_total_gb = matched_nvml
+            .map(|n| n.vram_total_gb)
+            .filter(|&v| v > 0.0)
+            .unwrap_or_else(|| round_gb_1(adapter.dedicated_vram_bytes));
+        let vram_used_gb = matched_nvml
+            .map(|n| n.vram_used_gb)
+            .unwrap_or_else(|| round_gb_1(pdh.dedicated_vram_used_bytes));
+        let vram_pct = if vram_total_gb > 0.0 {
+            ((vram_used_gb / vram_total_gb) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u32
+        } else {
+            0
+        };
+
+        let encode_pct = matched_nvml
+            .and_then(|n| n.encode_pct)
+            .or_else(|| (pdh.encode_pct >= 0.05).then(|| pdh.encode_pct.round().clamp(0.0, 100.0) as u32));
+        let decode_pct = matched_nvml
+            .and_then(|n| n.decode_pct)
+            .or_else(|| (pdh.decode_pct >= 0.05).then(|| pdh.decode_pct.round().clamp(0.0, 100.0) as u32));
+
+        out.push(GpuAdapterMetrics {
+            id: format!("luid:0x{:08x}_0x{:08x}", adapter.luid_high as u32, adapter.luid_low),
+            name: if short_name.is_empty() {
+                adapter.name.clone()
+            } else {
+                short_name
+            },
+            vendor: vendor.to_string(),
+            is_discrete,
+            luid_high: adapter.luid_high,
+            luid_low: adapter.luid_low,
+            utilization_pct,
+            temp_c: matched_nvml.and_then(|n| n.temp_c),
+            vram_used_gb,
+            vram_total_gb,
+            vram_pct,
+            shared_vram_used_gb: round_gb_1(pdh.shared_vram_used_bytes),
+            shared_vram_total_gb: round_gb_1(adapter.shared_vram_bytes),
+            power_w: matched_nvml.and_then(|n| n.power_w),
+            clock_mhz: matched_nvml.and_then(|n| n.clock_mhz),
+            encode_pct,
+            decode_pct,
+        });
+    }
+
+    // Fallback: if DXGI returned no matching NVIDIA entry (e.g. headless/test), append unmatched NVML devices
+    for (i, n) in nvml.iter().enumerate() {
+        if used_nvml[i] {
+            continue;
+        }
+        out.push(GpuAdapterMetrics {
+            id: format!("nvml:{}", n.index),
+            name: n.name.clone(),
+            vendor: "NVIDIA".to_string(),
+            is_discrete: true,
+            luid_high: 0,
+            luid_low: n.index,
+            utilization_pct: n.gpu_pct,
+            temp_c: n.temp_c,
+            vram_used_gb: n.vram_used_gb,
+            vram_total_gb: n.vram_total_gb,
+            vram_pct: n.vram_pct,
+            shared_vram_used_gb: 0.0,
+            shared_vram_total_gb: 0.0,
+            power_w: n.power_w,
+            clock_mhz: n.clock_mhz,
+            encode_pct: n.encode_pct,
+            decode_pct: n.decode_pct,
+        });
+    }
+
+    // Sort discrete GPUs first, then highest dedicated VRAM, then stable name
+    out.sort_by(|a, b| {
+        b.is_discrete
+            .cmp(&a.is_discrete)
+            .then_with(|| {
+                b.vram_total_gb
+                    .partial_cmp(&a.vram_total_gb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+/// Parses a Windows `\PhysicalDisk(*)` instance name such as `"0 C:"` or `"1 D: E:"` into `(drive_index, mounts)`.
+pub fn parse_pdh_physical_disk_instance(instance_name: &str) -> Option<(u32, Vec<String>)> {
+    let trimmed = instance_name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("_Total") {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let idx = parts.next()?.parse::<u32>().ok()?;
+    let mounts: Vec<String> = parts
+        .filter_map(|tok| {
+            let norm = normalize_disk_mount(tok);
+            (norm.len() == 2 && norm.ends_with(':')).then_some(norm)
+        })
+        .collect();
+    Some((idx, mounts))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PdhPhysicalDiskSample {
+    pub drive_index: u32,
+    pub mounts: Vec<String>,
+    pub read_bytes_per_sec: u64,
+    pub write_bytes_per_sec: u64,
+    pub active_pct: f32,
+}
+
+struct PdhDiskState {
+    query: isize,
+    read_counter: isize,
+    write_counter: isize,
+    active_counter: isize,
+    primed: bool,
+    last_sample_at: Option<Instant>,
+    cached: Vec<PdhPhysicalDiskSample>,
+}
+
+impl Drop for PdhDiskState {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+            self.query = 0;
+        }
+    }
+}
+
+static PDH_DISK_STATE: OnceLock<Mutex<Option<PdhDiskState>>> = OnceLock::new();
+static PDH_DISK_INIT_FAILED: OnceLock<bool> = OnceLock::new();
+
+pub fn query_pdh_physical_disks() -> Vec<PdhPhysicalDiskSample> {
+    if PDH_DISK_INIT_FAILED.get().copied().unwrap_or(false) {
+        return Vec::new();
+    }
+    let lock = PDH_DISK_STATE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if guard.is_none() {
+        unsafe {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 || query == 0 {
+                let _ = PDH_DISK_INIT_FAILED.set(true);
+                return Vec::new();
+            }
+            let r_path = wide(r"\PhysicalDisk(*)\Disk Read Bytes/sec");
+            let w_path = wide(r"\PhysicalDisk(*)\Disk Write Bytes/sec");
+            let a_path = wide(r"\PhysicalDisk(*)\% Disk Time");
+            let mut read_c: isize = 0;
+            let mut write_c: isize = 0;
+            let mut active_c: isize = 0;
+            let r_ok = PdhAddEnglishCounterW(query, PCWSTR(r_path.as_ptr()), 0, &mut read_c) == 0;
+            let w_ok = PdhAddEnglishCounterW(query, PCWSTR(w_path.as_ptr()), 0, &mut write_c) == 0;
+            let a_ok = PdhAddEnglishCounterW(query, PCWSTR(a_path.as_ptr()), 0, &mut active_c) == 0;
+            if !r_ok && !w_ok && !a_ok {
+                let _ = PdhCloseQuery(query);
+                let _ = PDH_DISK_INIT_FAILED.set(true);
+                return Vec::new();
+            }
+            let _ = PdhCollectQueryData(query);
+            *guard = Some(PdhDiskState {
+                query,
+                read_counter: if r_ok { read_c } else { 0 },
+                write_counter: if w_ok { write_c } else { 0 },
+                active_counter: if a_ok { active_c } else { 0 },
+                primed: true,
+                last_sample_at: Some(Instant::now()),
+                cached: Vec::new(),
+            });
+            return Vec::new();
+        }
+    }
+
+    let Some(st) = guard.as_mut() else {
+        return Vec::new();
+    };
+    if let Some(last) = st.last_sample_at {
+        if last.elapsed() < Duration::from_millis(350) {
+            return st.cached.clone();
+        }
+    }
+
+    let mut by_idx: HashMap<u32, PdhPhysicalDiskSample> = HashMap::new();
+    unsafe {
+        if PdhCollectQueryData(st.query) != 0 {
+            return st.cached.clone();
+        }
+        if st.primed {
+            for (name, val) in read_pdh_double_array_non_negative(st.read_counter) {
+                if let Some((idx, mounts)) = parse_pdh_physical_disk_instance(&name) {
+                    let e = by_idx.entry(idx).or_insert_with(|| PdhPhysicalDiskSample {
+                        drive_index: idx,
+                        mounts: mounts.clone(),
+                        ..Default::default()
+                    });
+                    if e.mounts.is_empty() {
+                        e.mounts = mounts;
+                    }
+                    e.read_bytes_per_sec = val.round().max(0.0) as u64;
+                }
+            }
+            for (name, val) in read_pdh_double_array_non_negative(st.write_counter) {
+                if let Some((idx, mounts)) = parse_pdh_physical_disk_instance(&name) {
+                    let e = by_idx.entry(idx).or_insert_with(|| PdhPhysicalDiskSample {
+                        drive_index: idx,
+                        mounts: mounts.clone(),
+                        ..Default::default()
+                    });
+                    if e.mounts.is_empty() {
+                        e.mounts = mounts;
+                    }
+                    e.write_bytes_per_sec = val.round().max(0.0) as u64;
+                }
+            }
+            for (name, val) in read_pdh_double_array_non_negative(st.active_counter) {
+                if let Some((idx, mounts)) = parse_pdh_physical_disk_instance(&name) {
+                    let e = by_idx.entry(idx).or_insert_with(|| PdhPhysicalDiskSample {
+                        drive_index: idx,
+                        mounts: mounts.clone(),
+                        ..Default::default()
+                    });
+                    if e.mounts.is_empty() {
+                        e.mounts = mounts;
+                    }
+                    e.active_pct = ((val as f32) * 10.0).round() / 10.0;
+                    e.active_pct = e.active_pct.clamp(0.0, 100.0);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<PdhPhysicalDiskSample> = by_idx.into_values().collect();
+    out.sort_by_key(|d| d.drive_index);
+    st.last_sample_at = Some(Instant::now());
+    st.cached = out.clone();
+    out
+}
+
+/// Pure merger mapping per-disk PDH throughput/activity + Helper NVMe temperatures onto volumes.
+pub fn enrich_disks_with_io_and_temps(
+    disks: &mut [DiskHeadroomInfo],
+    pdh_disks: &[PdhPhysicalDiskSample],
+    nvme_temps: &[crate::sensors::NvmeDriveTemp],
+) {
+    let mut temp_by_drive: HashMap<u32, &crate::sensors::NvmeDriveTemp> = HashMap::new();
+    for t in nvme_temps {
+        temp_by_drive.insert(t.drive_index, t);
+    }
+
+    let mut pdh_by_mount: HashMap<String, &PdhPhysicalDiskSample> = HashMap::new();
+    for pd in pdh_disks {
+        for m in &pd.mounts {
+            pdh_by_mount.insert(m.to_ascii_lowercase(), pd);
+        }
+    }
+
+    for (pos, disk) in disks.iter_mut().enumerate() {
+        let key = disk.mount.to_ascii_lowercase();
+        if let Some(pd) = pdh_by_mount.get(&key) {
+            disk.physical_drive_index = Some(pd.drive_index);
+            disk.read_bytes_per_sec = pd.read_bytes_per_sec;
+            disk.write_bytes_per_sec = pd.write_bytes_per_sec;
+            disk.active_pct = pd.active_pct;
+            if let Some(nt) = temp_by_drive.get(&pd.drive_index) {
+                disk.temp_c = Some(nt.temp_c);
+                if nt.model.to_ascii_lowercase().contains("nvme") || disk.kind == "SSD" || disk.kind.is_empty() {
+                    disk.kind = "NVMe".to_string();
+                }
+            }
+        } else if pos == 0 && nvme_temps.len() == 1 {
+            // Single-drive fallback when PDH hasn't primed yet
+            disk.physical_drive_index = Some(nvme_temps[0].drive_index);
+            disk.temp_c = Some(nvme_temps[0].temp_c);
+            if disk.kind.is_empty() || disk.kind == "SSD" {
+                disk.kind = "NVMe".to_string();
+            }
+        }
+        if disk.kind.is_empty() {
+            disk.kind = "Диск".to_string();
+        }
+    }
+}
+
+fn is_ungrouped_cli_process_name(raw_name: &str) -> bool {
+    let low = raw_name.trim().to_ascii_lowercase();
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    matches!(
+        stem,
+        "pwsh"
+            | "powershell"
+            | "cmd"
+            | "python"
+            | "pythonw"
+            | "python3"
+            | "node"
+            | "deno"
+            | "bun"
+            | "bash"
+            | "sh"
+            | "wsl"
+            | "conhost"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "java"
+            | "javaw"
+            | "dotnet"
+            | "cargo"
+            | "rustc"
+            | "git"
+            | "ffmpeg"
+    )
+}
+
+/// Group-aggregated Top-3 consumers for CPU, RAM, and GPU matching Story 3.2's CLI ungrouping rule
+/// so multi-process GUI apps (`Chrome`, `VS Code`) sum cleanly and resolve a stable primary PID for `focus_process`.
+pub fn build_top3_subsystem_consumers(
+    samples: &[RawProcessSample],
+    nvml_gpu_by_pid: &HashMap<u32, GpuProcessSample>,
+    pdh_gpu_by_pid: &HashMap<u32, PdhGpuProcessSample>,
+    pid_to_hwnd: &HashMap<u32, isize>,
+) -> (Vec<TopProcessInfo>, Vec<TopProcessInfo>, Vec<TopProcessInfo>) {
+    struct ConsumerAcc {
+        display_name: String,
+        primary_pid: u32,
+        primary_score: f64,
+        pids: Vec<u32>,
+        total_cpu: f32,
+        total_mem: u64,
+        total_gpu_pct: f32,
+        total_vram: u64,
+        uses_gpu: bool,
+    }
+
+    let mut groups: HashMap<String, ConsumerAcc> = HashMap::new();
+
+    for s in samples {
+        if s.pid == 0 || is_excluded_telemetry_process(&s.raw_name) {
+            continue;
+        }
+        let nice_name = s
+            .exe_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(friendly_exe_name)
+            .unwrap_or_else(|| {
+                let trimmed = s.raw_name.trim();
+                trimmed
+                    .strip_suffix(".exe")
+                    .or_else(|| trimmed.strip_suffix(".EXE"))
+                    .unwrap_or(trimmed)
+                    .to_string()
+            });
+        if nice_name.trim().is_empty() {
+            continue;
+        }
+        let ungrouped = is_ungrouped_cli_process_name(&s.raw_name);
+        let group_key = if ungrouped {
+            format!("pid:{}", s.pid)
+        } else {
+            format!("grp:{}", nice_name.to_lowercase())
+        };
+
+        let nv = nvml_gpu_by_pid.get(&s.pid).copied().unwrap_or_default();
+        let pdh = pdh_gpu_by_pid.get(&s.pid).copied().unwrap_or_default();
+        let vram = nv.vram_bytes.max(pdh.dedicated_vram_bytes);
+        let gpu_pct = pdh.gpu_pct.clamp(0.0, 100.0);
+        let uses_gpu = nv.active_context || vram > 0 || gpu_pct >= 0.1;
+        let has_win = pid_to_hwnd.get(&s.pid).is_some_and(|&h| h != 0);
+        // Prefer visible-window main PID, then highest CPU+RAM contributor
+        let pid_score = (if has_win { 1_000_000.0 } else { 0.0 })
+            + (s.cpu_pct_normalized.max(0.0) as f64) * 100.0
+            + (s.mem_bytes as f64 / BYTES_PER_GIB) * 10.0;
+
+        match groups.get_mut(&group_key) {
+            Some(acc) => {
+                acc.pids.push(s.pid);
+                acc.total_cpu += s.cpu_pct_normalized.max(0.0);
+                acc.total_mem = acc.total_mem.saturating_add(s.mem_bytes);
+                acc.total_gpu_pct = (acc.total_gpu_pct + gpu_pct).min(100.0);
+                acc.total_vram = acc.total_vram.saturating_add(vram);
+                acc.uses_gpu |= uses_gpu;
+                if pid_score > acc.primary_score {
+                    acc.primary_score = pid_score;
+                    acc.primary_pid = s.pid;
+                }
+            }
+            None => {
+                groups.insert(
+                    group_key,
+                    ConsumerAcc {
+                        display_name: nice_name,
+                        primary_pid: s.pid,
+                        primary_score: pid_score,
+                        pids: vec![s.pid],
+                        total_cpu: s.cpu_pct_normalized.max(0.0),
+                        total_mem: s.mem_bytes,
+                        total_gpu_pct: gpu_pct,
+                        total_vram: vram,
+                        uses_gpu,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut entries: Vec<(TopProcessInfo, u64, u64, f32, f32)> = groups
+        .into_values()
+        .map(|mut acc| {
+            acc.pids.sort_unstable();
+            let cpu_exact = ((acc.total_cpu * 10.0).round() / 10.0).clamp(0.0, 100.0);
+            let gpu_exact = ((acc.total_gpu_pct * 10.0).round() / 10.0).clamp(0.0, 100.0);
+            let hwnd = resolve_group_hwnd(acc.primary_pid, &acc.pids, pid_to_hwnd);
+            let info = TopProcessInfo {
+                pid: acc.primary_pid,
+                pids: acc.pids,
+                name: acc.display_name,
+                mem_gb: round_gb_1(acc.total_mem),
+                vram_gb: round_gb_1(acc.total_vram),
+                uses_gpu: acc.uses_gpu,
+                cpu_pct: cpu_exact.round().clamp(0.0, 100.0) as u32,
+                cpu_pct_exact: cpu_exact,
+                gpu_pct: gpu_exact,
+                icon_data: None,
+                icon_key: None,
+                hwnd,
+            };
+            (info, acc.total_mem, acc.total_vram, cpu_exact, gpu_exact)
+        })
+        .collect();
+
+    // Top 3 CPU
+    entries.sort_by(|a, b| {
+        b.3.partial_cmp(&a.3)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()))
+    });
+    let top_cpu = entries
+        .iter()
+        .filter(|e| e.3 > 0.0 || e.1 > 0)
+        .take(3)
+        .map(|e| e.0.clone())
+        .collect();
+
+    // Top 3 RAM
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()))
+    });
+    let top_ram = entries
+        .iter()
+        .filter(|e| e.1 > 0)
+        .take(3)
+        .map(|e| e.0.clone())
+        .collect();
+
+    // Top 3 GPU (strictly active GPU consumers ranked by GPU % then VRAM)
+    entries.sort_by(|a, b| {
+        (b.4 >= 0.1)
+            .cmp(&(a.4 >= 0.1))
+            .then_with(|| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.0.uses_gpu.cmp(&a.0.uses_gpu))
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    let top_gpu = entries
+        .iter()
+        .filter(|e| e.0.uses_gpu || e.2 > 0 || e.4 >= 0.1)
+        .take(3)
+        .map(|e| e.0.clone())
+        .collect();
+
+    (top_cpu, top_ram, top_gpu)
 }
 
 fn lean_process_refresh_kind() -> ProcessRefreshKind {
@@ -1181,23 +2213,28 @@ fn collect_raw_telemetry_with_ttl(min_interval: Duration) -> CachedRawTelemetry 
         .sys
         .refresh_processes_specifics(ProcessesToUpdate::All, true, lean_process_refresh_kind());
 
-    let cpu_name = state
+    let cpu_model_full = state
         .sys
         .cpus()
         .first()
-        .map(|c| {
-            let b = c.brand().trim();
-            if b.contains("Ryzen 9") {
-                "Ryzen 9".to_string()
-            } else if b.contains("Ryzen 7") {
-                "Ryzen 7".to_string()
-            } else if b.contains("Core") {
-                b.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
-            } else {
-                b.chars().take(18).collect()
-            }
-        })
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "CPU".to_string());
+
+    let cpu_name = {
+        let b = cpu_model_full.as_str();
+        if b.contains("Ryzen 9") {
+            "Ryzen 9".to_string()
+        } else if b.contains("Ryzen 7") {
+            "Ryzen 7".to_string()
+        } else if b.contains("Ryzen 5") {
+            "Ryzen 5".to_string()
+        } else if b.contains("Core") {
+            b.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+        } else {
+            b.chars().take(18).collect()
+        }
+    };
 
     let cpu_freq_ghz = state
         .sys
@@ -1208,10 +2245,22 @@ fn collect_raw_telemetry_with_ttl(min_interval: Duration) -> CachedRawTelemetry 
         .map(|mhz| ((mhz as f64 / 1000.0) * 100.0).round() as f32 / 100.0);
 
     let cpu_pct = state.sys.global_cpu_usage().round().clamp(0.0, 100.0) as u32;
+    let cpu_per_core_pct: Vec<f32> = state
+        .sys
+        .cpus()
+        .iter()
+        .map(|c| ((c.cpu_usage() * 10.0).round() / 10.0).clamp(0.0, 100.0))
+        .collect();
     let ram_total_bytes = state.sys.total_memory().max(1);
     let ram_used_bytes = state.sys.used_memory();
     let cpu_cores = state.sys.cpus().len().max(1) as u32;
+    let cpu_physical_cores = state
+        .sys
+        .physical_core_count()
+        .map(|c| c.max(1) as u32)
+        .unwrap_or_else(|| (cpu_cores / 2).max(1));
     let cpu_count = cpu_cores as f32;
+    let mem_perf = query_system_memory_perf_counters(ram_total_bytes, ram_used_bytes);
 
     let disk_elapsed_secs = state
         .last_disk_io_at
@@ -1261,23 +2310,35 @@ fn collect_raw_telemetry_with_ttl(min_interval: Duration) -> CachedRawTelemetry 
     };
     state.last_disk_io_at = Some(now);
 
-    let gpu = query_gpu();
+    let (gpu, nvml_devices) = query_gpu_with_devices();
     let uptime_secs = System::uptime();
 
     let fresh = CachedRawTelemetry {
         refreshed_at: now,
         cpu_name,
+        cpu_model_full,
         cpu_pct,
         cpu_freq_ghz,
         cpu_cores,
+        cpu_physical_cores,
+        cpu_per_core_pct,
+        total_thread_count: mem_perf.total_thread_count,
+        total_handle_count: mem_perf.total_handle_count,
         ram_used_bytes,
         ram_total_bytes,
+        ram_available_bytes: mem_perf.ram_available_bytes,
+        ram_cached_bytes: mem_perf.ram_cached_bytes,
+        ram_commit_used_bytes: mem_perf.ram_commit_used_bytes,
+        ram_commit_limit_bytes: mem_perf.ram_commit_limit_bytes,
+        ram_paged_pool_bytes: mem_perf.ram_paged_pool_bytes,
+        ram_non_paged_pool_bytes: mem_perf.ram_non_paged_pool_bytes,
         disk_read_bytes_per_sec,
         disk_write_bytes_per_sec,
         uptime_secs,
         total_process_count,
         samples,
         gpu,
+        nvml_devices,
     };
     state.cached = Some(fresh.clone());
     fresh
@@ -1313,6 +2374,7 @@ where
     let total_ram = ram_total_bytes.max(1);
     let ram_total_gb = (total_ram as f64 / BYTES_PER_GIB).round() as f32;
     let ram_used_gb = round_gb_1(ram_used_bytes);
+    let ram_available_gb = round_gb_1(total_ram.saturating_sub(ram_used_bytes));
     let ram_pct = ((ram_used_bytes as f64 / total_ram as f64) * 100.0)
         .round()
         .clamp(0.0, 100.0) as u32;
@@ -1335,14 +2397,25 @@ where
     (
         UnifiedTelemetrySnapshot {
             timestamp_ms,
+            cpu_model_full: cpu_name.clone(),
             cpu_name,
             cpu_pct: cpu_pct.min(100),
             cpu_freq_ghz,
             cpu_cores: cpu_cores.max(1),
+            cpu_physical_cores: (cpu_cores / 2).max(1),
+            cpu_per_core_pct: Vec::new(),
             cpu_temp_c,
+            total_thread_count: 0,
+            total_handle_count: 0,
             ram_used_gb,
             ram_total_gb,
             ram_pct,
+            ram_available_gb,
+            ram_cached_gb: 0.0,
+            ram_commit_used_gb: ram_used_gb,
+            ram_commit_limit_gb: ram_total_gb,
+            ram_paged_pool_gb: 0.0,
+            ram_non_paged_pool_gb: 0.0,
             gpu_available: gpu_snap.available,
             gpu_name: gpu_snap.name,
             gpu_pct: gpu_snap.gpu_pct.min(100),
@@ -1350,6 +2423,7 @@ where
             vram_used_gb: gpu_snap.vram_used_gb,
             vram_total_gb: gpu_snap.vram_total_gb,
             vram_pct: gpu_snap.vram_pct.min(100),
+            gpus: Vec::new(),
             disks,
             disk_read_bytes_per_sec,
             disk_write_bytes_per_sec,
@@ -1359,6 +2433,10 @@ where
             total_process_count,
             top_processes,
             gpu_processes,
+            top_cpu_processes: Vec::new(),
+            top_ram_processes: Vec::new(),
+            top_gpu_processes: Vec::new(),
+            sensors: crate::sensors::SensorLayerSnapshot::default(),
         },
         icon_sources,
     )
@@ -1375,8 +2453,46 @@ impl CollectorService {
         min_interval: Duration,
         nvme_temp_c: Option<i32>,
     ) -> (UnifiedTelemetrySnapshot, Vec<(String, String)>) {
+        let mut sensors = crate::sensors::SensorLayerSnapshot::default();
+        if let Some(t) = nvme_temp_c {
+            sensors.nvme_temps.push(crate::sensors::NvmeDriveTemp {
+                drive_index: 0,
+                model: "NVMe #0".to_string(),
+                temp_c: t,
+            });
+        }
+        Self::sample_unified_with_sensors(cache, pid_to_hwnd, min_interval, sensors)
+    }
+
+    pub fn sample_unified_with_sensors(
+        cache: &Mutex<IconCache>,
+        pid_to_hwnd: &HashMap<u32, isize>,
+        min_interval: Duration,
+        sensors: crate::sensors::SensorLayerSnapshot,
+    ) -> (UnifiedTelemetrySnapshot, Vec<(String, String)>) {
         let raw = collect_raw_telemetry_with_ttl(min_interval);
-        let disks = get_disks_headroom_cached();
+        let mut disks = get_disks_headroom_cached();
+        let pdh_disks = query_pdh_physical_disks();
+        enrich_disks_with_io_and_temps(&mut disks, &pdh_disks, &sensors.nvme_temps);
+
+        // Prefer accurate physical-disk PDH totals when primed, fallback to per-process disk sum
+        let pdh_read_sum: u64 = pdh_disks.iter().map(|d| d.read_bytes_per_sec).sum();
+        let pdh_write_sum: u64 = pdh_disks.iter().map(|d| d.write_bytes_per_sec).sum();
+        let disk_read_bps = if !pdh_disks.is_empty() {
+            pdh_read_sum
+        } else {
+            raw.disk_read_bytes_per_sec
+        };
+        let disk_write_bps = if !pdh_disks.is_empty() {
+            pdh_write_sum
+        } else {
+            raw.disk_write_bytes_per_sec
+        };
+
+        let (pdh_per_pid, pdh_per_luid) = query_pdh_gpu_full();
+        let dxgi_adapters = enumerate_dxgi_adapters();
+        let gpus = merge_and_sort_gpu_adapters(&dxgi_adapters, &raw.nvml_devices, &pdh_per_luid);
+
         let net_ttl = min_interval.min(Duration::from_millis(900));
         let network = crate::network_monitor::get_network_snapshot_cached(false, net_ttl);
         let timestamp_ms = std::time::SystemTime::now()
@@ -1384,27 +2500,67 @@ impl CollectorService {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        build_unified_telemetry_snapshot(
+        let primary_nvme_temp = sensors.nvme_temps.first().map(|t| t.temp_c);
+        let empty_nvml_map = HashMap::new();
+        let nvml_pid_map = raw
+            .gpu
+            .as_ref()
+            .map(|g| &g.per_pid_gpu)
+            .unwrap_or(&empty_nvml_map);
+        let (top_cpu_processes, top_ram_processes, top_gpu_processes) =
+            build_top3_subsystem_consumers(&raw.samples, nvml_pid_map, &pdh_per_pid, pid_to_hwnd);
+
+        let (mut snap, icon_sources) = build_unified_telemetry_snapshot(
             timestamp_ms,
             raw.cpu_name,
             raw.cpu_pct,
             raw.cpu_freq_ghz,
             raw.cpu_cores,
-            None, // Tier-2/3 CPU package temperature arrives in Story 3.3 (honest None -> "—")
+            sensors.cpu_temp_c,
             raw.ram_used_bytes,
             raw.ram_total_bytes,
             raw.gpu,
             &raw.samples,
             disks,
-            raw.disk_read_bytes_per_sec,
-            raw.disk_write_bytes_per_sec,
-            nvme_temp_c,
+            disk_read_bps,
+            disk_write_bps,
+            primary_nvme_temp,
             network,
             raw.uptime_secs,
             raw.total_process_count,
             pid_to_hwnd,
             |exe| resolve_exe_icon_key_into_cache_mutex(exe, cache),
-        )
+        );
+
+        snap.cpu_model_full = raw.cpu_model_full;
+        snap.cpu_physical_cores = raw.cpu_physical_cores;
+        snap.cpu_per_core_pct = raw.cpu_per_core_pct;
+        snap.total_thread_count = raw.total_thread_count;
+        snap.total_handle_count = raw.total_handle_count;
+        snap.ram_available_gb = round_gb_1(raw.ram_available_bytes);
+        snap.ram_cached_gb = round_gb_1(raw.ram_cached_bytes);
+        snap.ram_commit_used_gb = round_gb_1(raw.ram_commit_used_bytes);
+        snap.ram_commit_limit_gb = round_gb_1(raw.ram_commit_limit_bytes);
+        snap.ram_paged_pool_gb = round_gb_1(raw.ram_paged_pool_bytes);
+        snap.ram_non_paged_pool_gb = round_gb_1(raw.ram_non_paged_pool_bytes);
+        snap.top_cpu_processes = top_cpu_processes;
+        snap.top_ram_processes = top_ram_processes;
+        snap.top_gpu_processes = top_gpu_processes;
+        snap.sensors = sensors;
+
+        // Primary dGPU (gpus[0]) governs top-level gpu_* / vram_* fields for flat 5-metric strip (`FR-19`)
+        if let Some(primary_gpu) = gpus.first() {
+            snap.gpu_available = true;
+            snap.gpu_name = primary_gpu.name.clone();
+            snap.gpu_pct = primary_gpu.utilization_pct.min(100);
+            snap.gpu_temp_c = primary_gpu.temp_c;
+            snap.vram_used_gb = primary_gpu.vram_used_gb;
+            snap.vram_total_gb = primary_gpu.vram_total_gb;
+            snap.vram_pct = primary_gpu.vram_pct.min(100);
+        }
+        snap.gpus = gpus;
+
+        (snap, icon_sources)
     }
 
     pub fn sample_legacy_telemetry(
@@ -2007,9 +3163,12 @@ struct PdhGpuState {
     query: isize,
     engine_counter: isize,
     mem_counter: isize,
+    adapter_ded_counter: isize,
+    adapter_shared_counter: isize,
     primed: bool,
     last_sample_at: Option<Instant>,
-    cached: HashMap<u32, PdhGpuProcessSample>,
+    cached_per_pid: HashMap<u32, PdhGpuProcessSample>,
+    cached_per_luid: HashMap<(i32, u32), PdhGpuAdapterSample>,
 }
 
 impl Drop for PdhGpuState {
@@ -2026,7 +3185,14 @@ impl Drop for PdhGpuState {
 static PDH_GPU_STATE: OnceLock<Mutex<Option<PdhGpuState>>> = OnceLock::new();
 static PDH_GPU_INIT_FAILED: OnceLock<bool> = OnceLock::new();
 
-unsafe fn read_pdh_double_array(counter: isize) -> Vec<(String, f64)> {
+fn should_keep_pdh_double_value(val: f64, keep_zero: bool) -> bool {
+    val.is_finite() && if keep_zero { val >= 0.0 } else { val > 0.0 }
+}
+
+unsafe fn read_pdh_double_array_with_zero_policy(
+    counter: isize,
+    keep_zero: bool,
+) -> Vec<(String, f64)> {
     if counter == 0 {
         return Vec::new();
     }
@@ -2064,7 +3230,7 @@ unsafe fn read_pdh_double_array(counter: isize) -> Vec<(String, f64)> {
         }
         if let Ok(name) = item.szName.to_string() {
             let val = item.FmtValue.Anonymous.doubleValue;
-            if val.is_finite() && val > 0.0 {
+            if should_keep_pdh_double_value(val, keep_zero) {
                 out.push((name, val));
             }
         }
@@ -2072,10 +3238,22 @@ unsafe fn read_pdh_double_array(counter: isize) -> Vec<(String, f64)> {
     out
 }
 
-/// Lightweight PDH per-PID GPU Engine % + Dedicated VRAM reader (only invoked while Task Manager is open).
-pub fn query_pdh_gpu_per_pid() -> HashMap<u32, PdhGpuProcessSample> {
+unsafe fn read_pdh_double_array(counter: isize) -> Vec<(String, f64)> {
+    read_pdh_double_array_with_zero_policy(counter, false)
+}
+
+unsafe fn read_pdh_double_array_non_negative(counter: isize) -> Vec<(String, f64)> {
+    read_pdh_double_array_with_zero_policy(counter, true)
+}
+
+/// Consolidated PDH GPU reader returning both per-PID metrics (for Processes) and
+/// per-LUID adapter metrics (3D / Encode / Decode / Dedicated & Shared VRAM for Multi-GPU Performance).
+pub fn query_pdh_gpu_full() -> (
+    HashMap<u32, PdhGpuProcessSample>,
+    HashMap<(i32, u32), PdhGpuAdapterSample>,
+) {
     if PDH_GPU_INIT_FAILED.get().copied().unwrap_or(false) {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     }
     let lock = PDH_GPU_STATE.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2085,7 +3263,7 @@ pub fn query_pdh_gpu_per_pid() -> HashMap<u32, PdhGpuProcessSample> {
             let mut query: isize = 0;
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 || query == 0 {
                 let _ = PDH_GPU_INIT_FAILED.set(true);
-                return HashMap::new();
+                return (HashMap::new(), HashMap::new());
             }
             let eng_path = wide(r"\GPU Engine(*)\Utilization Percentage");
             let mut engine_counter: isize = 0;
@@ -2095,58 +3273,119 @@ pub fn query_pdh_gpu_per_pid() -> HashMap<u32, PdhGpuProcessSample> {
             let mut mem_counter: isize = 0;
             let mem_ok =
                 PdhAddEnglishCounterW(query, PCWSTR(mem_path.as_ptr()), 0, &mut mem_counter) == 0;
-            if !eng_ok && !mem_ok {
+            let ad_ded_path = wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+            let mut adapter_ded_counter: isize = 0;
+            let ad_ded_ok = PdhAddEnglishCounterW(
+                query,
+                PCWSTR(ad_ded_path.as_ptr()),
+                0,
+                &mut adapter_ded_counter,
+            ) == 0;
+            let ad_sh_path = wide(r"\GPU Adapter Memory(*)\Shared Usage");
+            let mut adapter_shared_counter: isize = 0;
+            let ad_sh_ok = PdhAddEnglishCounterW(
+                query,
+                PCWSTR(ad_sh_path.as_ptr()),
+                0,
+                &mut adapter_shared_counter,
+            ) == 0;
+
+            if !eng_ok && !mem_ok && !ad_ded_ok && !ad_sh_ok {
                 let _ = PdhCloseQuery(query);
                 let _ = PDH_GPU_INIT_FAILED.set(true);
-                return HashMap::new();
+                return (HashMap::new(), HashMap::new());
             }
             let _ = PdhCollectQueryData(query);
             *guard = Some(PdhGpuState {
                 query,
                 engine_counter: if eng_ok { engine_counter } else { 0 },
                 mem_counter: if mem_ok { mem_counter } else { 0 },
+                adapter_ded_counter: if ad_ded_ok { adapter_ded_counter } else { 0 },
+                adapter_shared_counter: if ad_sh_ok { adapter_shared_counter } else { 0 },
                 primed: true,
                 last_sample_at: Some(Instant::now()),
-                cached: HashMap::new(),
+                cached_per_pid: HashMap::new(),
+                cached_per_luid: HashMap::new(),
             });
-            return HashMap::new();
+            return (HashMap::new(), HashMap::new());
         }
     }
 
     let Some(st) = guard.as_mut() else {
-        return HashMap::new();
+        return (HashMap::new(), HashMap::new());
     };
     if let Some(last) = st.last_sample_at {
         if last.elapsed() < Duration::from_millis(400) {
-            return st.cached.clone();
+            return (st.cached_per_pid.clone(), st.cached_per_luid.clone());
         }
     }
 
-    let mut out: HashMap<u32, PdhGpuProcessSample> = HashMap::new();
+    let mut out_pid: HashMap<u32, PdhGpuProcessSample> = HashMap::new();
+    let mut out_luid: HashMap<(i32, u32), PdhGpuAdapterSample> = HashMap::new();
     unsafe {
         if PdhCollectQueryData(st.query) != 0 {
-            return st.cached.clone();
+            return (st.cached_per_pid.clone(), st.cached_per_luid.clone());
         }
         if st.primed {
             for (name, pct) in read_pdh_double_array(st.engine_counter) {
+                let pct_f = pct as f32;
                 if let Some(pid) = parse_pdh_gpu_instance_pid(&name) {
-                    let entry = out.entry(pid).or_default();
-                    entry.gpu_pct = (entry.gpu_pct + pct as f32).min(100.0);
+                    let entry = out_pid.entry(pid).or_default();
+                    entry.gpu_pct = (entry.gpu_pct + pct_f).min(100.0);
+                }
+                if let Some(luid) = parse_pdh_gpu_instance_luid(&name) {
+                    let ad = out_luid.entry(luid).or_default();
+                    let et = parse_pdh_gpu_engine_type(&name).to_ascii_lowercase();
+                    if et.contains("3d") {
+                        ad.util_3d_pct = (ad.util_3d_pct + pct_f).min(100.0);
+                    } else if et.contains("videoencode") || et.contains("encode") {
+                        ad.encode_pct = (ad.encode_pct + pct_f).min(100.0);
+                    } else if et.contains("videodecode") || et.contains("decode") {
+                        ad.decode_pct = (ad.decode_pct + pct_f).min(100.0);
+                    }
+                    ad.util_max_pct = ad
+                        .util_max_pct
+                        .max(ad.util_3d_pct)
+                        .max(ad.encode_pct)
+                        .max(ad.decode_pct)
+                        .max(pct_f.min(100.0));
                 }
             }
             for (name, bytes) in read_pdh_double_array(st.mem_counter) {
                 if let Some(pid) = parse_pdh_gpu_instance_pid(&name) {
-                    let entry = out.entry(pid).or_default();
+                    let entry = out_pid.entry(pid).or_default();
                     entry.dedicated_vram_bytes = entry
                         .dedicated_vram_bytes
                         .saturating_add(bytes.round().max(0.0) as u64);
                 }
             }
+            for (name, bytes) in read_pdh_double_array(st.adapter_ded_counter) {
+                if let Some(luid) = parse_pdh_gpu_instance_luid(&name) {
+                    let ad = out_luid.entry(luid).or_default();
+                    ad.dedicated_vram_used_bytes = ad
+                        .dedicated_vram_used_bytes
+                        .max(bytes.round().max(0.0) as u64);
+                }
+            }
+            for (name, bytes) in read_pdh_double_array(st.adapter_shared_counter) {
+                if let Some(luid) = parse_pdh_gpu_instance_luid(&name) {
+                    let ad = out_luid.entry(luid).or_default();
+                    ad.shared_vram_used_bytes = ad
+                        .shared_vram_used_bytes
+                        .max(bytes.round().max(0.0) as u64);
+                }
+            }
         }
     }
     st.last_sample_at = Some(Instant::now());
-    st.cached = out.clone();
-    out
+    st.cached_per_pid = out_pid.clone();
+    st.cached_per_luid = out_luid.clone();
+    (out_pid, out_luid)
+}
+
+/// Lightweight PDH per-PID GPU Engine % + Dedicated VRAM reader (only invoked while Task Manager is open).
+pub fn query_pdh_gpu_per_pid() -> HashMap<u32, PdhGpuProcessSample> {
+    query_pdh_gpu_full().0
 }
 
 /// Pure assembler turning single-pass OS telemetry, kernel info, window/hung metadata,
@@ -3215,6 +4454,12 @@ mod tests {
             total_gb: 500.0,
             free_gb: 300.0,
             used_pct: 40,
+            kind: "NVMe".into(),
+            read_bytes_per_sec: 0,
+            write_bytes_per_sec: 0,
+            active_pct: 0.0,
+            temp_c: None,
+            physical_drive_index: None,
         }];
 
         let (snap, sources) = build_telemetry_snapshot_with_icons(
@@ -3437,5 +4682,280 @@ mod tests {
         assert!(snap_etw.etw_net_available);
         assert_eq!(snap_etw.processes[0].net_bytes_per_sec, Some(512_000));
         assert_eq!(snap_etw.processes[1].net_bytes_per_sec, Some(0));
+    }
+
+    #[test]
+    fn multi_gpu_dgpu_first_ordering_history_ring_disks_and_top3_grouping_work() {
+        // 1. Multi-GPU dGPU-first ordering (iGPU listed first in DXGI, RTX 4080 dGPU listed second)
+        let dxgi = vec![
+            DxgiAdapterInfo {
+                name: "AMD Radeon(TM) Graphics".into(),
+                vendor_id: 0x1002,
+                dedicated_vram_bytes: 512 * 1024 * 1024,
+                shared_vram_bytes: 32 * GIB,
+                luid_high: 0,
+                luid_low: 0x1001,
+                is_software: false,
+            },
+            DxgiAdapterInfo {
+                name: "NVIDIA GeForce RTX 4080".into(),
+                vendor_id: 0x10DE,
+                dedicated_vram_bytes: 16 * GIB,
+                shared_vram_bytes: 32 * GIB,
+                luid_high: 0,
+                luid_low: 0x2002,
+                is_software: false,
+            },
+            DxgiAdapterInfo {
+                name: "Microsoft Basic Render Driver".into(),
+                vendor_id: 0x1414,
+                dedicated_vram_bytes: 0,
+                shared_vram_bytes: 0,
+                luid_high: 0,
+                luid_low: 0x9999,
+                is_software: true,
+            },
+        ];
+        let nvml = vec![NvmlDeviceMetrics {
+            index: 0,
+            name: "RTX 4080".into(),
+            raw_name: "NVIDIA GeForce RTX 4080".into(),
+            gpu_pct: 34,
+            temp_c: Some(58),
+            vram_used_gb: 5.2,
+            vram_total_gb: 16.0,
+            vram_pct: 33,
+            power_w: Some(142.5),
+            clock_mhz: Some(2520),
+            encode_pct: Some(12),
+            decode_pct: Some(4),
+        }];
+        let mut pdh_luid = HashMap::new();
+        pdh_luid.insert(
+            (0, 0x1001),
+            PdhGpuAdapterSample {
+                util_3d_pct: 6.0,
+                util_max_pct: 6.0,
+                encode_pct: 0.0,
+                decode_pct: 2.0,
+                dedicated_vram_used_bytes: 128 * 1024 * 1024,
+                shared_vram_used_bytes: 256 * 1024 * 1024,
+            },
+        );
+
+        let merged = merge_and_sort_gpu_adapters(&dxgi, &nvml, &pdh_luid);
+        assert_eq!(merged.len(), 2, "software render driver must be excluded");
+        assert!(merged[0].is_discrete, "dGPU must sort before iGPU");
+        assert_eq!(merged[0].name, "RTX 4080");
+        assert_eq!(merged[0].temp_c, Some(58));
+        assert_eq!(merged[0].power_w, Some(142.5));
+        assert_eq!(merged[0].clock_mhz, Some(2520));
+        assert!(!merged[1].is_discrete);
+        assert_eq!(merged[1].utilization_pct, 6);
+        assert_eq!(merged[1].decode_pct, Some(2));
+
+        // 2. PDH LUID & PhysicalDisk parsing + NVMe temp enrichment
+        assert_eq!(
+            parse_pdh_gpu_instance_luid("pid_14820_luid_0x00000000_0x00010b4c_phys_0_eng_0_engtype_3D"),
+            Some((0, 0x0001_0B4C))
+        );
+        assert_eq!(
+            parse_pdh_physical_disk_instance("0 C:"),
+            Some((0, vec!["C:".to_string()]))
+        );
+        assert_eq!(
+            parse_pdh_physical_disk_instance("1 D: E:"),
+            Some((1, vec!["D:".to_string(), "E:".to_string()]))
+        );
+        assert_eq!(parse_pdh_physical_disk_instance("_Total"), None);
+
+        let mut disks = vec![DiskHeadroomInfo {
+            mount: "C:".into(),
+            name: "OS".into(),
+            used_gb: 200.0,
+            total_gb: 1000.0,
+            free_gb: 800.0,
+            used_pct: 20,
+            kind: "SSD".into(),
+            read_bytes_per_sec: 0,
+            write_bytes_per_sec: 0,
+            active_pct: 0.0,
+            temp_c: None,
+            physical_drive_index: None,
+        }];
+        enrich_disks_with_io_and_temps(
+            &mut disks,
+            &[PdhPhysicalDiskSample {
+                drive_index: 0,
+                mounts: vec!["C:".into()],
+                read_bytes_per_sec: 45_000_000,
+                write_bytes_per_sec: 12_000_000,
+                active_pct: 18.5,
+            }],
+            &[crate::sensors::NvmeDriveTemp {
+                drive_index: 0,
+                model: "Samsung 990 PRO NVMe".into(),
+                temp_c: 42,
+            }],
+        );
+        assert_eq!(disks[0].physical_drive_index, Some(0));
+        assert_eq!(disks[0].temp_c, Some(42));
+        assert_eq!(disks[0].kind, "NVMe");
+        assert_eq!(disks[0].active_pct, 18.5);
+
+        // 3. Top-3 grouping sums GUI apps (Chrome) while keeping CLI interpreters (node.exe) separate
+        let samples = vec![
+            sample(101, "chrome.exe", Some(r"C:\Apps\chrome.exe"), 1.0, 5.0),
+            sample(102, "chrome.exe", Some(r"C:\Apps\chrome.exe"), 2.0, 7.5),
+            sample(201, "node.exe", Some(r"C:\Tools\node.exe"), 0.4, 9.0),
+            sample(202, "node.exe", Some(r"C:\Tools\node.exe"), 0.5, 3.0),
+        ];
+        let mut pdh_pid = HashMap::new();
+        pdh_pid.insert(
+            102,
+            PdhGpuProcessSample {
+                gpu_pct: 14.2,
+                dedicated_vram_bytes: 512 * 1024 * 1024,
+            },
+        );
+        let (top_cpu, top_ram, top_gpu) =
+            build_top3_subsystem_consumers(&samples, &HashMap::new(), &pdh_pid, &HashMap::new());
+        assert_eq!(top_cpu[0].name, "Chrome");
+        assert_eq!(top_cpu[0].pids, vec![101, 102]);
+        assert_eq!(top_cpu[0].cpu_pct_exact, 12.5);
+        // node.exe stays ungrouped individual rows (9.0% and 3.0%)
+        assert_eq!(top_cpu[1].pid, 201);
+        assert_eq!(top_cpu[1].pids, vec![201]);
+        assert_eq!(top_ram[0].name, "Chrome");
+        assert_eq!(top_ram[0].mem_gb, 3.0);
+        assert_eq!(top_gpu.len(), 1);
+        assert_eq!(top_gpu[0].name, "Chrome");
+        assert_eq!(top_gpu[0].gpu_pct, 14.2);
+
+        // 4. 60-sample TelemetryHistoryRing keeps newest 60 samples cleanly
+        let mut ring = TelemetryHistoryRing::new(60);
+        let (base_snap, _) = build_unified_telemetry_snapshot(
+            1,
+            "Ryzen 9".into(),
+            10,
+            Some(4.5),
+            16,
+            None,
+            8 * GIB,
+            32 * GIB,
+            None,
+            &[],
+            vec![],
+            0,
+            0,
+            None,
+            crate::network_monitor::NetworkSnapshot {
+                online: true,
+                kind: "ethernet".into(),
+                adapter_name: "Ethernet".into(),
+                local_ip: "127.0.0.1".into(),
+                rx_bytes_per_sec: 0,
+                tx_bytes_per_sec: 0,
+                ping_ms: None,
+                ping_host: "1.1.1.1".into(),
+                link_speed_bps: Some(1_000_000_000),
+                session_rx_bytes: 0,
+                session_tx_bytes: 0,
+                session_started_at_ms: 1,
+            },
+            100,
+            10,
+            &HashMap::new(),
+            |_| None,
+        );
+        for i in 1..=75u64 {
+            let mut s = base_snap.clone();
+            s.timestamp_ms = i;
+            ring.push(s);
+        }
+        let hist = ring.snapshot_vec();
+        assert_eq!(hist.len(), 60);
+        assert_eq!(hist.first().unwrap().timestamp_ms, 16);
+        assert_eq!(hist.last().unwrap().timestamp_ms, 75);
+    }
+
+    #[test]
+    fn idle_zero_io_multi_nvme_disks_retain_drive_index_temp_and_nvme_kind() {
+        // Non-negative PDH filter preserves idle 0.0 disk samples while > 0.0 policy excludes 0.0 GPU noise
+        assert!(should_keep_pdh_double_value(0.0, true));
+        assert!(!should_keep_pdh_double_value(0.0, false));
+        assert!(!should_keep_pdh_double_value(-1.0, true));
+        assert!(!should_keep_pdh_double_value(f64::NAN, true));
+
+        let mut disks = vec![
+            DiskHeadroomInfo {
+                mount: "C:".to_string(),
+                name: "System".to_string(),
+                used_gb: 300.0,
+                total_gb: 950.0,
+                free_gb: 650.0,
+                used_pct: 32,
+                kind: "SSD".to_string(),
+                read_bytes_per_sec: 0,
+                write_bytes_per_sec: 0,
+                active_pct: 0.0,
+                temp_c: None,
+                physical_drive_index: None,
+            },
+            DiskHeadroomInfo {
+                mount: "D:".to_string(),
+                name: "Projects".to_string(),
+                used_gb: 500.0,
+                total_gb: 1860.0,
+                free_gb: 1360.0,
+                used_pct: 27,
+                kind: "SSD".to_string(),
+                read_bytes_per_sec: 0,
+                write_bytes_per_sec: 0,
+                active_pct: 0.0,
+                temp_c: None,
+                physical_drive_index: None,
+            },
+        ];
+
+        // Idle tick: both physical disks have 0 read, 0 write, 0% active
+        let pdh_idle = vec![
+            PdhPhysicalDiskSample {
+                drive_index: 0,
+                mounts: vec!["C:".to_string()],
+                read_bytes_per_sec: 0,
+                write_bytes_per_sec: 0,
+                active_pct: 0.0,
+            },
+            PdhPhysicalDiskSample {
+                drive_index: 1,
+                mounts: vec!["D:".to_string()],
+                read_bytes_per_sec: 0,
+                write_bytes_per_sec: 0,
+                active_pct: 0.0,
+            },
+        ];
+        let nvme_temps = vec![
+            crate::sensors::NvmeDriveTemp {
+                drive_index: 0,
+                model: "Samsung 990 PRO NVMe".to_string(),
+                temp_c: 41,
+            },
+            crate::sensors::NvmeDriveTemp {
+                drive_index: 1,
+                model: "WD Black SN850X".to_string(),
+                temp_c: 38,
+            },
+        ];
+
+        enrich_disks_with_io_and_temps(&mut disks, &pdh_idle, &nvme_temps);
+        assert_eq!(disks[0].physical_drive_index, Some(0));
+        assert_eq!(disks[0].temp_c, Some(41));
+        assert_eq!(disks[0].kind, "NVMe");
+        assert_eq!(disks[0].read_bytes_per_sec, 0);
+        assert_eq!(disks[1].physical_drive_index, Some(1));
+        assert_eq!(disks[1].temp_c, Some(38));
+        assert_eq!(disks[1].kind, "NVMe");
+        assert_eq!(disks[1].write_bytes_per_sec, 0);
     }
 }

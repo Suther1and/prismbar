@@ -6,11 +6,14 @@ import {
   consumePendingHandoff,
   fetchIconsBatch,
   getHelperStatus,
+  getPerformanceHistory,
   getProcessDetails,
+  getSensorLayerStatus,
   getShellWindowState,
   getTaskManagerProcesses,
   getUnifiedTelemetry,
   hideShellWindow,
+  installTier3Sensor,
   ipc,
   isTauri,
   minimizeShellWindow,
@@ -20,6 +23,7 @@ import {
   openStyleStudio,
   reconnectElevatedHelper,
   registerElevatedHelper,
+  resetNetworkSession,
   restartWindowsExplorer,
   runElevatedHelperOnce,
   setShellWindowAlwaysOnTop,
@@ -32,6 +36,7 @@ import {
   tmSoftCloseProcess,
   tmSuspendResumeProcess,
   toggleMaximizeShellWindow,
+  uninstallTier3Sensor,
   unregisterElevatedHelper,
   type HelperStatusSnapshot,
   type PendingHandoff,
@@ -41,11 +46,13 @@ import {
   type ProcessPriorityLevel,
   type ProcessesViewMode,
   type ResizeEdge,
+  type SensorTierMode,
   type ShellWindowState,
   type TaskManagerPollIntervalMs,
   type TaskManagerProcessesSnapshot,
   type TaskManagerSection,
   type TaskManagerSettings,
+  type TaskManagerSubsystem,
   type TestBarConfig,
   type UnifiedTelemetrySnapshot,
 } from '../../lib/ipc';
@@ -59,28 +66,26 @@ import {
   buildProcessRows,
   buildTelemetryStripCells,
   createMockHelperStatus,
+  createMockPerformanceHistory,
   createMockProcessDetails,
   createMockProcessesSnapshot,
-  createMockUnifiedTelemetry,
+  createMockSensorLayer,
   DEFAULT_TASK_MANAGER_SETTINGS,
   defaultProcessSortDir,
   deriveHelperViewModel,
   findSelectableRowIndex,
-  formatDiskThroughput,
   formatMemoryMbRu,
-  formatNetworkSpeedRu,
   formatProcessActionErrorRu,
   formatProcessDiskRu,
   formatProcessNetRu,
-  formatRamPairRu,
-  formatTempHonest,
-  formatUptimeRu,
   formatVramShortRu,
   getRowPrimaryPid,
   isCriticalOsProcess,
   normalizeProcessesViewMode,
+  normalizeSensorTierMode,
   normalizeTaskManagerSection,
   normalizeTaskManagerSettings,
+  normalizeTaskManagerSubsystem,
   PROCESS_FILTER_CHIPS,
   reconcileFrozenProcessRows,
   reduceTaskManagerHandoff,
@@ -88,7 +93,7 @@ import {
   resolveTaskManagerShortcut,
   TASK_MANAGER_POLL_OPTIONS,
   TASK_MANAGER_SECTIONS,
-  TASK_MANAGER_SUBSYSTEMS,
+  type MockSensorPreset,
   type ProcessFilterChip,
   type ProcessSortColumn,
   type ProcessSortDir,
@@ -96,6 +101,7 @@ import {
   type TaskManagerNavState,
 } from '../../lib/taskManagerLogic';
 import { CloseWindowIcon, PaletteIcon, SearchIcon } from '../Icons';
+import { PerformanceWorkspace } from './PerformanceWorkspace';
 import {
   ProcessConfirmModal,
   type ProcessModalState,
@@ -119,6 +125,9 @@ type MockHelperPreset = 'non_admin' | 'admin_scheduled' | 'admin_once' | 'versio
 interface BrowserPreviewParams {
   helperPreset: MockHelperPreset;
   section: TaskManagerSection;
+  subsystem: TaskManagerSubsystem;
+  sensorPreset: MockSensorPreset;
+  tier3Modal: boolean;
   collapsed: boolean;
   openHelperPanel: boolean;
   expandGroup: string | null;
@@ -136,6 +145,9 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
     return {
       helperPreset: 'non_admin',
       section: 'processes',
+      subsystem: 'cpu',
+      sensorPreset: 'tier2_absent',
+      tier3Modal: false,
       collapsed: false,
       openHelperPanel: false,
       expandGroup: null,
@@ -157,6 +169,17 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
       ? rawHelper
       : 'non_admin';
   const section = normalizeTaskManagerSection(sp.get('mockTab'));
+  const subsystem = normalizeTaskManagerSubsystem(sp.get('mockSubsystem'));
+  const rawSensor = sp.get('mockSensorTier');
+  const sensorPreset: MockSensorPreset =
+    rawSensor === 'tier1' ||
+    rawSensor === 'tier2_absent' ||
+    rawSensor === 'tier2_hwinfo' ||
+    rawSensor === 'tier3_pawnio' ||
+    rawSensor === 'tier3_reboot'
+      ? rawSensor
+      : 'tier2_absent';
+  const tier3Modal = sp.get('mockTier3Modal') === '1';
   const collapsed = sp.get('mockCollapsed') === '1';
   const openHelperPanel = sp.get('mockHelperPanel') === '1';
   const expandGroup = sp.get('mockExpand')?.trim() || null;
@@ -174,6 +197,9 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
   return {
     helperPreset,
     section,
+    subsystem,
+    sensorPreset,
+    tier3Modal,
     collapsed,
     openHelperPanel,
     expandGroup,
@@ -348,15 +374,25 @@ export const TaskManagerView: React.FC = () => {
     idleSuspended: false,
   });
 
+  const initialSensorTier: SensorTierMode = !tauriEnv
+    ? previewDefaults.sensorPreset === 'tier1'
+      ? 'tier1'
+      : previewDefaults.sensorPreset === 'tier3_pawnio' ||
+          previewDefaults.sensorPreset === 'tier3_reboot'
+        ? 'tier3'
+        : 'tier2'
+    : 'tier2';
+
   const [tmSettings, setTmSettings] = useState<TaskManagerSettings>({
     ...DEFAULT_TASK_MANAGER_SETTINGS,
     sidebarCollapsed: !tauriEnv ? previewDefaults.collapsed : false,
     processesViewMode: !tauriEnv ? previewDefaults.viewMode : 'grouped',
+    sensorTier: initialSensorTier,
   });
 
   const [nav, setNav] = useState<TaskManagerNavState>({
     section: !tauriEnv ? previewDefaults.section : 'processes',
-    subsystem: 'cpu',
+    subsystem: !tauriEnv ? previewDefaults.subsystem : 'cpu',
     searchQuery: !tauriEnv ? previewDefaults.search : '',
     highlightedPid: !tauriEnv ? previewDefaults.detailsPid ?? 14820 : null,
     lockTargetInput: '',
@@ -370,19 +406,27 @@ export const TaskManagerView: React.FC = () => {
   );
   const [helperBusy, setHelperBusy] = useState(false);
 
-  const [telemetry, setTelemetry] = useState<UnifiedTelemetrySnapshot | null>(() =>
-    tauriEnv ? null : createMockUnifiedTelemetry(initialMockElevated),
+  const [mockSensorPreset, setMockSensorPreset] = useState<MockSensorPreset>(
+    previewDefaults.sensorPreset,
   );
+  const [sensorBusy, setSensorBusy] = useState(false);
+  const [tier3ModalOpen, setTier3ModalOpen] = useState<boolean>(
+    !tauriEnv ? previewDefaults.tier3Modal : false,
+  );
+  const [tier3Error, setTier3Error] = useState<string | null>(null);
+
   const [history, setHistory] = useState<UnifiedTelemetrySnapshot[]>(() => {
     if (tauriEnv) return [];
-    const base = createMockUnifiedTelemetry(initialMockElevated);
-    return Array.from({ length: 18 }, (_, i) => ({
-      ...base,
-      timestampMs: base.timestampMs - (18 - i) * 1000,
-      cpuPct: Math.max(8, Math.min(92, base.cpuPct + Math.round(Math.sin(i * 0.55) * 9))),
-      ramPct: Math.max(15, Math.min(95, base.ramPct + (i % 3 === 0 ? 1 : 0))),
-      gpuPct: Math.max(5, Math.min(90, base.gpuPct + Math.round(Math.cos(i * 0.45) * 7))),
-    }));
+    return createMockPerformanceHistory(initialMockElevated, previewDefaults.sensorPreset, HISTORY_CAPACITY);
+  });
+  const [telemetry, setTelemetry] = useState<UnifiedTelemetrySnapshot | null>(() => {
+    if (tauriEnv) return null;
+    const seeded = createMockPerformanceHistory(
+      initialMockElevated,
+      previewDefaults.sensorPreset,
+      HISTORY_CAPACITY,
+    );
+    return seeded[seeded.length - 1] ?? null;
   });
 
   // Full Processes state
@@ -494,11 +538,11 @@ export const TaskManagerView: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
   const liveProcessesRef = useRef<ProcessEntry[]>([]);
   const mountedRef = useRef(true);
-  const modalOpenRef = useRef(modalState !== null);
+  const modalOpenRef = useRef(modalState !== null || tier3ModalOpen);
   const contextMenuOpenRef = useRef(contextMenu !== null);
   const focusRefreshAttemptedPidRef = useRef<number | null>(null);
 
-  modalOpenRef.current = modalState !== null;
+  modalOpenRef.current = modalState !== null || tier3ModalOpen;
   contextMenuOpenRef.current = contextMenu !== null;
 
   useEffect(() => {
@@ -631,6 +675,8 @@ export const TaskManagerView: React.FC = () => {
     setContextMenu(null);
     setDetailsOpen(false);
     setModalState(null);
+    setTier3ModalOpen(false);
+    setTier3Error(null);
     pendingOpRef.current = null;
     setHelperPanelOpen(false);
     setPointerOverTable(false);
@@ -655,10 +701,52 @@ export const TaskManagerView: React.FC = () => {
     if (!tauriEnv) return;
     let active = true;
 
+    const mergePerformanceHistory = (ring: UnifiedTelemetrySnapshot[]) => {
+      if (!Array.isArray(ring) || ring.length === 0) return;
+      const trimmedRing =
+        ring.length > HISTORY_CAPACITY ? ring.slice(ring.length - HISTORY_CAPACITY) : ring;
+      const ringMaxTs = trimmedRing[trimmedRing.length - 1]?.timestampMs ?? 0;
+      setHistory((prev) => {
+        const newerLive = prev.filter((item) => item.timestampMs > ringMaxTs);
+        const merged = [...trimmedRing, ...newerLive];
+        return merged.length > HISTORY_CAPACITY
+          ? merged.slice(merged.length - HISTORY_CAPACITY)
+          : merged;
+      });
+      const ringLatest = trimmedRing[trimmedRing.length - 1] ?? null;
+      if (ringLatest) {
+        setTelemetry((prev) =>
+          !prev || ringLatest.timestampMs >= prev.timestampMs ? ringLatest : prev,
+        );
+      }
+    };
+
+    const hydrateVisibleData = () => {
+      void getPerformanceHistory()
+        .then((ring) => {
+          if (active) mergePerformanceHistory(ring);
+        })
+        .catch(() => {});
+      void getUnifiedTelemetry(false)
+        .then((snap) => {
+          if (active && snap) pushTelemetrySample(snap);
+        })
+        .catch(() => {});
+      void getTaskManagerProcesses(false)
+        .then((snap) => {
+          if (active && snap) pushProcessesSample(snap);
+        })
+        .catch(() => {});
+    };
+
     const hydrate = () => {
       void getShellWindowState('task_manager')
         .then((next) => {
-          if (active && next) setWinState(next);
+          if (!active || !next) return;
+          setWinState(next);
+          if (next.visible) {
+            hydrateVisibleData();
+          }
         })
         .catch(() => {});
       void ipc<TestBarConfig>('get_config')
@@ -676,16 +764,6 @@ export const TaskManagerView: React.FC = () => {
       void consumePendingHandoff('task_manager')
         .then((handoff) => {
           if (active && handoff) applyHandoff(handoff);
-        })
-        .catch(() => {});
-      void getUnifiedTelemetry(false)
-        .then((snap) => {
-          if (active && snap) pushTelemetrySample(snap);
-        })
-        .catch(() => {});
-      void getTaskManagerProcesses(false)
-        .then((snap) => {
-          if (active && snap) pushProcessesSample(snap);
         })
         .catch(() => {});
     };
@@ -709,12 +787,18 @@ export const TaskManagerView: React.FC = () => {
       if (payload?.label !== 'task_manager') return;
       if (!payload.visible) {
         clearTransientOverlays();
+        setHistory([]);
         return;
       }
       focusProcessList();
       void consumePendingHandoff('task_manager')
         .then((handoff) => {
           if (active && handoff) applyHandoff(handoff);
+        })
+        .catch(() => {});
+      void getPerformanceHistory()
+        .then((ring) => {
+          if (active) mergePerformanceHistory(ring);
         })
         .catch(() => {});
       void getTaskManagerProcesses(false)
@@ -1175,7 +1259,9 @@ export const TaskManagerView: React.FC = () => {
                   : helperStatus;
           const elev = mockNext.connected && !mockNext.versionMismatch;
           setHelperStatus(mockNext);
-          setTelemetry(createMockUnifiedTelemetry(elev));
+          const nextHist = createMockPerformanceHistory(elev, mockSensorPreset, HISTORY_CAPACITY);
+          setHistory(nextHist);
+          setTelemetry(nextHist[nextHist.length - 1] ?? null);
           setProcSnapshot(createMockProcessesSnapshot(elev, 312));
           showToast(successMsg);
           return elev;
@@ -1199,7 +1285,7 @@ export const TaskManagerView: React.FC = () => {
         setHelperBusy(false);
       }
     },
-    [helperBusy, helperStatus, showToast, tauriEnv],
+    [helperBusy, helperStatus, mockSensorPreset, showToast, tauriEnv],
   );
 
   // Safe Windows Explorer restart (`AD-2`, `AD-15`)
@@ -1591,7 +1677,7 @@ export const TaskManagerView: React.FC = () => {
           activeSection: nav.section,
           searchQuery: nav.searchQuery,
           hasOpenPopover: helperPanelOpen,
-          hasOpenModal: modalState !== null,
+          hasOpenModal: modalState !== null || tier3ModalOpen,
           hasOpenContextMenu: contextMenu !== null,
           hasOpenDetails: detailsOpen,
         },
@@ -1684,7 +1770,12 @@ export const TaskManagerView: React.FC = () => {
           }
           break;
         case 'close_modal':
-          if (!helperBusy) {
+          if (tier3ModalOpen) {
+            if (!sensorBusy) {
+              setTier3ModalOpen(false);
+              setTier3Error(null);
+            }
+          } else if (!helperBusy) {
             modalOpenRef.current = false;
             setModalState(null);
             pendingOpRef.current = null;
@@ -1733,6 +1824,8 @@ export const TaskManagerView: React.FC = () => {
     scrollTop,
     selectedRow,
     selectedRowId,
+    sensorBusy,
+    tier3ModalOpen,
     toggleGroupExpanded,
     toggleManualFreeze,
     viewportHeight,
@@ -1915,65 +2008,191 @@ export const TaskManagerView: React.FC = () => {
     [nav.section],
   );
 
-  // Rolling SVG series for Performance view (preserved cleanly from Story 3.1)
-  const chartModel = useMemo(() => {
-    const pts = history.length > 0 ? history : telemetry ? [telemetry] : [];
-    const values = pts.map((item) => {
-      switch (nav.subsystem) {
-        case 'ram':
-          return item.ramPct;
-        case 'gpu':
-          return item.gpuAvailable ? item.gpuPct : 0;
-        case 'disk': {
-          const mb = (item.diskReadBytesPerSec + item.diskWriteBytesPerSec) / (1024 * 1024);
-          return Math.min(100, Math.round(mb));
-        }
-        case 'net': {
-          const mbps = ((item.network.rxBytesPerSec + item.network.txBytesPerSec) * 8) / 1_000_000;
-          return Math.min(100, Math.round(mbps * 2));
-        }
-        case 'cpu':
-        default:
-          return item.cpuPct;
+  // Performance workspace & 3-tier Sensor Layer handlers (Story 3.3)
+  const applyMockSensorPreset = useCallback(
+    (preset: MockSensorPreset) => {
+      setMockSensorPreset(preset);
+      const nextSensors = createMockSensorLayer(helperVm.elevatedReady, preset);
+      const patchSnap = (snap: UnifiedTelemetrySnapshot): UnifiedTelemetrySnapshot => ({
+        ...snap,
+        cpuTempC: nextSensors.cpuTempC,
+        nvmeTempC: nextSensors.nvmeTemps[0]?.tempC ?? null,
+        sensors: nextSensors,
+      });
+      setTelemetry((prev) => (prev ? patchSnap(prev) : prev));
+      setHistory((prev) => prev.map(patchSnap));
+    },
+    [helperVm.elevatedReady],
+  );
+
+  const handleResetNetworkSession = useCallback(async () => {
+    if (!tauriEnv) {
+      const now = Date.now();
+      const patchNet = (snap: UnifiedTelemetrySnapshot): UnifiedTelemetrySnapshot => ({
+        ...snap,
+        network: {
+          ...snap.network,
+          sessionRxBytes: 0,
+          sessionTxBytes: 0,
+          sessionStartedAtMs: now,
+        },
+      });
+      setTelemetry((prev) => (prev ? patchNet(prev) : prev));
+      setHistory((prev) => prev.map(patchNet));
+      showToast('Счётчик сетевого трафика сброшен');
+      return;
+    }
+    try {
+      const freshNet = await resetNetworkSession();
+      setTelemetry((prev) => (prev ? { ...prev, network: freshNet } : prev));
+      setHistory((prev) =>
+        prev.length === 0
+          ? prev
+          : prev.map((item, idx) =>
+              idx === prev.length - 1 ? { ...item, network: freshNet } : item,
+            ),
+      );
+      showToast('Счётчик сетевого трафика сброшен');
+    } catch (err) {
+      showToast(formatIpcError(err));
+    }
+  }, [showToast, tauriEnv]);
+
+  const handleSelectSensorTier = useCallback(
+    async (tier: SensorTierMode) => {
+      const normalized = normalizeSensorTierMode(tier);
+      await updateTmSettings({ sensorTier: normalized });
+      if (!tauriEnv) {
+        const nextPreset: MockSensorPreset =
+          normalized === 'tier1'
+            ? 'tier1'
+            : normalized === 'tier3'
+              ? 'tier3_pawnio'
+              : mockSensorPreset === 'tier2_hwinfo'
+                ? 'tier2_hwinfo'
+                : 'tier2_absent';
+        applyMockSensorPreset(nextPreset);
+        showToast(
+          normalized === 'tier1'
+            ? 'Уровень датчиков: Штатные (без сторонних драйверов)'
+            : normalized === 'tier3'
+              ? 'Уровень датчиков: Полные (PawnIO)'
+              : 'Уровень датчиков: Расширенные (HWiNFO / LHM)',
+        );
+        return;
       }
-    });
-    const safeVals = values.length >= 2 ? values : [values[0] ?? 0, values[0] ?? 0];
-    const w = 600;
-    const h = 160;
-    const step = w / Math.max(1, safeVals.length - 1);
-    const coords = safeVals.map((v, idx) => {
-      const clamped = Math.max(0, Math.min(100, v));
-      const x = idx * step;
-      const y = h - (clamped / 100) * (h - 20) - 10;
-      return `${x.toFixed(1)} ${y.toFixed(1)}`;
-    });
-    const linePath = `M ${coords.join(' L ')}`;
-    const areaPath = `${linePath} L ${w} ${h} L 0 ${h} Z`;
-    const currentLabel = (() => {
-      if (!telemetry) return '—';
-      switch (nav.subsystem) {
-        case 'ram':
-          return `${telemetry.ramPct}% · ${formatRamPairRu(telemetry.ramUsedGb, telemetry.ramTotalGb)}`;
-        case 'gpu':
-          return telemetry.gpuAvailable ? `${telemetry.gpuPct}%` : '—';
-        case 'disk':
-          return formatDiskThroughput(
-            telemetry.diskReadBytesPerSec,
-            telemetry.diskWriteBytesPerSec,
-          );
-        case 'net':
-          return formatNetworkSpeedRu(
-            telemetry.network.rxBytesPerSec,
-            telemetry.network.txBytesPerSec,
-            telemetry.network.online,
-          );
-        case 'cpu':
-        default:
-          return `${telemetry.cpuPct}%`;
+      try {
+        const fresh = await getUnifiedTelemetry(true);
+        if (mountedRef.current && fresh) {
+          pushTelemetrySample(fresh);
+        }
+      } catch {
+        // live poller will update on next tick
       }
-    })();
-    return { linePath, areaPath, currentLabel };
-  }, [history, nav.subsystem, telemetry]);
+    },
+    [applyMockSensorPreset, mockSensorPreset, pushTelemetrySample, showToast, tauriEnv, updateTmSettings],
+  );
+
+  const handleConfirmInstallTier3 = useCallback(
+    async (elevationChoice?: 'register' | 'once') => {
+      if (sensorBusy) return;
+      setSensorBusy(true);
+      setTier3Error(null);
+      try {
+        let isElevated = helperVm.elevatedReady;
+        if (!isElevated) {
+          if (!elevationChoice) {
+            setTier3Error('Для установки модуля PawnIO требуется Привилегированный помощник');
+            return;
+          }
+          isElevated = await runHelperAction(
+            elevationChoice,
+            elevationChoice === 'register'
+              ? 'Режим администратора включён без повторных окон UAC'
+              : 'Разовый сеанс администратора запущен',
+          );
+          if (!isElevated) {
+            setTier3Error('Привилегированный помощник не запущен. Установка PawnIO отменена.');
+            return;
+          }
+        }
+
+        if (!tauriEnv) {
+          applyMockSensorPreset('tier3_pawnio');
+          await updateTmSettings({ sensorTier: 'tier3' });
+          setTier3ModalOpen(false);
+          showToast('Модуль PawnIO проверен и подключён (Уровень 3)');
+          return;
+        }
+
+        const res = await installTier3Sensor();
+        await updateTmSettings({ sensorTier: 'tier3' });
+        const [freshTel, freshSensors] = await Promise.all([
+          getUnifiedTelemetry(true).catch(() => null),
+          getSensorLayerStatus().catch(() => null),
+        ]);
+        if (mountedRef.current && freshTel) {
+          pushTelemetrySample(
+            freshSensors ? { ...freshTel, sensors: freshSensors } : freshTel,
+          );
+        }
+        setTier3ModalOpen(false);
+        showToast(
+          res.rebootRequired
+            ? 'PawnIO установлен — требуется перезагрузка Windows для активации'
+            : 'Модуль PawnIO проверен (SHA-256 + подпись) и подключён',
+        );
+      } catch (err) {
+        if (mountedRef.current) {
+          setTier3Error(formatIpcError(err));
+        }
+      } finally {
+        if (mountedRef.current) {
+          setSensorBusy(false);
+        }
+      }
+    },
+    [
+      applyMockSensorPreset,
+      helperVm.elevatedReady,
+      pushTelemetrySample,
+      runHelperAction,
+      sensorBusy,
+      showToast,
+      tauriEnv,
+      updateTmSettings,
+    ],
+  );
+
+  const handleUninstallTier3 = useCallback(async () => {
+    if (sensorBusy) return;
+    setSensorBusy(true);
+    try {
+      if (!tauriEnv) {
+        applyMockSensorPreset('tier2_absent');
+        await updateTmSettings({ sensorTier: 'tier2' });
+        showToast('Модуль PawnIO удалён из системы');
+        return;
+      }
+      const res = await uninstallTier3Sensor();
+      await updateTmSettings({ sensorTier: 'tier2' });
+      const freshTel = await getUnifiedTelemetry(true).catch(() => null);
+      if (mountedRef.current && freshTel) {
+        pushTelemetrySample(freshTel);
+      }
+      showToast(
+        res.rebootRequired
+          ? 'Модуль PawnIO удалён — для завершения выгрузки перезагрузите Windows'
+          : 'Модуль PawnIO удалён из системы',
+      );
+    } catch (err) {
+      showToast(formatIpcError(err));
+    } finally {
+      if (mountedRef.current) {
+        setSensorBusy(false);
+      }
+    }
+  }, [applyMockSensorPreset, pushTelemetrySample, sensorBusy, showToast, tauriEnv, updateTmSettings]);
 
   const handleOpenNative = useCallback(() => {
     if (!tauriEnv) {
@@ -2730,156 +2949,38 @@ export const TaskManagerView: React.FC = () => {
               </>
             )}
 
-            {/* VIEW 2: PERFORMANCE (Preserved from Story 3.1 + wired focus_process Top-3) */}
+            {/* VIEW 2: FULL PERFORMANCE WORKSPACE (60s Crosshair Charts, Multi-GPU, 3-Tier Sensors) */}
             {nav.section === 'performance' && (
-              <div className="tm-scroll">
-                <div className="tm-stack">
-                  <div className="tm-card-head">
-                    <div className="tm-seg" role="tablist" aria-label="Подсистемы">
-                      {TASK_MANAGER_SUBSYSTEMS.map((sub) => (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={nav.subsystem === sub.id}
-                          className={`tm-seg-btn${nav.subsystem === sub.id ? ' is-active' : ''}`}
-                          onClick={() => setNav((prev) => ({ ...prev, subsystem: sub.id }))}
-                        >
-                          {sub.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <span className="tm-mono tm-card-sub">
-                      {telemetry
-                        ? `${telemetry.cpuName} · ${telemetry.cpuCores} потоков${
-                            telemetry.cpuFreqGhz ? ` · ${telemetry.cpuFreqGhz.toFixed(2)} ГГц` : ''
-                          } · Аптайм ${formatUptimeRu(telemetry.uptimeSecs)}`
-                        : 'Ожидание телеметрии…'}
-                    </span>
-                  </div>
-
-                  <div className="tm-card">
-                    <div className="tm-card-head">
-                      <span className="tm-card-title">
-                        Динамика:{' '}
-                        {TASK_MANAGER_SUBSYSTEMS.find((s) => s.id === nav.subsystem)?.label ?? 'ЦП'}
-                      </span>
-                      <span
-                        className="tm-mono"
-                        style={{ color: 'var(--accent)', fontWeight: 600, fontSize: 13 }}
-                      >
-                        {chartModel.currentLabel}
-                      </span>
-                    </div>
-
-                    <div className="tm-chart-box">
-                      <svg
-                        width="100%"
-                        height="100%"
-                        viewBox="0 0 600 160"
-                        preserveAspectRatio="none"
-                        aria-label="График нагрузки подсистемы"
-                      >
-                        <defs>
-                          <linearGradient id="tmPerfFill" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="var(--accent, #d95826)" stopOpacity="0.26" />
-                            <stop offset="100%" stopColor="var(--accent, #d95826)" stopOpacity="0" />
-                          </linearGradient>
-                        </defs>
-                        <line x1="0" y1="40" x2="600" y2="40" stroke="rgba(244,244,246,0.06)" />
-                        <line x1="0" y1="80" x2="600" y2="80" stroke="rgba(244,244,246,0.06)" />
-                        <line x1="0" y1="120" x2="600" y2="120" stroke="rgba(244,244,246,0.06)" />
-                        <path d={chartModel.areaPath} fill="url(#tmPerfFill)" />
-                        <path
-                          d={chartModel.linePath}
-                          fill="none"
-                          stroke="var(--accent, #d95826)"
-                          strokeWidth="1.75"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    </div>
-                  </div>
-
-                  <div className="tm-split">
-                    <div className="tm-card">
-                      <div className="tm-card-head">
-                        <span className="tm-card-title">Топ-3 потребителя</span>
-                        <span className="tm-card-sub">Переход к группе процессов</span>
-                      </div>
-                      {(telemetry?.topProcesses.slice(0, 3) ?? []).map((p) => (
-                        <button
-                          key={`top-${p.name}-${p.pid}`}
-                          type="button"
-                          className="tm-consumer-btn"
-                          onClick={() =>
-                            applyHandoff({ kind: 'focus_process', pid: p.pid })
-                          }
-                        >
-                          <span>{p.name}</span>
-                          <span className="tm-mono">
-                            {p.memGb.toFixed(1)} ГБ · {p.cpuPct}%
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="tm-card">
-                      <div className="tm-card-head">
-                        <span className="tm-card-title">Датчики (Уровень 1)</span>
-                        <span className="tm-card-sub">Без сторонних драйверов</span>
-                      </div>
-
-                      <div className="tm-sensor-grid">
-                        <div className="tm-sensor-cell">
-                          <span className="tm-tel-label">ГП (NVML)</span>
-                          <span className="tm-tel-val">
-                            {telemetry?.gpuAvailable ? formatTempHonest(telemetry.gpuTempC) : '—'}
-                          </span>
-                        </div>
-                        <div className="tm-sensor-cell">
-                          <span className="tm-tel-label">NVMe</span>
-                          <span className="tm-tel-val">
-                            {helperVm.elevatedReady
-                              ? formatTempHonest(telemetry?.nvmeTempC)
-                              : '—'}
-                          </span>
-                        </div>
-                        <div className="tm-sensor-cell">
-                          <span className="tm-tel-label">ЦП Пакет</span>
-                          <span className="tm-tel-val">
-                            {formatTempHonest(telemetry?.cpuTempC)}
-                          </span>
-                        </div>
-                      </div>
-
-                      {telemetry && telemetry.disks.length > 0 && (
-                        <div className="tm-stack" style={{ gap: 8 }}>
-                          {telemetry.disks.slice(0, 3).map((d) => (
-                            <div key={d.mount} className="tm-disk-row">
-                              <div className="tm-disk-head">
-                                <span>
-                                  {d.mount} {d.name !== d.mount ? `· ${d.name}` : ''}
-                                </span>
-                                <span className="tm-mono tm-card-sub">
-                                  свободно {Math.round(d.freeGb)} / {Math.round(d.totalGb)} ГБ
-                                </span>
-                              </div>
-                              <div className="tm-bar-track">
-                                <div
-                                  className="tm-bar-fill"
-                                  style={{ transform: `scaleX(${Math.min(1, d.usedPct / 100)})` }}
-                                />
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <PerformanceWorkspace
+                subsystem={nav.subsystem}
+                onSelectSubsystem={(sub) => setNav((prev) => ({ ...prev, subsystem: sub }))}
+                pollIntervalMs={tmSettings.pollIntervalMs}
+                onChangePollInterval={handlePollRateSelect}
+                telemetry={telemetry}
+                history={history}
+                processes={liveProcesses}
+                elevatedReady={helperVm.elevatedReady}
+                windowVisible={winState.visible}
+                sensorTierSetting={normalizeSensorTierMode(tmSettings.sensorTier)}
+                sensorBusy={sensorBusy}
+                tier3ModalOpen={tier3ModalOpen}
+                tier3Error={tier3Error}
+                onOpenTier3Modal={() => {
+                  setTier3Error(null);
+                  setTier3ModalOpen(true);
+                }}
+                onCloseTier3Modal={() => {
+                  if (sensorBusy) return;
+                  setTier3ModalOpen(false);
+                  setTier3Error(null);
+                }}
+                onSelectSensorTier={(tier) => void handleSelectSensorTier(tier)}
+                onConfirmInstallTier3={(choice) => void handleConfirmInstallTier3(choice)}
+                onUninstallTier3={() => void handleUninstallTier3()}
+                onResetNetworkSession={() => void handleResetNetworkSession()}
+                onFocusProcess={(pid) => applyHandoff({ kind: 'focus_process', pid })}
+                onOpenHelperPanel={() => setHelperPanelOpen(true)}
+              />
             )}
 
             {/* VIEW 3: STARTUP SHELL */}

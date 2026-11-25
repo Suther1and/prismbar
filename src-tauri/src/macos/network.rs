@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::Networks;
 
 const PING_COOLDOWN: Duration = Duration::from_secs(3);
@@ -21,14 +21,33 @@ pub struct NetworkSnapshot {
     pub tx_bytes_per_sec: u64,
     pub ping_ms: Option<u32>,
     pub ping_host: String,
+    #[serde(default)]
+    pub link_speed_bps: Option<u64>,
+    #[serde(default)]
+    pub session_rx_bytes: u64,
+    #[serde(default)]
+    pub session_tx_bytes: u64,
+    #[serde(default)]
+    pub session_started_at_ms: u64,
 }
 
 #[derive(Debug, Default)]
 struct MonitorState {
     last_counters: Option<(Instant, u64, u64)>,
+    last_adapter_name: String,
+    session_rx_bytes: u64,
+    session_tx_bytes: u64,
+    session_started_at_ms: u64,
     last_ping_at: Option<Instant>,
     cached_ping_ms: Option<u32>,
     cached_ping_host: String,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 static MONITOR_STATE: OnceLock<Mutex<MonitorState>> = OnceLock::new();
@@ -210,9 +229,22 @@ pub fn get_network_snapshot(probe_ping: bool) -> NetworkSnapshot {
     let (kind_raw, adapter_raw, total_in, total_out) =
         summarize_mac_interfaces(&raw_samples, hardware_ports_map());
 
-    let (rx_bytes_per_sec, tx_bytes_per_sec) = {
+    let now_ms = now_unix_ms();
+    let (rx_bytes_per_sec, tx_bytes_per_sec, session_rx_bytes, session_tx_bytes, session_started_at_ms) = {
         let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.session_started_at_ms == 0 {
+            guard.session_started_at_ms = now_ms;
+        }
         let rates = if online {
+            if let Some((_, prev_in, prev_out)) = guard.last_counters {
+                if guard.last_adapter_name == adapter_raw
+                    && total_in >= prev_in
+                    && total_out >= prev_out
+                {
+                    guard.session_rx_bytes = guard.session_rx_bytes.saturating_add(total_in - prev_in);
+                    guard.session_tx_bytes = guard.session_tx_bytes.saturating_add(total_out - prev_out);
+                }
+            }
             compute_throughput_rates(guard.last_counters, now, total_in, total_out)
         } else {
             (0, 0)
@@ -222,7 +254,14 @@ pub fn get_network_snapshot(probe_ping: bool) -> NetworkSnapshot {
         } else {
             None
         };
-        rates
+        guard.last_adapter_name = if online { adapter_raw.clone() } else { String::new() };
+        (
+            rates.0,
+            rates.1,
+            guard.session_rx_bytes,
+            guard.session_tx_bytes,
+            guard.session_started_at_ms,
+        )
     };
 
     if !online {
@@ -238,6 +277,10 @@ pub fn get_network_snapshot(probe_ping: bool) -> NetworkSnapshot {
             tx_bytes_per_sec: 0,
             ping_ms: None,
             ping_host: String::new(),
+            link_speed_bps: None,
+            session_rx_bytes,
+            session_tx_bytes,
+            session_started_at_ms,
         };
     }
 
@@ -277,7 +320,24 @@ pub fn get_network_snapshot(probe_ping: bool) -> NetworkSnapshot {
         tx_bytes_per_sec,
         ping_ms,
         ping_host,
+        link_speed_bps: None,
+        session_rx_bytes,
+        session_tx_bytes,
+        session_started_at_ms,
     }
+}
+
+pub fn reset_network_session() -> NetworkSnapshot {
+    let now_ms = now_unix_ms();
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.session_rx_bytes = 0;
+        guard.session_tx_bytes = 0;
+        guard.session_started_at_ms = now_ms;
+        // Clear previous baseline so pre-reset octets are never added back on the next poll
+        guard.last_counters = None;
+    }
+    get_network_snapshot(false)
 }
 
 #[cfg(test)]

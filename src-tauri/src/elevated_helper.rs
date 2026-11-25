@@ -33,13 +33,20 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
+use windows::Win32::Security::WinTrust::{
+    WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    GetTokenInformation, SetFileSecurityW, TokenElevation, TokenUser, DACL_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateDirectoryW, CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Diagnostics::Etw::{
@@ -54,8 +61,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceTemperatureProperty, IOCTL_STORAGE_QUERY_PROPERTY,
-    STORAGE_PROPERTY_QUERY, STORAGE_TEMPERATURE_DATA_DESCRIPTOR,
+    PropertyStandardQuery, StorageDeviceProperty, StorageDeviceTemperatureProperty,
+    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    STORAGE_TEMPERATURE_DATA_DESCRIPTOR,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW,
@@ -65,20 +73,27 @@ use windows::Win32::System::Pipes::{
     SetNamedPipeHandleState, WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_MESSAGE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+};
 use windows::Win32::System::TaskScheduler::{
     IExecAction, ILogonTrigger, ITaskService, TaskScheduler, TASK_ACTION_EXEC,
     TASK_CREATE_OR_UPDATE, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
     TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
-    GetExitCodeProcess, GetPriorityClass, GetProcessHandleCount, GetProcessTimes, OpenProcess,
-    OpenProcessToken, QueryFullProcessImageNameW, ResetEvent, SetEvent, SetPriorityClass,
+    CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
+    GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass,
+    GetProcessHandleCount, GetProcessTimes, OpenMutexW, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, ReleaseMutex, ResetEvent, SetEvent, SetPriorityClass,
     SetThreadPriority, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
-    IDLE_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS, THREAD_PRIORITY_HIGHEST,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    REALTIME_PRIORITY_CLASS, STARTUPINFOW, SYNCHRONIZATION_ACCESS_RIGHTS,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT,
@@ -442,6 +457,8 @@ pub enum Tier3SensorAction {
 #[serde(rename_all = "camelCase")]
 pub struct NvmeTempReading {
     pub drive_index: u32,
+    #[serde(default)]
+    pub model: String,
     pub temp_c: i32,
 }
 
@@ -554,6 +571,10 @@ pub enum HelperRpcResult {
     Tier3SensorStatus {
         installed: bool,
         active: bool,
+        #[serde(rename = "rebootRequired", default)]
+        reboot_required: bool,
+        #[serde(rename = "moduleLoaded", default)]
+        module_loaded: Option<String>,
         detail: String,
     },
     FileLockScanStarted {
@@ -2585,10 +2606,58 @@ fn exec_set_priority(pid: u32, priority: SafeProcessPriority) -> Result<HelperRp
     Ok(HelperRpcResult::Ack { helper_pid: None })
 }
 
-/// Tier-1 zero-driver NVMe/SATA storage temperature query via `IOCTL_STORAGE_QUERY_PROPERTY` (`AD-14` §2).
+fn extract_cstr_at(buf: &[u8], offset: u32) -> String {
+    let off = offset as usize;
+    if off == 0 || off >= buf.len() {
+        return String::new();
+    }
+    let slice = &buf[off..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+unsafe fn query_physical_drive_model(handle: HANDLE, idx: u32) -> String {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut buf = vec![0u8; 1024];
+    let mut returned = 0u32;
+    let ok = DeviceIoControl(
+        handle,
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        Some(&query as *const _ as *const c_void),
+        std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        buf.len() as u32,
+        Some(&mut returned),
+        None,
+    )
+    .is_ok();
+    if !ok || (returned as usize) < std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return format!("NVMe #{idx}");
+    }
+    let desc = &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR);
+    let vendor = extract_cstr_at(&buf[..returned as usize], desc.VendorIdOffset);
+    let product = extract_cstr_at(&buf[..returned as usize], desc.ProductIdOffset);
+    let combined = match (vendor.is_empty(), product.is_empty()) {
+        (true, true) => format!("NVMe #{idx}"),
+        (true, false) => product,
+        (false, true) => vendor,
+        (false, false) if product.to_ascii_lowercase().starts_with(&vendor.to_ascii_lowercase()) => {
+            product
+        }
+        (false, false) => format!("{vendor} {product}"),
+    };
+    combined
+}
+
+/// Tier-1 zero-driver NVMe/SATA storage temperature query across `PhysicalDrive0..7`
+/// via `IOCTL_STORAGE_QUERY_PROPERTY` (`AD-14` §2).
 fn exec_read_nvme_temps() -> Vec<NvmeTempReading> {
     let mut out = Vec::new();
-    for idx in 0..4u32 {
+    for idx in 0..8u32 {
         let path = format!(r"\\.\PhysicalDrive{idx}");
         let w = wide(&path);
         unsafe {
@@ -2625,8 +2694,10 @@ fn exec_read_nvme_temps() -> Vec<NvmeTempReading> {
             if ok && desc.InfoCount > 0 {
                 let temp = desc.TemperatureInfo[0].Temperature as i32;
                 if (1..=125).contains(&temp) {
+                    let model = query_physical_drive_model(handle, idx);
                     out.push(NvmeTempReading {
                         drive_index: idx,
+                        model,
                         temp_c: temp,
                     });
                 }
@@ -2636,9 +2707,278 @@ fn exec_read_nvme_temps() -> Vec<NvmeTempReading> {
     out
 }
 
-fn probe_pawnio_status() -> (bool, bool, String) {
+// ======================= TIER 3 ZERO-TOCTOU PAWNIO LIFECYCLE (`AD-14`) =======================
+
+pub const TIER3_STAGING_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
+const PAWNIO_SERVICE_NAME: &str = "PawnIO";
+const PAWNIO_DEFAULT_UNINSTALLER: &str = r"C:\Program Files\PawnIO\uninstall.exe";
+const ERROR_SUCCESS_REBOOT_REQUIRED_CODE: u32 = 3010;
+const PAWNIO_MAX_MODULE_BYTES: u64 = 2 * 1024 * 1024;
+
+pub fn tier3_staging_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("PrismBar").join("staging")
+}
+
+fn ensure_admin_only_staging_dir(dir: &Path) -> Result<(), HelperError> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            HelperError::IoError(format!("Не удалось создать папку '{}': {e}", parent.display()))
+        })?;
+    }
+    let sd_mem = build_security_descriptor_from_sddl(TIER3_STAGING_SDDL)
+        .map_err(HelperError::AccessDenied)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_mem.0,
+        bInheritHandle: BOOL(0),
+    };
+    let dir_w = wide(&dir.to_string_lossy());
+    unsafe {
+        if let Err(e) = CreateDirectoryW(PCWSTR(dir_w.as_ptr()), Some(&sa)) {
+            if WIN32_ERROR::from_error(&e) != Some(ERROR_ALREADY_EXISTS) {
+                return Err(HelperError::IoError(format!(
+                    "CreateDirectoryW('{}') failed: {e}",
+                    dir.display()
+                )));
+            }
+        }
+        // Always enforce protected SYSTEM+Admins-only DACL even if directory pre-existed
+        if !SetFileSecurityW(
+            PCWSTR(dir_w.as_ptr()),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR(sd_mem.0),
+        )
+        .as_bool()
+        {
+            return Err(HelperError::AccessDenied(format!(
+                "Не удалось применить admin-only ACL к staging-папке (Win32 {:?})",
+                GetLastError()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn harden_staging_file_acl(path: &Path) -> Result<(), HelperError> {
+    let sd_mem = build_security_descriptor_from_sddl(TIER3_STAGING_SDDL)
+        .map_err(HelperError::AccessDenied)?;
+    let w = wide(&path.to_string_lossy());
+    unsafe {
+        if !SetFileSecurityW(
+            PCWSTR(w.as_ptr()),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR(sd_mem.0),
+        )
+        .as_bool()
+        {
+            return Err(HelperError::AccessDenied(format!(
+                "Не удалось защитить файл staging ACL ('{}', Win32 {:?})",
+                path.display(),
+                GetLastError()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_authenticode_signature(path: &Path) -> Result<(), HelperError> {
+    let mut path_w = wide(&path.to_string_lossy());
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(path_w.as_mut_ptr()),
+        hFile: HANDLE::default(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let mut wt_data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action_guid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe {
+        WinVerifyTrust(
+            HWND(-1isize as *mut c_void),
+            &mut action_guid,
+            &mut wt_data as *mut _ as *mut c_void,
+        )
+    };
+    // Always close WinVerifyTrust state handle to prevent leaks
+    wt_data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(
+            HWND(-1isize as *mut c_void),
+            &mut action_guid,
+            &mut wt_data as *mut _ as *mut c_void,
+        );
+    }
+    if status != 0 {
+        return Err(HelperError::InvalidRequest(format!(
+            "Цифровая подпись Authenticode не прошла проверку WinVerifyTrust (0x{:08X})",
+            status as u32
+        )));
+    }
+    Ok(())
+}
+
+fn extract_verified_pawnio_modules(
+    zip_path: &Path,
+    staging_dir: &Path,
+) -> Result<Vec<String>, HelperError> {
+    let file = std::fs::File::open(zip_path).map_err(|e| {
+        HelperError::IoError(format!("Не удалось открыть архив PawnIO.Modules: {e}"))
+    })?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        HelperError::InvalidRequest(format!("Повреждённый ZIP-архив PawnIO.Modules: {e}"))
+    })?;
+
+    let wanted = [
+        crate::sensors::PAWNIO_MODULE_INTEL_MSR,
+        crate::sensors::PAWNIO_MODULE_AMD_FAM17,
+    ];
+    let mut extracted = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| HelperError::IoError(format!("Ошибка чтения записи ZIP: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry
+            .name()
+            .map_err(|e| HelperError::InvalidRequest(format!("Некорректное имя файла в ZIP: {e}")))?
+            .replace('\\', "/");
+        let base_name = raw_name.rsplit('/').next().unwrap_or("");
+        let Some(&canonical_name) = wanted.iter().find(|w| w.eq_ignore_ascii_case(base_name)) else {
+            continue;
+        };
+        if entry.size() == 0 || entry.size() > PAWNIO_MAX_MODULE_BYTES {
+            return Err(HelperError::InvalidRequest(format!(
+                "Недопустимый размер модуля {canonical_name} ({} байт)",
+                entry.size()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|e| {
+            HelperError::IoError(format!("Ошибка распаковки {canonical_name}: {e}"))
+        })?;
+        let dest = staging_dir.join(canonical_name);
+        std::fs::write(&dest, &bytes).map_err(|e| {
+            HelperError::IoError(format!("Не удалось записать {}: {e}", dest.display()))
+        })?;
+        harden_staging_file_acl(&dest)?;
+        extracted.push(canonical_name.to_string());
+    }
+
+    if extracted.is_empty() {
+        return Err(HelperError::InvalidRequest(
+            "В архиве PawnIO.Modules не найдены подписанные модули IntelMSR.bin / AMDFamily17.bin"
+                .to_string(),
+        ));
+    }
+    Ok(extracted)
+}
+
+fn run_hidden_command_wait(
+    exe: &Path,
+    args: &str,
+    timeout_ms: u32,
+) -> Result<u32, HelperError> {
+    let exe_str = exe.to_string_lossy();
+    let has_path = exe.is_absolute() || exe.components().count() > 1;
+    let cmdline = if args.trim().is_empty() {
+        format!("\"{exe_str}\"")
+    } else {
+        format!("\"{exe_str}\" {args}")
+    };
+    let app_w = wide(&exe_str);
+    let mut cmd_w = wide(&cmdline);
+    // Pass NULL lpApplicationName for bare command names (e.g. `winget.exe`) so Windows searches PATH;
+    // keep explicit `app_w` for rooted/qualified paths.
+    let app_name = if has_path {
+        PCWSTR(app_w.as_ptr())
+    } else {
+        PCWSTR::null()
+    };
+    unsafe {
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        CreateProcessW(
+            app_name,
+            PWSTR(cmd_w.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )
+        .map_err(|e| {
+            HelperError::IoError(format!("Не удалось запустить '{}': {e}", exe.display()))
+        })?;
+        let _thread_g = OwnedHandle::from_raw(pi.hThread);
+        let proc_g = OwnedHandle::from_raw(pi.hProcess);
+        let Some(pg) = proc_g else {
+            return Err(HelperError::IoError(
+                "CreateProcessW не вернул дескриптор процесса".to_string(),
+            ));
+        };
+        let wait = WaitForSingleObject(pg.raw(), timeout_ms);
+        if wait != WAIT_OBJECT_0 {
+            let _ = TerminateProcess(pg.raw(), 1);
+            return Err(HelperError::Timeout(format!(
+                "Превышено время ожидания выполнения '{}'",
+                exe.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| exe_str.to_string())
+            )));
+        }
+        let mut exit_code: u32 = 0;
+        GetExitCodeProcess(pg.raw(), &mut exit_code)
+            .map_err(|e| HelperError::IoError(format!("GetExitCodeProcess failed: {e}")))?;
+        Ok(exit_code)
+    }
+}
+
+fn query_pawnio_service_state() -> (bool, bool) {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return (false, false);
+        };
+        let svc_w = wide(PAWNIO_SERVICE_NAME);
+        let result = match OpenServiceW(scm, PCWSTR(svc_w.as_ptr()), SERVICE_QUERY_STATUS) {
+            Ok(svc) => {
+                let mut status = SERVICE_STATUS::default();
+                let running = QueryServiceStatus(svc, &mut status).is_ok()
+                    && status.dwCurrentState == SERVICE_RUNNING;
+                let _ = CloseServiceHandle(svc);
+                (true, running)
+            }
+            Err(_) => (false, false),
+        };
+        let _ = CloseServiceHandle(scm);
+        result
+    }
+}
+
+fn probe_pawnio_device_openable() -> bool {
     let device_w = wide(r"\\.\PawnIO");
-    let active = unsafe {
+    unsafe {
         match CreateFileW(
             PCWSTR(device_w.as_ptr()),
             GENERIC_READ.0,
@@ -2654,16 +2994,431 @@ fn probe_pawnio_status() -> (bool, bool, String) {
             }
             Err(_) => false,
         }
+    }
+}
+
+fn detect_staged_module_for_cpu(staging_dir: &Path) -> Option<String> {
+    match crate::sensors::detect_cpu_vendor_family() {
+        crate::sensors::CpuVendorFamily::Intel => {
+            let p = staging_dir.join(crate::sensors::PAWNIO_MODULE_INTEL_MSR);
+            p.exists()
+                .then(|| crate::sensors::PAWNIO_MODULE_INTEL_MSR.to_string())
+        }
+        crate::sensors::CpuVendorFamily::AmdFamily17To1A { .. } => {
+            let p = staging_dir.join(crate::sensors::PAWNIO_MODULE_AMD_FAM17);
+            p.exists()
+                .then(|| crate::sensors::PAWNIO_MODULE_AMD_FAM17.to_string())
+        }
+        crate::sensors::CpuVendorFamily::Unsupported => None,
+    }
+}
+
+struct PawnIoSession {
+    handle: OwnedHandle,
+    vendor: crate::sensors::CpuVendorFamily,
+    module_name: String,
+    intel_tjmax: Option<u8>,
+}
+
+static PAWNIO_SESSION: OnceLock<Mutex<Option<PawnIoSession>>> = OnceLock::new();
+static TIER3_REBOOT_REQUIRED: AtomicBool = AtomicBool::new(false);
+
+fn pawnio_session_lock() -> &'static Mutex<Option<PawnIoSession>> {
+    PAWNIO_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+/// Closes any cached open `\\.\PawnIO` handle immediately (required before 1-click Uninstall,
+/// on Helper Shutdown, and on client disconnect).
+pub fn close_cached_pawnio_session() {
+    let mut guard = pawnio_session_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = guard.take();
+}
+
+unsafe fn pawnio_execute_fn(
+    handle: HANDLE,
+    fn_name: &str,
+    args: &[u64],
+    out_u64_len: usize,
+) -> Result<Vec<u64>, String> {
+    let in_buf = crate::sensors::build_pawnio_execute_input(fn_name, args)?;
+    let mut out_buf = vec![0u64; out_u64_len.max(1)];
+    let mut returned = 0u32;
+    DeviceIoControl(
+        handle,
+        crate::sensors::IOCTL_PIO_EXECUTE_FN,
+        Some(in_buf.as_ptr() as *const c_void),
+        in_buf.len() as u32,
+        Some(out_buf.as_mut_ptr() as *mut c_void),
+        (out_buf.len() * std::mem::size_of::<u64>()) as u32,
+        Some(&mut returned),
+        None,
+    )
+    .map_err(|e| format!("IOCTL_PIO_EXECUTE_FN({fn_name}) failed: {e}"))?;
+    Ok(out_buf)
+}
+
+fn acquire_pci_access_mutex() -> Option<OwnedHandle> {
+    let name_w = wide(r"Global\Access_PCI");
+    unsafe {
+        let handle = OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(name_w.as_ptr()),
+        )
+        .or_else(|_| CreateMutexW(None, false, PCWSTR(name_w.as_ptr())))
+        .ok()?;
+        let guard = OwnedHandle::from_raw(handle)?;
+        if WaitForSingleObject(guard.raw(), 40) == WAIT_OBJECT_0 {
+            Some(guard)
+        } else {
+            None
+        }
+    }
+}
+
+fn ensure_pawnio_session(slot: &mut Option<PawnIoSession>) -> Result<&mut PawnIoSession, String> {
+    if slot.is_some() {
+        return Ok(slot.as_mut().unwrap());
+    }
+    let vendor = crate::sensors::detect_cpu_vendor_family();
+    let module_name = match vendor {
+        crate::sensors::CpuVendorFamily::Intel => crate::sensors::PAWNIO_MODULE_INTEL_MSR,
+        crate::sensors::CpuVendorFamily::AmdFamily17To1A { .. } => {
+            crate::sensors::PAWNIO_MODULE_AMD_FAM17
+        }
+        crate::sensors::CpuVendorFamily::Unsupported => {
+            return Err("Процессор не поддерживается модулями PawnIO".to_string());
+        }
     };
-    let installed = active || Path::new(r"C:\Program Files\PawnIO\uninstall.exe").exists();
-    let detail = if active {
-        "PawnIO активен".to_string()
+
+    let staging = tier3_staging_dir();
+    let module_path = staging.join(module_name);
+    let module_bytes = std::fs::read(&module_path).map_err(|_| {
+        format!("Подписанный модуль {module_name} не найден в защищённой папке staging")
+    })?;
+    if module_bytes.is_empty() || (module_bytes.len() as u64) > PAWNIO_MAX_MODULE_BYTES {
+        return Err(format!("Некорректный размер модуля {module_name}"));
+    }
+
+    let device_w = wide(r"\\.\PawnIO");
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(device_w.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            HANDLE::default(),
+        )
+        .map_err(|e| format!("Не удалось открыть устройство \\\\.\\PawnIO: {e}"))?
+    };
+    let owned = OwnedHandle::from_raw(handle)
+        .ok_or_else(|| "CreateFileW(\\\\.\\PawnIO) вернул пустой дескриптор".to_string())?;
+
+    let mut returned = 0u32;
+    unsafe {
+        DeviceIoControl(
+            owned.raw(),
+            crate::sensors::IOCTL_PIO_LOAD_BINARY,
+            Some(module_bytes.as_ptr() as *const c_void),
+            module_bytes.len() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+        .map_err(|e| format!("IOCTL_PIO_LOAD_BINARY({module_name}) failed: {e}"))?;
+    }
+
+    *slot = Some(PawnIoSession {
+        handle: owned,
+        vendor,
+        module_name: module_name.to_string(),
+        intel_tjmax: None,
+    });
+    Ok(slot.as_mut().unwrap())
+}
+
+fn exec_read_tier3_cpu_temp() -> (Option<f32>, String) {
+    let mut guard = pawnio_session_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let sess = match ensure_pawnio_session(&mut guard) {
+        Ok(s) => s,
+        Err(_) => return (None, "unavailable".to_string()),
+    };
+
+    let read_res: Result<Option<f32>, String> = (|| match sess.vendor {
+        crate::sensors::CpuVendorFamily::Intel => unsafe {
+            let tjmax = match sess.intel_tjmax {
+                Some(t) => t,
+                None => {
+                    let t = pawnio_execute_fn(sess.handle.raw(), "ioctl_read_msr", &[0x1A2], 1)
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .map(crate::sensors::decode_intel_tjmax)
+                        .unwrap_or(100);
+                    sess.intel_tjmax = Some(t);
+                    t
+                }
+            };
+            let pkg = pawnio_execute_fn(sess.handle.raw(), "ioctl_read_msr", &[0x1B1], 1)
+                .ok()
+                .and_then(|v| v.first().copied())
+                .and_then(|val| crate::sensors::decode_intel_pkg_temp(tjmax, val));
+            if pkg.is_some() {
+                Ok(pkg)
+            } else {
+                let core0 = pawnio_execute_fn(sess.handle.raw(), "ioctl_read_msr", &[0x19C], 1)?
+                    .first()
+                    .copied()
+                    .and_then(|val| crate::sensors::decode_intel_pkg_temp(tjmax, val));
+                Ok(core0)
+            }
+        },
+        crate::sensors::CpuVendorFamily::AmdFamily17To1A { .. } => unsafe {
+            let pci_lock = acquire_pci_access_mutex();
+            let res = pawnio_execute_fn(sess.handle.raw(), "ioctl_read_smn", &[0x0005_9800], 1);
+            if let Some(ref ml) = pci_lock {
+                let _ = ReleaseMutex(ml.raw());
+            }
+            let out = res?;
+            Ok(out
+                .first()
+                .copied()
+                .and_then(|v| crate::sensors::decode_amd_smn_tctl(v as u32)))
+        },
+        crate::sensors::CpuVendorFamily::Unsupported => Ok(None),
+    })();
+
+    match read_res {
+        Ok(Some(temp)) => (Some(temp), "PawnIO".to_string()),
+        Ok(None) => (None, "unavailable".to_string()),
+        Err(_) => {
+            // Reset session handle on IOCTL failure so next poll cleanly re-opens if available
+            let _ = guard.take();
+            (None, "unavailable".to_string())
+        }
+    }
+}
+
+fn probe_pawnio_status_full(reboot_required: bool) -> HelperRpcResult {
+    let reboot_required = reboot_required || TIER3_REBOOT_REQUIRED.load(Ordering::Acquire);
+    let active = probe_pawnio_device_openable();
+    let (svc_present, svc_running) = query_pawnio_service_state();
+    let uninstaller_present = Path::new(PAWNIO_DEFAULT_UNINSTALLER).exists();
+    let staging_dir = tier3_staging_dir();
+    let module_loaded = {
+        let g = pawnio_session_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .map(|s| s.module_name.clone())
+            .or_else(|| detect_staged_module_for_cpu(&staging_dir))
+    };
+    let installed = active || svc_present || uninstaller_present;
+    let detail = if reboot_required {
+        "Требуется перезагрузка Windows для завершения операции с PawnIO".to_string()
+    } else if active && module_loaded.is_some() {
+        format!(
+            "PawnIO активен ({})",
+            module_loaded.as_deref().unwrap_or("модуль готов")
+        )
+    } else if active {
+        "PawnIO активен, но подписанные модули не установлены в staging".to_string()
     } else if installed {
-        "PawnIO установлен, служба не запущена".to_string()
+        if svc_running {
+            "Служба PawnIO запущена, устройство недоступно".to_string()
+        } else {
+            "PawnIO установлен, служба не запущена".to_string()
+        }
     } else {
         "Уровень 3 не установлен (античит-совместимый режим)".to_string()
     };
-    (installed, active, detail)
+    HelperRpcResult::Tier3SensorStatus {
+        installed,
+        active,
+        reboot_required,
+        module_loaded,
+        detail,
+    }
+}
+
+fn cleanup_staging_artifacts(staging_dir: &Path) {
+    for name in [
+        crate::sensors::PAWNIO_SETUP_FILENAME,
+        crate::sensors::PAWNIO_MODULES_FILENAME,
+        crate::sensors::PAWNIO_MODULE_INTEL_MSR,
+        crate::sensors::PAWNIO_MODULE_AMD_FAM17,
+    ] {
+        let _ = std::fs::remove_file(staging_dir.join(name));
+    }
+}
+
+/// Zero-TOCTOU Tier 3 `Install` / `Uninstall` / `Status` inside Elevated Helper (`AD-14` §2).
+fn exec_manage_tier3_sensor(
+    action: Tier3SensorAction,
+    staged_paths: &[String],
+) -> Result<HelperRpcResult, HelperError> {
+    match action {
+        Tier3SensorAction::Status => Ok(probe_pawnio_status_full(false)),
+        Tier3SensorAction::Install => {
+            if staged_paths.len() < 2 {
+                return Err(HelperError::InvalidRequest(
+                    "Для установки Уровня 3 требуются пути к PawnIO_setup.exe и архиву PawnIO.Modules"
+                        .to_string(),
+                ));
+            }
+            let src_setup = Path::new(staged_paths[0].trim());
+            let src_zip = Path::new(staged_paths[1].trim());
+            if !src_setup.is_file() || !src_zip.is_file() {
+                return Err(HelperError::InvalidRequest(
+                    "Временные файлы загрузки PawnIO не найдены".to_string(),
+                ));
+            }
+
+            // 1. Create and harden %ProgramData%\PrismBar\staging\ strictly to SYSTEM + Admins
+            let staging_dir = tier3_staging_dir();
+            ensure_admin_only_staging_dir(&staging_dir)?;
+
+            // 2. Copy untrusted Medium-IL temp files into locked admin-only staging (zero TOCTOU)
+            let locked_setup = staging_dir.join(crate::sensors::PAWNIO_SETUP_FILENAME);
+            let locked_zip = staging_dir.join(crate::sensors::PAWNIO_MODULES_FILENAME);
+            std::fs::copy(src_setup, &locked_setup).map_err(|e| {
+                HelperError::IoError(format!("Не удалось скопировать установщик в staging: {e}"))
+            })?;
+            if let Err(err) = harden_staging_file_acl(&locked_setup) {
+                cleanup_staging_artifacts(&staging_dir);
+                return Err(err);
+            }
+            if let Err(e) = std::fs::copy(src_zip, &locked_zip) {
+                cleanup_staging_artifacts(&staging_dir);
+                return Err(HelperError::IoError(format!(
+                    "Не удалось скопировать архив модулей в staging: {e}"
+                )));
+            }
+            if let Err(err) = harden_staging_file_acl(&locked_zip) {
+                cleanup_staging_artifacts(&staging_dir);
+                return Err(err);
+            }
+
+            // 3. Verify compiled-in pinned SHA-256 digests on the locked staging copies
+            if let Err(msg) =
+                crate::sensors::verify_file_sha256(&locked_setup, crate::sensors::PAWNIO_SETUP_SHA256)
+            {
+                cleanup_staging_artifacts(&staging_dir);
+                return Err(HelperError::InvalidRequest(msg));
+            }
+            if let Err(msg) = crate::sensors::verify_file_sha256(
+                &locked_zip,
+                crate::sensors::PAWNIO_MODULES_SHA256,
+            ) {
+                cleanup_staging_artifacts(&staging_dir);
+                return Err(HelperError::InvalidRequest(msg));
+            }
+
+            // 4. Verify Authenticode signature of the locked installer via WinVerifyTrust
+            if let Err(err) = verify_authenticode_signature(&locked_setup) {
+                cleanup_staging_artifacts(&staging_dir);
+                return Err(err);
+            }
+
+            // 5. Extract signed IntelMSR.bin and AMDFamily17.bin inside locked staging
+            if let Err(err) = extract_verified_pawnio_modules(&locked_zip, &staging_dir) {
+                cleanup_staging_artifacts(&staging_dir);
+                return Err(err);
+            }
+
+            // 6. Install PawnIO silently only if \\.\PawnIO is not already active
+            let mut reboot_required = false;
+            if !probe_pawnio_device_openable() {
+                match run_hidden_command_wait(&locked_setup, "-silent", 45_000) {
+                    Ok(exit_code) if exit_code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE => {
+                        reboot_required = true;
+                    }
+                    Ok(0) => {}
+                    Ok(exit_code) => {
+                        cleanup_staging_artifacts(&staging_dir);
+                        return Err(HelperError::IoError(format!(
+                            "Установщик PawnIO завершился с кодом {exit_code}"
+                        )));
+                    }
+                    Err(err) => {
+                        cleanup_staging_artifacts(&staging_dir);
+                        return Err(err);
+                    }
+                }
+            }
+
+            TIER3_REBOOT_REQUIRED.store(reboot_required, Ordering::Release);
+
+            // Drop any stale cached handle and re-probe clean state
+            close_cached_pawnio_session();
+            Ok(probe_pawnio_status_full(reboot_required))
+        }
+        Tier3SensorAction::Uninstall => {
+            // 1. Explicitly close all open \\.\PawnIO handles FIRST so driver can unload cleanly
+            close_cached_pawnio_session();
+
+            let staging_dir = tier3_staging_dir();
+            let default_uninstaller = Path::new(PAWNIO_DEFAULT_UNINSTALLER);
+            let staged_setup = staging_dir.join(crate::sensors::PAWNIO_SETUP_FILENAME);
+            let mut reboot_required = false;
+
+            if default_uninstaller.is_file() {
+                let code =
+                    run_hidden_command_wait(default_uninstaller, "-uninstall -silent", 45_000)?;
+                if code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE {
+                    reboot_required = true;
+                } else if code != 0 {
+                    return Err(HelperError::IoError(format!(
+                        "Удаление PawnIO завершилось с кодом {code}"
+                    )));
+                }
+            } else if staged_setup.is_file() {
+                let code = run_hidden_command_wait(&staged_setup, "-uninstall -silent", 45_000)?;
+                if code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE {
+                    reboot_required = true;
+                } else if code != 0 {
+                    return Err(HelperError::IoError(format!(
+                        "Удаление PawnIO через setup завершилось с кодом {code}"
+                    )));
+                }
+            } else {
+                // Fallback: winget uninstall if PawnIO was installed externally via winget
+                let (svc_present, _) = query_pawnio_service_state();
+                if svc_present || probe_pawnio_device_openable() {
+                    let winget = Path::new("winget.exe");
+                    if let Ok(code) = run_hidden_command_wait(
+                        winget,
+                        "uninstall --id namazso.PawnIO --silent --accept-source-agreements",
+                        45_000,
+                    ) {
+                        if code == ERROR_SUCCESS_REBOOT_REQUIRED_CODE {
+                            reboot_required = true;
+                        }
+                    }
+                }
+            }
+
+            // 2. Clean staged modules and archives
+            cleanup_staging_artifacts(&staging_dir);
+
+            // 3. Verify absence of \\.\PawnIO device and PawnIO SCM service
+            let still_active = probe_pawnio_device_openable();
+            let (svc_present, _) = query_pawnio_service_state();
+            if still_active || svc_present {
+                reboot_required = true;
+            }
+
+            TIER3_REBOOT_REQUIRED.store(reboot_required, Ordering::Release);
+
+            Ok(probe_pawnio_status_full(reboot_required))
+        }
+    }
 }
 
 // ======================= TASK SCHEDULER MANAGEMENT (AD-11 §1) =======================
@@ -2993,6 +3748,7 @@ fn dispatch_rpc_request(
         }
         HelperRpcRequest::Shutdown => {
             etw.stop();
+            close_cached_pawnio_session();
             session.on_client_disconnected();
             ElevatedRelayHooks::disable_relay();
             shutdown_flag.store(true, Ordering::Release);
@@ -3084,32 +3840,22 @@ fn dispatch_rpc_request(
         HelperRpcRequest::ReadNvmeTemp => HelperRpcResponse::Ok {
             result: HelperRpcResult::NvmeTemps(exec_read_nvme_temps()),
         },
-        HelperRpcRequest::ReadTier3CpuTemp => HelperRpcResponse::Ok {
-            result: HelperRpcResult::Tier3CpuTemp {
-                temp_c: None,
-                source: "unavailable".to_string(),
-            },
-        },
+        HelperRpcRequest::ReadTier3CpuTemp => {
+            let (temp_c, source) = exec_read_tier3_cpu_temp();
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::Tier3CpuTemp { temp_c, source },
+            }
+        }
         HelperRpcRequest::ToggleSystemStartup { .. }
         | HelperRpcRequest::ManageSystemStartup { .. } => HelperRpcResponse::Ok {
             result: HelperRpcResult::Ack { helper_pid: None },
         },
-        HelperRpcRequest::ManageTier3Sensor { action, .. } => match action {
-            Tier3SensorAction::Status => {
-                let (installed, active, detail) = probe_pawnio_status();
-                HelperRpcResponse::Ok {
-                    result: HelperRpcResult::Tier3SensorStatus {
-                        installed,
-                        active,
-                        detail,
-                    },
-                }
-            }
-            Tier3SensorAction::Install | Tier3SensorAction::Uninstall => HelperRpcResponse::Err {
-                error: HelperError::InvalidRequest(
-                    "Установка и удаление Уровня 3 подключаются в модуле датчиков".to_string(),
-                ),
-            },
+        HelperRpcRequest::ManageTier3Sensor {
+            action,
+            staged_paths,
+        } => match exec_manage_tier3_sensor(action, &staged_paths) {
+            Ok(result) => HelperRpcResponse::Ok { result },
+            Err(error) => HelperRpcResponse::Err { error },
         },
         HelperRpcRequest::SetElevatedHookRelay {
             hotkey_mask,
@@ -3361,8 +4107,9 @@ fn run_pipe_server_loop(
             }
         }
 
-        // Immediate disconnect cleanup (`AD-11` §2): tear down ETW, lock scans, & elevated relay
+        // Immediate disconnect cleanup (`AD-11` §2): tear down ETW, PawnIO handle, lock scans, & elevated relay
         etw_controller.stop();
+        close_cached_pawnio_session();
         *active_writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         session.on_client_disconnected();
         ElevatedRelayHooks::disable_relay();
@@ -4236,7 +4983,11 @@ impl HelperRuntime {
         }
     }
 
-    pub fn call(&self, req: HelperRpcRequest) -> Result<HelperRpcResult, HelperError> {
+    pub fn call_with_timeout(
+        &self,
+        req: HelperRpcRequest,
+        timeout: Duration,
+    ) -> Result<HelperRpcResult, HelperError> {
         let client = self
             .inner
             .lock()
@@ -4248,7 +4999,11 @@ impl HelperRuntime {
                 "Привилегированный помощник не подключён".to_string(),
             ));
         };
-        client.call(req, PIPE_CALL_DEFAULT_TIMEOUT)
+        client.call(req, timeout)
+    }
+
+    pub fn call(&self, req: HelperRpcRequest) -> Result<HelperRpcResult, HelperError> {
+        self.call_with_timeout(req, PIPE_CALL_DEFAULT_TIMEOUT)
     }
 
     pub fn sync_hotkey_relay(&self, hotkey_mask: u32, alttab_session_active: bool) {
@@ -4377,6 +5132,59 @@ impl HelperRuntime {
         match self.call(HelperRpcRequest::ReadNvmeTemp) {
             Ok(HelperRpcResult::NvmeTemps(list)) => list,
             _ => Vec::new(),
+        }
+    }
+
+    pub fn read_tier3_cpu_temp_if_connected(&self) -> Option<(f32, String)> {
+        let connected = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !connected {
+            return None;
+        }
+        match self.call_with_timeout(HelperRpcRequest::ReadTier3CpuTemp, Duration::from_millis(1200))
+        {
+            Ok(HelperRpcResult::Tier3CpuTemp {
+                temp_c: Some(t),
+                source,
+            }) => Some((t, source)),
+            _ => None,
+        }
+    }
+
+    pub fn manage_tier3_sensor(
+        &self,
+        action: Tier3SensorAction,
+        staged_paths: Vec<String>,
+    ) -> Result<crate::sensors::Tier3SensorStatusInfo, HelperError> {
+        let timeout = match action {
+            Tier3SensorAction::Status => Duration::from_secs(3),
+            Tier3SensorAction::Install | Tier3SensorAction::Uninstall => Duration::from_secs(60),
+        };
+        match self.call_with_timeout(
+            HelperRpcRequest::ManageTier3Sensor {
+                action,
+                staged_paths,
+            },
+            timeout,
+        )? {
+            HelperRpcResult::Tier3SensorStatus {
+                installed,
+                active,
+                reboot_required,
+                module_loaded,
+                detail,
+            } => Ok(crate::sensors::Tier3SensorStatusInfo {
+                installed,
+                active,
+                reboot_required,
+                module_loaded,
+                detail,
+            }),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для ManageTier3Sensor: {other:?}"
+            ))),
         }
     }
 
@@ -5406,5 +6214,75 @@ mod tests {
             }
             other => panic!("unexpected StartEtwNet response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn tier3_staging_sddl_policy_and_error_handling_work_cleanly() {
+        // SDDL must strictly grant SYSTEM + Built-in Administrators with protected DACL
+        assert_eq!(TIER3_STAGING_SDDL, "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)");
+        let sd = build_security_descriptor_from_sddl(TIER3_STAGING_SDDL)
+            .expect("TIER3_STAGING_SDDL must parse into a valid Windows SECURITY_DESCRIPTOR");
+        assert!(!sd.0.is_null());
+
+        // Install with missing/insufficient staged_paths must fail cleanly with InvalidRequest
+        let err_missing = exec_manage_tier3_sensor(Tier3SensorAction::Install, &[]);
+        assert!(matches!(err_missing, Err(HelperError::InvalidRequest(_))));
+
+        let err_nonexistent = exec_manage_tier3_sensor(
+            Tier3SensorAction::Install,
+            &[
+                r"C:\nonexistent\PawnIO_setup.exe".to_string(),
+                r"C:\nonexistent\release_0_2_12.zip".to_string(),
+            ],
+        );
+        assert!(matches!(err_nonexistent, Err(HelperError::InvalidRequest(_))));
+
+        // Status probe honors the TIER3_REBOOT_REQUIRED latch across refreshes
+        TIER3_REBOOT_REQUIRED.store(true, Ordering::Release);
+        let st_reboot = exec_manage_tier3_sensor(Tier3SensorAction::Status, &[])
+            .expect("Tier 3 status probe succeeds with reboot latch");
+        assert!(matches!(
+            st_reboot,
+            HelperRpcResult::Tier3SensorStatus {
+                reboot_required: true,
+                ..
+            }
+        ));
+        TIER3_REBOOT_REQUIRED.store(false, Ordering::Release);
+        let st_clear = exec_manage_tier3_sensor(Tier3SensorAction::Status, &[])
+            .expect("Tier 3 status probe succeeds after latch clear");
+        assert!(matches!(
+            st_clear,
+            HelperRpcResult::Tier3SensorStatus {
+                reboot_required: false,
+                ..
+            }
+        ));
+
+        // SHA-256 and WinVerifyTrust failures preserve their exact message in Russian output
+        let sha_err = HelperError::InvalidRequest("SHA-256 не совпадает".to_string());
+        assert!(sha_err.to_russian_message().contains("SHA-256"));
+        assert!(!sha_err.to_russian_message().contains("Недостаточно прав"));
+
+        let tmp_unsigned = std::env::temp_dir().join(format!(
+            "prismbar_unsigned_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_unsigned, b"unsigned-dummy-payload").expect("write temp file");
+        let auth_err = verify_authenticode_signature(&tmp_unsigned)
+            .expect_err("unsigned temp file must fail WinVerifyTrust");
+        let _ = std::fs::remove_file(&tmp_unsigned);
+        assert!(matches!(auth_err, HelperError::InvalidRequest(_)));
+        let auth_msg = auth_err.to_russian_message();
+        assert!(auth_msg.contains("WinVerifyTrust"));
+        assert!(!auth_msg.contains("Недостаточно прав"));
+
+        // HelperRuntime wrappers return honest None/Err when disconnected
+        let rt = HelperRuntime::new("3.3.2", 0);
+        assert!(rt.read_tier3_cpu_temp_if_connected().is_none());
+        assert!(matches!(
+            rt.manage_tier3_sensor(Tier3SensorAction::Status, vec![]),
+            Err(HelperError::HelperUnavailable(_))
+        ));
     }
 }
