@@ -651,7 +651,7 @@ export function buildExplorerContextMenuItems(
     });
   }
 
-  if (ctx.supportsLockInspector && allReal) {
+  if (ctx.supportsLockInspector && allReal && !isVirtualLocation(ctx.dirPath)) {
     items.push({
       kind: 'action',
       id: 'inspect-lock',

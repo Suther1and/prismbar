@@ -1777,6 +1777,66 @@ export type LockTarget =
   | { targetKind: 'path'; value: string }
   | { targetKind: 'port'; value: number };
 
+export type LockHolderKind =
+  | 'file_handle'
+  | 'restart_manager'
+  | 'process_image'
+  | 'tcp_port'
+  | 'udp_port';
+
+export type LockScanPhase =
+  | 'init'
+  | 'restart_manager'
+  | 'ports'
+  | 'handles'
+  | 'done'
+  | 'canceled'
+  | 'timeout'
+  | 'error';
+
+export interface LockHolder {
+  pid: number;
+  name: string;
+  rawName: string;
+  exePath: string | null;
+  iconKey: string | null;
+  lockKind: LockHolderKind;
+  matchedResources: string[];
+  handleCount: number;
+  protocol: string | null;
+  localAddress: string | null;
+  socketState: string | null;
+  isCritical: boolean;
+  isPpl: boolean;
+  isSelfProtected: boolean;
+  hasVisibleWindow: boolean;
+  hwnd: number | null;
+}
+
+export interface LockScanProgressEvent {
+  scanId: number;
+  target: LockTarget;
+  normalizedTarget: string;
+  done: boolean;
+  timedOut: boolean;
+  canceled: boolean;
+  elevatedScan: boolean;
+  partialDueToPermissions: boolean;
+  progressPct: number;
+  elapsedMs: number;
+  scannedHandles: number;
+  phase: LockScanPhase;
+  holders: LockHolder[];
+  error: string | null;
+}
+
+export interface LockScanStartResult {
+  scanId: number;
+  target: LockTarget;
+  normalizedTarget: string;
+  elevatedScan: boolean;
+}
+
 export interface InspectLockHandoff {
   kind: 'inspect_lock';
   target: LockTarget;
@@ -1964,6 +2024,26 @@ export function focusProcess(pid: number): Promise<void> {
 
 export function inspectLock(target: LockTarget): Promise<void> {
   return ipc<void>('inspect_lock', { target });
+}
+
+export function tmStartLockScan(
+  target: LockTarget,
+  timeoutMs?: number | null,
+): Promise<LockScanStartResult> {
+  return ipc<LockScanStartResult>('tm_start_lock_scan', {
+    target,
+    timeoutMs: timeoutMs ?? null,
+  });
+}
+
+export function tmCancelLockScan(scanId?: number | null): Promise<void> {
+  return ipc<void>('tm_cancel_lock_scan', {
+    scanId: scanId ?? null,
+  });
+}
+
+export function tmPickLockTarget(kind: 'file' | 'folder'): Promise<string | null> {
+  return ipc<string | null>('tm_pick_lock_target', { kind });
 }
 
 export function consumeThemeRecoveryNotice(): Promise<ThemeRecoveryNotice | null> {

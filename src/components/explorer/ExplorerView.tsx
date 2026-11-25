@@ -169,6 +169,7 @@ import {
   getFileThumbnails,
   getShellWindowState,
   hideShellWindow,
+  inspectLock,
   ipc,
   isTauri,
   listDirectory,
@@ -3724,6 +3725,24 @@ export const ExplorerView: React.FC = () => {
     }
     void openStyleStudio('explorer').catch((err) => showToast(formatIpcError(err)));
   }, [tauriEnv, showToast]);
+
+  const handleInspectLock = useCallback(
+    (pathOrPaths: string | string[]) => {
+      const candidate = Array.isArray(pathOrPaths) ? pathOrPaths[0] ?? '' : pathOrPaths;
+      const targetPath = candidate.trim();
+      if (!targetPath || isVirtualLocation(targetPath)) {
+        return;
+      }
+      if (!tauriEnv) {
+        showToast(`Инспектор блокировок: ${targetPath}`);
+        return;
+      }
+      void inspectLock({ targetKind: 'path', value: targetPath }).catch((err) =>
+        showToast(formatIpcError(err)),
+      );
+    },
+    [tauriEnv, showToast],
+  );
 
   const handlePinCurrentFolder = useCallback(() => {
     const targetPath = getEffectiveCurrentPath();
@@ -7975,6 +7994,7 @@ export const ExplorerView: React.FC = () => {
                 onSelectItem={handleMillerSelectItem}
                 onOpenEntry={handleOpenInspectedEntry}
                 onOpenQuickLook={openQuickLookForEntry}
+                onInspectLock={isVirtualLocation(activeTab.path) ? undefined : handleInspectLock}
                 onFocusColumn={handleMillerFocusColumn}
                 onRetryColumn={handleMillerRetryColumn}
                 onComputeSha256={handleComputeSha256}
@@ -8160,6 +8180,7 @@ export const ExplorerView: React.FC = () => {
                     onCancelFolderSize={cancelActiveInspectorFolderSize}
                     onOpenEntry={handleOpenInspectedEntry}
                     onOpenQuickLook={openQuickLookForEntry}
+                    onInspectLock={isVirtualLocation(activeTab.path) ? undefined : handleInspectLock}
                     onClose={() =>
                       updateWorkspace((prev) => ({ ...prev, inspectorOpen: false }))
                     }
@@ -8442,6 +8463,7 @@ export const ExplorerView: React.FC = () => {
           extrasLoading={contextMenu.extrasLoading}
           onAction={handleContextMenuAction}
           onQuickLook={openQuickLookForEntry}
+          onInspectLock={isVirtualLocation(contextMenu.dirPath) ? undefined : handleInspectLock}
           onClose={closeContextMenu}
         />
       )}

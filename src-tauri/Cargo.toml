@@ -78,6 +78,7 @@ features = [
   "Win32_System_Ioctl",
   "Win32_System_Pipes",
   "Win32_System_Power",
+  "Win32_System_RestartManager",
   "Win32_System_Shutdown",
   "Win32_System_SystemServices",
   "Win32_System_Registry",

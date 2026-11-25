@@ -290,7 +290,7 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
             <span>Быстрый просмотр</span>
           </button>
         )}
-        {onInspectLock && !isVirtual && (
+        {onInspectLock && !isVirtual && !isVirtualLocation(currentFolderPath) && (
           <button
             type="button"
             className="exp-btn-subtle exp-insp-action-btn"

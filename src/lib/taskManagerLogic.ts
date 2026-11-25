@@ -1,6 +1,11 @@
 import type {
   GpuAdapterMetrics,
   HelperStatusSnapshot,
+  LockHolder,
+  LockHolderKind,
+  LockScanPhase,
+  LockScanProgressEvent,
+  LockTarget,
   PendingHandoff,
   ProcessActionErrorCode,
   ProcessDetails,
@@ -178,6 +183,7 @@ export interface TaskManagerShortcutContext {
 
 export type TaskManagerShortcutAction =
   | { type: 'switch_section'; section: TaskManagerSection }
+  | { type: 'focus_lock_input' }
   | { type: 'focus_search' }
   | { type: 'type_to_search'; char: string }
   | { type: 'toggle_freeze' }
@@ -237,6 +243,9 @@ export function resolveTaskManagerShortcut(
       };
     }
     if (lower === 'l' || lower === 'д') {
+      if (ctx.activeSection === 'locks') {
+        return { type: 'focus_lock_input' };
+      }
       return { type: 'switch_section', section: 'locks' };
     }
     if (lower === 'f' || lower === 'а') {
@@ -3246,4 +3255,520 @@ export function deriveSensorTierSummary(
     showUninstallPawnIo,
     showRebootRequired: false,
   };
+}
+
+// ======================= STORY 3.4: LOCK & PORT INSPECTOR PURE LOGIC =======================
+
+export const LOCK_SCAN_MAX_TIMEOUT_MS = 8000;
+
+export type LockTargetParseResult =
+  | { ok: true; target: LockTarget; displayLabel: string }
+  | { ok: false; error: string };
+
+const PORT_VALIDATION_ERROR_RU = 'Укажите корректный номер порта от 1 до 65535';
+const EMPTY_LOCK_TARGET_ERROR_RU = 'Укажите путь к файлу, папке или :порт (например, :3000)';
+
+function parseStrictPortString(rawPort: string): number | null {
+  const trimmed = rawPort.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(num) || num < 1 || num > 65535) return null;
+  return num;
+}
+
+function cleanDisplayWindowsPathClient(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let normalized = trimmed.replace(/\//g, '\\');
+  if (normalized.startsWith('\\\\?\\UNC\\')) {
+    normalized = `\\\\${normalized.slice(8)}`;
+  } else if (normalized.startsWith('\\\\?\\')) {
+    normalized = normalized.slice(4);
+  } else if (normalized.startsWith('\\??\\UNC\\')) {
+    normalized = `\\\\${normalized.slice(8)}`;
+  } else if (normalized.startsWith('\\??\\')) {
+    normalized = normalized.slice(4);
+  }
+  if (/^[A-Za-z]:$/.test(normalized)) {
+    return `${normalized}\\`;
+  }
+  const withoutTrailing = normalized.replace(/\\+$/, '');
+  if (/^[A-Za-z]:$/.test(withoutTrailing)) {
+    return `${withoutTrailing}\\`;
+  }
+  return withoutTrailing || normalized;
+}
+
+/**
+ * Pure Lock Inspector target parser matching Rust `locks_startup::parse_lock_target_input` (`AD-7`):
+ * - Accepts `:3000`, `localhost:3000`, `127.0.0.1:3000`, `0.0.0.0:3000`, `[::1]:3000`, `tcp:3000`, `udp:3000`
+ * - Rejects `:0`, `:65536+`, `:abc`, `localhost:0` with concise Russian validation message
+ * - Strips surrounding quotes and normalizes file/folder paths (`/` -> `\`, strips `\\?\`).
+ */
+export function parseLockTargetInput(raw: string): LockTargetParseResult {
+  let s = raw.trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) {
+    return { ok: false, error: EMPTY_LOCK_TARGET_ERROR_RU };
+  }
+
+  if (s.startsWith(':')) {
+    const port = parseStrictPortString(s.slice(1));
+    if (port === null) {
+      return { ok: false, error: PORT_VALIDATION_ERROR_RU };
+    }
+    return {
+      ok: true,
+      target: { targetKind: 'port', value: port },
+      displayLabel: `:${port}`,
+    };
+  }
+
+  if (s.startsWith('[')) {
+    const closeIdx = s.indexOf(']:');
+    if (closeIdx > 0) {
+      const port = parseStrictPortString(s.slice(closeIdx + 2));
+      if (port === null) {
+        return { ok: false, error: PORT_VALIDATION_ERROR_RU };
+      }
+      return {
+        ok: true,
+        target: { targetKind: 'port', value: port },
+        displayLabel: `:${port}`,
+      };
+    }
+  }
+
+  if (!s.includes('\\') && !s.includes('/')) {
+    const colonIdx = s.lastIndexOf(':');
+    if (colonIdx > 0) {
+      const host = s.slice(0, colonIdx).trim().toLowerCase();
+      const portPart = s.slice(colonIdx + 1);
+      const isIpv4 = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host);
+      const isKnownHost =
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '0.0.0.0' ||
+        host === '*' ||
+        host === 'tcp' ||
+        host === 'udp' ||
+        isIpv4;
+      if (isKnownHost) {
+        const port = parseStrictPortString(portPart);
+        if (port === null) {
+          return { ok: false, error: PORT_VALIDATION_ERROR_RU };
+        }
+        return {
+          ok: true,
+          target: { targetKind: 'port', value: port },
+          displayLabel: `:${port}`,
+        };
+      }
+    }
+  }
+
+  const cleaned = cleanDisplayWindowsPathClient(s);
+  if (!cleaned) {
+    return { ok: false, error: EMPTY_LOCK_TARGET_ERROR_RU };
+  }
+  return {
+    ok: true,
+    target: { targetKind: 'path', value: cleaned },
+    displayLabel: cleaned,
+  };
+}
+
+export function formatLockTargetLabel(target: LockTarget | null | undefined): string {
+  if (!target) return '';
+  if (target.targetKind === 'port') return `:${target.value}`;
+  return cleanDisplayWindowsPathClient(target.value);
+}
+
+export function formatLockTargetShortLabel(target: LockTarget): string {
+  if (target.targetKind === 'port') return `Порт :${target.value}`;
+  const cleaned = cleanDisplayWindowsPathClient(target.value);
+  const parts = cleaned.split('\\').filter(Boolean);
+  if (parts.length <= 1) return cleaned;
+  return parts[parts.length - 1];
+}
+
+export function formatLockKindRu(kind: LockHolderKind | string): string {
+  switch (kind) {
+    case 'file_handle':
+      return 'Дескриптор файла';
+    case 'restart_manager':
+      return 'Restart Manager';
+    case 'process_image':
+      return 'Исполняемый образ';
+    case 'tcp_port':
+      return 'TCP-порт';
+    case 'udp_port':
+      return 'UDP-порт';
+    default:
+      return 'Блокировка';
+  }
+}
+
+export function formatScanPhaseRu(phase: LockScanPhase | string): string {
+  switch (phase) {
+    case 'init':
+      return 'Подготовка сканирования…';
+    case 'restart_manager':
+      return 'Проверка Restart Manager…';
+    case 'ports':
+      return 'Проверка портов TCP / UDP…';
+    case 'handles':
+      return 'Сканирование открытых дескрипторов…';
+    case 'done':
+      return 'Сканирование завершено';
+    case 'canceled':
+      return 'Сканирование отменено';
+    case 'timeout':
+      return 'Достигнут лимит 8 с';
+    case 'error':
+      return 'Ошибка сканирования';
+    default:
+      return 'Сканирование…';
+  }
+}
+
+export function formatElapsedDurationRu(elapsedMs: number): string {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return '0.0 с';
+  if (elapsedMs < 100) return `${Math.round(elapsedMs)} мс`;
+  return `${(elapsedMs / 1000).toFixed(1)} с`;
+}
+
+export interface LockStatusViewModel {
+  tone: 'idle' | 'scanning' | 'found' | 'free' | 'released' | 'timeout' | 'canceled' | 'error';
+  title: string;
+  subtitle: string;
+}
+
+export function deriveLockStatusMessage(params: {
+  state: LockScanProgressEvent | null;
+  scanning: boolean;
+  releasedJustNow: boolean;
+  elevatedReady: boolean;
+}): LockStatusViewModel {
+  const { state, scanning, releasedJustNow, elevatedReady } = params;
+  if (!state) {
+    return {
+      tone: 'idle',
+      title: 'Выберите цель для проверки блокировок',
+      subtitle: 'Укажите файл, папку, :порт или перетащите объект в это окно.',
+    };
+  }
+
+  const count = state.holders.length;
+  const elapsedLabel = formatElapsedDurationRu(state.elapsedMs);
+
+  if (scanning || !state.done) {
+    return {
+      tone: 'scanning',
+      title:
+        count > 0
+          ? `Сканирование… найдено процессов: ${count}`
+          : formatScanPhaseRu(state.phase),
+      subtitle: `${state.normalizedTarget} · ${elapsedLabel}`,
+    };
+  }
+
+  if (state.error) {
+    return {
+      tone: 'error',
+      title: 'Не удалось завершить проверку',
+      subtitle: state.error,
+    };
+  }
+
+  if (state.canceled) {
+    return {
+      tone: 'canceled',
+      title:
+        count > 0
+          ? `Сканирование отменено · найдено: ${count}`
+          : 'Сканирование отменено',
+      subtitle: `${state.normalizedTarget} · остановлено на ${elapsedLabel}`,
+    };
+  }
+
+  if (state.timedOut) {
+    return {
+      tone: 'timeout',
+      title:
+        count > 0
+          ? `Лимит 8 с достигнут — показаны найденные блокировки (${count})`
+          : 'Лимит 8 с достигнут — блокировок не найдено',
+      subtitle: `${state.normalizedTarget} · проверено дескрипторов: ${state.scannedHandles}`,
+    };
+  }
+
+  if (count === 0) {
+    if (releasedJustNow) {
+      return {
+        tone: 'released',
+        title: 'Ресурс освобождён — блокировок не осталось',
+        subtitle: `${state.normalizedTarget} · повторная проверка за ${elapsedLabel}`,
+      };
+    }
+    return {
+      tone: 'free',
+      title: 'Ресурс никем не занят',
+      subtitle:
+        state.target.targetKind === 'path' && state.partialDueToPermissions && !elevatedReady
+          ? `${state.normalizedTarget} · ${elapsedLabel} · проверены только процессы текущего пользователя`
+          : `${state.normalizedTarget} · проверка за ${elapsedLabel}`,
+    };
+  }
+
+  return {
+    tone: 'found',
+    title:
+      state.target.targetKind === 'port'
+        ? `Порт занят (${count})`
+        : `Найдено блокирующих процессов: ${count}`,
+    subtitle: `${state.normalizedTarget} · ${elapsedLabel}`,
+  };
+}
+
+export function lockTargetCanonicalKey(target: LockTarget): string {
+  if (target.targetKind === 'port') return `port:${target.value}`;
+  return `path:${cleanDisplayWindowsPathClient(target.value).toLowerCase()}`;
+}
+
+export function mergeRecentLockTargets(
+  existing: readonly LockTarget[],
+  next: LockTarget,
+  limit = 6,
+): LockTarget[] {
+  const cleanNext: LockTarget =
+    next.targetKind === 'port'
+      ? { targetKind: 'port', value: next.value }
+      : { targetKind: 'path', value: cleanDisplayWindowsPathClient(next.value) };
+  const nextKey = lockTargetCanonicalKey(cleanNext);
+  const filtered = existing.filter((item) => lockTargetCanonicalKey(item) !== nextKey);
+  return [cleanNext, ...filtered].slice(0, Math.max(1, limit));
+}
+
+export type MockLockPreviewPreset =
+  | 'idle'
+  | 'found'
+  | 'free'
+  | 'port'
+  | 'scanning'
+  | 'timeout'
+  | 'nonadmin';
+
+export function createMockLockScanState(
+  preset: MockLockPreviewPreset,
+  elevatedReady: boolean,
+): LockScanProgressEvent | null {
+  switch (preset) {
+    case 'idle':
+      return null;
+    case 'found':
+      return {
+        scanId: 101,
+        target: { targetKind: 'path', value: 'C:\\Users\\loki2\\Downloads\\release-demo.mp4' },
+        normalizedTarget: 'C:\\Users\\loki2\\Downloads\\release-demo.mp4',
+        done: true,
+        timedOut: false,
+        canceled: false,
+        elevatedScan: elevatedReady,
+        partialDueToPermissions: !elevatedReady,
+        progressPct: 100,
+        elapsedMs: 420,
+        scannedHandles: 1248,
+        phase: 'done',
+        error: null,
+        holders: [
+          {
+            pid: 14820,
+            name: 'Adobe Premiere Pro',
+            rawName: 'Premiere.exe',
+            exePath: 'C:\\Program Files\\Adobe\\Adobe Premiere Pro\\Premiere.exe',
+            iconKey: null,
+            lockKind: 'file_handle',
+            matchedResources: ['C:\\Users\\loki2\\Downloads\\release-demo.mp4'],
+            handleCount: 3,
+            protocol: null,
+            localAddress: null,
+            socketState: null,
+            isCritical: false,
+            isPpl: false,
+            isSelfProtected: false,
+            hasVisibleWindow: true,
+            hwnd: 0x10101,
+          },
+          {
+            pid: 19404,
+            name: 'ffmpeg',
+            rawName: 'ffmpeg.exe',
+            exePath: 'C:\\Tools\\ffmpeg\\bin\\ffmpeg.exe',
+            iconKey: null,
+            lockKind: 'restart_manager',
+            matchedResources: ['C:\\Users\\loki2\\Downloads\\release-demo.mp4'],
+            handleCount: 1,
+            protocol: null,
+            localAddress: null,
+            socketState: null,
+            isCritical: false,
+            isPpl: false,
+            isSelfProtected: false,
+            hasVisibleWindow: false,
+            hwnd: null,
+          },
+        ],
+      };
+    case 'port':
+      return {
+        scanId: 102,
+        target: { targetKind: 'port', value: 3000 },
+        normalizedTarget: ':3000',
+        done: true,
+        timedOut: false,
+        canceled: false,
+        elevatedScan: elevatedReady,
+        partialDueToPermissions: false,
+        progressPct: 100,
+        elapsedMs: 28,
+        scannedHandles: 0,
+        phase: 'done',
+        error: null,
+        holders: [
+          {
+            pid: 10248,
+            name: 'node',
+            rawName: 'node.exe',
+            exePath: 'C:\\Program Files\\nodejs\\node.exe',
+            iconKey: null,
+            lockKind: 'tcp_port',
+            matchedResources: ['TCP 127.0.0.1:3000 (LISTEN)', 'TCP [::1]:3000 (LISTEN)'],
+            handleCount: 2,
+            protocol: 'TCP',
+            localAddress: '127.0.0.1:3000',
+            socketState: 'LISTEN',
+            isCritical: false,
+            isPpl: false,
+            isSelfProtected: false,
+            hasVisibleWindow: false,
+            hwnd: null,
+          },
+        ],
+      };
+    case 'free':
+      return {
+        scanId: 103,
+        target: { targetKind: 'path', value: 'D:\\Projects\\PrismBar\\theme.json' },
+        normalizedTarget: 'D:\\Projects\\PrismBar\\theme.json',
+        done: true,
+        timedOut: false,
+        canceled: false,
+        elevatedScan: elevatedReady,
+        partialDueToPermissions: !elevatedReady,
+        progressPct: 100,
+        elapsedMs: 310,
+        scannedHandles: 982,
+        phase: 'done',
+        error: null,
+        holders: [],
+      };
+    case 'scanning':
+      return {
+        scanId: 104,
+        target: { targetKind: 'path', value: 'D:\\Projects\\PrismBar\\node_modules' },
+        normalizedTarget: 'D:\\Projects\\PrismBar\\node_modules',
+        done: false,
+        timedOut: false,
+        canceled: false,
+        elevatedScan: elevatedReady,
+        partialDueToPermissions: !elevatedReady,
+        progressPct: 58,
+        elapsedMs: 2400,
+        scannedHandles: 6420,
+        phase: 'handles',
+        error: null,
+        holders: [
+          {
+            pid: 10240,
+            name: 'VS Code',
+            rawName: 'Code.exe',
+            exePath: 'C:\\Users\\loki2\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe',
+            iconKey: null,
+            lockKind: 'file_handle',
+            matchedResources: [
+              'D:\\Projects\\PrismBar\\node_modules\\.vite\\deps\\chunk-A4F1.js',
+              'D:\\Projects\\PrismBar\\node_modules\\typescript\\lib\\tsserver.js',
+            ],
+            handleCount: 4,
+            protocol: null,
+            localAddress: null,
+            socketState: null,
+            isCritical: false,
+            isPpl: false,
+            isSelfProtected: false,
+            hasVisibleWindow: true,
+            hwnd: 0x30303,
+          },
+        ],
+      };
+    case 'timeout':
+      return {
+        scanId: 105,
+        target: { targetKind: 'path', value: 'D:\\Projects\\PrismBar\\node_modules' },
+        normalizedTarget: 'D:\\Projects\\PrismBar\\node_modules',
+        done: true,
+        timedOut: true,
+        canceled: false,
+        elevatedScan: elevatedReady,
+        partialDueToPermissions: !elevatedReady,
+        progressPct: 100,
+        elapsedMs: 8000,
+        scannedHandles: 18420,
+        phase: 'timeout',
+        error: null,
+        holders: [
+          {
+            pid: 10248,
+            name: 'node',
+            rawName: 'node.exe',
+            exePath: 'C:\\Program Files\\nodejs\\node.exe',
+            iconKey: null,
+            lockKind: 'file_handle',
+            matchedResources: ['D:\\Projects\\PrismBar\\node_modules\\esbuild\\esbuild.exe'],
+            handleCount: 2,
+            protocol: null,
+            localAddress: null,
+            socketState: null,
+            isCritical: false,
+            isPpl: false,
+            isSelfProtected: false,
+            hasVisibleWindow: false,
+            hwnd: null,
+          },
+        ],
+      };
+    case 'nonadmin':
+      return {
+        scanId: 106,
+        target: { targetKind: 'path', value: 'C:\\ProgramData\\PrismBar\\staging' },
+        normalizedTarget: 'C:\\ProgramData\\PrismBar\\staging',
+        done: true,
+        timedOut: false,
+        canceled: false,
+        elevatedScan: false,
+        partialDueToPermissions: true,
+        progressPct: 100,
+        elapsedMs: 380,
+        scannedHandles: 410,
+        phase: 'done',
+        error: null,
+        holders: [],
+      };
+  }
 }

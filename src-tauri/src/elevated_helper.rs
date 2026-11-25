@@ -613,6 +613,22 @@ pub enum HelperPushEvent {
         scan_id: u64,
         done: bool,
         holders: Vec<serde_json::Value>,
+        #[serde(rename = "progressPct", default)]
+        progress_pct: u8,
+        #[serde(rename = "elapsedMs", default)]
+        elapsed_ms: u64,
+        #[serde(rename = "scannedHandles", default)]
+        scanned_handles: u32,
+        #[serde(rename = "timedOut", default)]
+        timed_out: bool,
+        #[serde(default)]
+        canceled: bool,
+        #[serde(default)]
+        phase: String,
+        #[serde(rename = "partialDueToPermissions", default)]
+        partial_due_to_permissions: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Per-PID combined TCP/UDP network bytes/sec pushed 1/s strictly while `StartEtwNet` is active (`AD-11`).
     /// Encoded as `[pid, bytesPerSec]` pairs (not a JSON map) so internally-tagged `serde` frames
@@ -3702,6 +3718,170 @@ pub fn launch_self_elevated(args: &str, wait_for_exit: bool) -> Result<(), Helpe
     Ok(())
 }
 
+// ======================= STREAMING HELPER LOCK SCAN MANAGER (AD-11) =======================
+
+struct PendingLockScanStart {
+    scan_id: u64,
+    target: LockTarget,
+    timeout_ms: Option<u32>,
+    protected_pids: [u32; 3],
+}
+
+struct ManagedLockScanEntry {
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct HelperLockScanManager {
+    scans: Mutex<HashMap<u64, ManagedLockScanEntry>>,
+}
+
+impl HelperLockScanManager {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_completed(&self, session: &mut HelperSessionState) {
+        let mut finished_joins: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        {
+            let mut g = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+            let done_ids: Vec<u64> = g
+                .iter()
+                .filter_map(|(&id, entry)| entry.done.load(Ordering::Acquire).then_some(id))
+                .collect();
+            for id in done_ids {
+                if let Some(mut entry) = g.remove(&id) {
+                    if let Some(jh) = entry.join.take() {
+                        finished_joins.push(jh);
+                    }
+                }
+                session.active_lock_scans.remove(&id);
+            }
+        }
+        for jh in finished_joins {
+            let _ = jh.join();
+        }
+    }
+
+    /// Spawns a streaming lock scan strictly bound to the current connection's `writer`.
+    /// Must be called AFTER sending `FileLockScanStarted` so push frames never overtake the RPC reply.
+    fn start_scan(
+        &self,
+        start: PendingLockScanStart,
+        conn_writer: Arc<Mutex<SyncPipeWriter>>,
+    ) {
+        // Cancel and join any prior scan sharing the same scan_id cleanly
+        let prev_entry = {
+            let mut g = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+            g.remove(&start.scan_id)
+        };
+        if let Some(mut prev) = prev_entry {
+            prev.cancel.store(true, Ordering::Release);
+            if let Some(jh) = prev.join.take() {
+                let _ = jh.join();
+            }
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel_flag);
+        let done_bg = Arc::clone(&done_flag);
+        let scan_id = start.scan_id;
+        let clamped_timeout = crate::locks_startup::clamp_scan_timeout_ms(start.timeout_ms);
+
+        let join = std::thread::Builder::new()
+            .name(format!("prismbar-helper-lock-scan-{scan_id}"))
+            .spawn(move || {
+                crate::locks_startup::run_lock_scan_streaming(
+                    scan_id,
+                    start.target,
+                    Some(clamped_timeout),
+                    &cancel_bg,
+                    &start.protected_pids,
+                    |ev| {
+                        let holders_json: Vec<serde_json::Value> = ev
+                            .holders
+                            .iter()
+                            .filter_map(|h| serde_json::to_value(h).ok())
+                            .collect();
+                        let frame = HelperWireFrame::Push {
+                            event: HelperPushEvent::FileLockPartial {
+                                scan_id: ev.scan_id,
+                                done: ev.done,
+                                holders: holders_json,
+                                progress_pct: ev.progress_pct,
+                                elapsed_ms: ev.elapsed_ms,
+                                scanned_handles: ev.scanned_handles,
+                                timed_out: ev.timed_out,
+                                canceled: ev.canceled,
+                                phase: ev.phase,
+                                partial_due_to_permissions: ev.partial_due_to_permissions,
+                                error: ev.error,
+                            },
+                        };
+                        let write_ok = conn_writer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_frame(&frame)
+                            .is_ok();
+                        if !write_ok {
+                            cancel_bg.store(true, Ordering::Release);
+                        }
+                    },
+                );
+                done_bg.store(true, Ordering::Release);
+            })
+            .ok();
+
+        if join.is_none() {
+            done_flag.store(true, Ordering::Release);
+            return;
+        }
+
+        let mut g = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(
+            scan_id,
+            ManagedLockScanEntry {
+                cancel: cancel_flag,
+                done: done_flag,
+                join,
+            },
+        );
+    }
+
+    fn cancel_scan(&self, scan_id: u64) {
+        let entry = {
+            let mut g = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+            g.remove(&scan_id)
+        };
+        if let Some(mut e) = entry {
+            e.cancel.store(true, Ordering::Release);
+            if let Some(jh) = e.join.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    /// Signals cancellation on all active scans and joins every scan thread cleanly before
+    /// disconnecting the Named Pipe or dropping pipe/event handles.
+    fn cancel_and_join_all(&self) {
+        let drained: Vec<ManagedLockScanEntry> = {
+            let mut g = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in &drained {
+            entry.cancel.store(true, Ordering::Release);
+        }
+        for mut entry in drained {
+            if let Some(jh) = entry.join.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
 // ======================= NAMED PIPE SERVER =======================
 
 struct ServerConfig {
@@ -3720,8 +3900,11 @@ fn dispatch_rpc_request(
     shutdown_flag: &AtomicBool,
     cancel_event: HANDLE,
     etw: &mut EtwNetController,
+    lock_scans: &HelperLockScanManager,
     active_writer: &Arc<Mutex<Option<Arc<Mutex<SyncPipeWriter>>>>>,
+    pending_lock_start: &mut Option<PendingLockScanStart>,
 ) -> HelperRpcResponse {
+    lock_scans.prune_completed(session);
     if let Err(err) = session.check_request_policy(&req) {
         return HelperRpcResponse::Err { error: err };
     }
@@ -3748,6 +3931,7 @@ fn dispatch_rpc_request(
         }
         HelperRpcRequest::Shutdown => {
             etw.stop();
+            lock_scans.cancel_and_join_all();
             close_cached_pawnio_session();
             session.on_client_disconnected();
             ElevatedRelayHooks::disable_relay();
@@ -3825,14 +4009,26 @@ fn dispatch_rpc_request(
                 result: HelperRpcResult::Ack { helper_pid: None },
             }
         }
-        HelperRpcRequest::ScanFileLocks { scan_id, .. } => {
+        HelperRpcRequest::ScanFileLocks {
+            scan_id,
+            target,
+            timeout_ms,
+        } => {
             session.active_lock_scans.insert(scan_id);
+            let protected_pids = [session.helper_pid, session.ui_pid(), session.watchdog_pid()];
+            *pending_lock_start = Some(PendingLockScanStart {
+                scan_id,
+                target,
+                timeout_ms,
+                protected_pids,
+            });
             HelperRpcResponse::Ok {
                 result: HelperRpcResult::FileLockScanStarted { scan_id },
             }
         }
         HelperRpcRequest::CancelFileLockScan { scan_id } => {
             session.active_lock_scans.remove(&scan_id);
+            lock_scans.cancel_scan(scan_id);
             HelperRpcResponse::Ok {
                 result: HelperRpcResult::Ack { helper_pid: None },
             }
@@ -4015,6 +4211,7 @@ fn run_pipe_server_loop(
         let mut session =
             HelperSessionState::new(helper_pid, cfg.helper_version.clone(), cfg.ephemeral);
         let mut etw_controller = EtwNetController::new();
+        let lock_scan_manager = HelperLockScanManager::new();
 
         while !shutdown_flag.load(Ordering::Acquire) {
             let frame_res = unsafe {
@@ -4027,19 +4224,28 @@ fn run_pipe_server_loop(
             match frame_res {
                 Ok(HelperWireFrame::Request { id, req }) => {
                     let is_shutdown = matches!(req, HelperRpcRequest::Shutdown);
+                    let mut pending_lock_start: Option<PendingLockScanStart> = None;
                     let resp = dispatch_rpc_request(
                         &mut session,
                         req,
                         &shutdown_flag,
                         cancel_event.raw(),
                         &mut etw_controller,
+                        &lock_scan_manager,
                         &active_writer,
+                        &mut pending_lock_start,
                     );
                     let reply = HelperWireFrame::Response { id, resp };
                     let write_res = writer
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .write_frame(&reply);
+                    // Spawn scan strictly AFTER sending FileLockScanStarted so fast scans never race the reply
+                    if write_res.is_ok() {
+                        if let Some(start) = pending_lock_start {
+                            lock_scan_manager.start_scan(start, Arc::clone(&writer));
+                        }
+                    }
                     if write_res.is_ok() && is_shutdown {
                         // Give the client a bounded window (<= 150ms) to read the Shutdown Ack
                         // and close its handle before DisconnectNamedPipe discards buffered data.
@@ -4107,8 +4313,9 @@ fn run_pipe_server_loop(
             }
         }
 
-        // Immediate disconnect cleanup (`AD-11` §2): tear down ETW, PawnIO handle, lock scans, & elevated relay
+        // Immediate disconnect cleanup (`AD-11` §2): tear down ETW, PawnIO handle, lock scans (join all), & elevated relay
         etw_controller.stop();
+        lock_scan_manager.cancel_and_join_all();
         close_cached_pawnio_session();
         *active_writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         session.on_client_disconnected();
@@ -5188,6 +5395,50 @@ impl HelperRuntime {
         }
     }
 
+    pub fn start_file_lock_scan(
+        &self,
+        scan_id: u64,
+        target: LockTarget,
+        timeout_ms: Option<u32>,
+    ) -> Result<(), HelperError> {
+        let ready = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !ready {
+            return Err(HelperError::HelperUnavailable(
+                "Привилегированный помощник не подключён".to_string(),
+            ));
+        }
+        match self.call_with_timeout(
+            HelperRpcRequest::ScanFileLocks {
+                scan_id,
+                target,
+                timeout_ms,
+            },
+            Duration::from_millis(1200),
+        )? {
+            HelperRpcResult::FileLockScanStarted { .. } => Ok(()),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для ScanFileLocks: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn cancel_file_lock_scan(&self, scan_id: u64) {
+        let ready = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !ready {
+            return;
+        }
+        let _ = self.call_with_timeout(
+            HelperRpcRequest::CancelFileLockScan { scan_id },
+            Duration::from_millis(400),
+        );
+    }
+
     /// Stops elevated relay & closes client pipe cleanly on PrismBar exit or `Ctrl+Alt+Shift+Esc`.
     pub fn detach_and_stop_relay(&self) {
         self.clear_etw_net_rates();
@@ -6181,15 +6432,19 @@ mod tests {
         };
         let shutdown_flag = AtomicBool::new(false);
         let mut etw_ctrl = EtwNetController::new();
+        let lock_mgr = HelperLockScanManager::new();
         let active_writer: Arc<Mutex<Option<Arc<Mutex<SyncPipeWriter>>>>> =
             Arc::new(Mutex::new(None));
+        let mut pending_start = None;
         let start_resp = dispatch_rpc_request(
             &mut sess,
             HelperRpcRequest::StartEtwNet,
             &shutdown_flag,
             HANDLE::default(),
             &mut etw_ctrl,
+            &lock_mgr,
             &active_writer,
+            &mut pending_start,
         );
         match start_resp {
             HelperRpcResponse::Ok { .. } => {
@@ -6200,7 +6455,9 @@ mod tests {
                     &shutdown_flag,
                     HANDLE::default(),
                     &mut etw_ctrl,
+                    &lock_mgr,
                     &active_writer,
+                    &mut pending_start,
                 );
                 assert!(!sess.etw_active);
             }
@@ -6284,5 +6541,118 @@ mod tests {
             rt.manage_tier3_sensor(Tier3SensorAction::Status, vec![]),
             Err(HelperError::HelperUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn named_pipe_streams_lock_scan_results_and_supports_cancel() {
+        let sid = current_user_sid_string().expect("current user SID");
+        let exe = current_module_exe_path().expect("current module exe");
+        let unique_pipe = format!(
+            r"\\.\pipe\ObsidianShell_TestLockScan_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let cfg = ServerConfig {
+            pipe_name: unique_pipe.clone(),
+            expected_sid: sid,
+            helper_exe: exe,
+            helper_version: "3.3.2".to_string(),
+            ephemeral: true,
+            parent_pid: None,
+            install_hooks: false,
+        };
+        let shut_srv = Arc::clone(&shutdown);
+        let srv_thread =
+            std::thread::spawn(move || run_pipe_server_loop(cfg, shut_srv, Some(ready_tx), None));
+        ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server ready")
+            .expect("server start ok");
+
+        let (push_tx, push_rx) = mpsc::channel::<HelperPushEvent>();
+        let on_push: Arc<dyn Fn(HelperPushEvent) + Send + Sync> = Arc::new(move |ev| {
+            let _ = push_tx.send(ev);
+        });
+        let client = HelperPipeClient::connect(&unique_pipe, Some(on_push), None)
+            .expect("client connect");
+        client
+            .call(
+                HelperRpcRequest::Handshake {
+                    protocol_version: 1,
+                    app_version: "3.3.2".to_string(),
+                    ui_pid: std::process::id(),
+                    watchdog_pid: 999_999,
+                },
+                Duration::from_secs(2),
+            )
+            .expect("handshake ok");
+
+        // Bind a live loopback port and scan it over the pipe
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind test tcp port");
+        let bound_port = listener.local_addr().expect("addr").port();
+        let own_pid = std::process::id();
+
+        let started = client
+            .call(
+                HelperRpcRequest::ScanFileLocks {
+                    scan_id: 101,
+                    target: LockTarget::Port(bound_port),
+                    timeout_ms: Some(3000),
+                },
+                Duration::from_secs(2),
+            )
+            .expect("ScanFileLocks started");
+        assert!(matches!(
+            started,
+            HelperRpcResult::FileLockScanStarted { scan_id: 101 }
+        ));
+
+        let mut terminal_found = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(HelperPushEvent::FileLockPartial {
+                scan_id: 101,
+                done,
+                holders,
+                ..
+            }) = push_rx.recv_timeout(Duration::from_millis(200))
+            {
+                if done {
+                    let parsed: Vec<crate::locks_startup::LockHolder> = holders
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .collect();
+                    assert!(
+                        parsed.iter().any(|h| h.pid == own_pid),
+                        "expected own PID {own_pid} in streamed port holders, got {parsed:?}"
+                    );
+                    terminal_found = true;
+                    break;
+                }
+            }
+        }
+        assert!(terminal_found, "expected terminal FileLockPartial push event");
+        drop(listener);
+
+        // CancelFileLockScan must succeed cleanly without blocking
+        assert!(client
+            .call(
+                HelperRpcRequest::CancelFileLockScan { scan_id: 101 },
+                Duration::from_secs(2),
+            )
+            .is_ok());
+
+        assert!(client
+            .call(HelperRpcRequest::Shutdown, Duration::from_secs(2))
+            .is_ok());
+        drop(client);
+        assert!(srv_thread.join().expect("server joined").is_ok());
     }
 }

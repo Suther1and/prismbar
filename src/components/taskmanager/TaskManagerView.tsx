@@ -5,6 +5,7 @@ import '../../styles/task-manager.css';
 import {
   consumePendingHandoff,
   fetchIconsBatch,
+  focusProcess,
   getHelperStatus,
   getPerformanceHistory,
   getProcessDetails,
@@ -29,16 +30,22 @@ import {
   setShellWindowAlwaysOnTop,
   setTaskManagerSettings,
   startFramelessResize,
+  tmCancelLockScan,
   tmKillProcess,
   tmKillProcessTree,
+  tmPickLockTarget,
   tmRestartProcess,
   tmSetProcessPriority,
   tmSoftCloseProcess,
+  tmStartLockScan,
   tmSuspendResumeProcess,
   toggleMaximizeShellWindow,
   uninstallTier3Sensor,
   unregisterElevatedHelper,
   type HelperStatusSnapshot,
+  type LockHolder,
+  type LockScanProgressEvent,
+  type LockTarget,
   type PendingHandoff,
   type ProcessActionResult,
   type ProcessDetails,
@@ -66,6 +73,7 @@ import {
   buildProcessRows,
   buildTelemetryStripCells,
   createMockHelperStatus,
+  createMockLockScanState,
   createMockPerformanceHistory,
   createMockProcessDetails,
   createMockProcessesSnapshot,
@@ -74,6 +82,7 @@ import {
   defaultProcessSortDir,
   deriveHelperViewModel,
   findSelectableRowIndex,
+  formatLockTargetLabel,
   formatMemoryMbRu,
   formatProcessActionErrorRu,
   formatProcessDiskRu,
@@ -81,11 +90,15 @@ import {
   formatVramShortRu,
   getRowPrimaryPid,
   isCriticalOsProcess,
+  LOCK_SCAN_MAX_TIMEOUT_MS,
+  lockTargetCanonicalKey,
+  mergeRecentLockTargets,
   normalizeProcessesViewMode,
   normalizeSensorTierMode,
   normalizeTaskManagerSection,
   normalizeTaskManagerSettings,
   normalizeTaskManagerSubsystem,
+  parseLockTargetInput,
   PROCESS_FILTER_CHIPS,
   reconcileFrozenProcessRows,
   reduceTaskManagerHandoff,
@@ -93,6 +106,7 @@ import {
   resolveTaskManagerShortcut,
   TASK_MANAGER_POLL_OPTIONS,
   TASK_MANAGER_SECTIONS,
+  type MockLockPreviewPreset,
   type MockSensorPreset,
   type ProcessFilterChip,
   type ProcessSortColumn,
@@ -101,6 +115,7 @@ import {
   type TaskManagerNavState,
 } from '../../lib/taskManagerLogic';
 import { CloseWindowIcon, PaletteIcon, SearchIcon } from '../Icons';
+import { LockInspectorWorkspace } from './LockInspectorWorkspace';
 import { PerformanceWorkspace } from './PerformanceWorkspace';
 import {
   ProcessConfirmModal,
@@ -138,6 +153,7 @@ interface BrowserPreviewParams {
   fontScalePct: number | null;
   viewMode: ProcessesViewMode;
   search: string;
+  lockState: MockLockPreviewPreset | null;
 }
 
 function readBrowserPreviewParams(): BrowserPreviewParams {
@@ -158,16 +174,31 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
       fontScalePct: null,
       viewMode: 'grouped',
       search: '',
+      lockState: null,
     };
   }
   const sp = new URLSearchParams(window.location.search);
+  const rawLockState = sp.get('mockLockState');
+  const lockState: MockLockPreviewPreset | null =
+    rawLockState === 'idle' ||
+    rawLockState === 'found' ||
+    rawLockState === 'free' ||
+    rawLockState === 'port' ||
+    rawLockState === 'scanning' ||
+    rawLockState === 'timeout' ||
+    rawLockState === 'nonadmin'
+      ? rawLockState
+      : null;
   const rawHelper = sp.get('mockHelper');
   const helperPreset: MockHelperPreset =
     rawHelper === 'admin_scheduled' ||
     rawHelper === 'admin_once' ||
-    rawHelper === 'version_mismatch'
+    rawHelper === 'version_mismatch' ||
+    rawHelper === 'non_admin'
       ? rawHelper
-      : 'non_admin';
+      : lockState && lockState !== 'nonadmin' && lockState !== 'idle'
+        ? 'admin_scheduled'
+        : 'non_admin';
   const section = normalizeTaskManagerSection(sp.get('mockTab'));
   const subsystem = normalizeTaskManagerSubsystem(sp.get('mockSubsystem'));
   const rawSensor = sp.get('mockSensorTier');
@@ -210,6 +241,7 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
     fontScalePct,
     viewMode,
     search,
+    lockState,
   };
 }
 
@@ -223,6 +255,7 @@ interface PendingProcessOperation {
   rawName: string;
   suspend?: boolean;
   priority?: ProcessPriorityLevel;
+  postKillLockTarget?: LockTarget;
 }
 
 interface SoftCloseFallbackState {
@@ -390,13 +423,57 @@ export const TaskManagerView: React.FC = () => {
     sensorTier: initialSensorTier,
   });
 
+  const initialMockLockState = useMemo(
+    () =>
+      !tauriEnv && previewDefaults.lockState
+        ? createMockLockScanState(previewDefaults.lockState, initialMockElevated)
+        : null,
+    [initialMockElevated, previewDefaults.lockState, tauriEnv],
+  );
+
   const [nav, setNav] = useState<TaskManagerNavState>({
     section: !tauriEnv ? previewDefaults.section : 'processes',
     subsystem: !tauriEnv ? previewDefaults.subsystem : 'cpu',
     searchQuery: !tauriEnv ? previewDefaults.search : '',
     highlightedPid: !tauriEnv ? previewDefaults.detailsPid ?? 14820 : null,
-    lockTargetInput: '',
+    lockTargetInput: initialMockLockState
+      ? formatLockTargetLabel(initialMockLockState.target)
+      : '',
   });
+
+  // Lock & Port Inspector state (Story 3.4)
+  const [lockScanState, setLockScanState] = useState<LockScanProgressEvent | null>(
+    () => initialMockLockState,
+  );
+  const [lockScanning, setLockScanning] = useState<boolean>(
+    () => !tauriEnv && previewDefaults.lockState === 'scanning',
+  );
+  const [lockLiveElapsedMs, setLockLiveElapsedMs] = useState<number>(() =>
+    !tauriEnv && previewDefaults.lockState === 'scanning' ? 2400 : 0,
+  );
+  const [lockValidationError, setLockValidationError] = useState<string | null>(null);
+  const [lockReleasedJustNow, setLockReleasedJustNow] = useState(false);
+  const [lockReleasingPid, setLockReleasingPid] = useState<number | null>(null);
+  const [lockDragOver, setLockDragOver] = useState(false);
+  const [recentLockTargets, setRecentLockTargets] = useState<LockTarget[]>(() =>
+    initialMockLockState ? [initialMockLockState.target] : [],
+  );
+  const lockInputRef = useRef<HTMLInputElement | null>(null);
+  const activeLockScanIdRef = useRef<number | null>(
+    !tauriEnv && previewDefaults.lockState === 'scanning' ? 104 : null,
+  );
+  const lockScanGenRef = useRef<number>(0);
+  const lockStartInFlightCountRef = useRef<number>(0);
+  const earlyLockEventsRef = useRef<Map<number, LockScanProgressEvent>>(new Map());
+  const lockScanStartedAtRef = useRef<number>(Date.now());
+  const lockPostReleaseTimerRef = useRef<number | null>(null);
+  const lockMockTimerRef = useRef<number | null>(null);
+  const lastLockHandoffRef = useRef<{ key: string; at: number } | null>(null);
+  const markReleasedOnNextFreeRef = useRef<boolean>(false);
+  const startLockScanRef = useRef<
+    (target: LockTarget, opts?: { markReleasedOnFree?: boolean }) => Promise<void>
+  >(async () => {});
+  const stopActiveLockScanRef = useRef<(silent?: boolean) => void>(() => {});
 
   const [helperStatus, setHelperStatus] = useState<HelperStatusSnapshot>(() =>
     createMockHelperStatus(tauriEnv ? 'non_admin' : previewDefaults.helperPreset),
@@ -539,11 +616,23 @@ export const TaskManagerView: React.FC = () => {
   const liveProcessesRef = useRef<ProcessEntry[]>([]);
   const mountedRef = useRef(true);
   const modalOpenRef = useRef(modalState !== null || tier3ModalOpen);
+  const tier3ModalOpenRef = useRef(tier3ModalOpen);
+  const activeSectionRef = useRef<TaskManagerSection>(nav.section);
+  const lockScanStateRef = useRef<LockScanProgressEvent | null>(lockScanState);
   const contextMenuOpenRef = useRef(contextMenu !== null);
   const focusRefreshAttemptedPidRef = useRef<number | null>(null);
 
   modalOpenRef.current = modalState !== null || tier3ModalOpen;
+  tier3ModalOpenRef.current = tier3ModalOpen;
+  activeSectionRef.current = nav.section;
+  lockScanStateRef.current = lockScanState;
   contextMenuOpenRef.current = contextMenu !== null;
+
+  useEffect(() => {
+    if (nav.section !== 'locks' || modalState !== null || tier3ModalOpen) {
+      setLockDragOver(false);
+    }
+  }, [modalState, nav.section, tier3ModalOpen]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -570,6 +659,330 @@ export const TaskManagerView: React.FC = () => {
       procListRef.current?.focus({ preventScroll: true });
     });
   }, []);
+
+  const focusLockInput = useCallback(() => {
+    if (modalOpenRef.current || contextMenuOpenRef.current) return;
+    requestAnimationFrame(() => {
+      if (!mountedRef.current || modalOpenRef.current || contextMenuOpenRef.current) return;
+      const inp = lockInputRef.current;
+      if (inp) {
+        inp.focus({ preventScroll: true });
+        inp.select();
+      }
+    });
+  }, []);
+
+  const clearLockTimers = useCallback(() => {
+    if (lockPostReleaseTimerRef.current !== null) {
+      window.clearTimeout(lockPostReleaseTimerRef.current);
+      lockPostReleaseTimerRef.current = null;
+    }
+    if (lockMockTimerRef.current !== null) {
+      window.clearTimeout(lockMockTimerRef.current);
+      lockMockTimerRef.current = null;
+    }
+  }, []);
+
+  const applyLockProgressEvent = useCallback((ev: LockScanProgressEvent) => {
+    setLockScanState(ev);
+    setLockLiveElapsedMs(ev.elapsedMs);
+    if (ev.done) {
+      activeLockScanIdRef.current = null;
+      setLockScanning(false);
+      setLockReleasedJustNow(
+        markReleasedOnNextFreeRef.current &&
+          ev.holders.length === 0 &&
+          !ev.error &&
+          !ev.canceled &&
+          !ev.timedOut,
+      );
+      markReleasedOnNextFreeRef.current = false;
+    }
+  }, []);
+
+  const stopActiveLockScan = useCallback(
+    (_silent = false) => {
+      clearLockTimers();
+      lockScanGenRef.current += 1;
+      markReleasedOnNextFreeRef.current = false;
+      const scanId = activeLockScanIdRef.current;
+      activeLockScanIdRef.current = null;
+      const startInFlight = lockStartInFlightCountRef.current > 0;
+      earlyLockEventsRef.current.clear();
+      setLockScanning(false);
+      setLockDragOver(false);
+      setLockReleasingPid(null);
+      setLockScanState((prev) =>
+        prev && !prev.done
+          ? {
+              ...prev,
+              done: true,
+              canceled: true,
+              phase: 'canceled',
+              elapsedMs: Math.max(
+                prev.elapsedMs,
+                Date.now() - lockScanStartedAtRef.current,
+              ),
+            }
+          : prev,
+      );
+      if (tauriEnv) {
+        if (scanId !== null) {
+          void tmCancelLockScan(scanId).catch(() => {});
+        } else if (startInFlight) {
+          void tmCancelLockScan(null).catch(() => {});
+        }
+      }
+    },
+    [clearLockTimers, tauriEnv],
+  );
+  stopActiveLockScanRef.current = stopActiveLockScan;
+
+  const startLockScan = useCallback(
+    async (target: LockTarget, opts?: { markReleasedOnFree?: boolean }) => {
+      clearLockTimers();
+      const prevScanId = activeLockScanIdRef.current;
+      activeLockScanIdRef.current = null;
+      const gen = ++lockScanGenRef.current;
+      earlyLockEventsRef.current.clear();
+
+      const label = formatLockTargetLabel(target);
+      setNav((prev) => ({ ...prev, section: 'locks', lockTargetInput: label }));
+      setLockValidationError(null);
+      setLockReleasedJustNow(false);
+      setRecentLockTargets((prev) => mergeRecentLockTargets(prev, target, 6));
+      markReleasedOnNextFreeRef.current = Boolean(opts?.markReleasedOnFree);
+
+      if (!tauriEnv) {
+        const elevated = helperStatus.connected && !helperStatus.versionMismatch;
+        const mockId = (prevScanId ?? 200) + 1;
+        activeLockScanIdRef.current = mockId;
+        lockScanStartedAtRef.current = Date.now();
+
+        if (target.targetKind === 'port') {
+          const base = createMockLockScanState(target.value === 3000 ? 'port' : 'free', elevated);
+          const result: LockScanProgressEvent = base
+            ? {
+                ...base,
+                scanId: mockId,
+                target,
+                normalizedTarget: label,
+                holders: target.value === 3000 ? base.holders : [],
+              }
+            : {
+                scanId: mockId,
+                target,
+                normalizedTarget: label,
+                done: true,
+                timedOut: false,
+                canceled: false,
+                elevatedScan: elevated,
+                partialDueToPermissions: false,
+                progressPct: 100,
+                elapsedMs: 24,
+                scannedHandles: 0,
+                phase: 'done',
+                holders: [],
+                error: null,
+              };
+          activeLockScanIdRef.current = null;
+          setLockScanning(false);
+          setLockScanState(result);
+          setLockReleasedJustNow(
+            Boolean(opts?.markReleasedOnFree) && result.holders.length === 0,
+          );
+          return;
+        }
+
+        const lowerPath = target.value.toLowerCase();
+        const preset: MockLockPreviewPreset = lowerPath.includes('theme.json')
+          ? 'free'
+          : lowerPath.includes('node_modules')
+            ? 'timeout'
+            : !elevated && lowerPath.includes('programdata')
+              ? 'nonadmin'
+              : 'found';
+        const finalMock = createMockLockScanState(preset, elevated)!;
+        const finalEvent: LockScanProgressEvent = {
+          ...finalMock,
+          scanId: mockId,
+          target,
+          normalizedTarget: label,
+          holders: opts?.markReleasedOnFree ? [] : finalMock.holders,
+          timedOut: opts?.markReleasedOnFree ? false : finalMock.timedOut,
+          phase: opts?.markReleasedOnFree ? 'done' : finalMock.phase,
+        };
+        setLockScanning(true);
+        setLockLiveElapsedMs(0);
+        setLockScanState({
+          ...finalEvent,
+          done: false,
+          timedOut: false,
+          progressPct: 32,
+          elapsedMs: 120,
+          phase: 'handles',
+          holders: finalEvent.holders.slice(0, 1),
+        });
+        lockMockTimerRef.current = window.setTimeout(() => {
+          lockMockTimerRef.current = null;
+          if (
+            !mountedRef.current ||
+            lockScanGenRef.current !== gen ||
+            activeLockScanIdRef.current !== mockId
+          ) {
+            return;
+          }
+          activeLockScanIdRef.current = null;
+          setLockScanning(false);
+          setLockScanState(finalEvent);
+          setLockReleasedJustNow(
+            Boolean(opts?.markReleasedOnFree) && finalEvent.holders.length === 0,
+          );
+          markReleasedOnNextFreeRef.current = false;
+        }, 260);
+        return;
+      }
+
+      if (prevScanId !== null) {
+        void tmCancelLockScan(prevScanId).catch(() => {});
+      }
+      setLockScanning(true);
+      setLockLiveElapsedMs(0);
+      lockScanStartedAtRef.current = Date.now();
+      lockStartInFlightCountRef.current += 1;
+      try {
+        const started = await tmStartLockScan(target, LOCK_SCAN_MAX_TIMEOUT_MS);
+        lockStartInFlightCountRef.current = Math.max(0, lockStartInFlightCountRef.current - 1);
+        if (!mountedRef.current || lockScanGenRef.current !== gen) {
+          earlyLockEventsRef.current.delete(started.scanId);
+          void tmCancelLockScan(started.scanId).catch(() => {});
+          return;
+        }
+        const buffered = earlyLockEventsRef.current.get(started.scanId);
+        earlyLockEventsRef.current.delete(started.scanId);
+        activeLockScanIdRef.current = started.scanId;
+        if (buffered) {
+          applyLockProgressEvent(buffered);
+          return;
+        }
+        setLockScanState({
+          scanId: started.scanId,
+          target: started.target,
+          normalizedTarget: started.normalizedTarget,
+          done: false,
+          timedOut: false,
+          canceled: false,
+          elevatedScan: started.elevatedScan,
+          partialDueToPermissions: !started.elevatedScan && started.target.targetKind === 'path',
+          progressPct: 8,
+          elapsedMs: 0,
+          scannedHandles: 0,
+          phase: started.target.targetKind === 'port' ? 'ports' : 'init',
+          holders: [],
+          error: null,
+        });
+      } catch (err) {
+        lockStartInFlightCountRef.current = Math.max(0, lockStartInFlightCountRef.current - 1);
+        if (!mountedRef.current || lockScanGenRef.current !== gen) return;
+        activeLockScanIdRef.current = null;
+        setLockScanning(false);
+        markReleasedOnNextFreeRef.current = false;
+        const msg = formatIpcError(err);
+        setLockValidationError(msg);
+      }
+    },
+    [
+      applyLockProgressEvent,
+      clearLockTimers,
+      helperStatus.connected,
+      helperStatus.versionMismatch,
+      tauriEnv,
+    ],
+  );
+  startLockScanRef.current = startLockScan;
+
+  const startLockScanFromInput = useCallback(() => {
+    const parsed = parseLockTargetInput(nav.lockTargetInput);
+    if (!parsed.ok) {
+      setLockValidationError(parsed.error);
+      focusLockInput();
+      return;
+    }
+    void startLockScan(parsed.target);
+  }, [focusLockInput, nav.lockTargetInput, startLockScan]);
+
+  const handlePickLockTarget = useCallback(
+    async (kind: 'file' | 'folder') => {
+      if (!tauriEnv) {
+        const sample =
+          kind === 'folder'
+            ? 'D:\\Projects\\PrismBar\\node_modules'
+            : 'C:\\Users\\loki2\\Downloads\\release-demo.mp4';
+        void startLockScan({ targetKind: 'path', value: sample });
+        return;
+      }
+      try {
+        const picked = await tmPickLockTarget(kind);
+        if (!mountedRef.current || !picked) return;
+        void startLockScan({ targetKind: 'path', value: picked });
+      } catch (err) {
+        showToast(formatIpcError(err));
+      }
+    },
+    [showToast, startLockScan, tauriEnv],
+  );
+
+  // Live elapsed timer strictly while Lock Inspector scan is active and window is visible
+  useEffect(() => {
+    if (!lockScanning || !winState.visible || !tauriEnv) return;
+    const id = window.setInterval(() => {
+      setLockLiveElapsedMs(
+        Math.min(LOCK_SCAN_MAX_TIMEOUT_MS, Math.max(0, Date.now() - lockScanStartedAtRef.current)),
+      );
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [lockScanning, tauriEnv, winState.visible]);
+
+  // Lazy native icon loading for Lock Inspector holder rows
+  useEffect(() => {
+    if (!tauriEnv || !lockScanState?.holders?.length) return;
+    const missing: string[] = [];
+    for (const h of lockScanState.holders) {
+      if (h.iconKey && !iconMap[h.iconKey] && !iconRequestedRef.current.has(h.iconKey)) {
+        iconRequestedRef.current.add(h.iconKey);
+        missing.push(h.iconKey);
+      }
+    }
+    if (missing.length === 0) return;
+    void fetchIconsBatch(missing)
+      .then((fetched) => {
+        if (!mountedRef.current || !fetched) return;
+        if (Object.keys(fetched).length > 0) {
+          setIconMap((prev) => ({ ...prev, ...fetched }));
+        }
+      })
+      .catch(() => {
+        for (const key of missing) {
+          iconRequestedRef.current.delete(key);
+        }
+      });
+  }, [iconMap, lockScanState?.holders, tauriEnv]);
+
+  // Cancel active Tauri scans and clear timers cleanly on unmount (StrictMode-safe: never mutate React state in cleanup)
+  useEffect(() => {
+    return () => {
+      lockScanGenRef.current += 1;
+      clearLockTimers();
+      earlyLockEventsRef.current.clear();
+      if (tauriEnv) {
+        if (activeLockScanIdRef.current !== null) {
+          void tmCancelLockScan(activeLockScanIdRef.current).catch(() => {});
+        } else if (lockStartInFlightCountRef.current > 0) {
+          void tmCancelLockScan(null).catch(() => {});
+        }
+      }
+    };
+  }, [clearLockTimers, tauriEnv]);
 
   // Apply browser-preview fontScale override for 115% inspection without touching Tauri theme profile
   useEffect(() => {
@@ -693,6 +1106,15 @@ export const TaskManagerView: React.FC = () => {
     if (handoff.kind === 'focus_process') {
       setFilterChip('all');
       setPendingFocusPid(handoff.pid);
+    } else if (handoff.kind === 'inspect_lock') {
+      const key = lockTargetCanonicalKey(handoff.target);
+      const now = Date.now();
+      const prev = lastLockHandoffRef.current;
+      lastLockHandoffRef.current = { key, at: now };
+      // Deduplicate rapid push (`tm-inspect-lock`) + `consumePendingHandoff` double delivery (`<= 400 ms`)
+      if (!prev || prev.key !== key || now - prev.at > 400) {
+        void startLockScanRef.current(handoff.target);
+      }
     }
   }, []);
 
@@ -787,6 +1209,7 @@ export const TaskManagerView: React.FC = () => {
       if (payload?.label !== 'task_manager') return;
       if (!payload.visible) {
         clearTransientOverlays();
+        stopActiveLockScanRef.current(true);
         setHistory([]);
         return;
       }
@@ -833,6 +1256,59 @@ export const TaskManagerView: React.FC = () => {
       applyHandoff(handoff);
       void consumePendingHandoff('task_manager').catch(() => {});
     });
+    sub<LockScanProgressEvent>('tm-lock-progress', (ev) => {
+      if (!ev) return;
+      if (activeLockScanIdRef.current === ev.scanId) {
+        applyLockProgressEvent(ev);
+        return;
+      }
+      if (lockStartInFlightCountRef.current > 0) {
+        const existing = earlyLockEventsRef.current.get(ev.scanId);
+        if (!existing || !existing.done || ev.done) {
+          if (earlyLockEventsRef.current.size >= 16 && !existing) {
+            const firstKey = earlyLockEventsRef.current.keys().next().value;
+            if (firstKey !== undefined) earlyLockEventsRef.current.delete(firstKey);
+          }
+          earlyLockEventsRef.current.set(ev.scanId, ev);
+        }
+      }
+    });
+
+    // Inbound OS drag-and-drop into Lock Inspector (`AD-9` §4, `onDragDropEvent`)
+    void (async () => {
+      try {
+        const unlistenDrop = await getCurrentWebviewWindow().onDragDropEvent((event) => {
+          if (!active) return;
+          if (
+            activeSectionRef.current !== 'locks' ||
+            modalOpenRef.current ||
+            tier3ModalOpenRef.current
+          ) {
+            setLockDragOver(false);
+            return;
+          }
+          const p = event.payload;
+          if (p.type === 'enter' || p.type === 'over') {
+            setLockDragOver(true);
+          } else if (p.type === 'drop') {
+            setLockDragOver(false);
+            const firstPath = p.paths?.[0]?.trim();
+            if (firstPath) {
+              void startLockScanRef.current({ targetKind: 'path', value: firstPath });
+            }
+          } else {
+            setLockDragOver(false);
+          }
+        });
+        if (!active) {
+          unlistenDrop();
+        } else {
+          unlisteners.push(unlistenDrop);
+        }
+      } catch {
+        // ignore outside Tauri webview
+      }
+    })();
 
     return () => {
       active = false;
@@ -840,6 +1316,7 @@ export const TaskManagerView: React.FC = () => {
     };
   }, [
     applyHandoff,
+    applyLockProgressEvent,
     clearTransientOverlays,
     focusProcessList,
     pushProcessesSample,
@@ -1159,6 +1636,7 @@ export const TaskManagerView: React.FC = () => {
   // Window frame actions
   const handleHide = useCallback(() => {
     clearTransientOverlays();
+    stopActiveLockScanRef.current(true);
     if (!tauriEnv) {
       setWinState((prev) => ({ ...prev, visible: false }));
       return;
@@ -1382,6 +1860,23 @@ export const TaskManagerView: React.FC = () => {
             setDetailsOpen(false);
           }
           setSoftCloseFallback((cur) => (cur && removeSet.has(cur.pid) ? null : cur));
+          setLockReleasingPid((cur) => (cur !== null && removeSet.has(cur) ? null : cur));
+          if (op.postKillLockTarget) {
+            const currentLockState = lockScanStateRef.current;
+            if (currentLockState) {
+              const nextHolders = currentLockState.holders.filter((h) => !removeSet.has(h.pid));
+              if (nextHolders.length === 0) {
+                setLockReleasedJustNow(true);
+              }
+              setLockScanState({
+                ...currentLockState,
+                holders: nextHolders,
+                done: true,
+                timedOut: false,
+                phase: 'done',
+              });
+            }
+          }
           showToast(`Процесс «${op.name}» снят`);
           return;
         }
@@ -1482,6 +1977,18 @@ export const TaskManagerView: React.FC = () => {
 
         if (res.ok) {
           showToast(res.message);
+          setLockReleasingPid((cur) => (cur === op.pid ? null : cur));
+          if (op.postKillLockTarget) {
+            const verifyTarget = op.postKillLockTarget;
+            if (lockPostReleaseTimerRef.current !== null) {
+              window.clearTimeout(lockPostReleaseTimerRef.current);
+            }
+            lockPostReleaseTimerRef.current = window.setTimeout(() => {
+              lockPostReleaseTimerRef.current = null;
+              if (!mountedRef.current) return;
+              void startLockScanRef.current(verifyTarget, { markReleasedOnFree: true });
+            }, 220);
+          }
           if (op.kind === 'set_priority' && op.priority && detailsPid === op.pid) {
             setDetailsData((prev) => (prev ? { ...prev, priority: op.priority ?? null } : prev));
           }
@@ -1494,6 +2001,7 @@ export const TaskManagerView: React.FC = () => {
         }
 
         if (res.errorCode === 'access_denied' && !helperVm.elevatedReady) {
+          setLockReleasingPid((cur) => (cur === op.pid ? null : cur));
           pendingOpRef.current = op;
           modalOpenRef.current = true;
           setModalState({
@@ -1505,8 +2013,10 @@ export const TaskManagerView: React.FC = () => {
           return;
         }
 
+        setLockReleasingPid((cur) => (cur === op.pid ? null : cur));
         showToast(formatProcessActionErrorRu(res.errorCode, res.message));
       } catch (err) {
+        setLockReleasingPid((cur) => (cur === op.pid ? null : cur));
         showToast(formatIpcError(err));
       }
     },
@@ -1688,6 +2198,12 @@ export const TaskManagerView: React.FC = () => {
       switch (action.type) {
         case 'switch_section':
           setNav((prev) => ({ ...prev, section: action.section }));
+          if (action.section === 'locks') {
+            focusLockInput();
+          }
+          break;
+        case 'focus_lock_input':
+          focusLockInput();
           break;
         case 'focus_search': {
           const inp = searchInputRef.current;
@@ -1811,6 +2327,7 @@ export const TaskManagerView: React.FC = () => {
     contextMenu,
     detailsOpen,
     displayedRows,
+    focusLockInput,
     focusProcessList,
     handleHide,
     helperBusy,
@@ -2193,6 +2710,73 @@ export const TaskManagerView: React.FC = () => {
       }
     }
   }, [applyMockSensorPreset, pushTelemetrySample, sensorBusy, showToast, tauriEnv, updateTmSettings]);
+
+  const handleLockShowInProcesses = useCallback(
+    (pid: number) => {
+      if (!tauriEnv) {
+        applyHandoff({ kind: 'focus_process', pid });
+        return;
+      }
+      void focusProcess(pid).catch(() => {
+        applyHandoff({ kind: 'focus_process', pid });
+      });
+    },
+    [applyHandoff, tauriEnv],
+  );
+
+  const handleLockKillAndRelease = useCallback(
+    (holder: LockHolder) => {
+      if (holder.isSelfProtected) {
+        showToast('Защищённый системный процесс PrismBar');
+        return;
+      }
+      if (holder.isPpl) {
+        showToast('Защищено ядром Windows / античитом');
+        return;
+      }
+      const isCrit = holder.isCritical || isCriticalOsProcess(holder.rawName || holder.name);
+      if (!isCrit) {
+        setLockReleasingPid(holder.pid);
+      }
+      requestProcessOp(
+        {
+          kind: 'force_kill',
+          pid: holder.pid,
+          pids: [holder.pid],
+          hwnd: holder.hwnd,
+          hasVisibleWindow: holder.hasVisibleWindow,
+          name: holder.name,
+          rawName: holder.rawName || holder.name,
+          postKillLockTarget: lockScanState?.target,
+        },
+        {
+          isSelfProtected: holder.isSelfProtected,
+          isCritical: holder.isCritical,
+          isPpl: holder.isPpl,
+        },
+      );
+    },
+    [lockScanState?.target, requestProcessOp, showToast],
+  );
+
+  const handleLockElevateAndRescan = useCallback(
+    (mode: 'register' | 'once') => {
+      const msg =
+        mode === 'register'
+          ? 'Режим администратора включён без повторных окон UAC'
+          : 'Разовый сеанс администратора запущен';
+      void runHelperAction(mode, msg).then((ok) => {
+        if (!ok || !mountedRef.current) return;
+        const parsed = parseLockTargetInput(nav.lockTargetInput);
+        const targetToRescan =
+          lockScanState?.target ?? (parsed.ok ? parsed.target : null);
+        if (targetToRescan) {
+          void startLockScan(targetToRescan);
+        }
+      });
+    },
+    [lockScanState?.target, nav.lockTargetInput, runHelperAction, startLockScan],
+  );
 
   const handleOpenNative = useCallback(() => {
     if (!tauriEnv) {
@@ -3052,67 +3636,36 @@ export const TaskManagerView: React.FC = () => {
               </div>
             )}
 
-            {/* VIEW 4: LOCK INSPECTOR SHELL (Ctrl+L) */}
+            {/* VIEW 4: LOCK & PORT INSPECTOR WORKSPACE (Story 3.4, Ctrl+L) */}
             {nav.section === 'locks' && (
-              <div className="tm-scroll">
-                <div className="tm-stack">
-                  <div className="tm-card">
-                    <div className="tm-card-head">
-                      <span className="tm-card-title">Кто держит файл, папку или :порт?</span>
-                      <span className="tm-mono tm-card-sub">Таймаут сканирования ≤ 8 с</span>
-                    </div>
-
-                    <div className="tm-lock-input-row">
-                      <input
-                        type="text"
-                        className="tm-input"
-                        value={nav.lockTargetInput}
-                        onChange={(e) =>
-                          setNav((prev) => ({ ...prev, lockTargetInput: e.target.value }))
-                        }
-                        placeholder="Укажите путь к файлу/папке или :порт (например, :3000)…"
-                        aria-label="Путь или порт для проверки блокировок"
-                      />
-                      <button
-                        type="button"
-                        className="tm-btn"
-                        disabled={!nav.lockTargetInput.trim()}
-                        onClick={() =>
-                          showToast(
-                            `Цель «${nav.lockTargetInput.trim()}» готова к проверке блокировок`,
-                          )
-                        }
-                      >
-                        Проверить
-                      </button>
-                    </div>
-
-                    <div className="tm-card-sub">
-                      {helperVm.elevatedReady
-                        ? 'Канал помощника активен: доступен полный скан дескрипторов и портов.'
-                        : 'Без помощника доступна базовая проверка Restart Manager; для системных дескрипторов включите режим администратора.'}
-                    </div>
-
-                    {!helperVm.elevatedReady && (
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="tm-btn tm-btn-primary"
-                          disabled={helperBusy}
-                          onClick={() =>
-                            void runHelperAction(
-                              'register',
-                              'Привилегированный помощник установлен и активен',
-                            )
-                          }
-                        >
-                          Включить режим администратора (один раз)
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
+              <LockInspectorWorkspace
+                inputRef={lockInputRef}
+                targetInput={nav.lockTargetInput}
+                onTargetInputChange={(next) => {
+                  setNav((prev) => ({ ...prev, lockTargetInput: next }));
+                  if (lockValidationError) setLockValidationError(null);
+                }}
+                validationError={lockValidationError}
+                scanState={lockScanState}
+                scanning={lockScanning}
+                liveElapsedMs={lockLiveElapsedMs}
+                releasedJustNow={lockReleasedJustNow}
+                releasingPid={lockReleasingPid}
+                dragOverActive={lockDragOver}
+                elevatedReady={helperVm.elevatedReady}
+                helperBusy={helperBusy}
+                recentTargets={recentLockTargets}
+                iconMap={iconMap}
+                onStartScanFromInput={startLockScanFromInput}
+                onStartScanForTarget={(target) => void startLockScan(target)}
+                onCancelScan={() => stopActiveLockScan(false)}
+                onPickTarget={(kind) => void handlePickLockTarget(kind)}
+                onShowInProcesses={handleLockShowInProcesses}
+                onKillAndRelease={handleLockKillAndRelease}
+                onEnableAdminPermanent={() => handleLockElevateAndRescan('register')}
+                onRunAdminOnce={() => handleLockElevateAndRescan('once')}
+                onCopyText={handleCopyText}
+              />
             )}
 
             {/* 0PX-REFLOW FLOATING DETAILS DRAWER (`340px`, `0.97` opacity, `translate3d`) */}

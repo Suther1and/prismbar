@@ -1507,6 +1507,24 @@ fn inspect_lock(_target: LockTarget) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn tm_start_lock_scan(
+    _target: LockTarget,
+    _timeout_ms: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    Err("Инспектор блокировок доступен только на Windows".to_string())
+}
+
+#[tauri::command]
+fn tm_cancel_lock_scan(_scan_id: Option<u64>) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+fn tm_pick_lock_target(_kind: String) -> Result<Option<String>, String> {
+    Err("Инспектор блокировок доступен только на Windows".to_string())
+}
+
+#[tauri::command]
 fn surface_commit_ack(_surface: String, _gen: u64, _measured_height: Option<f64>) {}
 
 #[tauri::command]
@@ -3397,6 +3415,9 @@ pub fn run() {
             reconnect_elevated_helper,
             focus_process,
             inspect_lock,
+            tm_start_lock_scan,
+            tm_cancel_lock_scan,
+            tm_pick_lock_target,
             surface_commit_ack,
             surface_exit_ack,
             get_backdrop_mode,

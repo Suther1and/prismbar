@@ -16,6 +16,8 @@ pub mod file_explorer;
 #[cfg(target_os = "windows")]
 pub mod icon_cache;
 #[cfg(target_os = "windows")]
+pub mod locks_startup;
+#[cfg(target_os = "windows")]
 pub mod media;
 #[cfg(target_os = "windows")]
 pub mod network_monitor;
@@ -385,6 +387,7 @@ pub struct AppState {
     pub explorer_services: Arc<file_explorer::ExplorerRuntimeServices>,
     pub helper: Arc<HelperRuntime>,
     pub tm_poller: Arc<TaskManagerPollerControl>,
+    pub lock_scans: Arc<locks_startup::LockScanCoordinator>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3858,6 +3861,15 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         st.tm_poller.set_active(false);
         telemetry::clear_performance_history();
         sync_task_manager_etw_desired(&st);
+        let helper_scan_ids = st.lock_scans.cancel_all();
+        if !helper_scan_ids.is_empty() {
+            let helper_clone = Arc::clone(&st.helper);
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                for id in helper_scan_ids {
+                    helper_clone.cancel_file_lock_scan(id);
+                }
+            });
+        }
     }
     let _ = app.emit_to(
         label,
@@ -5076,6 +5088,202 @@ async fn inspect_lock(app: AppHandle, target: LockTarget) -> Result<(), String> 
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
+}
+
+fn enrich_lock_holders(state: &AppState, holders: &mut [locks_startup::LockHolder]) {
+    if holders.is_empty() {
+        return;
+    }
+    let own_pid = telemetry::current_process_pid();
+    let helper_pid = state.helper.status().helper_pid.unwrap_or(0);
+    let watchdog_pid = win_shell::watchdog_pid();
+
+    let window_by_pid: HashMap<u32, isize> = {
+        let groups = lock_unpoisoned(&state.last_window_groups);
+        let mut map = HashMap::new();
+        for g in groups.iter() {
+            for w in &g.windows {
+                if w.pid != 0 && w.hwnd != 0 {
+                    map.entry(w.pid).or_insert(w.hwnd);
+                }
+            }
+        }
+        map
+    };
+
+    let mut icon_sources: Vec<(String, String)> = Vec::new();
+    for h in holders.iter_mut() {
+        if h.pid == 4 {
+            h.is_critical = true;
+        }
+        if h.pid == own_pid
+            || (helper_pid != 0 && h.pid == helper_pid)
+            || (watchdog_pid != 0 && h.pid == watchdog_pid)
+        {
+            h.is_self_protected = true;
+        }
+        if let Some(ref exe) = h.exe_path {
+            if !exe.trim().is_empty() {
+                let key = h
+                    .icon_key
+                    .clone()
+                    .unwrap_or_else(|| icon_cache::path_icon_key(exe));
+                h.icon_key = Some(key.clone());
+                icon_sources.push((key, exe.clone()));
+            }
+        }
+        if let Some(&hwnd) = window_by_pid.get(&h.pid) {
+            h.has_visible_window = true;
+            if h.hwnd.is_none() {
+                h.hwnd = Some(hwnd);
+            }
+        }
+    }
+    state.register_icon_sources(icon_sources);
+}
+
+#[tauri::command]
+async fn tm_start_lock_scan(
+    app: AppHandle,
+    target: LockTarget,
+    timeout_ms: Option<u32>,
+) -> Result<locks_startup::LockScanStartResult, String> {
+    let validated_target = match target {
+        LockTarget::Port(p) => {
+            if p == 0 {
+                return Err("Укажите корректный номер порта от 1 до 65535".to_string());
+            }
+            LockTarget::Port(p)
+        }
+        LockTarget::Path(raw) => locks_startup::parse_lock_target_input(&raw)?,
+    };
+
+    let normalized_target = locks_startup::format_normalized_target(&validated_target);
+    let clamped_timeout = locks_startup::clamp_scan_timeout_ms(timeout_ms);
+
+    let st = app.state::<AppState>();
+    // Cancel any previous in-flight local or Helper lock scan so streams never interleave
+    let prev_helper_ids = st.lock_scans.cancel_all();
+    if !prev_helper_ids.is_empty() {
+        let helper_cancel = Arc::clone(&st.helper);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            for id in prev_helper_ids {
+                helper_cancel.cancel_file_lock_scan(id);
+            }
+        });
+    }
+
+    let scan_id = st.lock_scans.allocate_scan_id();
+    let helper_status = st.helper.status();
+    let helper_ready = helper_status.connected && !helper_status.version_mismatch;
+    let use_helper = helper_ready && matches!(validated_target, LockTarget::Path(_));
+
+    if use_helper {
+        st.lock_scans.register_helper_scan(
+            scan_id,
+            validated_target.clone(),
+            normalized_target.clone(),
+        );
+        let helper_start = Arc::clone(&st.helper);
+        let target_rpc = validated_target.clone();
+        let rpc_res = tauri::async_runtime::spawn_blocking(move || {
+            helper_start.start_file_lock_scan(scan_id, target_rpc, Some(clamped_timeout))
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?;
+
+        if rpc_res.is_ok() {
+            return Ok(locks_startup::LockScanStartResult {
+                scan_id,
+                target: validated_target,
+                normalized_target,
+                elevated_scan: true,
+            });
+        }
+        // Helper disconnected or timed out starting scan — remove metadata & seamlessly fall back locally
+        st.lock_scans.remove_helper_scan(scan_id);
+    }
+
+    let cancel_flag = st.lock_scans.register_local_scan(scan_id);
+    let own_pid = telemetry::current_process_pid();
+    let helper_pid = helper_status.helper_pid.unwrap_or(0);
+    let watchdog_pid = win_shell::watchdog_pid();
+    let protected_pids = [own_pid, helper_pid, watchdog_pid];
+    let target_bg = validated_target.clone();
+    let app_bg = app.clone();
+    let coord_bg = Arc::clone(&st.lock_scans);
+
+    let _ = std::thread::Builder::new()
+        .name(format!("prismbar-lock-scan-local-{scan_id}"))
+        .spawn(move || {
+            locks_startup::run_lock_scan_streaming(
+                scan_id,
+                target_bg,
+                Some(clamped_timeout),
+                &cancel_flag,
+                &protected_pids,
+                |mut ev| {
+                    let st_inner = app_bg.state::<AppState>();
+                    enrich_lock_holders(&st_inner, &mut ev.holders);
+                    let _ = app_bg.emit_to("task_manager", "tm-lock-progress", &ev);
+                },
+            );
+            coord_bg.finish_local_scan(scan_id);
+        });
+
+    Ok(locks_startup::LockScanStartResult {
+        scan_id,
+        target: validated_target,
+        normalized_target,
+        elevated_scan: locks_startup::is_current_process_elevated(),
+    })
+}
+
+#[tauri::command]
+async fn tm_cancel_lock_scan(app: AppHandle, scan_id: Option<u64>) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let helper_ids: Vec<u64> = match scan_id {
+        Some(id) => {
+            if st.lock_scans.cancel_scan(id) {
+                vec![id]
+            } else {
+                Vec::new()
+            }
+        }
+        None => st.lock_scans.cancel_all(),
+    };
+    if !helper_ids.is_empty() {
+        let helper_clone = Arc::clone(&st.helper);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            for id in helper_ids {
+                helper_clone.cancel_file_lock_scan(id);
+            }
+        })
+        .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn tm_pick_lock_target(app: AppHandle, kind: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _modal_guard = ModalPickerGuard::acquire(&state.coordinator);
+        let picked = locks_startup::pick_lock_target_dialog(&kind);
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let visible = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                .is_window_visible("task_manager");
+            if visible {
+                if let Some(win) = h.get_webview_window("task_manager") {
+                    let _ = win.set_focus();
+                }
+            }
+        });
+        picked
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
 }
 
 #[tauri::command]
@@ -8693,6 +8901,7 @@ pub fn run(hide_native: bool) {
         explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
         helper: Arc::clone(&helper_runtime),
         tm_poller: Arc::clone(&tm_poller),
+        lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
     };
     let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
@@ -8796,6 +9005,9 @@ pub fn run(hide_native: bool) {
             reconnect_elevated_helper,
             focus_process,
             inspect_lock,
+            tm_start_lock_scan,
+            tm_cancel_lock_scan,
+            tm_pick_lock_target,
             open_flyout,
             surface_commit_ack,
             surface_exit_ack,
@@ -9533,16 +9745,59 @@ pub fn run(hide_native: bool) {
                         scan_id,
                         done,
                         holders,
+                        progress_pct,
+                        elapsed_ms,
+                        scanned_handles,
+                        timed_out,
+                        canceled,
+                        phase,
+                        partial_due_to_permissions,
+                        error,
                     } => {
-                        let _ = h_helper_push.emit_to(
-                            "task_manager",
-                            "tm-lock-progress",
-                            serde_json::json!({
-                                "scanId": scan_id,
-                                "done": done,
-                                "holders": holders,
-                            }),
-                        );
+                        let st = h_helper_push.state::<AppState>();
+                        let mut parsed_holders: Vec<locks_startup::LockHolder> = holders
+                            .into_iter()
+                            .filter_map(|v| serde_json::from_value(v).ok())
+                            .collect();
+                        enrich_lock_holders(&st, &mut parsed_holders);
+                        if let Some((target, normalized_target, fallback_elapsed)) =
+                            st.lock_scans.update_helper_scan_progress(scan_id, done, &parsed_holders)
+                        {
+                            let effective_phase = if !phase.is_empty() {
+                                phase
+                            } else if error.is_some() {
+                                "error".to_string()
+                            } else if canceled {
+                                "canceled".to_string()
+                            } else if timed_out {
+                                "timeout".to_string()
+                            } else if done {
+                                "done".to_string()
+                            } else {
+                                "handles".to_string()
+                            };
+                            let ev = locks_startup::LockScanProgressEvent {
+                                scan_id,
+                                target,
+                                normalized_target,
+                                done,
+                                timed_out,
+                                canceled,
+                                elevated_scan: true,
+                                partial_due_to_permissions,
+                                progress_pct: if done { 100 } else { progress_pct },
+                                elapsed_ms: if elapsed_ms > 0 {
+                                    elapsed_ms
+                                } else {
+                                    fallback_elapsed
+                                },
+                                scanned_handles,
+                                phase: effective_phase,
+                                holders: parsed_holders,
+                                error,
+                            };
+                            let _ = h_helper_push.emit_to("task_manager", "tm-lock-progress", &ev);
+                        }
                     }
                     HelperPushEvent::EtwNetTick { .. } => {
                         // Cached inside HelperRuntime.etw_rates and merged on each tm-processes-tick.
@@ -9560,6 +9815,31 @@ pub fn run(hide_native: bool) {
                     };
                     if conn_changed {
                         invalidate_sensor_poll_cache();
+                    }
+                    if !status.connected || status.version_mismatch {
+                        let interrupted = st.lock_scans.drain_helper_scans_on_disconnect();
+                        for meta in interrupted {
+                            let ev = locks_startup::LockScanProgressEvent {
+                                scan_id: meta.scan_id,
+                                target: meta.target,
+                                normalized_target: meta.normalized_target,
+                                done: true,
+                                timed_out: false,
+                                canceled: false,
+                                elevated_scan: true,
+                                partial_due_to_permissions: false,
+                                progress_pct: 100,
+                                elapsed_ms: meta.started_at.elapsed().as_millis() as u64,
+                                scanned_handles: 0,
+                                phase: "error".to_string(),
+                                holders: meta.holders,
+                                error: Some(
+                                    "Связь с привилегированным помощником прервана во время сканирования"
+                                        .to_string(),
+                                ),
+                            };
+                            let _ = h_helper_status.emit_to("task_manager", "tm-lock-progress", &ev);
+                        }
                     }
                     if is_new_connection {
                         lock_unpoisoned(&st.coordinator).reset_helper_relay_session();
@@ -9951,6 +10231,7 @@ mod integration_tests {
             explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
             helper: HelperRuntime::new(elevated_helper::HELPER_VERSION, win_shell::HOTKEY_MASK_DEFAULT),
             tm_poller: Arc::new(TaskManagerPollerControl::new(config::TM_POLL_INTERVAL_DEFAULT_MS)),
+            lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
             last_window_groups: Mutex::new(Vec::new()),
@@ -11827,6 +12108,36 @@ mod integration_tests {
         // Clean shutdown terminates the parked thread immediately
         poller.stop();
         assert!(handle.join().is_ok());
+    }
+
+    #[test]
+    fn story34_lock_port_inspector_invariants() {
+        let src = include_str!("lib.rs");
+        for cmd in [
+            "tm_start_lock_scan",
+            "tm_cancel_lock_scan",
+            "tm_pick_lock_target",
+        ] {
+            assert!(
+                src.contains(cmd),
+                "lib.rs must register Story 3.4 command `{cmd}`"
+            );
+        }
+        assert!(src.contains("lock_scans.cancel_all()"));
+        assert!(src.contains("drain_helper_scans_on_disconnect"));
+        assert!(src.contains("tm-lock-progress"));
+
+        let mac_src = include_str!("macos/app.rs");
+        for cmd in [
+            "tm_start_lock_scan",
+            "tm_cancel_lock_scan",
+            "tm_pick_lock_target",
+        ] {
+            assert!(
+                mac_src.contains(cmd),
+                "macos/app.rs must mirror Story 3.4 command `{cmd}`"
+            );
+        }
     }
 }
 }

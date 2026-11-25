@@ -2,6 +2,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { TaskManagerView } from '../components/taskmanager/TaskManagerView';
+import { LockInspectorWorkspace } from '../components/taskmanager/LockInspectorWorkspace';
 import {
   PerformanceWorkspace,
   Tier3OptInModal,
@@ -12,19 +13,25 @@ import {
   buildTelemetryStripCells,
   buildTopConsumersForSubsystem,
   createMockHelperStatus,
+  createMockLockScanState,
   createMockPerformanceHistory,
   createMockProcessesSnapshot,
   createMockSensorLayer,
   createMockUnifiedTelemetry,
   cycleTaskManagerSection,
   deriveHelperViewModel,
+  deriveLockStatusMessage,
   deriveSensorTierSummary,
   filterTopProcesses,
   formatBytesTotalRu,
   formatClockMhzRu,
   formatDiskThroughput,
+  formatElapsedDurationRu,
   formatFanRpmRu,
   formatLinkSpeedRu,
+  formatLockKindRu,
+  formatLockTargetLabel,
+  formatLockTargetShortLabel,
   formatMemoryMbRu,
   formatNetworkSpeedRu,
   formatPollIntervalLabel,
@@ -33,16 +40,19 @@ import {
   formatProcessActionErrorRu,
   formatProcessNetRu,
   formatRamPairRu,
+  formatScanPhaseRu,
   formatTempHonest,
   formatUptimeRu,
   formatWattsRu,
   isCriticalOsProcess,
   isUngroupedCliProcess,
+  mergeRecentLockTargets,
   normalizePollIntervalMs,
   normalizeProcessesViewMode,
   normalizeSensorTierMode,
   normalizeTaskManagerSection,
   normalizeTaskManagerSubsystem,
+  parseLockTargetInput,
   reconcileFrozenProcessRows,
   reduceTaskManagerHandoff,
   resolveChartCrosshair,
@@ -52,6 +62,12 @@ import {
   selectPrimaryGpuIndex,
   TASK_MANAGER_SECTIONS,
 } from './taskManagerLogic';
+import { buildExplorerContextMenuItems } from './explorerContextMenuLogic';
+import {
+  VIRTUAL_NETWORK_URI,
+  VIRTUAL_RECENT_URI,
+  VIRTUAL_TRASH_URI,
+} from './explorerSessionLogic';
 import { computeVirtualListRange } from './fileExplorerLogic';
 
 describe('taskManagerLogic — sections, shortcuts, honest metrics & helper view-model', () => {
@@ -931,5 +947,310 @@ describe('Story 3.3 — Performance workspace, 60s crosshair charts, multi-GPU &
     expect(ramHtml).toContain('transform:scaleX(');
     expect(ramHtml).toContain('ГП Ядро (NVML)');
     expect(ramHtml).toContain('52°C');
+  });
+});
+
+describe('Story 3.4 — Lock & Port Inspector parser, status model, shortcuts, SSR & Explorer wiring', () => {
+  const EMOJI_RE = /\p{Extended_Pictographic}/u;
+
+  it('parses file paths, folder paths, and TCP/UDP :port syntaxes while rejecting invalid ports', () => {
+    expect(parseLockTargetInput(':3000')).toEqual({
+      ok: true,
+      target: { targetKind: 'port', value: 3000 },
+      displayLabel: ':3000',
+    });
+    expect(parseLockTargetInput('localhost:5173')).toEqual({
+      ok: true,
+      target: { targetKind: 'port', value: 5173 },
+      displayLabel: ':5173',
+    });
+    expect(parseLockTargetInput('127.0.0.1:8080')).toEqual({
+      ok: true,
+      target: { targetKind: 'port', value: 8080 },
+      displayLabel: ':8080',
+    });
+    expect(parseLockTargetInput('[::1]:3000')).toEqual({
+      ok: true,
+      target: { targetKind: 'port', value: 3000 },
+      displayLabel: ':3000',
+    });
+    expect(parseLockTargetInput('  "C:/Work/PrismBar/demo.mp4"  ')).toEqual({
+      ok: true,
+      target: { targetKind: 'path', value: 'C:\\Work\\PrismBar\\demo.mp4' },
+      displayLabel: 'C:\\Work\\PrismBar\\demo.mp4',
+    });
+    expect(parseLockTargetInput('\\\\?\\D:\\Projects\\App\\')).toEqual({
+      ok: true,
+      target: { targetKind: 'path', value: 'D:\\Projects\\App' },
+      displayLabel: 'D:\\Projects\\App',
+    });
+
+    for (const bad of [':0', ':65536', ':99999', ':abc', 'localhost:0', '127.0.0.1:70000', '[::1]:0']) {
+      const res = parseLockTargetInput(bad);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toBe('Укажите корректный номер порта от 1 до 65535');
+      }
+    }
+    expect(parseLockTargetInput('   ').ok).toBe(false);
+  });
+
+  it('formats lock kinds, phases, durations, recent targets dedup, and Ctrl+L input focus', () => {
+    expect(formatLockKindRu('file_handle')).toBe('Дескриптор файла');
+    expect(formatLockKindRu('restart_manager')).toBe('Restart Manager');
+    expect(formatLockKindRu('tcp_port')).toBe('TCP-порт');
+    expect(formatLockKindRu('udp_port')).toBe('UDP-порт');
+    expect(formatScanPhaseRu('handles')).toBe('Сканирование открытых дескрипторов…');
+    expect(formatElapsedDurationRu(42)).toBe('42 мс');
+    expect(formatElapsedDurationRu(1500)).toBe('1.5 с');
+    expect(formatElapsedDurationRu(1450)).toBe('1.4 с');
+    expect(formatLockTargetLabel({ targetKind: 'port', value: 3000 })).toBe(':3000');
+    expect(formatLockTargetShortLabel({ targetKind: 'path', value: 'D:\\Work\\demo.mp4' })).toBe(
+      'demo.mp4',
+    );
+
+    // Case-insensitive recent target deduplication & limit
+    const recent = mergeRecentLockTargets(
+      [
+        { targetKind: 'path', value: 'C:\\Work\\Demo.mp4' },
+        { targetKind: 'port', value: 3000 },
+      ],
+      { targetKind: 'path', value: 'c:\\work\\demo.mp4\\' },
+      4,
+    );
+    expect(recent).toHaveLength(2);
+    expect(recent[0]).toEqual({ targetKind: 'path', value: 'c:\\work\\demo.mp4' });
+
+    // Ctrl+L switches to locks from other tabs and focuses input when already on locks
+    expect(
+      resolveTaskManagerShortcut(
+        { key: 'l', ctrlKey: true },
+        { activeSection: 'processes', searchQuery: '', hasOpenPopover: false },
+      ),
+    ).toEqual({ type: 'switch_section', section: 'locks' });
+    expect(
+      resolveTaskManagerShortcut(
+        { key: 'l', ctrlKey: true },
+        { activeSection: 'locks', searchQuery: '', hasOpenPopover: false },
+      ),
+    ).toEqual({ type: 'focus_lock_input' });
+  });
+
+  it('derives accurate Russian status messages across found, free, released, timeout, canceled, and non-admin states', () => {
+    const freeState = createMockLockScanState('free', true)!;
+    expect(
+      deriveLockStatusMessage({
+        state: freeState,
+        scanning: false,
+        releasedJustNow: false,
+        elevatedReady: true,
+      }).title,
+    ).toBe('Ресурс никем не занят');
+
+    expect(
+      deriveLockStatusMessage({
+        state: freeState,
+        scanning: false,
+        releasedJustNow: true,
+        elevatedReady: true,
+      }).title,
+    ).toBe('Ресурс освобождён — блокировок не осталось');
+
+    const timeoutState = createMockLockScanState('timeout', true)!;
+    const timeoutMsg = deriveLockStatusMessage({
+      state: timeoutState,
+      scanning: false,
+      releasedJustNow: false,
+      elevatedReady: true,
+    });
+    expect(timeoutMsg.tone).toBe('timeout');
+    expect(timeoutMsg.title).toContain('Лимит 8 с достигнут');
+
+    const canceledMsg = deriveLockStatusMessage({
+      state: { ...freeState, canceled: true, phase: 'canceled' },
+      scanning: false,
+      releasedJustNow: false,
+      elevatedReady: true,
+    });
+    expect(canceledMsg.tone).toBe('canceled');
+    expect(canceledMsg.title).toBe('Сканирование отменено');
+
+    const nonAdminState = createMockLockScanState('nonadmin', false)!;
+    const nonAdminMsg = deriveLockStatusMessage({
+      state: nonAdminState,
+      scanning: false,
+      releasedJustNow: false,
+      elevatedReady: false,
+    });
+    expect(nonAdminMsg.title).toBe('Ресурс никем не занят');
+    expect(nonAdminMsg.subtitle).toContain('текущего пользователя');
+  });
+
+  it('renders LockInspectorWorkspace across found, port, free, scanning (scaleX), timeout, and non-admin states with zero emoji', () => {
+    const noop = () => {};
+    const mkProps = (
+      preset: 'found' | 'port' | 'free' | 'scanning' | 'timeout' | 'nonadmin',
+      elevatedReady: boolean,
+    ) => {
+      const scanState = createMockLockScanState(preset, elevatedReady);
+      return {
+        inputRef: { current: null },
+        targetInput: formatLockTargetLabel(scanState?.target),
+        onTargetInputChange: noop,
+        validationError: null,
+        scanState,
+        scanning: preset === 'scanning',
+        liveElapsedMs: preset === 'scanning' ? 2400 : 0,
+        releasedJustNow: false,
+        releasingPid: null,
+        dragOverActive: false,
+        elevatedReady,
+        helperBusy: false,
+        recentTargets: scanState ? [scanState.target] : [],
+        iconMap: {},
+        onStartScanFromInput: noop,
+        onStartScanForTarget: noop,
+        onCancelScan: noop,
+        onPickTarget: noop,
+        onShowInProcesses: noop,
+        onKillAndRelease: noop,
+        onEnableAdminPermanent: noop,
+        onRunAdminOnce: noop,
+        onCopyText: noop,
+      };
+    };
+
+    const foundHtml = renderToStaticMarkup(
+      React.createElement(LockInspectorWorkspace, mkProps('found', true)),
+    );
+    expect(foundHtml).toContain('Adobe Premiere Pro');
+    expect(foundHtml).toContain('Показать в списке');
+    expect(foundHtml).toContain('Снять и освободить');
+    expect(foundHtml).not.toMatch(EMOJI_RE);
+
+    const portHtml = renderToStaticMarkup(
+      React.createElement(LockInspectorWorkspace, mkProps('port', true)),
+    );
+    expect(portHtml).toContain(':3000');
+    expect(portHtml).toContain('TCP-порт');
+    expect(portHtml).toContain('LISTEN');
+
+    const freeHtml = renderToStaticMarkup(
+      React.createElement(LockInspectorWorkspace, mkProps('free', true)),
+    );
+    expect(freeHtml).toContain('Ресурс никем не занят');
+
+    const scanningHtml = renderToStaticMarkup(
+      React.createElement(LockInspectorWorkspace, mkProps('scanning', true)),
+    );
+    expect(scanningHtml).toContain('transform:scaleX(');
+    expect(scanningHtml).toContain('Отмена');
+    expect(scanningHtml).toContain('8.0 с');
+
+    const nonAdminHtml = renderToStaticMarkup(
+      React.createElement(LockInspectorWorkspace, mkProps('nonadmin', false)),
+    );
+    expect(nonAdminHtml).toContain('Включить режим администратора (один раз)');
+    expect(nonAdminHtml).toContain('Запустить один раз (UAC)');
+    expect(nonAdminHtml).not.toMatch(EMOJI_RE);
+
+    // Explorer context menu includes live «Кто держит файл?» for real paths and omits it for virtual URIs
+    const realItems = buildExplorerContextMenuItems({
+      targetKind: 'item',
+      dirPath: 'D:\\Projects\\PrismBar',
+      entries: [
+        {
+          name: 'demo.mp4',
+          path: 'D:\\Projects\\PrismBar\\demo.mp4',
+          isDir: false,
+          isHidden: false,
+          sizeBytes: 1024,
+          modifiedMs: 1_764_000_000_000,
+          extension: 'mp4',
+          category: 'video',
+          hasPreview: false,
+        },
+      ],
+      hasClipboardFiles: false,
+      dualPane: false,
+      isPinnedFolder: false,
+      showHidden: false,
+      sortBy: 'name',
+      sortDir: 'asc',
+      viewMode: 'list',
+      extras: null,
+      extrasLoading: false,
+      panel: 'root',
+      supportsLockInspector: true,
+    });
+    expect(realItems.some((it) => it.kind === 'action' && it.id === 'inspect-lock' && it.label === 'Кто держит файл?')).toBe(true);
+
+    const virtualItems = buildExplorerContextMenuItems({
+      targetKind: 'item',
+      dirPath: VIRTUAL_TRASH_URI,
+      entries: [
+        {
+          name: 'deleted.txt',
+          path: `${VIRTUAL_TRASH_URI}/deleted.txt`,
+          isDir: false,
+          isHidden: false,
+          sizeBytes: 128,
+          modifiedMs: 1_764_000_000_000,
+          extension: 'txt',
+          category: 'document',
+          hasPreview: false,
+        },
+      ],
+      hasClipboardFiles: false,
+      dualPane: false,
+      isPinnedFolder: false,
+      showHidden: false,
+      sortBy: 'name',
+      sortDir: 'asc',
+      viewMode: 'list',
+      extras: null,
+      extrasLoading: false,
+      panel: 'root',
+      supportsLockInspector: true,
+    });
+    expect(virtualItems.some((it) => it.kind === 'action' && it.id === 'inspect-lock')).toBe(false);
+
+    // Real filesystem/UNC entry paths inside virtual folders (Trash, Recent, Network) must still omit inspect-lock
+    for (const virtualDir of [VIRTUAL_TRASH_URI, VIRTUAL_RECENT_URI, VIRTUAL_NETWORK_URI]) {
+      const realEntryInVirtualDir = buildExplorerContextMenuItems({
+        targetKind: 'item',
+        dirPath: virtualDir,
+        entries: [
+          {
+            name: 'demo.mp4',
+            path:
+              virtualDir === VIRTUAL_NETWORK_URI
+                ? '\\\\nas-server\\share\\demo.mp4'
+                : 'D:\\Projects\\PrismBar\\demo.mp4',
+            isDir: false,
+            isHidden: false,
+            sizeBytes: 1024,
+            modifiedMs: 1_764_000_000_000,
+            extension: 'mp4',
+            category: 'video',
+            hasPreview: false,
+          },
+        ],
+        hasClipboardFiles: false,
+        dualPane: false,
+        isPinnedFolder: false,
+        showHidden: false,
+        sortBy: 'name',
+        sortDir: 'asc',
+        viewMode: 'list',
+        extras: null,
+        extrasLoading: false,
+        panel: 'root',
+        supportsLockInspector: true,
+      });
+      expect(
+        realEntryInVirtualDir.some((it) => it.kind === 'action' && it.id === 'inspect-lock'),
+      ).toBe(false);
+    }
   });
 });
