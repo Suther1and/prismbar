@@ -19,6 +19,7 @@ import {
   setAppearanceSettings,
   setHotkeySettings,
   setMacSettings,
+  setOsdSettings,
   setSpaceWidgets,
   setTaskbarWidgets,
   type AltTabSettingsPatch,
@@ -28,6 +29,7 @@ import {
   type MacCommandKeyMode,
   type MacTerminalApp,
   type MacWindowPosition,
+  type OsdSettingsPatch,
   type SecondaryTaskbarMode,
   type SpaceWidgetId,
   type TaskbarWidgetId,
@@ -44,6 +46,7 @@ import {
   type AppPlatform,
 } from '../../lib/platform';
 import { resolveConfiguredSpaces } from '../../lib/startLogic';
+import { normalizeOsdSettings, OSD_POSITION_OPTIONS } from '../../lib/osdLogic';
 import { useAnimatedPresence } from '../../lib/useAnimatedPresence';
 import {
   AppsGridIcon,
@@ -78,6 +81,7 @@ export interface StartSettingsOverlayProps {
   onSetAutostart: (enable: boolean) => Promise<void>;
   onSetHotkeys?: (patch: HotkeySettingsPatch) => Promise<void>;
   onSetAltTabSettings?: (patch: AltTabSettingsPatch) => Promise<void>;
+  onSetOsdSettings?: (patch: OsdSettingsPatch) => Promise<void>;
   onSetAppearance: (params: Parameters<typeof setAppearanceSettings>[0]) => Promise<void>;
   onSetTaskbarWidgets?: (params: Parameters<typeof setTaskbarWidgets>[0]) => Promise<void>;
   onOpenSpaceWidgets?: (spaceId: string) => void;
@@ -391,6 +395,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   onSetAutostart,
   onSetHotkeys = (patch) => setHotkeySettings(patch).then(() => {}),
   onSetAltTabSettings = (patch) => setAltTabSettings(patch).then(() => {}),
+  onSetOsdSettings = (patch) => setOsdSettings(patch).then(() => {}),
   onSetAppearance,
   onSetTaskbarWidgets = (params) => setTaskbarWidgets(params).then(() => {}),
   onOpenSpaceWidgets,
@@ -1776,6 +1781,137 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       },
     },
     {
+      id: 'system-osd',
+      section: 'system',
+      keywords:
+        'системные плашки osd громкость яркость раскладка caps lock num lock медиа позиция размещение уведомления индикатор volume brightness layout media',
+      render: () => {
+        const osd = normalizeOsdSettings(config?.osd);
+        const categoryItems: Array<{
+          key: 'volume' | 'brightness' | 'layout' | 'lockKeys' | 'media';
+          title: string;
+          desc: string;
+        }> = [
+          {
+            key: 'volume',
+            title: 'Громкость',
+            desc: 'Клавиши громкости, системный микшер и прокрутка на панели',
+          },
+          {
+            key: 'brightness',
+            title: 'Яркость',
+            desc: 'Изменение яркости встроенного дисплея и совместимых мониторов',
+          },
+          {
+            key: 'layout',
+            title: 'Раскладка',
+            desc: 'Переключение языка ввода в текущем активном окне',
+          },
+          {
+            key: 'lockKeys',
+            title: 'Caps / Num Lock',
+            desc: 'Индикация включения и выключения Caps Lock и Num Lock',
+          },
+          {
+            key: 'media',
+            title: 'Медиа',
+            desc: 'Смена трека с мини-обложкой из системного проигрывателя',
+          },
+        ];
+
+        return (
+          <div className="set-group" key="system-osd">
+            <div>
+              <div className="set-group-title">Системные плашки (OSD)</div>
+              <div className="set-row-desc">
+                Неактивируемые индикаторы поверх окон и игр без перехвата фокуса.
+              </div>
+            </div>
+
+            <div className="set-toggle-list">
+              <div className="set-toggle-row">
+                <div>
+                  <div className="set-row-title">Показывать системные плашки</div>
+                  <div className="set-row-desc">
+                    Включить или полностью отключить все индикаторы OSD
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={osd.enabled}
+                  aria-label="Показывать системные плашки OSD"
+                  disabled={busyKey === 'osd:enabled'}
+                  className={`glass-switch ${osd.enabled ? 'on' : ''}`}
+                  onClick={() =>
+                    void runAction('osd:enabled', () =>
+                      onSetOsdSettings({ enabled: !osd.enabled }),
+                    )
+                  }
+                >
+                  <span className="glass-switch-thumb" />
+                </button>
+              </div>
+
+              {categoryItems.map((item) => {
+                const checked = osd[item.key];
+                const busyId = `osd:${item.key}`;
+                return (
+                  <div className="set-toggle-row" key={item.key}>
+                    <div>
+                      <div className="set-row-title">{item.title}</div>
+                      <div className="set-row-desc">{item.desc}</div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={checked}
+                      aria-label={`OSD: ${item.title}`}
+                      disabled={!osd.enabled || busyKey === busyId}
+                      className={`glass-switch ${checked ? 'on' : ''}`}
+                      onClick={() =>
+                        void runAction(busyId, () => onSetOsdSettings({ [item.key]: !checked }))
+                      }
+                    >
+                      <span className="glass-switch-thumb" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div
+              className="studio-seg-2"
+              role="radiogroup"
+              aria-label="Позиция системных плашек OSD"
+            >
+              {OSD_POSITION_OPTIONS.map((opt) => {
+                const active = osd.position === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={!osd.enabled || busyKey === 'osd:position'}
+                    className={`set-seg-card ${active ? 'active' : ''}`}
+                    onClick={() =>
+                      void runAction('osd:position', () =>
+                        onSetOsdSettings({ position: opt.id }),
+                      )
+                    }
+                  >
+                    <span className="set-seg-title">{opt.label}</span>
+                    <span className="set-seg-hint">{opt.hint}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
       id: 'system-recovery',
       section: 'system',
       keywords: isMac
@@ -1829,7 +1965,8 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           block.section !== 'bar' &&
           block.id !== 'devices-tray' &&
           block.id !== 'system-hotkeys' &&
-          block.id !== 'system-alttab',
+          block.id !== 'system-alttab' &&
+          block.id !== 'system-osd',
       )
     : studioBlocks.filter((block) => block.id !== 'mac-command-key');
 

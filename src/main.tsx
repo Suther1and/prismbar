@@ -11,9 +11,11 @@ import { OverlayHostView } from './components/ShellHostFrame';
 import { ExplorerView } from './components/explorer/ExplorerView';
 import { TaskManagerView } from './components/taskmanager/TaskManagerView';
 import { AltTabView } from './components/overlays/AltTabView';
+import { OsdView } from './components/overlays/OsdView';
 import './styles/obsidian-explorer.css';
 import './styles/task-manager.css';
 import './styles/alttab.css';
+import './styles/osd.css';
 import {
   applyThemeProfileToDocument,
   DEFAULT_THEME_PROFILE,
@@ -112,6 +114,9 @@ if (typeof document !== 'undefined') {
     } else if (view === 'alttab') {
       void onEvent<unknown>('alttab-show', () => setDocumentWindowHidden(false));
       void onEvent<unknown>('alttab-hide', () => setDocumentWindowHidden(true));
+    } else if (view === 'osd') {
+      void onEvent<unknown>('osd-show', () => setDocumentWindowHidden(false));
+      void onEvent<unknown>('osd-hidden', () => setDocumentWindowHidden(true));
     }
   }
 }
@@ -129,7 +134,7 @@ const Root: React.FC = () => {
     case 'alttab':
       return <AltTabView />;
     case 'osd':
-      return <OverlayHostView label="osd" />;
+      return <OsdView />;
     case 'clipboard':
       return <OverlayHostView label="clipboard" />;
     default:

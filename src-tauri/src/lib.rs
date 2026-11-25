@@ -68,14 +68,15 @@ use apps_indexer::{IndexedApp, IndexedFile, SteamGame};
 use audio::{AudioMasterState, AudioPeaksSnapshot, AudioState};
 use backdrop::{BackdropInsets, BackdropStyle};
 use config::{
-    AltTabSettingsPatch, CustomSpace, HotkeySettingsPatch, PinItem, SpaceHeaderWidget,
-    TaskManagerSettingsPatch, TestBarConfig,
+    AltTabSettingsPatch, CustomSpace, HotkeySettingsPatch, OsdSettingsPatch, PinItem,
+    SpaceHeaderWidget, TaskManagerSettingsPatch, TestBarConfig,
 };
 use coordinator::{
     AltTabSession, AltTabSessionPayload, BarMode, CoordinatorActions, FlyoutKind,
-    HotkeyEventSource, HotkeyRelayKind, LockTarget, ModalPickerGuard, PendingHandoff, PixelRect,
-    ResizeEdge, ShellWindowState, TaskManagerHotkeyAction, WindowCoordinator,
-    DOCK_APPBAR_LOGICAL_HEIGHT, EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL,
+    HotkeyEventSource, HotkeyRelayKind, LockTarget, ModalPickerGuard, OsdCategory, OsdPayload,
+    OsdPosition, OsdSessionState, PendingHandoff, PixelRect, ResizeEdge, ShellWindowState,
+    TaskManagerHotkeyAction, WindowCoordinator, DOCK_APPBAR_LOGICAL_HEIGHT,
+    EDGE_APPBAR_LOGICAL_HEIGHT, FLYOUT_ROOT_PAD_LOGICAL, OSD_ROOT_PAD_LOGICAL,
     START_ROOT_PAD_LOGICAL,
 };
 use elevated_helper::{
@@ -83,7 +84,7 @@ use elevated_helper::{
     HelperRpcResult, HelperRuntime, HelperStatusSnapshot, SafeProcessPriority,
 };
 use icon_cache::IconCache;
-use media::MediaState;
+use media::{MediaOsdDecision, MediaState};
 use network_monitor::NetworkSnapshot;
 use quick_toggles::QuickTogglesState;
 use system_widgets::{ClipboardEntry, NetworkInfo, PeripheralBattery, SessionAlert, TrayAppItem};
@@ -96,7 +97,8 @@ use theme_profile::{
     ThemeWatcherHandle,
 };
 use win_shell::{
-    AltTabDirection, ExplorerRestartReport, ShellAppBarEvent, ShellHookEvent, WatchdogArgs,
+    AltTabDirection, ExplorerRestartReport, OsdLockKeyKind, ShellAppBarEvent, ShellHookEvent,
+    WatchdogArgs,
 };
 use windows_tracker::{AppWindowGroup, JumpListItem};
 
@@ -392,6 +394,10 @@ pub struct AppState {
     pub tm_poller: Arc<TaskManagerPollerControl>,
     pub lock_scans: Arc<locks_startup::LockScanCoordinator>,
     pub alttab_session: Mutex<AltTabSession>,
+    pub osd_session: Mutex<OsdSessionState>,
+    pub osd_layout_hint_ms: Arc<AtomicU64>,
+    pub osd_last_layout: Mutex<(isize, String)>,
+    pub osd_last_volume_push_ms: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3547,6 +3553,9 @@ fn compute_overlay_window_rect(
     mon: &coordinator::MonitorWorkArea,
     text_scale: f64,
 ) -> (PixelRect, f64) {
+    if label == "osd" {
+        return coordinator::compute_osd_window_rect(OsdPosition::BottomCenter, false, mon, text_scale);
+    }
     let ts = if text_scale.is_finite() && text_scale > 0.0 {
         text_scale.clamp(1.0, 2.25)
     } else {
@@ -3558,7 +3567,6 @@ fn compute_overlay_window_rect(
     let wa_h = wa.height().max(240);
     let (logical_w, logical_h) = match label {
         "alttab" => (920.0, 380.0),
-        "osd" => (280.0, 80.0),
         "clipboard" => (396.0, 520.0),
         _ => (420.0, 320.0),
     };
@@ -3566,12 +3574,6 @@ fn compute_overlay_window_rect(
     let h = ((logical_h * sf).round() as i32).clamp(64, (wa_h - 16).max(64));
 
     let (x, y) = match label {
-        "osd" => {
-            let x = wa.left + (wa_w - w) / 2;
-            let gap = (28.0 * sf).round() as i32;
-            let y = (wa.bottom - h - gap).max(wa.top + 8);
-            (x, y)
-        }
         "clipboard" => {
             let margin = (18.0 * sf).round() as i32;
             let x = (wa.right - w - margin).max(wa.left + 8);
@@ -3604,8 +3606,11 @@ fn sync_shell_window_backdrop(
     let is_desktop = coordinator::is_desktop_window_label(label);
     let insets = if is_desktop {
         BackdropInsets::ZERO
+    } else if label == "osd" {
+        // Dedicated `osd` capsule uses a 16px logical shadow gutter (`OSD_ROOT_PAD_LOGICAL`).
+        BackdropInsets::uniform((OSD_ROOT_PAD_LOGICAL * sf).round() as i32)
     } else {
-        // `.shell-osd-pill` and `.shell-clipboard-card` inset 6px per side (`calc(100% - 12px)`).
+        // `.shell-clipboard-card` insets 6px per side (`calc(100% - 12px)`).
         BackdropInsets::uniform((6.0 * sf).round() as i32)
     };
     let radius = if maximized {
@@ -3875,6 +3880,9 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
             });
         }
         let _ = app.emit_to("alttab", "alttab-hide", ());
+    } else if label == "osd" {
+        let gen = lock_unpoisoned(&st.osd_session).force_hide();
+        let _ = app.emit_to("osd", "osd-hidden", OsdGenEvent { gen });
     }
     {
         let mut coord = lock_unpoisoned(&st.coordinator);
@@ -4833,6 +4841,456 @@ async fn alttab_close_window(app: AppHandle, hwnd: isize) -> Result<AltTabCloseR
         error: None,
         session,
     })
+}
+
+const TIMESTAMP_NONE: u64 = u64::MAX;
+
+/// Pure recency check guarded by `TIMESTAMP_NONE` (`u64::MAX`) so startup timestamps (`monotonic_ms() == 0`)
+/// never collide with uninitialized atomic slots.
+fn is_recent_timestamp_ms(last_ms: u64, now_ms: u64, window_ms: u64) -> bool {
+    last_ms != TIMESTAMP_NONE && now_ms >= last_ms && now_ms - last_ms <= window_ms
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct OsdGenEvent {
+    gen: u64,
+}
+
+/// Pure OSD entrance motion calculation (`(enter_ms, backdrop_offset_y_px, backdrop_from_scale)`):
+/// - `motion.preset == "none"` -> `(0, 0.0, 1.0)` (instant snap)
+/// - `reduced_motion == true` -> `(80, 0.0, 1.0)` (opacity-only fade matching `osdReducedFadeIn`)
+/// - Normal motion -> `(scaled_180_ms, ±8.0 * sf, 0.97)` matching `osdEnterBottom` / `osdEnterTop`
+fn compute_osd_enter_motion(
+    profile: &ThemeProfile,
+    reduced_motion: bool,
+    is_top: bool,
+    sf: f64,
+) -> (u32, f32, f32) {
+    if profile.motion.preset.eq_ignore_ascii_case("none") {
+        return (0, 0.0, 1.0);
+    }
+    if reduced_motion {
+        return (80, 0.0, 1.0);
+    }
+    let scale = if profile.resolved_tokens.motion_duration_scale.is_finite() {
+        profile.resolved_tokens.motion_duration_scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let enter_ms = (180.0 * scale).round().clamp(60.0, 360.0) as u32;
+    let offset_y = (if is_top { -8.0 } else { 8.0 }) * sf as f32;
+    (enter_ms, offset_y, 0.97)
+}
+
+/// Pure OSD exit motion calculation (`(exit_ms, backdrop_offset_y_px, backdrop_to_scale)`):
+/// - `motion.preset == "none"` -> `(0, 0.0, 1.0)` (instant hide, zero travel/scale)
+/// - `reduced_motion == true` -> `(80, 0.0, 1.0)` (opacity-only fade matching CSS reduced-motion)
+/// - Normal motion -> `(scaled_140_ms, ±5.0 * sf, 0.98)` matching `.osd-capsule[data-phase="exiting"]`
+fn compute_osd_exit_motion(
+    profile: &ThemeProfile,
+    reduced_motion: bool,
+    is_top: bool,
+    sf: f64,
+) -> (u64, f32, f32) {
+    if profile.motion.preset.eq_ignore_ascii_case("none") {
+        return (0, 0.0, 1.0);
+    }
+    if reduced_motion {
+        return (80, 0.0, 1.0);
+    }
+    let scale = if profile.resolved_tokens.motion_duration_scale.is_finite() {
+        profile.resolved_tokens.motion_duration_scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let exit_ms = (140.0 * scale).round().clamp(40.0, 280.0) as u64;
+    let offset_y = (if is_top { -5.0 } else { 5.0 }) * sf as f32;
+    (exit_ms, offset_y, 0.98)
+}
+
+fn osd_category_allowed(settings: &config::OsdSettings, category: OsdCategory) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    match category {
+        OsdCategory::Volume => settings.volume,
+        OsdCategory::Brightness => settings.brightness,
+        OsdCategory::Layout => settings.layout,
+        OsdCategory::LockKeys => settings.lock_keys,
+        OsdCategory::Media => settings.media,
+    }
+}
+
+fn build_volume_osd_payload(level: u32, muted: bool, position: OsdPosition) -> OsdPayload {
+    OsdPayload {
+        gen: 0,
+        category: OsdCategory::Volume,
+        level: Some(level.min(100)),
+        muted,
+        label: "Громкость".to_string(),
+        value: None,
+        active: None,
+        lock_key: None,
+        thumbnail: None,
+        source: None,
+        position,
+    }
+}
+
+fn build_brightness_osd_payload(level: u32, position: OsdPosition) -> OsdPayload {
+    OsdPayload {
+        gen: 0,
+        category: OsdCategory::Brightness,
+        level: Some(level.min(100)),
+        muted: false,
+        label: "Яркость".to_string(),
+        value: None,
+        active: None,
+        lock_key: None,
+        thumbnail: None,
+        source: None,
+        position,
+    }
+}
+
+fn build_layout_osd_payload(code: &str, position: OsdPosition) -> OsdPayload {
+    let trimmed = code.trim();
+    let display = if trimmed.is_empty() {
+        "EN".to_string()
+    } else {
+        trimmed.to_ascii_uppercase()
+    };
+    OsdPayload {
+        gen: 0,
+        category: OsdCategory::Layout,
+        level: None,
+        muted: false,
+        label: "Раскладка".to_string(),
+        value: Some(display),
+        active: None,
+        lock_key: None,
+        thumbnail: None,
+        source: None,
+        position,
+    }
+}
+
+fn build_lock_key_osd_payload(
+    kind: OsdLockKeyKind,
+    active: bool,
+    position: OsdPosition,
+) -> OsdPayload {
+    let (label, key_id) = match kind {
+        OsdLockKeyKind::CapsLock => ("Caps Lock", "caps"),
+        OsdLockKeyKind::NumLock => ("Num Lock", "num"),
+    };
+    OsdPayload {
+        gen: 0,
+        category: OsdCategory::LockKeys,
+        level: None,
+        muted: false,
+        label: label.to_string(),
+        value: Some(if active { "Вкл" } else { "Выкл" }.to_string()),
+        active: Some(active),
+        lock_key: Some(key_id.to_string()),
+        thumbnail: None,
+        source: None,
+        position,
+    }
+}
+
+fn build_media_osd_payload(media_st: &MediaState, position: OsdPosition) -> OsdPayload {
+    let title = coordinator::normalize_media_osd_title(&media_st.title);
+    let artist = (!media_st.artist.trim().is_empty()).then(|| media_st.artist.trim().to_string());
+    let source = (!media_st.source.trim().is_empty()).then(|| media_st.source.trim().to_string());
+    OsdPayload {
+        gen: 0,
+        category: OsdCategory::Media,
+        level: None,
+        muted: false,
+        label: title,
+        value: artist,
+        active: Some(media_st.is_playing),
+        lock_key: None,
+        thumbnail: media_st.thumbnail.clone(),
+        source,
+        position,
+    }
+}
+
+/// Shows or updates the dedicated non-activating click-through `osd` overlay (`AD-13`).
+/// MUST be invoked on the main GUI thread; strictly uses `SW_SHOWNOACTIVATE` (never `set_focus`).
+fn trigger_osd_internal(app: &AppHandle, mut payload: OsdPayload, respect_config: bool) {
+    let st = app.state::<AppState>();
+    let osd_cfg = lock_unpoisoned(&st.config).osd.clone();
+    if respect_config && !osd_category_allowed(&osd_cfg, payload.category) {
+        return;
+    }
+    payload.position = OsdPosition::from_config_str(&osd_cfg.position);
+
+    let (was_visible, was_exiting, committed, duration_ms) = {
+        let mut sess = lock_unpoisoned(&st.osd_session);
+        let was_vis = sess.is_visible();
+        let was_exit = sess.is_exiting();
+        let (c, dur) = sess.show(payload);
+        (was_vis, was_exit, c, dur)
+    };
+    let is_media = committed.category == OsdCategory::Media;
+    let is_top = matches!(
+        committed.position,
+        OsdPosition::TopCenter | OsdPosition::TopRight
+    );
+
+    let monitors = current_monitors_for_host();
+    let mon = active_monitor_for_overlay(&monitors);
+    let text_scale = win_shell::windows_text_scale_factor();
+    let (rect, sf) = coordinator::compute_osd_window_rect(committed.position, is_media, &mon, text_scale);
+
+    let Some(win) = app.get_webview_window("osd") else {
+        return;
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return;
+    };
+
+    {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        let _ = coord.show_shell_window("osd");
+    }
+
+    win_shell::set_window_bounds_atomic(hwnd, rect.left, rect.top, rect.width(), rect.height(), true);
+    sync_shell_window_backdrop(app, "osd", hwnd, rect, sf, was_visible && !was_exiting, false);
+    set_webview_memory_low(&win, false);
+
+    let latest_theme = st.current_theme_snapshot();
+    let _ = app.emit_to("osd", "theme-updated", &latest_theme);
+    let _ = app.emit_to(
+        "osd",
+        "window-visibility",
+        WindowVisibilityEvent {
+            label: "osd".to_string(),
+            visible: true,
+        },
+    );
+    let _ = app.emit_to("osd", "osd-show", &committed);
+
+    // Strictly SW_SHOWNOACTIVATE — never call win.set_focus() or SetForegroundWindow (AD-13).
+    if !was_visible || was_exiting {
+        win_shell::set_window_visible(hwnd, true, true);
+        let reduced = !win_shell::client_area_animations_enabled();
+        let (enter_ms, enter_offset_y, enter_from_scale) =
+            compute_osd_enter_motion(&latest_theme, reduced, is_top, sf);
+        backdrop::animate_in("osd", enter_ms, enter_offset_y, enter_from_scale);
+    }
+    backdrop::sync_z_order("osd", hwnd);
+
+    let app_timer = app.clone();
+    let gen = committed.gen;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
+        // Serialize begin-hide + backdrop::animate_out on the main GUI thread so a concurrent
+        // `gen + 1` show can never interleave `set_visible(true)` ahead of a stale `animate_out`.
+        let h_begin = app_timer.clone();
+        let _ = app_timer.run_on_main_thread(move || {
+            let (should_begin, exit_ms, offset_y, to_scale) = {
+                let st = h_begin.state::<AppState>();
+                let begin = lock_unpoisoned(&st.osd_session).begin_hide_if_gen(gen);
+                if begin {
+                    let profile = st.current_theme_snapshot();
+                    let reduced = !win_shell::client_area_animations_enabled();
+                    let (ms, oy, sc) = compute_osd_exit_motion(&profile, reduced, is_top, sf);
+                    (true, ms, oy, sc)
+                } else {
+                    (false, 0, 0.0, 1.0)
+                }
+            };
+            if !should_begin {
+                return;
+            }
+            if exit_ms == 0 {
+                hide_osd_if_gen(&h_begin, gen);
+                return;
+            }
+            backdrop::animate_out("osd", exit_ms as u32, offset_y, to_scale);
+            let _ = h_begin.emit_to("osd", "osd-hide", OsdGenEvent { gen });
+            let h_after = h_begin.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(exit_ms)).await;
+                let h_hide = h_after.clone();
+                let _ = h_after.run_on_main_thread(move || {
+                    hide_osd_if_gen(&h_hide, gen);
+                });
+            });
+        });
+    });
+}
+
+fn update_media_osd_thumbnail_in_place(app: &AppHandle, title: String, thumbnail: String) {
+    let st = app.state::<AppState>();
+    let updated = lock_unpoisoned(&st.osd_session).update_media_thumbnail_in_place(&title, thumbnail);
+    if let Some(payload) = updated {
+        let _ = app.emit_to("osd", "osd-show", &payload);
+    }
+}
+
+fn finish_osd_window_hide(app: &AppHandle, gen: u64) {
+    let st = app.state::<AppState>();
+    {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        let _ = coord.hide_shell_window("osd");
+    }
+    let _ = app.emit_to("osd", "osd-hidden", OsdGenEvent { gen });
+    let _ = app.emit_to(
+        "osd",
+        "window-visibility",
+        WindowVisibilityEvent {
+            label: "osd".to_string(),
+            visible: false,
+        },
+    );
+    backdrop::set_visible("osd", false);
+    if let Some(win) = app.get_webview_window("osd") {
+        if let Some(hwnd) = win_hwnd(&win) {
+            win_shell::set_window_visible(hwnd, false, true);
+        }
+        set_webview_memory_low(&win, true);
+    }
+}
+
+fn hide_osd_if_gen(app: &AppHandle, gen: u64) {
+    let st = app.state::<AppState>();
+    if !lock_unpoisoned(&st.osd_session).complete_hide_if_gen(gen) {
+        return;
+    }
+    finish_osd_window_hide(app, gen);
+}
+
+fn force_hide_osd(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let gen = lock_unpoisoned(&st.osd_session).force_hide();
+    finish_osd_window_hide(app, gen);
+}
+
+fn check_keyboard_layout_and_maybe_osd(app: &AppHandle, force_osd: bool) {
+    let st = app.state::<AppState>();
+    let (cur_code, layout_changed, should_osd) = {
+        // Hold `osd_last_layout` across sampling so concurrent `h_fast`, `OsdLayoutHint` probes,
+        // and `switch_keyboard_layout` tasks strictly serialize and never roll back stale samples.
+        let mut guard = lock_unpoisoned(&st.osd_last_layout);
+        let (cur_hwnd, cur_code) = system_widgets::get_keyboard_layout_with_hwnd();
+        let (prev_hwnd, prev_code) = guard.clone();
+        *guard = (cur_hwnd, cur_code.clone());
+        let layout_changed = cur_code != prev_code;
+        let hint_recent = is_recent_timestamp_ms(
+            st.osd_layout_hint_ms.load(Ordering::Acquire),
+            monotonic_ms(),
+            450,
+        );
+        let should_osd = (force_osd && !cur_code.is_empty())
+            || system_widgets::should_trigger_layout_osd(
+                prev_hwnd,
+                &prev_code,
+                cur_hwnd,
+                &cur_code,
+                hint_recent,
+            );
+        if should_osd {
+            // Consume the layout-hint window immediately so a subsequent cross-window focus switch
+            // within 450 ms cannot inherit `hint_recent == true` and flash a spurious Layout OSD.
+            st.osd_layout_hint_ms.store(TIMESTAMP_NONE, Ordering::Release);
+        }
+        (cur_code, layout_changed, should_osd)
+    };
+    if layout_changed {
+        let _ = app.emit("layout-updated", &cur_code);
+    }
+    if should_osd {
+        let h = app.clone();
+        let code_owned = cur_code;
+        let _ = app.run_on_main_thread(move || {
+            trigger_osd_internal(
+                &h,
+                build_layout_osd_payload(&code_owned, OsdPosition::BottomCenter),
+                true,
+            );
+        });
+    }
+}
+
+#[tauri::command]
+fn get_osd_state(state: State<AppState>) -> Option<OsdPayload> {
+    lock_unpoisoned(&state.osd_session).current_visible_payload()
+}
+
+#[tauri::command]
+fn set_osd_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    patch: OsdSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_osd_settings(cfg, patch.clone())
+    })?;
+    if !updated.osd.enabled {
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            force_hide_osd(&h);
+        });
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn trigger_osd_preview(app: AppHandle, category: OsdCategory) -> Result<(), String> {
+    let payload = tauri::async_runtime::spawn_blocking(move || match category {
+        OsdCategory::Volume => {
+            let m = audio::get_audio_master_state();
+            let lvl = if m.available { m.master_volume } else { 68 };
+            build_volume_osd_payload(lvl, m.available && m.master_muted, OsdPosition::BottomCenter)
+        }
+        OsdCategory::Brightness => {
+            let lvl = system_widgets::read_display_brightness_pct(win_shell::active_monitor_hmonitor())
+                .unwrap_or(80);
+            build_brightness_osd_payload(lvl, OsdPosition::BottomCenter)
+        }
+        OsdCategory::Layout => {
+            let code = system_widgets::get_keyboard_layout_code();
+            build_layout_osd_payload(&code, OsdPosition::BottomCenter)
+        }
+        OsdCategory::LockKeys => {
+            let active = win_shell::is_lock_key_active(win_shell::VK_CAPS_LOCK_CODE);
+            build_lock_key_osd_payload(OsdLockKeyKind::CapsLock, active, OsdPosition::BottomCenter)
+        }
+        OsdCategory::Media => {
+            let media_st = media::get_media_state();
+            if media_st.has_session {
+                build_media_osd_payload(&media_st, OsdPosition::BottomCenter)
+            } else {
+                OsdPayload {
+                    gen: 0,
+                    category: OsdCategory::Media,
+                    level: None,
+                    muted: false,
+                    label: "Resonance".to_string(),
+                    value: Some("HOME".to_string()),
+                    active: Some(true),
+                    lock_key: None,
+                    thumbnail: None,
+                    source: Some("PrismBar".to_string()),
+                    position: OsdPosition::BottomCenter,
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?;
+
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        trigger_osd_internal(&h, payload, false);
+    })
+    .map_err(|e| format!("failed to show osd preview on main thread: {e}"))
 }
 
 fn normalize_tm_section(raw: Option<&str>) -> String {
@@ -6653,7 +7111,10 @@ fn close_flyout(app: AppHandle) {
 
 #[tauri::command]
 fn close_osd(app: AppHandle) {
-    dispatch_coordinator(&app, None, |coord| coord.request_close_osd());
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        force_hide_osd(&h);
+    });
 }
 
 #[tauri::command]
@@ -8783,11 +9244,46 @@ async fn set_master_volume(
     app: AppHandle,
     volume: u32,
     muted: Option<bool>,
+    show_osd: Option<bool>,
 ) -> Result<AudioState, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        audio::set_master_volume(volume, muted)?;
+        let sound_open = lock_unpoisoned(&app.state::<AppState>().coordinator).active_flyout()
+            == Some(FlyoutKind::Sound);
+        let want_osd = show_osd.unwrap_or(!sound_open) && !sound_open;
+        let prev = audio::get_audio_master_state();
+        let ctx = if want_osd {
+            audio::PRISMBAR_VOLUME_EVENT_CTX_OSD
+        } else {
+            audio::PRISMBAR_VOLUME_EVENT_CTX_SILENT
+        };
+        audio::set_master_volume_with_context(volume, muted, Some(ctx))?;
         let st = sample_audio_state_with_icon_sources(&app.state::<AppState>());
         emit_audio_state_targeted(&app, &st);
+        // At 0%/100% clamp boundaries WASAPI may skip `OnNotify` when scalar/mute didn't change:
+        // show the dedicated Volume OSD directly so taskbar wheel scrolling still gives feedback.
+        if want_osd
+            && prev.available
+            && prev.master_volume == st.master_volume
+            && prev.master_muted == st.master_muted
+        {
+            app.state::<AppState>()
+                .osd_last_volume_push_ms
+                .store(monotonic_ms(), Ordering::Release);
+            let h = app.clone();
+            let lvl = st.master_volume;
+            let is_muted = st.master_muted;
+            let _ = app.run_on_main_thread(move || {
+                if lock_unpoisoned(&h.state::<AppState>().coordinator).active_flyout()
+                    != Some(FlyoutKind::Sound)
+                {
+                    trigger_osd_internal(
+                        &h,
+                        build_volume_osd_payload(lvl, is_muted, OsdPosition::BottomCenter),
+                        true,
+                    );
+                }
+            });
+        }
         Ok(st)
     })
     .await
@@ -9068,9 +9564,27 @@ fn get_keyboard_layout() -> String {
 #[tauri::command]
 async fn switch_keyboard_layout(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let code = system_widgets::switch_keyboard_layout();
-        let _ = app.emit("layout-updated", &code);
-        code
+        let final_code = {
+            let st = app.state::<AppState>();
+            let mut guard = lock_unpoisoned(&st.osd_last_layout);
+            let code = system_widgets::switch_keyboard_layout();
+            let (hwnd, resolved) = system_widgets::get_keyboard_layout_with_hwnd();
+            let final_code = if code.trim().is_empty() { resolved } else { code };
+            *guard = (hwnd, final_code.clone());
+            st.osd_layout_hint_ms.store(TIMESTAMP_NONE, Ordering::Release);
+            final_code
+        };
+        let _ = app.emit("layout-updated", &final_code);
+        let h = app.clone();
+        let osd_code = final_code.clone();
+        let _ = app.run_on_main_thread(move || {
+            trigger_osd_internal(
+                &h,
+                build_layout_osd_payload(&osd_code, OsdPosition::BottomCenter),
+                true,
+            );
+        });
+        final_code
     })
     .await
     .map_err(|e| format!("task join error: {e}"))
@@ -9922,6 +10436,7 @@ async fn run_winx_action(app: AppHandle, action: String) -> Result<(), String> {
 fn restore_windows_taskbar_and_exit(app: AppHandle, state: State<AppState>) {
     state.tm_poller.stop();
     state.helper.detach_and_stop_relay();
+    system_widgets::stop_brightness_watcher();
     dwm_thumbs::shutdown();
     backdrop::shutdown();
     win_shell::stop_shell_hook_thread();
@@ -9963,6 +10478,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
             .helper
             .shutdown_helper_and_wait(std::time::Duration::from_secs(2));
         quick_toggles::shutdown();
+        system_widgets::stop_brightness_watcher();
         dwm_thumbs::shutdown();
         backdrop::shutdown();
         win_shell::stop_shell_hook_thread();
@@ -10097,6 +10613,10 @@ pub fn run(hide_native: bool) {
         tm_poller: Arc::clone(&tm_poller),
         lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
         alttab_session: Mutex::new(AltTabSession::new()),
+        osd_session: Mutex::new(OsdSessionState::new()),
+        osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
+        osd_last_layout: Mutex::new(system_widgets::get_keyboard_layout_with_hwnd()),
+        osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
     };
     let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
@@ -10182,6 +10702,9 @@ pub fn run(hide_native: bool) {
             alttab_commit,
             alttab_cancel,
             alttab_close_window,
+            get_osd_state,
+            set_osd_settings,
+            trigger_osd_preview,
             open_task_manager,
             open_native_task_manager,
             set_task_manager_settings,
@@ -10490,6 +11013,7 @@ pub fn run(hide_native: bool) {
                                 });
                             },
                         ) {
+                            system_widgets::stop_brightness_watcher();
                             dwm_thumbs::shutdown();
                             backdrop::shutdown();
                             win_shell::restore_native_taskbar();
@@ -10818,6 +11342,96 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::LockWorkstation => {
                     win_shell::lock_workstation();
                 }
+                ShellHookEvent::OsdVolumeKey => {
+                    let h = h_hook.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                        let recent_push = is_recent_timestamp_ms(
+                            h.state::<AppState>()
+                                .osd_last_volume_push_ms
+                                .load(Ordering::Acquire),
+                            monotonic_ms(),
+                            79,
+                        );
+                        if recent_push {
+                            return;
+                        }
+                        if let Ok(master) =
+                            tauri::async_runtime::spawn_blocking(audio::get_audio_master_state)
+                                .await
+                        {
+                            if !master.available {
+                                return;
+                            }
+                            let h_main = h.clone();
+                            let _ = h.run_on_main_thread(move || {
+                                if lock_unpoisoned(&h_main.state::<AppState>().coordinator)
+                                    .active_flyout()
+                                    != Some(FlyoutKind::Sound)
+                                {
+                                    trigger_osd_internal(
+                                        &h_main,
+                                        build_volume_osd_payload(
+                                            master.master_volume,
+                                            master.master_muted,
+                                            OsdPosition::BottomCenter,
+                                        ),
+                                        true,
+                                    );
+                                }
+                            });
+                        }
+                    });
+                }
+                ShellHookEvent::OsdLockKey(kind) => {
+                    let h = h_hook.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        let vk = match kind {
+                            OsdLockKeyKind::CapsLock => win_shell::VK_CAPS_LOCK_CODE,
+                            OsdLockKeyKind::NumLock => win_shell::VK_NUM_LOCK_CODE,
+                        };
+                        let active = win_shell::is_lock_key_active(vk);
+                        let h_main = h.clone();
+                        let _ = h.run_on_main_thread(move || {
+                            trigger_osd_internal(
+                                &h_main,
+                                build_lock_key_osd_payload(kind, active, OsdPosition::BottomCenter),
+                                true,
+                            );
+                        });
+                    });
+                }
+                ShellHookEvent::OsdLayoutHint { allow_cross_window } => {
+                    let h = h_hook.clone();
+                    let hint_ts = if allow_cross_window {
+                        let ts = monotonic_ms();
+                        h.state::<AppState>()
+                            .osd_layout_hint_ms
+                            .store(ts, Ordering::Release);
+                        Some(ts)
+                    } else {
+                        None
+                    };
+                    tauri::async_runtime::spawn(async move {
+                        for delay_ms in [65u64, 110u64] {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            let h_chk = h.clone();
+                            let _ = tauri::async_runtime::spawn_blocking(move || {
+                                check_keyboard_layout_and_maybe_osd(&h_chk, false);
+                            })
+                            .await;
+                        }
+                        if let Some(ts) = hint_ts {
+                            let _ = h.state::<AppState>().osd_layout_hint_ms.compare_exchange(
+                                ts,
+                                TIMESTAMP_NONE,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
+                    });
+                }
                 ShellHookEvent::NativeStartSuppressed(start_menu_hwnd) => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
@@ -10883,6 +11497,7 @@ pub fn run(hide_native: bool) {
                         let st = h.state::<AppState>();
                         st.tm_poller.stop();
                         st.helper.detach_and_stop_relay();
+                        system_widgets::stop_brightness_watcher();
                         dwm_thumbs::shutdown();
                         backdrop::shutdown();
                         win_shell::stop_shell_hook_thread();
@@ -11093,7 +11708,93 @@ pub fn run(hide_native: bool) {
                     }
                 });
 
-            // Dedicated MTA WinRT SMTC worker thread (AD-5)
+            // Event-driven WASAPI master volume/mute push watcher (AD-5, AD-13, 0% idle CPU)
+            let h_audio_osd = handle.clone();
+            audio::set_volume_change_callback(move |ev| {
+                let st = h_audio_osd.state::<AppState>();
+                let sec_vis = st.secondary_taskbar_visible.load(Ordering::Acquire);
+                let (master_targets, sound_open) = {
+                    let coord = lock_unpoisoned(&st.coordinator);
+                    (
+                        coord.audio_master_targets_with_secondary(sec_vis),
+                        coord.active_flyout() == Some(FlyoutKind::Sound),
+                    )
+                };
+                if !master_targets.is_empty() {
+                    for target in master_targets {
+                        let _ = h_audio_osd.emit_to(target, "audio-master-updated", &ev.master);
+                    }
+                }
+                if !ev.silent_ctx {
+                    st.osd_last_volume_push_ms
+                        .store(monotonic_ms(), Ordering::Release);
+                    if !sound_open {
+                        let h = h_audio_osd.clone();
+                        let _ = h_audio_osd.run_on_main_thread(move || {
+                            if lock_unpoisoned(&h.state::<AppState>().coordinator).active_flyout()
+                                != Some(FlyoutKind::Sound)
+                            {
+                                trigger_osd_internal(
+                                    &h,
+                                    build_volume_osd_payload(
+                                        ev.volume_pct,
+                                        ev.muted,
+                                        OsdPosition::BottomCenter,
+                                    ),
+                                    true,
+                                );
+                            }
+                        });
+                    }
+                }
+            });
+            audio::start_volume_watcher();
+
+            // Event-driven WMI display brightness watcher (exits cleanly at 0% CPU on unsupported desktops)
+            let h_bright_osd = handle.clone();
+            system_widgets::start_brightness_watcher(move |level_pct| {
+                let h = h_bright_osd.clone();
+                let _ = h_bright_osd.run_on_main_thread(move || {
+                    trigger_osd_internal(
+                        &h,
+                        build_brightness_osd_payload(level_pct, OsdPosition::BottomCenter),
+                        true,
+                    );
+                });
+            });
+
+            // Dedicated MTA WinRT SMTC worker thread with push CurrentSessionChanged / MediaPropertiesChanged (AD-5, AD-13)
+            let h_media_osd = handle.clone();
+            media::set_media_change_callback(move |prev, next, baseline_ready| {
+                emit_media_to_visible_surfaces(&h_media_osd, &next);
+                match media::should_trigger_media_osd(baseline_ready, &prev, &next) {
+                    MediaOsdDecision::Ignore => {}
+                    MediaOsdDecision::ShowTrack => {
+                        let h = h_media_osd.clone();
+                        let next_owned = next;
+                        let _ = h_media_osd.run_on_main_thread(move || {
+                            if lock_unpoisoned(&h.state::<AppState>().coordinator).active_flyout()
+                                != Some(FlyoutKind::Sound)
+                            {
+                                trigger_osd_internal(
+                                    &h,
+                                    build_media_osd_payload(&next_owned, OsdPosition::BottomCenter),
+                                    true,
+                                );
+                            }
+                        });
+                    }
+                    MediaOsdDecision::UpdateThumbnailInPlace => {
+                        if let Some(thumb) = next.thumbnail {
+                            let h = h_media_osd.clone();
+                            let title = next.title;
+                            let _ = h_media_osd.run_on_main_thread(move || {
+                                update_media_osd_thumbnail_in_place(&h, title, thumb);
+                            });
+                        }
+                    }
+                }
+            });
             media::start_media_worker();
 
             // Pre-warm AudioState, Win11 NotifyIconSettings Tray cache, auto-migrate autostart to fast
@@ -11166,7 +11867,6 @@ pub fn run(hide_native: bool) {
             let fast_fs_primary = Arc::clone(&fullscreen_suppressed);
             let fast_fs_secondary = Arc::clone(&secondary_fullscreen_suppressed);
             std::thread::spawn(move || {
-                let mut last_layout = String::new();
                 let mut last_windows_fp: Option<WindowsFingerprint> = None;
                 let mut desktop_seq = win_shell::current_desktop_activity_seq();
                 loop {
@@ -11196,11 +11896,7 @@ pub fn run(hide_native: bool) {
                         emit_windows_to_targets(&h_fast, &targets, &groups);
                     }
 
-                    let layout = system_widgets::get_keyboard_layout_code();
-                    if layout != last_layout {
-                        last_layout = layout.clone();
-                        let _ = h_fast.emit("layout-updated", &layout);
-                    }
+                    check_keyboard_layout_and_maybe_osd(&h_fast, false);
 
                     if hide_native && !win_shell::is_restore_in_progress() {
                         win_shell::ensure_native_taskbar_hidden_if_needed();
@@ -11379,6 +12075,7 @@ pub fn run(hide_native: bool) {
             st.tm_poller.stop();
             st.helper.detach_and_stop_relay();
             quick_toggles::shutdown();
+            system_widgets::stop_brightness_watcher();
             dwm_thumbs::shutdown();
             backdrop::shutdown();
             win_shell::stop_shell_hook_thread();
@@ -11438,6 +12135,10 @@ mod integration_tests {
             tm_poller: Arc::new(TaskManagerPollerControl::new(config::TM_POLL_INTERVAL_DEFAULT_MS)),
             lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
             alttab_session: Mutex::new(AltTabSession::new()),
+            osd_session: Mutex::new(OsdSessionState::new()),
+            osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
+            osd_last_layout: Mutex::new((0, String::new())),
+            osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
             last_window_groups: Mutex::new(Vec::new()),
@@ -12820,7 +13521,6 @@ mod integration_tests {
             FlyoutKind::Weather,
             FlyoutKind::Battery,
             FlyoutKind::Preview,
-            FlyoutKind::Osd,
         ] {
             assert_eq!(
                 flyout_backdrop_insets_and_radius(kind, 1.0, &standard),
@@ -13509,6 +14209,74 @@ mod integration_tests {
             win_shell::hotkey_mask_from_settings(&defaults),
             win_shell::HOTKEY_MASK_DEFAULT
         );
+    }
+
+    #[test]
+    fn story42_osd_commands_shutdown_and_backdrop_invariants() {
+        let src = include_str!("lib.rs");
+        for sym in [
+            "get_osd_state",
+            "set_osd_settings",
+            "close_osd",
+            "trigger_osd_preview",
+            "start_volume_watcher",
+            "start_brightness_watcher",
+            "OSD_ROOT_PAD_LOGICAL",
+        ] {
+            assert!(
+                src.contains(sym),
+                "lib.rs must wire Story 4.2 OSD symbol `{sym}`"
+            );
+        }
+
+        // Every production teardown site must also stop the WMI brightness watcher
+        let prod_src = src.split("mod integration_tests").next().unwrap_or(src);
+        let dwm_shutdowns = prod_src.matches("dwm_thumbs::shutdown()").count();
+        let brightness_stops = prod_src
+            .matches("system_widgets::stop_brightness_watcher()")
+            .count();
+        assert!(dwm_shutdowns >= 5);
+        assert_eq!(
+            brightness_stops, dwm_shutdowns,
+            "every production teardown site must also call system_widgets::stop_brightness_watcher()"
+        );
+
+        // Enter & exit motion calculations cover all 3 branches: `none`, `reduced_motion`, and normal spring
+        let mut none_profile = ThemeProfile::default();
+        none_profile.motion.preset = "none".into();
+        none_profile.recompute_resolved_tokens_with_os_accent(None);
+        assert_eq!(compute_osd_enter_motion(&none_profile, false, false, 1.5), (0, 0.0, 1.0));
+        assert_eq!(compute_osd_enter_motion(&none_profile, true, true, 1.5), (0, 0.0, 1.0));
+        assert_eq!(compute_osd_exit_motion(&none_profile, false, false, 1.5), (0, 0.0, 1.0));
+        assert_eq!(compute_osd_exit_motion(&none_profile, true, true, 1.5), (0, 0.0, 1.0));
+
+        let normal_profile = ThemeProfile::default();
+        assert_eq!(compute_osd_enter_motion(&normal_profile, true, false, 1.5), (80, 0.0, 1.0));
+        assert_eq!(compute_osd_enter_motion(&normal_profile, true, true, 1.5), (80, 0.0, 1.0));
+        assert_eq!(compute_osd_enter_motion(&normal_profile, false, false, 1.5), (180, 12.0, 0.97));
+        assert_eq!(compute_osd_enter_motion(&normal_profile, false, true, 1.5), (180, -12.0, 0.97));
+        assert_eq!(compute_osd_exit_motion(&normal_profile, true, false, 1.5), (80, 0.0, 1.0));
+        assert_eq!(compute_osd_exit_motion(&normal_profile, true, true, 1.5), (80, 0.0, 1.0));
+        assert_eq!(compute_osd_exit_motion(&normal_profile, false, false, 1.5), (140, 7.5, 0.98));
+        assert_eq!(compute_osd_exit_motion(&normal_profile, false, true, 1.5), (140, -7.5, 0.98));
+
+        // Category gating respects master toggle and per-category flags
+        let mut settings = config::OsdSettings::default();
+        assert!(osd_category_allowed(&settings, OsdCategory::Volume));
+        assert!(osd_category_allowed(&settings, OsdCategory::Media));
+        settings.media = false;
+        assert!(!osd_category_allowed(&settings, OsdCategory::Media));
+        assert!(osd_category_allowed(&settings, OsdCategory::Volume));
+        settings.enabled = false;
+        assert!(!osd_category_allowed(&settings, OsdCategory::Volume));
+
+        // Uninitialized sentinel `TIMESTAMP_NONE` must never look recent at startup (`now_ms == 0`)
+        assert!(!is_recent_timestamp_ms(TIMESTAMP_NONE, 0, 450));
+        assert!(!is_recent_timestamp_ms(TIMESTAMP_NONE, 100, 450));
+        assert!(!is_recent_timestamp_ms(500, 400, 450));
+        assert!(is_recent_timestamp_ms(0, 0, 450));
+        assert!(is_recent_timestamp_ms(100, 550, 450));
+        assert!(!is_recent_timestamp_ms(100, 551, 450));
     }
 }
 }

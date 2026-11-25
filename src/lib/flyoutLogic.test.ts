@@ -53,7 +53,6 @@ import {
   isAppContextKind,
   isBarContextKind,
   isStartContextKind,
-  OSD_AUTO_CLOSE_MS,
   partitionAudioDevices,
   PREVIEW_LEAVE_COMMAND,
   QS_MIXER_MAX_HEIGHT,
@@ -82,7 +81,7 @@ function makeReq(
     anchorInTaskbar: true,
     width: 240,
     height: 180,
-    noActivate: kind === 'preview' || kind === 'osd',
+    noActivate: kind === 'preview',
     payload: {},
     ...overrides,
   };
@@ -395,25 +394,6 @@ describe('Tray 6-column layout, Hide key, OSD, 4+ Audio Devices & Media interpol
       }),
     ).toBe('discord.exe');
     expect(resolveTrayHideKey({ id: 'tray-helper', name: 'Helper', exePath: '' })).toBe('tray-helper');
-  });
-
-  it('updates consecutive OSD wheel ticks in place without bumping renderSeq, but replays enter after closing', () => {
-    expect(OSD_AUTO_CLOSE_MS).toBe(1100);
-
-    const openOsd = reduceFlyoutShow(INITIAL_FLYOUT_ANIM_STATE, makeReq('osd'));
-    expect(openOsd.renderSeq).toBe(1);
-    expect(openOsd.phase).toBe('open');
-
-    const nextTickReq = { ...makeReq('osd'), payload: { volume: 64, muted: false } };
-    const updated = reduceFlyoutShow(openOsd, nextTickReq);
-    expect(updated.renderSeq).toBe(1);
-    expect(updated.phase).toBe('open');
-    expect(updated.req?.payload).toEqual({ volume: 64, muted: false });
-
-    const closing = reduceFlyoutHideStart(updated);
-    const reopened = reduceFlyoutShow(closing, nextTickReq);
-    expect(reopened.renderSeq).toBe(2);
-    expect(reopened.phase).toBe('open');
   });
 
   it('partitions 4+ audio output devices cleanly without dropping devices #4..N', () => {

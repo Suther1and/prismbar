@@ -54,6 +54,7 @@ import {
   setAppearanceSettings,
   setHotkeySettings,
   setMacSettings,
+  setOsdSettings,
   setSpaceWidgetLayout,
   setSpaceWidgets,
   setTaskbarWidgets,
@@ -3586,6 +3587,10 @@ export const StartView: React.FC = () => {
           }}
           onSetAltTabSettings={async (patch) => {
             const next = await setAltTabSettings(patch);
+            handleApplyConfig(next);
+          }}
+          onSetOsdSettings={async (patch) => {
+            const next = await setOsdSettings(patch);
             handleApplyConfig(next);
           }}
           onSetAppearance={async (params) => {

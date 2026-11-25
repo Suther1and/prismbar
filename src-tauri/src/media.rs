@@ -7,11 +7,15 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
-use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
+use windows::Foundation::{
+    AsyncOperationCompletedHandler, AsyncStatus, EventRegistrationToken, IAsyncOperation,
+    TypedEventHandler,
+};
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
+    GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionMediaProperties,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
 };
 use windows::Storage::Streams::{DataReader, IInputStream};
 use windows::Win32::System::Registry::{
@@ -34,6 +38,20 @@ const MAX_THUMBNAIL_CACHE_ENTRIES: usize = 24;
 const MAX_THUMBNAIL_MISS_RETRIES: u8 = 6;
 const THUMBNAIL_MISS_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_ENUMERATED_SESSIONS: usize = 8;
+const SMTC_RESUBSCRIBE_BACKOFF_INITIAL_MS: u64 = 2_000;
+const SMTC_RESUBSCRIBE_BACKOFF_MID_MS: u64 = 5_000;
+const SMTC_RESUBSCRIBE_BACKOFF_MAX_MS: u64 = 15_000;
+
+fn next_smtc_resubscribe_backoff(current: Duration) -> Duration {
+    let ms = current.as_millis() as u64;
+    if ms < SMTC_RESUBSCRIBE_BACKOFF_INITIAL_MS {
+        Duration::from_millis(SMTC_RESUBSCRIBE_BACKOFF_INITIAL_MS)
+    } else if ms < SMTC_RESUBSCRIBE_BACKOFF_MID_MS {
+        Duration::from_millis(SMTC_RESUBSCRIBE_BACKOFF_MID_MS)
+    } else {
+        Duration::from_millis(SMTC_RESUBSCRIBE_BACKOFF_MAX_MS)
+    }
+}
 
 /// Number of 100-nanosecond ticks per second (`TimeSpan.Duration` / `DateTime.UniversalTime`).
 const TICKS_PER_SEC: i64 = 10_000_000;
@@ -100,12 +118,78 @@ impl Default for MediaState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaCommand {
+    InitSubscriptions,
+    EventPush,
     Poll,
     PlayPause,
     Next,
     Prev,
     Seek(f64),
     SelectSession(String),
+}
+
+/// Decision returned by `should_trigger_media_osd` for SMTC track-change OSD (`AD-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaOsdDecision {
+    Ignore,
+    ShowTrack,
+    UpdateThumbnailInPlace,
+}
+
+/// Pure SMTC Media OSD detector (`AD-13`):
+/// - Skips initial startup baseline (`!baseline_ready`) and empty/idle sessions (`!next.has_session`).
+/// - Fires `ShowTrack` when a real track starts after idle or `(active_session_id, title, artist)` changes.
+/// - Fires `UpdateThumbnailInPlace` when cover art arrives late for the exact same active track.
+/// - Ignores timeline ticks, play/pause-only flips, and duplicate events.
+pub fn should_trigger_media_osd(
+    baseline_ready: bool,
+    prev: &MediaState,
+    next: &MediaState,
+) -> MediaOsdDecision {
+    if !baseline_ready || !next.has_session {
+        return MediaOsdDecision::Ignore;
+    }
+    if next.title.trim().is_empty() && next.artist.trim().is_empty() {
+        return MediaOsdDecision::Ignore;
+    }
+    if !prev.has_session {
+        return MediaOsdDecision::ShowTrack;
+    }
+    let same_track = prev.active_session_id == next.active_session_id
+        && prev.title == next.title
+        && prev.artist == next.artist;
+    if !same_track {
+        return MediaOsdDecision::ShowTrack;
+    }
+    if prev.thumbnail != next.thumbnail && next.thumbnail.is_some() {
+        return MediaOsdDecision::UpdateThumbnailInPlace;
+    }
+    MediaOsdDecision::Ignore
+}
+
+type MediaChangeCallbackFn = Arc<dyn Fn(MediaState, MediaState, bool) + Send + Sync>;
+
+static MEDIA_CHANGE_CALLBACK: OnceLock<Mutex<Option<MediaChangeCallbackFn>>> = OnceLock::new();
+
+fn media_change_callback_store() -> &'static Mutex<Option<MediaChangeCallbackFn>> {
+    MEDIA_CHANGE_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers a callback invoked on the MTA SMTC worker thread whenever SMTC state changes
+/// via WinRT `CurrentSessionChanged` / `MediaPropertiesChanged` push events or transport commands.
+pub fn set_media_change_callback<F>(cb: F)
+where
+    F: Fn(MediaState, MediaState, bool) + Send + Sync + 'static,
+{
+    let mut slot = lock_unpoisoned(media_change_callback_store());
+    *slot = Some(Arc::new(cb));
+}
+
+fn notify_media_change(prev: &MediaState, next: &MediaState, baseline_ready: bool) {
+    let cb = lock_unpoisoned(media_change_callback_store()).clone();
+    if let Some(cb) = cb {
+        cb(prev.clone(), next.clone(), baseline_ready);
+    }
 }
 
 pub fn parse_media_action(action: &str) -> Option<MediaCommand> {
@@ -489,13 +573,21 @@ struct BoundedThumbnailCache {
 }
 
 impl BoundedThumbnailCache {
-    fn get_cached_at(&self, key: &ThumbnailCacheKey, now: Instant) -> Option<Option<String>> {
+    fn get_cached_at(
+        &self,
+        key: &ThumbnailCacheKey,
+        now: Instant,
+        bypass_miss_cooldown: bool,
+    ) -> Option<Option<String>> {
         let entry = self.map.get(key)?;
         if entry.data_uri.is_some() {
             return Some(entry.data_uri.clone());
         }
         if entry.miss_count >= MAX_THUMBNAIL_MISS_RETRIES {
             return Some(None);
+        }
+        if bypass_miss_cooldown {
+            return None;
         }
         // Throttle retries on transient misses (e.g. YouTube still downloading cover art in Zen/Chrome)
         // for 2s instead of permanently caching None after 2 quick polls.
@@ -653,31 +745,86 @@ impl MediaWorker {
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(MEDIA_CHANNEL_CAPACITY);
         let snapshot = Arc::new(Mutex::new(MediaState::default()));
         let poll_pending = Arc::new(AtomicBool::new(false));
+        let event_push_pending = Arc::new(AtomicBool::new(false));
 
         let snap_worker = Arc::clone(&snapshot);
         let pending_worker = Arc::clone(&poll_pending);
+        let event_pending_worker = Arc::clone(&event_push_pending);
+        let worker_tx = tx.clone();
 
         let _ = std::thread::Builder::new()
             .name("testbar-smtc-mta".to_string())
             .spawn(move || {
-                // Dedicated MTA COM apartment held for the entire worker thread lifetime (AD-5)
+                // Dedicated MTA COM apartment held for the entire worker thread lifetime (AD-5).
+                // `_com` is declared BEFORE `backend` so WinRT event tokens unregister cleanly
+                // in `WinrtSmtcBackend::drop` BEFORE `CoUninitialize()`.
                 let com = ComGuard::init_mta();
-                let mut backend = WinrtSmtcBackend::new(com.is_usable());
+                let mut backend = WinrtSmtcBackend::new(
+                    com.is_usable(),
+                    Some(worker_tx),
+                    Some(Arc::clone(&event_pending_worker)),
+                );
 
-                while let Ok(msg) = rx.recv() {
+                let mut retry_backoff = Duration::from_millis(SMTC_RESUBSCRIBE_BACKOFF_INITIAL_MS);
+                loop {
+                    let needs_resubscribe = backend.com_usable && !backend.is_subscribed();
+                    let msg = if needs_resubscribe {
+                        match rx.recv_timeout(retry_backoff) {
+                            Ok(m) => m,
+                            Err(mpsc::RecvTimeoutError::Timeout) => WorkerMsg {
+                                cmd: if backend.baseline_ready {
+                                    MediaCommand::EventPush
+                                } else {
+                                    MediaCommand::InitSubscriptions
+                                },
+                                coalesced_poll: false,
+                                reply: None,
+                            },
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        }
+                    };
+
                     if msg.coalesced_poll {
                         pending_worker.store(false, Ordering::Release);
                     }
+                    if msg.cmd == MediaCommand::EventPush {
+                        event_pending_worker.store(false, Ordering::Release);
+                    }
+                    let is_init = msg.cmd == MediaCommand::InitSubscriptions;
                     let prev = lock_unpoisoned(&snap_worker).clone();
+                    let was_baseline_ready = backend.baseline_ready;
                     let result = backend.execute(msg.cmd, &prev);
                     if let Ok(ref updated) = result {
                         *lock_unpoisoned(&snap_worker) = updated.clone();
+                        if is_init || backend.is_subscribed() {
+                            backend.baseline_ready = true;
+                        }
+                        if !is_init && updated != &prev {
+                            notify_media_change(&prev, updated, was_baseline_ready);
+                        }
+                    }
+                    if backend.is_subscribed() {
+                        retry_backoff = Duration::from_millis(SMTC_RESUBSCRIBE_BACKOFF_INITIAL_MS);
+                    } else if needs_resubscribe {
+                        retry_backoff = next_smtc_resubscribe_backoff(retry_backoff);
                     }
                     if let Some(reply_tx) = msg.reply {
                         let _ = reply_tx.send(result);
                     }
                 }
             });
+
+        // Subscribe to WinRT SMTC push events and capture initial baseline immediately (0% idle CPU).
+        let _ = tx.try_send(WorkerMsg {
+            cmd: MediaCommand::InitSubscriptions,
+            coalesced_poll: false,
+            reply: None,
+        });
 
         Self {
             tx,
@@ -880,9 +1027,35 @@ fn lookup_hkcu_aumid_display_name(raw_aumid: &str) -> Option<String> {
     None
 }
 
+fn is_smtc_subscription_healthy(
+    has_manager: bool,
+    has_manager_token: bool,
+    session_subscription_failed: bool,
+) -> bool {
+    has_manager && has_manager_token && !session_subscription_failed
+}
+
+fn resolve_session_media_props<T, E>(is_current: bool, res: Result<T, E>) -> Result<Option<T>, E> {
+    if is_current {
+        res.map(Some)
+    } else {
+        Ok(res.ok())
+    }
+}
+
 struct WinrtSmtcBackend {
     com_usable: bool,
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    manager_changed_token: Option<EventRegistrationToken>,
+    subscribed_session: Option<(
+        String,
+        GlobalSystemMediaTransportControlsSession,
+        EventRegistrationToken,
+    )>,
+    session_subscription_failed: bool,
+    event_tx: Option<SyncSender<WorkerMsg>>,
+    event_push_pending: Option<Arc<AtomicBool>>,
+    baseline_ready: bool,
     selected_session_id: Option<String>,
     thumbnails: BoundedThumbnailCache,
     source_name_cache: HashMap<String, String>,
@@ -890,16 +1063,121 @@ struct WinrtSmtcBackend {
     last_state: Option<MediaState>,
 }
 
+impl Drop for WinrtSmtcBackend {
+    fn drop(&mut self) {
+        self.unsubscribe_session();
+        self.unsubscribe_manager();
+    }
+}
+
 impl WinrtSmtcBackend {
-    fn new(com_usable: bool) -> Self {
+    fn new(
+        com_usable: bool,
+        event_tx: Option<SyncSender<WorkerMsg>>,
+        event_push_pending: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
             com_usable,
             manager: None,
+            manager_changed_token: None,
+            subscribed_session: None,
+            session_subscription_failed: false,
+            event_tx,
+            event_push_pending,
+            baseline_ready: false,
             selected_session_id: None,
             thumbnails: BoundedThumbnailCache::default(),
             source_name_cache: HashMap::new(),
             last_poll_at: None,
             last_state: None,
+        }
+    }
+
+    fn is_subscribed(&self) -> bool {
+        is_smtc_subscription_healthy(
+            self.manager.is_some(),
+            self.manager_changed_token.is_some(),
+            self.session_subscription_failed,
+        )
+    }
+
+    fn enqueue_coalesced_event_push(
+        tx: &SyncSender<WorkerMsg>,
+        pending: &Arc<AtomicBool>,
+    ) {
+        if pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if tx
+            .try_send(WorkerMsg {
+                cmd: MediaCommand::EventPush,
+                coalesced_poll: false,
+                reply: None,
+            })
+            .is_err()
+        {
+            pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn unsubscribe_session(&mut self) {
+        if let Some((_, session, token)) = self.subscribed_session.take() {
+            let _ = session.RemoveMediaPropertiesChanged(token);
+        }
+        self.session_subscription_failed = false;
+    }
+
+    fn unsubscribe_manager(&mut self) {
+        if let (Some(mgr), Some(token)) = (self.manager.as_ref(), self.manager_changed_token.take())
+        {
+            let _ = mgr.RemoveCurrentSessionChanged(token);
+        }
+    }
+
+    fn drop_manager(&mut self) {
+        self.unsubscribe_session();
+        self.unsubscribe_manager();
+        self.manager = None;
+    }
+
+    fn sync_active_session_subscription(
+        &mut self,
+        session_id: &str,
+        session: &GlobalSystemMediaTransportControlsSession,
+    ) {
+        if self
+            .subscribed_session
+            .as_ref()
+            .is_some_and(|(id, existing_session, _)| id == session_id && existing_session == session)
+        {
+            self.session_subscription_failed = false;
+            return;
+        }
+        self.unsubscribe_session();
+        let (Some(tx), Some(pending)) = (self.event_tx.clone(), self.event_push_pending.clone())
+        else {
+            return;
+        };
+        let handler = TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSession,
+            MediaPropertiesChangedEventArgs,
+        >::new(move |_, _| {
+            // Strictly non-blocking coalesced push onto MTA worker (AD-5).
+            Self::enqueue_coalesced_event_push(&tx, &pending);
+            Ok(())
+        });
+        match session.MediaPropertiesChanged(&handler) {
+            Ok(token) => {
+                self.subscribed_session = Some((session_id.to_string(), session.clone(), token));
+                self.session_subscription_failed = false;
+            }
+            Err(err) => {
+                self.session_subscription_failed = true;
+                self.invalidate_manager_if_needed(&err);
+            }
         }
     }
 
@@ -923,8 +1201,49 @@ impl WinrtSmtcBackend {
 
     fn invalidate_manager_if_needed(&mut self, err: &windows::core::Error) {
         if is_smtc_manager_error(err.code()) {
-            self.manager = None;
+            self.drop_manager();
         }
+    }
+
+    fn apply_manager_subscription_result(
+        &mut self,
+        res: Result<EventRegistrationToken, String>,
+    ) -> Result<(), String> {
+        match res {
+            Ok(token) => {
+                self.manager_changed_token = Some(token);
+                Ok(())
+            }
+            Err(err) => {
+                self.drop_manager();
+                Err(err)
+            }
+        }
+    }
+
+    fn ensure_manager_subscription(
+        &mut self,
+        mgr: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Result<(), String> {
+        if self.manager_changed_token.is_some() {
+            return Ok(());
+        }
+        let (Some(tx), Some(pending)) = (self.event_tx.clone(), self.event_push_pending.clone())
+        else {
+            return Ok(());
+        };
+        let handler = TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager,
+            CurrentSessionChangedEventArgs,
+        >::new(move |_, _| {
+            // Strictly non-blocking coalesced push onto MTA worker (AD-5).
+            Self::enqueue_coalesced_event_push(&tx, &pending);
+            Ok(())
+        });
+        let reg = mgr
+            .CurrentSessionChanged(&handler)
+            .map_err(|e| format!("Не удалось подписаться на события SMTC: {e}"));
+        self.apply_manager_subscription_result(reg)
     }
 
     fn ensure_manager(
@@ -940,9 +1259,12 @@ impl WinrtSmtcBackend {
                 .map_err(|e| format!("Не удалось подключиться к SMTC: {e}"))?;
             self.manager = Some(mgr);
         }
-        self.manager
+        let mgr = self
+            .manager
             .clone()
-            .ok_or_else(|| "SMTC менеджер не инициализирован".to_string())
+            .ok_or_else(|| "SMTC менеджер не инициализирован".to_string())?;
+        self.ensure_manager_subscription(&mgr)?;
+        Ok(mgr)
     }
 
     fn collect_sessions(
@@ -953,10 +1275,10 @@ impl WinrtSmtcBackend {
             Ok(v) => v,
             Err(_) => {
                 // Always self-heal manager if GetSessions fails (e.g. RPC disconnect / shell restart)
-                self.manager = None;
+                self.drop_manager();
                 let mgr2 = self.ensure_manager()?;
                 mgr2.GetSessions().map_err(|e2| {
-                    self.manager = None;
+                    self.drop_manager();
                     format!("Не удалось получить список медиа-сессий: {e2}")
                 })?
             }
@@ -1029,21 +1351,15 @@ impl WinrtSmtcBackend {
     fn read_media_props(
         &mut self,
         session: &GlobalSystemMediaTransportControlsSession,
-    ) -> Option<GlobalSystemMediaTransportControlsSessionMediaProperties> {
-        let op = match session.TryGetMediaPropertiesAsync() {
-            Ok(op) => op,
-            Err(err) => {
-                self.invalidate_manager_if_needed(&err);
-                return None;
-            }
-        };
-        match await_async_op(&op, WINRT_OP_TIMEOUT) {
-            Ok(props) => Some(props),
-            Err(err) => {
-                self.invalidate_manager_if_needed(&err);
-                None
-            }
-        }
+    ) -> Result<GlobalSystemMediaTransportControlsSessionMediaProperties, String> {
+        let op = session.TryGetMediaPropertiesAsync().map_err(|err| {
+            self.invalidate_manager_if_needed(&err);
+            format!("Не удалось запросить свойства медиа-сессии: {err}")
+        })?;
+        await_async_op(&op, WINRT_OP_TIMEOUT).map_err(|err| {
+            self.invalidate_manager_if_needed(&err);
+            format!("Не удалось прочитать свойства медиа-сессии: {err}")
+        })
     }
 
     fn read_thumbnail_cached(
@@ -1052,6 +1368,7 @@ impl WinrtSmtcBackend {
         title: &str,
         artist: &str,
         props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+        bypass_miss_cooldown: bool,
     ) -> Option<String> {
         let key = ThumbnailCacheKey {
             app_id: app_id.trim().to_ascii_lowercase(),
@@ -1059,7 +1376,7 @@ impl WinrtSmtcBackend {
             artist: artist.to_string(),
         };
         let now = Instant::now();
-        if let Some(cached) = self.thumbnails.get_cached_at(&key, now) {
+        if let Some(cached) = self.thumbnails.get_cached_at(&key, now, bypass_miss_cooldown) {
             return cached;
         }
 
@@ -1148,13 +1465,18 @@ impl WinrtSmtcBackend {
         encode_thumbnail_data_uri(&buf, &content_type)
     }
 
-    fn read_state(&mut self) -> MediaState {
-        let Ok((enumerated, os_current_idx)) = self.collect_sessions() else {
-            return MediaState::default();
+    fn read_state_checked(&mut self, bypass_thumb_miss_cooldown: bool) -> Result<MediaState, String> {
+        let (enumerated, os_current_idx) = match self.collect_sessions() {
+            Ok(v) => v,
+            Err(err) => {
+                self.unsubscribe_session();
+                return Err(err);
+            }
         };
         if enumerated.is_empty() {
             self.selected_session_id = None;
-            return MediaState::default();
+            self.unsubscribe_session();
+            return Ok(MediaState::default());
         }
 
         let session_ids: Vec<String> = enumerated.iter().map(|e| e.id.clone()).collect();
@@ -1165,8 +1487,13 @@ impl WinrtSmtcBackend {
             os_current_idx,
             &playing_flags,
         ) else {
-            return MediaState::default();
+            self.unsubscribe_session();
+            return Ok(MediaState::default());
         };
+
+        let active_id_for_sub = enumerated[active_idx].id.clone();
+        let active_sess_for_sub = enumerated[active_idx].session.clone();
+        self.sync_active_session_subscription(&active_id_for_sub, &active_sess_for_sub);
 
         let mut summaries: Vec<MediaSessionSummary> = Vec::with_capacity(enumerated.len());
         let mut active_props: Option<GlobalSystemMediaTransportControlsSessionMediaProperties> =
@@ -1175,7 +1502,9 @@ impl WinrtSmtcBackend {
         let mut active_artist = String::new();
 
         for (idx, item) in enumerated.iter().enumerate() {
-            let props_opt = self.read_media_props(&item.session);
+            let is_current = idx == active_idx;
+            let props_opt =
+                resolve_session_media_props(is_current, self.read_media_props(&item.session))?;
             let (title, artist) = props_opt
                 .as_ref()
                 .map(|p| {
@@ -1185,7 +1514,6 @@ impl WinrtSmtcBackend {
                 })
                 .unwrap_or_default();
 
-            let is_current = idx == active_idx;
             if is_current {
                 active_title = title.clone();
                 active_artist = artist.clone();
@@ -1225,10 +1553,10 @@ impl WinrtSmtcBackend {
         let can_seek = active.controls_can_seek && duration_sec > 0.0;
 
         if active_title.is_empty() && active_artist.is_empty() && !is_playing {
-            return MediaState {
+            return Ok(MediaState {
                 sessions: summaries,
                 ..MediaState::default()
-            };
+            });
         }
 
         let display_title = if active_title.is_empty() && active_artist.is_empty() {
@@ -1242,10 +1570,16 @@ impl WinrtSmtcBackend {
         };
 
         let thumbnail = active_props.as_ref().and_then(|props| {
-            self.read_thumbnail_cached(&active.raw_app_id, &display_title, &active_artist, props)
+            self.read_thumbnail_cached(
+                &active.raw_app_id,
+                &display_title,
+                &active_artist,
+                props,
+                bypass_thumb_miss_cooldown,
+            )
         });
 
-        MediaState {
+        Ok(MediaState {
             has_session: true,
             title: display_title,
             artist: active_artist,
@@ -1258,7 +1592,7 @@ impl WinrtSmtcBackend {
             thumbnail,
             sessions: summaries,
             active_session_id: active.id.clone(),
-        }
+        })
     }
 
     fn resolve_target_session(
@@ -1279,13 +1613,28 @@ impl WinrtSmtcBackend {
 
     fn execute(&mut self, cmd: MediaCommand, prev: &MediaState) -> Result<MediaState, String> {
         match cmd {
+            MediaCommand::InitSubscriptions => {
+                let state = self.read_state_checked(false)?;
+                if !self.is_subscribed() {
+                    return Err("SMTC manager push subscription unavailable".to_string());
+                }
+                self.last_poll_at = Some(Instant::now());
+                self.last_state = Some(state.clone());
+                return Ok(state);
+            }
+            MediaCommand::EventPush => {
+                let state = self.read_state_checked(true)?;
+                self.last_poll_at = Some(Instant::now());
+                self.last_state = Some(state.clone());
+                return Ok(state);
+            }
             MediaCommand::Poll => {
                 if let (Some(ts), Some(ref cached)) = (self.last_poll_at, &self.last_state) {
                     if ts.elapsed() < MEDIA_POLL_MIN_INTERVAL {
                         return Ok(cached.clone());
                     }
                 }
-                let state = self.read_state();
+                let state = self.read_state_checked(false)?;
                 self.last_poll_at = Some(Instant::now());
                 self.last_state = Some(state.clone());
                 return Ok(state);
@@ -1297,7 +1646,7 @@ impl WinrtSmtcBackend {
                 } else {
                     self.selected_session_id = Some(trimmed);
                 }
-                let state = self.read_state();
+                let state = self.read_state_checked(false)?;
                 self.last_poll_at = Some(Instant::now());
                 self.last_state = Some(state.clone());
                 return Ok(state);
@@ -1368,10 +1717,15 @@ impl WinrtSmtcBackend {
                 }
                 ok
             }
-            MediaCommand::Poll | MediaCommand::SelectSession(_) => true,
+            MediaCommand::InitSubscriptions
+            | MediaCommand::EventPush
+            | MediaCommand::Poll
+            | MediaCommand::SelectSession(_) => true,
         };
 
-        let mut updated = self.read_state();
+        let mut updated = self
+            .read_state_checked(false)
+            .unwrap_or_else(|_| prev.clone());
         if cmd == MediaCommand::PlayPause
             && toggled_ok
             && updated.has_session
@@ -1583,23 +1937,28 @@ mod tests {
             artist: "Channel".into(),
         };
         let t0 = Instant::now();
-        assert_eq!(cache.get_cached_at(&k1, t0), None);
+        assert_eq!(cache.get_cached_at(&k1, t0, false), None);
         // Browser hasn't downloaded thumbnail yet (count_failure = false): throttled for 2s, then retries!
         cache.record_at(k1.clone(), None, t0, false);
         assert_eq!(
-            cache.get_cached_at(&k1, t0 + Duration::from_millis(500)),
+            cache.get_cached_at(&k1, t0 + Duration::from_millis(500), false),
             Some(None),
             "within 2s cooldown returns throttled None"
         );
         assert_eq!(
-            cache.get_cached_at(&k1, t0 + THUMBNAIL_MISS_RETRY_COOLDOWN),
+            cache.get_cached_at(&k1, t0 + Duration::from_millis(500), true),
+            None,
+            "WinRT EventPush bypasses 2s cooldown to capture late-arriving cover art immediately"
+        );
+        assert_eq!(
+            cache.get_cached_at(&k1, t0 + THUMBNAIL_MISS_RETRY_COOLDOWN, false),
             None,
             "after 2s cooldown allows retry to pick up late-arriving YouTube cover art"
         );
         // Once thumbnail arrives, caches Some immediately
         cache.record_at(k1.clone(), Some("data:image/webp;base64,YT".into()), t0 + Duration::from_secs(3), true);
         assert_eq!(
-            cache.get_cached_at(&k1, t0 + Duration::from_secs(4)),
+            cache.get_cached_at(&k1, t0 + Duration::from_secs(4), false),
             Some(Some("data:image/webp;base64,YT".into()))
         );
 
@@ -1614,7 +1973,7 @@ mod tests {
             cache.record_at(k_fail.clone(), None, ti, true);
         }
         assert_eq!(
-            cache.get_cached_at(&k_fail, t0 + Duration::from_secs(120)),
+            cache.get_cached_at(&k_fail, t0 + Duration::from_secs(120), false),
             Some(None),
             "hard misses capped at MAX_THUMBNAIL_MISS_RETRIES"
         );
@@ -1626,7 +1985,7 @@ mod tests {
         };
         cache.record_at(k2.clone(), Some("data:image/png;base64,AAA".into()), t0, true);
         assert_eq!(
-            cache.get_cached_at(&k2, t0),
+            cache.get_cached_at(&k2, t0, false),
             Some(Some("data:image/png;base64,AAA".into()))
         );
 
@@ -1643,6 +2002,66 @@ mod tests {
             );
         }
         assert!(cache.map.len() <= MAX_THUMBNAIL_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn should_trigger_media_osd_detects_track_changes_late_cover_art_and_skips_baseline() {
+        let idle = MediaState::default();
+        let track1_no_art = MediaState {
+            has_session: true,
+            title: "Midnight City".into(),
+            artist: "M83".into(),
+            source: "Spotify".into(),
+            is_playing: true,
+            active_session_id: "spotify.exe".into(),
+            thumbnail: None,
+            ..MediaState::default()
+        };
+        let track1_with_art = MediaState {
+            thumbnail: Some("data:image/jpeg;base64,AAA".into()),
+            ..track1_no_art.clone()
+        };
+        let track1_paused = MediaState {
+            is_playing: false,
+            position_sec: 12.0,
+            ..track1_with_art.clone()
+        };
+        let track2 = MediaState {
+            title: "Wait".into(),
+            thumbnail: None,
+            ..track1_no_art.clone()
+        };
+
+        // Initial baseline never flashes OSD
+        assert_eq!(
+            should_trigger_media_osd(false, &idle, &track1_no_art),
+            MediaOsdDecision::Ignore
+        );
+        // Idle/empty never triggers OSD
+        assert_eq!(
+            should_trigger_media_osd(true, &track1_no_art, &idle),
+            MediaOsdDecision::Ignore
+        );
+        // Idle -> active track triggers ShowTrack
+        assert_eq!(
+            should_trigger_media_osd(true, &idle, &track1_no_art),
+            MediaOsdDecision::ShowTrack
+        );
+        // Late cover art on same track updates in place without re-bounce
+        assert_eq!(
+            should_trigger_media_osd(true, &track1_no_art, &track1_with_art),
+            MediaOsdDecision::UpdateThumbnailInPlace
+        );
+        // Play/pause or timeline tick on same track does NOT re-trigger OSD
+        assert_eq!(
+            should_trigger_media_osd(true, &track1_with_art, &track1_paused),
+            MediaOsdDecision::Ignore
+        );
+        // Next track triggers ShowTrack cleanly
+        assert_eq!(
+            should_trigger_media_osd(true, &track1_with_art, &track2),
+            MediaOsdDecision::ShowTrack
+        );
     }
 
     #[test]
@@ -1728,6 +2147,7 @@ mod tests {
                 MediaCommand::SelectSession(id) => {
                     *sel.lock().unwrap() = id;
                 }
+                MediaCommand::InitSubscriptions | MediaCommand::EventPush => {}
             }
             let idx = t_idx.load(Ordering::SeqCst) % tracks.len();
             let active_id = sel.lock().unwrap().clone();
@@ -1856,13 +2276,13 @@ mod tests {
     fn live_smtc_sessions_probe_cleanly() {
         let com = ComGuard::init_mta();
         assert!(com.is_usable());
-        let mut backend = WinrtSmtcBackend::new(true);
+        let mut backend = WinrtSmtcBackend::new(true, None, None);
         let Ok((sessions, _)) = backend.collect_sessions() else {
             return;
         };
         println!("LIVE SMTC sessions: {}", sessions.len());
         for s in &sessions {
-            let props = backend.read_media_props(&s.session);
+            let props = backend.read_media_props(&s.session).ok();
             let title = props
                 .as_ref()
                 .and_then(|p| p.Title().ok())
@@ -1898,6 +2318,163 @@ mod tests {
             println!(
                 "  app={} clean={} playing={} title=[{}] artist=[{}] thumb={}",
                 s.raw_app_id, s.app_name, s.is_playing, title, artist, thumb_diag
+            );
+        }
+    }
+
+    #[test]
+    fn smtc_init_failure_preserves_unready_baseline_and_resubscribe_backoff_is_bounded() {
+        // When COM / SMTC manager is unavailable, InitSubscriptions MUST return Err and leave
+        // both `is_subscribed()` and `baseline_ready` false so startup OSD never fires prematurely.
+        let mut backend = WinrtSmtcBackend::new(false, None, None);
+        let res = backend.execute(MediaCommand::InitSubscriptions, &MediaState::default());
+        assert!(res.is_err());
+        assert!(!backend.is_subscribed());
+        assert!(!backend.baseline_ready);
+
+        // Bounded resubscribe backoff progression: 2s -> 5s -> 15s (capped at 15s)
+        let b0 = Duration::from_millis(SMTC_RESUBSCRIBE_BACKOFF_INITIAL_MS);
+        let b1 = next_smtc_resubscribe_backoff(b0);
+        let b2 = next_smtc_resubscribe_backoff(b1);
+        let b3 = next_smtc_resubscribe_backoff(b2);
+        assert_eq!(b0, Duration::from_secs(2));
+        assert_eq!(b1, Duration::from_secs(5));
+        assert_eq!(b2, Duration::from_secs(15));
+        assert_eq!(b3, Duration::from_secs(15));
+
+        // Failed CurrentSessionChanged drops the manager rather than wedging `manager = Some`
+        // with `manager_changed_token = None`.
+        let sub_err = backend.apply_manager_subscription_result(Err("RPC_S_SERVER_UNAVAILABLE".into()));
+        assert!(sub_err.is_err());
+        assert!(backend.manager.is_none());
+        assert!(backend.manager_changed_token.is_none());
+        assert!(!backend.is_subscribed());
+
+        // Transient EventPush / Poll RPC failures return Err instead of Ok(MediaState::default()),
+        // preserving `prev` in `snap_worker` so SMTC recovery never falsely fires ShowTrack OSD.
+        let active_prev = MediaState {
+            has_session: true,
+            title: "Resonance".to_string(),
+            artist: "HOME".to_string(),
+            source: "Spotify".to_string(),
+            is_playing: true,
+            active_session_id: "spotify.exe".to_string(),
+            ..MediaState::default()
+        };
+        assert!(backend
+            .execute(MediaCommand::EventPush, &active_prev)
+            .is_err());
+        assert!(backend.execute(MediaCommand::Poll, &active_prev).is_err());
+        assert!(backend
+            .execute(MediaCommand::SelectSession("spotify.exe".into()), &active_prev)
+            .is_err());
+
+        // Verify worker snapshot stays intact when EventPush / Poll returns Err
+        let err_worker = MediaWorker::spawn_with_handler(move |cmd, prev| match cmd {
+            MediaCommand::PlayPause => Ok(MediaState {
+                has_session: true,
+                title: "Resonance".to_string(),
+                artist: "HOME".to_string(),
+                source: "Spotify".to_string(),
+                is_playing: true,
+                active_session_id: "spotify.exe".to_string(),
+                ..prev.clone()
+            }),
+            MediaCommand::EventPush | MediaCommand::Poll => Err("transient RPC failure".into()),
+            _ => Ok(prev.clone()),
+        });
+        let seeded = err_worker
+            .dispatch_command(MediaCommand::PlayPause, Duration::from_secs(1))
+            .expect("seed active session");
+        assert!(seeded.has_session);
+        assert!(err_worker
+            .dispatch_command(MediaCommand::EventPush, Duration::from_secs(1))
+            .is_err());
+        let after_poll = err_worker.poll_and_get(Duration::from_secs(1));
+        assert!(after_poll.has_session);
+        assert_eq!(after_poll.title, "Resonance");
+    }
+
+    #[test]
+    fn active_session_media_props_error_propagates_without_corrupting_state() {
+        // Active session metadata read errors MUST propagate `Err` so `read_state_checked` never
+        // fabricates `has_session: false` or `title: source` on RPC disconnect / timeout.
+        let active_err: Result<Option<&str>, String> =
+            resolve_session_media_props(true, Err("WINRT_OP_TIMEOUT".to_string()));
+        assert!(active_err.is_err());
+
+        // Non-active summary session failures degrade gracefully to `Ok(None)`.
+        let inactive_err: Result<Option<&str>, String> =
+            resolve_session_media_props(false, Err("WINRT_OP_TIMEOUT".to_string()));
+        assert_eq!(inactive_err, Ok(None));
+
+        // Legitimate `Ok(props)` (including empty title/artist) stays `Ok(Some(...))`.
+        let empty_ok: Result<Option<(&str, &str)>, String> =
+            resolve_session_media_props(true, Ok(("", "")));
+        assert_eq!(empty_ok, Ok(Some(("", ""))));
+
+        // Worker snapshot stays intact when an active-session metadata read fails on EventPush.
+        let worker = MediaWorker::spawn_with_handler(move |cmd, prev| match cmd {
+            MediaCommand::PlayPause => Ok(MediaState {
+                has_session: true,
+                title: "Midnight City".to_string(),
+                artist: "M83".to_string(),
+                source: "Spotify".to_string(),
+                is_playing: true,
+                active_session_id: "spotify.exe".to_string(),
+                ..prev.clone()
+            }),
+            MediaCommand::EventPush => {
+                let _props = resolve_session_media_props::<(), String>(
+                    true,
+                    Err("Не удалось прочитать свойства медиа-сессии: timeout".to_string()),
+                )?;
+                Ok(MediaState::default())
+            }
+            _ => Ok(prev.clone()),
+        });
+        let seeded = worker
+            .dispatch_command(MediaCommand::PlayPause, Duration::from_secs(1))
+            .expect("seed active track");
+        assert_eq!(seeded.title, "Midnight City");
+        assert!(worker
+            .dispatch_command(MediaCommand::EventPush, Duration::from_secs(1))
+            .is_err());
+        let snap = worker.snapshot();
+        assert!(snap.has_session);
+        assert_eq!(snap.title, "Midnight City");
+        assert_eq!(snap.artist, "M83");
+    }
+
+    #[test]
+    fn session_subscription_failure_marks_backend_unsubscribed_until_cleared() {
+        assert!(is_smtc_subscription_healthy(true, true, false));
+        assert!(!is_smtc_subscription_healthy(true, true, true));
+        assert!(!is_smtc_subscription_healthy(true, false, false));
+        assert!(!is_smtc_subscription_healthy(false, true, false));
+
+        // Exercise real `WinrtSmtcBackend::is_subscribed()` transitions when SMTC manager is
+        // available on the host.
+        let com = ComGuard::init_mta();
+        assert!(com.is_usable());
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let pending = Arc::new(AtomicBool::new(false));
+        let mut backend = WinrtSmtcBackend::new(true, Some(tx), Some(pending));
+        if backend.ensure_manager().is_ok() {
+            assert!(
+                backend.is_subscribed(),
+                "healthy manager + token should report subscribed even with 0 sessions"
+            );
+            backend.session_subscription_failed = true;
+            assert!(
+                !backend.is_subscribed(),
+                "transient session MediaPropertiesChanged failure must flip is_subscribed() to false"
+            );
+            backend.unsubscribe_session();
+            assert!(!backend.session_subscription_failed);
+            assert!(
+                backend.is_subscribed(),
+                "clearing session_subscription_failed via unsubscribe_session() must recover is_subscribed()"
             );
         }
     }

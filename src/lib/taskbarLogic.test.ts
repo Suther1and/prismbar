@@ -12,7 +12,6 @@ import {
   buildBarContextMenuRequest,
   buildPinFromAppContext,
   buildPreviewFlyoutRequest,
-  buildVolumeOsdRequest,
   computeDockLogicalWidth,
   computeNaturalDockWidth,
   computeNextWheelVolume,
@@ -63,8 +62,6 @@ import {
   TELEMETRY_FLYOUT_WIDTH,
   TIMER_STORAGE_KEY,
   TIMER_UPDATED_EVENT,
-  VOLUME_OSD_HEIGHT,
-  VOLUME_OSD_WIDTH,
   WEATHER_FLYOUT_HEIGHT,
   WEATHER_FLYOUT_WIDTH,
   type AppContextPayload,
@@ -576,43 +573,39 @@ describe('Warm preview scrubbing, hover preemption & flyout payload builders', (
   });
 });
 
-describe('Volume OSD preemption vs open Quick Sound & wheel volume math', () => {
-  it('never opens OSD when Quick Sound or another interactive flyout is already open (AD-1)', () => {
+describe('Dedicated Volume OSD vs open Quick Sound & wheel volume math (AD-13)', () => {
+  it('suppresses duplicate OSD only when Quick Sound is open, while allowing OSD alongside unrelated flyouts', () => {
     expect(isSoundFlyoutActive('sound')).toBe(true);
     expect(isSoundFlyoutActive('quick')).toBe(true);
-    expect(isSoundFlyoutActive('osd')).toBe(false);
+    expect(isSoundFlyoutActive('tray')).toBe(false);
 
     expect(shouldOpenVolumeOsd('')).toBe(true);
     expect(shouldOpenVolumeOsd('preview')).toBe(true);
-    expect(shouldOpenVolumeOsd('osd')).toBe(true);
-
-    for (const active of ['sound', 'quick', 'tray', 'calendar', 'context_app', 'context_bar']) {
-      expect(shouldOpenVolumeOsd(active)).toBe(false);
+    for (const nonSound of ['tray', 'calendar', 'weather', 'battery', 'network', 'telemetry', 'context_app', 'context_bar']) {
+      expect(shouldOpenVolumeOsd(nonSound)).toBe(true);
+    }
+    for (const sound of ['sound', 'quick']) {
+      expect(shouldOpenVolumeOsd(sound)).toBe(false);
     }
 
-    const inPlace = planSoundFeedbackAction('sound', 72, false, 640, 'primary');
-    expect(inPlace).toEqual({ openOsd: false, volume: 72, muted: false, req: null });
+    const inPlace = planSoundFeedbackAction('sound', 72, false);
+    expect(inPlace).toEqual({ openOsd: false, volume: 72, muted: false });
 
-    const osdPlan = planSoundFeedbackAction('', 72, false, 640, 'secondary');
-    expect(osdPlan.openOsd).toBe(true);
-    expect(osdPlan.req).toEqual({
-      kind: 'osd',
-      anchorXLogical: 640,
-      anchorInTaskbar: true,
-      width: VOLUME_OSD_WIDTH,
-      height: VOLUME_OSD_HEIGHT,
-      noActivate: true,
-      monitor: 'secondary',
-      payload: { volume: 72, muted: false },
-    });
+    const osdPlan = planSoundFeedbackAction('tray', 72, false);
+    expect(osdPlan).toEqual({ openOsd: true, volume: 72, muted: false });
   });
 
   it('clamps OSD volume and computes mouse-wheel steps cleanly', () => {
-    const clampedHigh = buildVolumeOsdRequest(140, false, 300, 'primary');
-    expect(clampedHigh.payload).toEqual({ volume: 100, muted: false });
-
-    const clampedLow = buildVolumeOsdRequest(-15, true, 300, 'primary');
-    expect(clampedLow.payload).toEqual({ volume: 0, muted: true });
+    expect(planSoundFeedbackAction('', 140, false)).toEqual({
+      openOsd: true,
+      volume: 100,
+      muted: false,
+    });
+    expect(planSoundFeedbackAction('', -15, true)).toEqual({
+      openOsd: true,
+      volume: 0,
+      muted: true,
+    });
 
     expect(computeNextWheelVolume(40, -120)).toBe(44);
     expect(computeNextWheelVolume(40, 120)).toBe(36);
@@ -720,8 +713,8 @@ describe('Taskbar optional widgets: weather, peripheral batteries, mini telemetr
 
     expect(isInteractiveFlyoutActive('weather')).toBe(true);
     expect(isInteractiveFlyoutActive('battery')).toBe(true);
-    expect(shouldOpenVolumeOsd('weather')).toBe(false);
-    expect(shouldOpenVolumeOsd('battery')).toBe(false);
+    expect(shouldOpenVolumeOsd('weather')).toBe(true);
+    expect(shouldOpenVolumeOsd('battery')).toBe(true);
 
     const running = makeRunningItem();
     expect(shouldTriggerPreviewHover(running, false, 'weather')).toBe(false);
@@ -858,8 +851,8 @@ describe('V3.2 Taskbar widgets zone, network/media/timer formatters & network/te
 
     expect(isInteractiveFlyoutActive('network')).toBe(true);
     expect(isInteractiveFlyoutActive('telemetry')).toBe(true);
-    expect(shouldOpenVolumeOsd('network')).toBe(false);
-    expect(shouldOpenVolumeOsd('telemetry')).toBe(false);
+    expect(shouldOpenVolumeOsd('network')).toBe(true);
+    expect(shouldOpenVolumeOsd('telemetry')).toBe(true);
 
     const running = makeRunningItem();
     expect(shouldTriggerPreviewHover(running, false, 'network')).toBe(false);

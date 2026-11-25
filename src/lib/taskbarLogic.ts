@@ -67,8 +67,6 @@ export const PREVIEW_MAX_VISIBLE_CARDS = 4;
 export const PREVIEW_CARD_HEIGHT = 172;
 export const TASKBAR_LAUNCH_HOP_MS = 880;
 
-export const VOLUME_OSD_WIDTH = 184;
-export const VOLUME_OSD_HEIGHT = 42;
 export const SOUND_FLYOUT_WIDTH = 336;
 export const SOUND_FLYOUT_INITIAL_HEIGHT = 340;
 export const CALENDAR_FLYOUT_WIDTH = 310;
@@ -531,16 +529,10 @@ export function formatSoundNetworkTooltip(
   return `${netPart} · ${soundPart}`;
 }
 
-export interface VolumeOsdPayload {
-  volume: number;
-  muted: boolean;
-}
-
 export interface SoundFeedbackPlan {
   openOsd: boolean;
   volume: number;
   muted: boolean;
-  req: FlyoutRequest | null;
 }
 
 export function isSoundFlyoutActive(activeFlyout: string): boolean {
@@ -548,13 +540,15 @@ export function isSoundFlyoutActive(activeFlyout: string): boolean {
 }
 
 /**
- * Per AD-1 preemption: floating Volume OSD must NEVER overwrite an already-open Quick Sound
- * flyout (which updates live in place) or any other interactive click flyout.
+ * Per AD-13 superseding AD-1 `FlyoutKind::Osd`:
+ * - When the Quick Sound flyout is already open, taskbar wheel / middle-click updates it live in
+ *   place without spawning a duplicate `osd` capsule.
+ * - Unrelated interactive flyouts (`tray`, `calendar`, `weather`, `battery`, `network`,
+ *   `telemetry`, context menus) stay open untouched while the dedicated non-activating `osd`
+ *   overlay displays independently without preemption.
  */
 export function shouldOpenVolumeOsd(activeFlyout: string): boolean {
-  if (isSoundFlyoutActive(activeFlyout)) return false;
-  if (isInteractiveFlyoutActive(activeFlyout)) return false;
-  return true;
+  return !isSoundFlyoutActive(activeFlyout);
 }
 
 export function computeNextWheelVolume(currentVolume: number, deltaY: number, step = 4): number {
@@ -563,50 +557,16 @@ export function computeNextWheelVolume(currentVolume: number, deltaY: number, st
   return Math.max(0, Math.min(100, safeCurrent + delta));
 }
 
-export function buildVolumeOsdRequest(
-  volume: number,
-  muted: boolean,
-  anchorXLogical: number,
-  monitor: TaskbarMonitor,
-): FlyoutRequest {
-  const clampedVolume = Math.max(0, Math.min(100, Math.round(Number.isFinite(volume) ? volume : 0)));
-  const payload: VolumeOsdPayload = {
-    volume: clampedVolume,
-    muted,
-  };
-  return {
-    kind: 'osd',
-    anchorXLogical,
-    anchorInTaskbar: true,
-    width: VOLUME_OSD_WIDTH,
-    height: VOLUME_OSD_HEIGHT,
-    noActivate: true,
-    monitor,
-    payload,
-  };
-}
-
 export function planSoundFeedbackAction(
   activeFlyout: string,
   nextVolume: number,
   nextMuted: boolean,
-  anchorXLogical: number,
-  monitor: TaskbarMonitor,
 ): SoundFeedbackPlan {
   const volume = Math.max(0, Math.min(100, Math.round(Number.isFinite(nextVolume) ? nextVolume : 0)));
-  if (!shouldOpenVolumeOsd(activeFlyout)) {
-    return {
-      openOsd: false,
-      volume,
-      muted: nextMuted,
-      req: null,
-    };
-  }
   return {
-    openOsd: true,
+    openOsd: shouldOpenVolumeOsd(activeFlyout),
     volume,
     muted: nextMuted,
-    req: buildVolumeOsdRequest(volume, nextMuted, anchorXLogical, monitor),
   };
 }
 

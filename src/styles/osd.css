@@ -1,0 +1,340 @@
+/* ==========================================================================
+   PrismBar 2.0 — System OSD Overlays (`AD-13`, `DESIGN.md`, `EXPERIENCE.md`)
+   Dedicated non-activating click-through Architectural Obsidian capsule:
+   - Standard indicators: 248x48px capsule + 16px gutter (280x80px window)
+   - Media with mini cover art: 288x56px capsule + 16px gutter (320x88px window)
+   - Strictly GPU `transform` (`scaleX` / `translate3d`) + `opacity` motion
+   - Strictly `pointer-events: none`, `>= 11px` floor, zero emoji, zero glow slop
+   ========================================================================== */
+
+.osd-root {
+  width: 100vw;
+  height: 100vh;
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  color-scheme: dark;
+  font-family: var(--font-ui);
+}
+
+.osd-capsule {
+  width: 248px;
+  height: 48px;
+  padding: 0 14px;
+  border-radius: var(--radius-lg, 12px);
+  background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
+  border: 1px solid var(--border-strong, rgba(244, 244, 246, 0.155));
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.56),
+    0 6px 14px rgba(0, 0, 0, 0.48),
+    var(--bevel-inset-highlight, inset 0 1px 0 rgba(255, 255, 255, 0));
+  color: var(--ink-primary, #f4f4f6);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  pointer-events: none;
+  will-change: transform, opacity;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity calc(140ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform calc(180ms * var(--motion-duration-scale, 1)) var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
+  animation: osdEnterBottom calc(180ms * var(--motion-duration-scale, 1))
+    var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+.osd-capsule[data-edge="top"] {
+  animation-name: osdEnterTop;
+}
+
+.osd-capsule[data-phase="exiting"] {
+  animation: none;
+  opacity: 0;
+  transform: translate3d(0, 5px, 0) scale(0.98);
+  transition:
+    opacity calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.osd-capsule[data-edge="top"][data-phase="exiting"] {
+  transform: translate3d(0, -5px, 0) scale(0.98);
+}
+
+.osd-capsule.is-media {
+  width: 288px;
+  height: 56px;
+  padding: 0 12px;
+  gap: 10px;
+}
+
+@keyframes osdEnterBottom {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes osdEnterTop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.osd-icon {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--ink-primary, #f4f4f6);
+  transition: color calc(120ms * var(--motion-duration-scale, 1)) ease;
+}
+
+.osd-icon.is-active {
+  color: var(--accent, #d95826);
+}
+
+.osd-capsule.is-muted .osd-icon {
+  color: var(--danger, #d95555);
+}
+
+/* Volume / Brightness GPU scaleX bar (NEVER animates width) */
+.osd-bar-track {
+  flex: 1;
+  min-width: 0;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--bg-surface-3, #282831);
+  overflow: hidden;
+}
+
+.osd-bar-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--accent, #d95826);
+  transform-origin: left center;
+  will-change: transform;
+  transition:
+    transform calc(135ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color calc(135ms * var(--motion-duration-scale, 1)) ease;
+}
+
+.osd-bar-fill.is-muted {
+  background: var(--danger, #d95555);
+}
+
+.osd-readout {
+  min-width: 38px;
+  text-align: right;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  color: var(--ink-primary, #f4f4f6);
+}
+
+.osd-readout.is-muted {
+  color: var(--danger-ink, #fca5a5);
+}
+
+/* Layout & Lock Keys text + matte badge */
+.osd-label {
+  flex: 1;
+  min-width: 0;
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 500;
+  line-height: 1.32;
+  color: var(--ink-primary, #f4f4f6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.osd-keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-strong, rgba(244, 244, 246, 0.155));
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 600;
+  color: var(--ink-primary, #f4f4f6);
+  flex-shrink: 0;
+}
+
+.osd-state-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs, 6px);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.osd-state-pill.is-on {
+  background: var(--accent-soft, rgba(217, 88, 38, 0.14));
+  border: 1px solid var(--accent-border, rgba(217, 88, 38, 0.36));
+  color: var(--ink-primary, #f4f4f6);
+}
+
+.osd-state-pill.is-off {
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  color: var(--ink-muted, #9494a3);
+}
+
+/* Media track capsule with 36x36px mini cover art */
+.osd-media-art {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-sm, 8px);
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  background: var(--bg-surface-2, #1f1f26);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.osd-media-cover {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.osd-media-art-fallback {
+  width: 100%;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-secondary, #a6a6b2);
+}
+
+.osd-media-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.osd-media-title {
+  font-size: max(11px, calc(12px * var(--font-scale, 1)));
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink-primary, #f4f4f6);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.osd-media-sub {
+  font-size: max(11px, calc(11px * var(--font-scale, 1)));
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--ink-secondary, #a6a6b2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.osd-media-state {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--bg-surface-2, #1f1f26);
+  border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  color: var(--ink-muted, #9494a3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.osd-media-state.is-playing {
+  color: var(--accent, #d95826);
+  border-color: var(--accent-border, rgba(217, 88, 38, 0.36));
+  background: var(--accent-soft, rgba(217, 88, 38, 0.14));
+}
+
+/* Motion profiles, prefers-reduced-motion & hidden window pause (AD-9 §5, EXPERIENCE.md) */
+:root[data-motion="none"] .osd-capsule,
+:root[data-motion="none"] .osd-capsule[data-phase],
+:root[data-motion="none"] .osd-bar-fill {
+  animation: none !important;
+  transition: none !important;
+}
+
+:root[data-motion="none"] .osd-capsule[data-phase] {
+  transform: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .osd-capsule,
+  .osd-capsule[data-edge="top"] {
+    animation-name: osdReducedFadeIn !important;
+    animation-duration: 80ms !important;
+    transition: opacity 80ms ease !important;
+    transform: none !important;
+  }
+
+  .osd-capsule[data-phase="exiting"],
+  .osd-capsule[data-edge="top"][data-phase="exiting"] {
+    animation: none !important;
+    transform: none !important;
+    transition: opacity 80ms ease !important;
+  }
+
+  .osd-bar-fill {
+    transition: none !important;
+  }
+}
+
+@keyframes osdReducedFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+:root[data-window-hidden="true"] .osd-capsule,
+:root[data-window-hidden="true"] .osd-capsule * {
+  animation-play-state: paused !important;
+  transition: none !important;
+}

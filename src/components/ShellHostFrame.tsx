@@ -19,6 +19,7 @@ import {
 import { DESKTOP_HOST_META, RESIZE_HANDLES } from '../lib/shellHostLogic';
 import { CloseWindowIcon, PaletteIcon } from './Icons';
 import { AltTabView } from './overlays/AltTabView';
+import { OsdView } from './overlays/OsdView';
 
 export interface ShellHostFrameProps {
   label: DesktopWindowLabel;
@@ -369,37 +370,7 @@ export const OverlayHostView: React.FC<{ label: OverlayWindowLabel }> = ({ label
   }
 
   if (label === 'osd') {
-    return (
-      <div className="shell-overlay-root shell-osd-root" data-shell-window="osd">
-        <div className="shell-osd-pill" role="status" aria-live="polite" aria-label="Системный индикатор">
-          <span className="shell-osd-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-              <path
-                d="M3 6.2H5.8L9.5 3.2V12.8L5.8 9.8H3V6.2Z"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M11.6 5.6C12.5 6.8 12.5 9.2 11.6 10.4"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-              />
-            </svg>
-          </span>
-          <div className="shell-osd-body">
-            <div className="shell-osd-row">
-              <span className="shell-osd-label">Громкость</span>
-              <span className="shell-osd-val">64%</span>
-            </div>
-            <div className="shell-osd-track">
-              <div className="shell-osd-fill" />
-            </div>
-          </div>
-        </div>
-      </div>
-    );
+    return <OsdView />;
   }
 
   return (

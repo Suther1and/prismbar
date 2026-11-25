@@ -23,7 +23,6 @@ export interface FlyoutAnimState {
 export const FLYOUT_EXIT_MS = 105;
 export const CONTEXT_FLYOUT_EXIT_MS = 95;
 export const PREVIEW_LEAVE_COMMAND = 'close_preview_if_outside' as const;
-export const OSD_AUTO_CLOSE_MS = 1100;
 export const PREVIEW_CARD_CLOSE_MS = 105;
 export const AUDIO_PEAK_POLL_MS = 130;
 export const FLYOUT_ROOT_PAD_LOGICAL = 16;
@@ -73,19 +72,11 @@ function computeScrubDirection(prevAnchorX: number, nextAnchorX: number): -1 | 0
 /**
  * Transitions flyout immediately into `'open'` with an incremented `renderSeq` so CSS `@keyframes flyIn`
  * plays cleanly from frame 0 on every cold open or kind switch (including rapid reopen cancelling an exit).
- * - Consecutive `'osd'` updates update in place without bumping `renderSeq`.
  * - Consecutive `'preview'` scrubs keep `.flyout-card` mounted (no vertical re-bounce!),
  *   bumping `scrubSeq` with directional `scrubDir` when moving across taskbar apps.
  */
 export function reduceFlyoutShow(state: FlyoutAnimState, req: FlyoutRequest): FlyoutAnimState {
   const isLive = state.phase === 'open';
-
-  if (req.kind === 'osd' && state.req?.kind === 'osd' && isLive) {
-    return {
-      ...state,
-      req,
-    };
-  }
 
   if (req.kind === 'preview' && state.req?.kind === 'preview' && isLive) {
     const prevKey = extractPreviewGroupKey(state.req);

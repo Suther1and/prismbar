@@ -803,6 +803,79 @@ pub struct AltTabSettingsPatch {
     pub compact_mode: Option<bool>,
 }
 
+fn default_osd_enabled_true() -> bool {
+    true
+}
+
+fn default_osd_position() -> String {
+    "bottom-center".to_string()
+}
+
+pub fn normalize_osd_position(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top-center" => "top-center".to_string(),
+        "top-right" => "top-right".to_string(),
+        "bottom-right" => "bottom-right".to_string(),
+        _ => "bottom-center".to_string(),
+    }
+}
+
+/// Persisted behavioral preferences for PrismBar's dedicated non-activating System OSD overlays (`AD-13`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OsdSettings {
+    #[serde(default = "default_osd_enabled_true")]
+    pub enabled: bool,
+    #[serde(default = "default_osd_enabled_true")]
+    pub volume: bool,
+    #[serde(default = "default_osd_enabled_true")]
+    pub brightness: bool,
+    #[serde(default = "default_osd_enabled_true")]
+    pub layout: bool,
+    #[serde(default = "default_osd_enabled_true")]
+    pub lock_keys: bool,
+    #[serde(default = "default_osd_enabled_true")]
+    pub media: bool,
+    #[serde(default = "default_osd_position")]
+    pub position: String,
+}
+
+impl Default for OsdSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: true,
+            brightness: true,
+            layout: true,
+            lock_keys: true,
+            media: true,
+            position: default_osd_position(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OsdSettingsPatch {
+    pub enabled: Option<bool>,
+    pub volume: Option<bool>,
+    pub brightness: Option<bool>,
+    pub layout: Option<bool>,
+    pub lock_keys: Option<bool>,
+    pub media: Option<bool>,
+    pub position: Option<String>,
+}
+
+pub fn normalize_osd_settings(settings: &mut OsdSettings) -> bool {
+    let norm_pos = normalize_osd_position(&settings.position);
+    if settings.position != norm_pos {
+        settings.position = norm_pos;
+        true
+    } else {
+        false
+    }
+}
+
 pub const TM_POLL_INTERVAL_DEFAULT_MS: u32 = 1000;
 
 fn default_tm_repeat_press_hides() -> bool {
@@ -1470,6 +1543,33 @@ pub fn set_alttab_settings(cfg: &mut TestBarConfig, patch: AltTabSettingsPatch) 
     changed
 }
 
+pub fn set_osd_settings(cfg: &mut TestBarConfig, patch: OsdSettingsPatch) -> bool {
+    let before = cfg.osd.clone();
+    if let Some(v) = patch.enabled {
+        cfg.osd.enabled = v;
+    }
+    if let Some(v) = patch.volume {
+        cfg.osd.volume = v;
+    }
+    if let Some(v) = patch.brightness {
+        cfg.osd.brightness = v;
+    }
+    if let Some(v) = patch.layout {
+        cfg.osd.layout = v;
+    }
+    if let Some(v) = patch.lock_keys {
+        cfg.osd.lock_keys = v;
+    }
+    if let Some(v) = patch.media {
+        cfg.osd.media = v;
+    }
+    if let Some(v) = patch.position {
+        cfg.osd.position = normalize_osd_position(&v);
+    }
+    normalize_osd_settings(&mut cfg.osd);
+    cfg.osd != before
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TestBarConfig {
@@ -1541,6 +1641,8 @@ pub struct TestBarConfig {
     pub hotkeys: HotkeySettings,
     #[serde(default)]
     pub alttab: AltTabSettings,
+    #[serde(default)]
+    pub osd: OsdSettings,
     #[serde(default)]
     pub explorer: ExplorerSessionConfig,
     #[serde(default)]
@@ -3126,6 +3228,9 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
         cfg.mac_terminal_app = desired_mac_term.to_string();
         changed = true;
     }
+    if normalize_osd_settings(&mut cfg.osd) {
+        changed = true;
+    }
 
     changed
 }
@@ -3826,6 +3931,7 @@ impl Default for TestBarConfig {
             shell_windows: HashMap::new(),
             hotkeys: HotkeySettings::default(),
             alttab: AltTabSettings::default(),
+            osd: OsdSettings::default(),
             explorer: ExplorerSessionConfig::default(),
             task_manager: TaskManagerSettings::default(),
         }
@@ -6257,6 +6363,72 @@ mod tests {
     const DEFAULT_SPACES_COUNT: usize = 3;
     #[cfg(not(target_os = "macos"))]
     const DEFAULT_SPACES_COUNT: usize = 4;
+
+    #[test]
+    fn osd_settings_defaults_atomic_patch_and_position_normalization() {
+        let mut cfg = TestBarConfig::default();
+        assert!(cfg.osd.enabled);
+        assert!(cfg.osd.volume);
+        assert!(cfg.osd.brightness);
+        assert!(cfg.osd.layout);
+        assert!(cfg.osd.lock_keys);
+        assert!(cfg.osd.media);
+        assert_eq!(cfg.osd.position, "bottom-center");
+
+        assert_eq!(normalize_osd_position("top-center"), "top-center");
+        assert_eq!(normalize_osd_position(" TOP-RIGHT "), "top-right");
+        assert_eq!(normalize_osd_position("bottom-right"), "bottom-right");
+        assert_eq!(normalize_osd_position("bottom-center"), "bottom-center");
+        assert_eq!(normalize_osd_position("invalid-corner"), "bottom-center");
+
+        // Atomic partial patch updates only specified fields and clamps unknown position
+        assert!(set_osd_settings(
+            &mut cfg,
+            OsdSettingsPatch {
+                brightness: Some(false),
+                media: Some(false),
+                position: Some("top-right".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(cfg.osd.enabled);
+        assert!(cfg.osd.volume);
+        assert!(!cfg.osd.brightness);
+        assert!(cfg.osd.layout);
+        assert!(cfg.osd.lock_keys);
+        assert!(!cfg.osd.media);
+        assert_eq!(cfg.osd.position, "top-right");
+
+        // Idempotent re-apply reports no change
+        assert!(!set_osd_settings(
+            &mut cfg,
+            OsdSettingsPatch {
+                position: Some("TOP-RIGHT".into()),
+                ..Default::default()
+            }
+        ));
+
+        // Unknown position clamps safely to bottom-center
+        assert!(set_osd_settings(
+            &mut cfg,
+            OsdSettingsPatch {
+                position: Some("middle-left".into()),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(cfg.osd.position, "bottom-center");
+
+        // Partial legacy JSON deserialization preserves safe defaults
+        let parsed: OsdSettings =
+            serde_json::from_str(r#"{"volume":false,"position":"top-center"}"#).unwrap();
+        assert!(parsed.enabled);
+        assert!(!parsed.volume);
+        assert!(parsed.brightness);
+        assert!(parsed.layout);
+        assert!(parsed.lock_keys);
+        assert!(parsed.media);
+        assert_eq!(parsed.position, "top-center");
+    }
 
     #[test]
     fn shell_window_bounds_and_hotkey_settings_persist_clamp_and_validate() {

@@ -1057,7 +1057,7 @@ function useSpaceWidgetCards({
       scheduleThrottledAudioIpc(
         '__master__',
         () => {
-          ipc<AudioState>('set_master_volume', { volume: nextVol, muted: nextMuted })
+          ipc<AudioState>('set_master_volume', { volume: nextVol, muted: nextMuted, showOsd: false })
             .then((nextState) => {
               if (
                 audioReqSeqRef.current.get('__master__') === reqSeq &&

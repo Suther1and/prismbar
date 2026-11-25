@@ -1561,7 +1561,8 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
   color: var(--t2); font-family: inherit; text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 2px;
   transition: background-color 120ms ease, border-color 140ms ease, color 120ms ease;
 }
-.set-seg-card:hover { border-color: var(--stroke-hi); color: var(--t1); }
+.set-seg-card:hover:not(:disabled) { border-color: var(--stroke-hi); color: var(--t1); }
+.set-seg-card:disabled { opacity: 0.45; cursor: default; }
 .set-seg-card.active { background: rgba(var(--accent-rgb), 0.16); border-color: rgba(var(--accent-rgb), 0.54); color: #fff; }
 .set-seg-title { font-size: 12px; font-weight: 600; }
 .set-seg-hint { font-size: 10px; color: var(--t3); line-height: 1.25; }
@@ -1739,19 +1740,6 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
 .tray-ctx-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 3px 8px 5px; }
 .tray-ctx-close { width: 20px; height: 20px; border-radius: var(--radius-xs, 6px); border: none; background: transparent; color: var(--t2); display: flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; }
 .tray-ctx-close:hover { background: var(--bg-surface-2); color: var(--t1); }
-
-/* --- Floating Capsule Volume OSD (DESIGN.md: --radius-lg, zero neon glow) --- */
-.osd-card { width: 184px; height: 42px; border-radius: var(--radius-lg, 12px); padding: 0 14px; flex-direction: row; align-items: center; gap: 10px; }
-.osd-ic { color: var(--t1); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
-.osd-card.muted .osd-ic { color: var(--danger); }
-.osd-track { flex: 1; height: 4px; border-radius: 99px; background: var(--bg-surface-3); overflow: hidden; }
-.osd-fill {
-  width: 100%; height: 100%; border-radius: 99px; background: var(--accent);
-  transform-origin: left center; transform: scaleX(var(--vol-pct, 1)); transition: transform 95ms var(--spring), background-color 120ms ease;
-}
-.osd-card.muted .osd-fill { background: var(--danger); }
-.osd-val { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--t1); min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
-.osd-card.muted .osd-val { color: var(--danger-ink); }
 
 /* --- Quick Sound & Per-App Mixer Flyout (336px, Zero Bottom Spill!) --- */
 .qs-card { width: 336px; border-radius: var(--radius-lg, 12px); padding: 12px; }

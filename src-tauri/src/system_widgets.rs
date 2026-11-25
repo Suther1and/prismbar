@@ -4,16 +4,28 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::core::{BSTR, GUID, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR,
+};
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, BOOL, ERROR_SUCCESS, E_UNEXPECTED, FILETIME, HANDLE, HGLOBAL, HWND,
     LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoSetProxyBlanket, CoTaskMemFree, CLSCTX_INPROC_SERVER, EOAC_NONE,
+    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Wmi::{
+    IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -1211,8 +1223,8 @@ unsafe fn resolve_layout_target_hwnd() -> HWND {
 }
 
 /// Tracks the last non-TestBar foreground window (including UWP `CoreWindow`) and returns
-/// its live keyboard layout (`"RU"`, `"EN"`, etc.).
-pub fn get_keyboard_layout_code() -> String {
+/// `(target_hwnd, layout_code)` (`"RU"`, `"EN"`, etc.) for same-window OSD layout heuristics (`AD-13`).
+pub fn get_keyboard_layout_with_hwnd() -> (isize, String) {
     unsafe {
         let target = resolve_layout_target_hwnd();
         let tid = if target.0.is_null() {
@@ -1221,8 +1233,281 @@ pub fn get_keyboard_layout_code() -> String {
             GetWindowThreadProcessId(target, None)
         };
         let hkl = GetKeyboardLayout(tid);
-        lang_id_to_layout_code(hkl.0 as usize).to_string()
+        (target.0 as isize, lang_id_to_layout_code(hkl.0 as usize).to_string())
     }
+}
+
+/// Tracks the last non-TestBar foreground window (including UWP `CoreWindow`) and returns
+/// its live keyboard layout (`"RU"`, `"EN"`, etc.).
+pub fn get_keyboard_layout_code() -> String {
+    get_keyboard_layout_with_hwnd().1
+}
+
+/// Pure heuristic deciding whether a keyboard layout change should display the Layout OSD (`AD-13`).
+/// - Initial startup baseline (`prev_code` empty) NEVER flashes OSD.
+/// - Same-window layout change (`prev_hwnd == cur_hwnd != 0`) or recent explicit switch chord
+///   (`Alt+Shift` / `Ctrl+Shift` / `Win+Space` within 450 ms) shows OSD.
+/// - Cross-window focus switches update the taskbar indicator ONLY without OSD spam.
+pub fn should_trigger_layout_osd(
+    prev_hwnd: isize,
+    prev_code: &str,
+    cur_hwnd: isize,
+    cur_code: &str,
+    hint_recent: bool,
+) -> bool {
+    let prev = prev_code.trim();
+    let cur = cur_code.trim();
+    if prev.is_empty() || cur.is_empty() || prev == cur {
+        return false;
+    }
+    if hint_recent {
+        return true;
+    }
+    prev_hwnd != 0 && cur_hwnd != 0 && prev_hwnd == cur_hwnd
+}
+
+// ======================= HARDWARE BRIGHTNESS (WMI PUSH + DXVA2 FALLBACK) =======================
+
+const RPC_C_AUTHN_WINNT: u32 = 10;
+const RPC_C_AUTHZ_NONE: u32 = 0;
+
+static BRIGHTNESS_WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+static BRIGHTNESS_WATCHER_STOP: AtomicBool = AtomicBool::new(false);
+
+unsafe fn set_wmi_proxy_blanket<P: windows::core::Param<windows::core::IUnknown>>(proxy: P) {
+    let _ = CoSetProxyBlanket(
+        proxy,
+        RPC_C_AUTHN_WINNT,
+        RPC_C_AUTHZ_NONE,
+        PCWSTR::null(),
+        RPC_C_AUTHN_LEVEL_CALL,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
+        None,
+        EOAC_NONE,
+    );
+}
+
+fn connect_wmi_root_wmi() -> Option<IWbemServices> {
+    unsafe {
+        let locator: IWbemLocator =
+            CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
+        let services = locator
+            .ConnectServer(
+                &BSTR::from(r"root\WMI"),
+                &BSTR::new(),
+                &BSTR::new(),
+                &BSTR::new(),
+                0,
+                &BSTR::new(),
+                None,
+            )
+            .ok()?;
+        set_wmi_proxy_blanket(&services);
+        Some(services)
+    }
+}
+
+fn brightness_variant_to_u32(v: &VARIANT) -> Option<u32> {
+    if let Ok(val) = u32::try_from(v) {
+        return Some(val);
+    }
+    if let Ok(val) = i32::try_from(v) {
+        return (val >= 0).then_some(val as u32);
+    }
+    if let Ok(s) = BSTR::try_from(v) {
+        return s.to_string().trim().parse::<u32>().ok();
+    }
+    v.to_string().trim().parse::<u32>().ok()
+}
+
+unsafe fn query_wmi_current_brightness(services: &IWbemServices) -> Option<u32> {
+    let enumerator = services
+        .ExecQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from("SELECT CurrentBrightness FROM WmiMonitorBrightness"),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )
+        .ok()?;
+    set_wmi_proxy_blanket(&enumerator);
+    let mut objects = [None; 1];
+    let mut returned = 0u32;
+    let hr = enumerator.Next(WBEM_INFINITE, &mut objects, &mut returned);
+    if hr.is_err() || returned == 0 {
+        return None;
+    }
+    let obj = objects[0].take()?;
+    let prop = wide("CurrentBrightness");
+    let mut val = VARIANT::default();
+    if obj
+        .Get(PCWSTR(prop.as_ptr()), 0, &mut val, None, None)
+        .is_ok()
+    {
+        return brightness_variant_to_u32(&val).map(|p| p.min(100));
+    }
+    None
+}
+
+/// Pure normalizer for DXVA2 `GetMonitorBrightness(min, cur, max)` into `0..=100%`.
+pub fn normalize_dxva2_brightness(min: u32, cur: u32, max: u32) -> Option<u32> {
+    if max <= min {
+        return None;
+    }
+    let clamped = cur.clamp(min, max);
+    let span = (max - min) as f64;
+    let pct = (((clamped - min) as f64 / span) * 100.0).round() as u32;
+    Some(pct.min(100))
+}
+
+struct PhysicalMonitorsGuard(Vec<PHYSICAL_MONITOR>);
+
+impl Drop for PhysicalMonitorsGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            unsafe {
+                let _ = DestroyPhysicalMonitors(&self.0);
+            }
+        }
+    }
+}
+
+fn read_dxva2_brightness_pct(hmonitor_raw: isize) -> Option<u32> {
+    if hmonitor_raw == 0 {
+        return None;
+    }
+    unsafe {
+        let hmon = HMONITOR(hmonitor_raw as *mut _);
+        let mut count = 0u32;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).is_err() || count == 0 {
+            return None;
+        }
+        let capped = (count as usize).min(16);
+        let mut monitors = vec![PHYSICAL_MONITOR::default(); capped];
+        if GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).is_err() {
+            return None;
+        }
+        let guard = PhysicalMonitorsGuard(monitors);
+        for pm in &guard.0 {
+            let mut min = 0u32;
+            let mut cur = 0u32;
+            let mut max = 0u32;
+            if GetMonitorBrightness(pm.hPhysicalMonitor, &mut min, &mut cur, &mut max) != 0 {
+                if let Some(pct) = normalize_dxva2_brightness(min, cur, max) {
+                    return Some(pct);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Reads display brightness (`0..=100%`) on demand: tries WMI `WmiMonitorBrightness` (internal
+/// laptop panels) via RAII `ComGuard::init_mta()`, falling back to DXVA2 `GetMonitorBrightness`
+/// for DDC/CI external monitors (`AD-5`, `AD-13`).
+pub fn read_display_brightness_pct(hmonitor_raw: isize) -> Option<u32> {
+    let wmi_pct = {
+        let com = crate::windows_tracker::ComGuard::init_mta();
+        if com.is_usable() {
+            // Drop all WMI COM interfaces before `com` calls `CoUninitialize()` (AD-5).
+            connect_wmi_root_wmi().and_then(|svc| unsafe { query_wmi_current_brightness(&svc) })
+        } else {
+            None
+        }
+    };
+    let resolved_hmon = if hmonitor_raw == 0 {
+        crate::win_shell::active_monitor_hmonitor()
+    } else {
+        hmonitor_raw
+    };
+    wmi_pct.or_else(|| read_dxva2_brightness_pct(resolved_hmon))
+}
+
+/// Starts a zero-idle-CPU WMI `WmiMonitorBrightnessEvent` push watcher (`AD-5`, `AD-13`).
+/// On desktop systems without internal WMI backlight support, the probe fails immediately and
+/// the thread exits cleanly with zero errors and zero polling.
+pub fn start_brightness_watcher<F>(on_change: F)
+where
+    F: Fn(u32) + Send + Sync + 'static,
+{
+    if BRIGHTNESS_WATCHER_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    BRIGHTNESS_WATCHER_STOP.store(false, Ordering::SeqCst);
+
+    let _ = std::thread::Builder::new()
+        .name("prismbar-brightness-wmi".to_string())
+        .spawn(move || {
+            struct RunningGuard;
+            impl Drop for RunningGuard {
+                fn drop(&mut self) {
+                    BRIGHTNESS_WATCHER_RUNNING.store(false, Ordering::SeqCst);
+                }
+            }
+            let _running = RunningGuard;
+            // Declare `ComGuard` BEFORE WMI COM objects so all interfaces drop before `CoUninitialize`.
+            let com = crate::windows_tracker::ComGuard::init_mta();
+            if !com.is_usable() {
+                return;
+            }
+            {
+                let Some(services) = connect_wmi_root_wmi() else {
+                    return;
+                };
+                // Desktop monitors without internal backlight return None -> exit immediately (0% CPU).
+                if unsafe { query_wmi_current_brightness(&services) }.is_none() {
+                    return;
+                }
+                let Ok(enumerator) = (unsafe {
+                    services.ExecNotificationQuery(
+                        &BSTR::from("WQL"),
+                        &BSTR::from("SELECT * FROM WmiMonitorBrightnessEvent"),
+                        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                        None,
+                    )
+                }) else {
+                    return;
+                };
+                unsafe {
+                    set_wmi_proxy_blanket(&enumerator);
+                }
+
+                let prop_w = wide("Brightness");
+                while !BRIGHTNESS_WATCHER_STOP.load(Ordering::Acquire) {
+                    let mut objects = [None; 1];
+                    let mut returned = 0u32;
+                    let hr = unsafe { enumerator.Next(500, &mut objects, &mut returned) };
+                    if BRIGHTNESS_WATCHER_STOP.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if hr.is_err() {
+                        break;
+                    }
+                    if returned == 0 {
+                        continue;
+                    }
+                    if let Some(obj) = objects[0].take() {
+                        let mut val = VARIANT::default();
+                        if unsafe {
+                            obj.Get(PCWSTR(prop_w.as_ptr()), 0, &mut val, None, None)
+                        }
+                        .is_ok()
+                        {
+                            if let Some(pct) = brightness_variant_to_u32(&val) {
+                                on_change(pct.min(100));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+}
+
+/// Signals the WMI brightness watcher thread to stop cleanly on shutdown/recovery.
+pub fn stop_brightness_watcher() {
+    BRIGHTNESS_WATCHER_STOP.store(true, Ordering::SeqCst);
 }
 
 pub fn switch_keyboard_layout() -> String {
@@ -4844,5 +5129,32 @@ mod tests {
         assert_eq!(resolve_winx_action("desktop"), Some(WinXActionSpec::ShowDesktop));
         assert_eq!(resolve_winx_action("reboot"), Some(WinXActionSpec::Power("reboot")));
         assert_eq!(resolve_winx_action("unknown_cmd"), None);
+    }
+
+    #[test]
+    fn layout_osd_heuristic_and_dxva2_brightness_normalizer() {
+        // Startup baseline (empty prev) never flashes OSD
+        assert!(!should_trigger_layout_osd(0, "", 100, "RU", false));
+        assert!(!should_trigger_layout_osd(0, "", 100, "RU", true));
+
+        // Unchanged code never triggers
+        assert!(!should_trigger_layout_osd(100, "RU", 100, "RU", true));
+
+        // Same-window layout switch triggers OSD even without hint
+        assert!(should_trigger_layout_osd(100, "EN", 100, "RU", false));
+
+        // Cross-window focus switch (different HWND, no chord hint) updates taskbar ONLY without OSD
+        assert!(!should_trigger_layout_osd(100, "EN", 200, "RU", false));
+
+        // Explicit chord hint (Alt+Shift / Ctrl+Shift / Win+Space) triggers even if transient popup shifted HWND
+        assert!(should_trigger_layout_osd(100, "EN", 200, "RU", true));
+
+        // DXVA2 brightness normalizer
+        assert_eq!(normalize_dxva2_brightness(0, 0, 100), Some(0));
+        assert_eq!(normalize_dxva2_brightness(0, 85, 100), Some(85));
+        assert_eq!(normalize_dxva2_brightness(20, 60, 100), Some(50));
+        assert_eq!(normalize_dxva2_brightness(0, 150, 100), Some(100));
+        assert_eq!(normalize_dxva2_brightness(50, 50, 50), None);
+        assert_eq!(normalize_dxva2_brightness(100, 50, 20), None);
     }
 }

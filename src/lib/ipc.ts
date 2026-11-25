@@ -225,6 +225,44 @@ export interface AltTabSettingsPatch {
   compactMode?: boolean;
 }
 
+export type OsdCategory = 'volume' | 'brightness' | 'layout' | 'lock_keys' | 'media';
+
+export type OsdPosition = 'bottom-center' | 'top-center' | 'top-right' | 'bottom-right';
+
+export interface OsdSettings {
+  enabled: boolean;
+  volume: boolean;
+  brightness: boolean;
+  layout: boolean;
+  lockKeys: boolean;
+  media: boolean;
+  position: OsdPosition;
+}
+
+export interface OsdSettingsPatch {
+  enabled?: boolean;
+  volume?: boolean;
+  brightness?: boolean;
+  layout?: boolean;
+  lockKeys?: boolean;
+  media?: boolean;
+  position?: OsdPosition;
+}
+
+export interface OsdPayload {
+  gen: number;
+  category: OsdCategory;
+  level?: number | null;
+  muted?: boolean;
+  label: string;
+  value?: string | null;
+  active?: boolean | null;
+  lockKey?: 'caps' | 'num' | string | null;
+  thumbnail?: string | null;
+  source?: string | null;
+  position?: OsdPosition;
+}
+
 export interface AltTabWindowItem {
   hwnd: number;
   pid: number;
@@ -601,6 +639,7 @@ export interface TestBarConfig {
   shellWindows?: Record<string, SavedWindowBounds>;
   hotkeys?: HotkeySettings;
   alttab?: AltTabSettings;
+  osd?: OsdSettings;
   explorer?: ExplorerSessionConfig;
   taskManager?: TaskManagerSettings;
   taskbarPins: PinItem[];
@@ -1205,7 +1244,6 @@ export type FlyoutKind =
   | 'context_app'
   | 'context_bar'
   | 'context_start'
-  | 'osd'
   | 'quick'
   | 'ctx_app'
   | 'ctx_taskbar'
@@ -2024,6 +2062,22 @@ export function setHotkeySettings(patch: HotkeySettingsPatch): Promise<TestBarCo
 
 export function setAltTabSettings(patch: AltTabSettingsPatch): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('set_alttab_settings', { patch });
+}
+
+export function getOsdState(): Promise<OsdPayload | null> {
+  return ipc<OsdPayload | null>('get_osd_state');
+}
+
+export function setOsdSettings(patch: OsdSettingsPatch): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('set_osd_settings', { patch });
+}
+
+export function closeOsd(): Promise<void> {
+  return ipc<void>('close_osd');
+}
+
+export function triggerOsdPreview(category: OsdCategory): Promise<void> {
+  return ipc<void>('trigger_osd_preview', { category });
 }
 
 export function getAltTabState(): Promise<AltTabSessionPayload> {

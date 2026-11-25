@@ -494,7 +494,8 @@
 :root[data-motion="none"] .hdr-overflow-pop[data-phase],
 :root[data-motion="none"] .hdr-widget-pop[data-phase],
 :root[data-motion="none"] .widget-config-pop[data-phase],
-:root[data-motion="none"] .weather-hdr-pop[data-phase] {
+:root[data-motion="none"] .weather-hdr-pop[data-phase],
+:root[data-motion="none"] .osd-capsule[data-phase] {
   transform: none !important;
 }
 
@@ -548,7 +549,8 @@
   .hdr-overflow-pop[data-phase],
   .hdr-widget-pop[data-phase],
   .widget-config-pop[data-phase],
-  .weather-hdr-pop[data-phase] {
+  .weather-hdr-pop[data-phase],
+  .osd-capsule[data-phase] {
     transform: none !important;
   }
 

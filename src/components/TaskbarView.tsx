@@ -1285,18 +1285,8 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
     pointerDragCleanupRef.current = cleanup;
   };
 
-  const applyVolumeChange = (
-    el: HTMLElement,
-    nextVolume: number,
-    nextMuted: boolean,
-  ) => {
-    const plan = planSoundFeedbackAction(
-      activeFlyoutRef.current,
-      nextVolume,
-      nextMuted,
-      anchorX(el),
-      monitor,
-    );
+  const applyVolumeChange = (nextVolume: number, nextMuted: boolean) => {
+    const plan = planSoundFeedbackAction(activeFlyoutRef.current, nextVolume, nextMuted);
     setAudioMaster((prev) => ({
       available: prev?.available ?? true,
       masterVolume: plan.volume,
@@ -1304,10 +1294,11 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       micMuted: prev?.micMuted ?? false,
       defaultDeviceShortName: prev?.defaultDeviceShortName ?? '',
     }));
-    if (plan.openOsd && plan.req) {
-      ipc('open_flyout', { req: plan.req }).catch(() => {});
-    }
-    ipc<AudioState>('set_master_volume', { volume: plan.volume, muted: plan.muted })
+    ipc<AudioState>('set_master_volume', {
+      volume: plan.volume,
+      muted: plan.muted,
+      showOsd: plan.openOsd,
+    })
       .then((st) => setAudioMaster(audioStateToMaster(st)))
       .catch(() => {});
   };
@@ -1316,7 +1307,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
     e.preventDefault();
     const cur = audioMaster?.masterVolume ?? 0;
     const next = computeNextWheelVolume(cur, e.deltaY, 4);
-    applyVolumeChange(e.currentTarget, next, false);
+    applyVolumeChange(next, false);
   };
 
   const handleSoundAux = (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -1324,7 +1315,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       e.preventDefault();
       const curVol = audioMaster?.masterVolume ?? 0;
       const nextMute = !(audioMaster?.masterMuted ?? false);
-      applyVolumeChange(e.currentTarget, curVol, nextMute);
+      applyVolumeChange(curVol, nextMute);
     }
   };
 

@@ -14,9 +14,23 @@ pub const START_OPEN_FOCUS_GRACE_MS: u64 = 200;
 /// during which transient WebView2 `Focused(false)` jitter does not dismiss the flyout.
 pub const FLYOUT_OPEN_FOCUS_GRACE_MS: u64 = 160;
 
-/// Non-clipped logical shadow root padding for Start and Flyout transparent WebView2 windows (AD-1).
+/// Non-clipped logical shadow root padding for Start, Flyout, and OSD transparent WebView2 windows (AD-1 / AD-13).
 pub const START_ROOT_PAD_LOGICAL: f64 = 24.0;
 pub const FLYOUT_ROOT_PAD_LOGICAL: f64 = 16.0;
+pub const OSD_ROOT_PAD_LOGICAL: f64 = 16.0;
+pub const OSD_CAPSULE_WIDTH_LOGICAL: f64 = 248.0;
+pub const OSD_CAPSULE_HEIGHT_LOGICAL: f64 = 48.0;
+pub const OSD_WINDOW_WIDTH_LOGICAL: f64 = OSD_CAPSULE_WIDTH_LOGICAL + OSD_ROOT_PAD_LOGICAL * 2.0;
+pub const OSD_WINDOW_HEIGHT_LOGICAL: f64 = OSD_CAPSULE_HEIGHT_LOGICAL + OSD_ROOT_PAD_LOGICAL * 2.0;
+pub const OSD_MEDIA_CAPSULE_WIDTH_LOGICAL: f64 = 288.0;
+pub const OSD_MEDIA_CAPSULE_HEIGHT_LOGICAL: f64 = 56.0;
+pub const OSD_MEDIA_WINDOW_WIDTH_LOGICAL: f64 =
+    OSD_MEDIA_CAPSULE_WIDTH_LOGICAL + OSD_ROOT_PAD_LOGICAL * 2.0;
+pub const OSD_MEDIA_WINDOW_HEIGHT_LOGICAL: f64 =
+    OSD_MEDIA_CAPSULE_HEIGHT_LOGICAL + OSD_ROOT_PAD_LOGICAL * 2.0;
+pub const OSD_AUTO_HIDE_STANDARD_MS: u64 = 1400;
+pub const OSD_AUTO_HIDE_MEDIA_MS: u64 = 1800;
+pub const OSD_SCREEN_MARGIN_LOGICAL: f64 = 12.0;
 
 /// Win32 `WS_CAPTION` (`WS_BORDER | WS_DLGFRAME`) bitmask.
 pub const WS_CAPTION_FLAG: u32 = 0x00C0_0000;
@@ -361,12 +375,11 @@ pub enum FlyoutKind {
     ContextBar,
     #[serde(alias = "ctx_start")]
     ContextStart,
-    Osd,
 }
 
 impl FlyoutKind {
     pub fn is_non_activating(self) -> bool {
-        matches!(self, FlyoutKind::Preview | FlyoutKind::Osd)
+        matches!(self, FlyoutKind::Preview)
     }
 
     pub fn is_interactive_click(self) -> bool {
@@ -385,6 +398,219 @@ impl FlyoutKind {
                 | FlyoutKind::Telemetry
         )
     }
+}
+
+/// Five transient HUD categories rendered by the dedicated non-activating `osd` overlay (`AD-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdCategory {
+    Volume,
+    Brightness,
+    Layout,
+    LockKeys,
+    Media,
+}
+
+/// Screen placement presets for the dedicated `osd` overlay (`AD-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum OsdPosition {
+    #[default]
+    BottomCenter,
+    TopCenter,
+    TopRight,
+    BottomRight,
+}
+
+impl OsdPosition {
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top-center" => Self::TopCenter,
+            "top-right" => Self::TopRight,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::BottomCenter,
+        }
+    }
+}
+
+/// Typed payload emitted to the dedicated `osd` WebView2 overlay (`osd-show` / `get_osd_state`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OsdPayload {
+    pub gen: u64,
+    pub category: OsdCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u32>,
+    #[serde(default)]
+    pub muted: bool,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub position: OsdPosition,
+}
+
+/// Normalizes an SMTC media track title for OSD display and late-thumbnail matching (`AD-13`).
+pub fn normalize_media_osd_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Медиа".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Pure, generation-fenced auto-hide state machine for the dedicated `osd` overlay (`AD-13`).
+#[derive(Debug, Clone, Default)]
+pub struct OsdSessionState {
+    gen: u64,
+    visible: bool,
+    exiting: bool,
+    current: Option<OsdPayload>,
+}
+
+impl OsdSessionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn auto_hide_duration_ms(category: OsdCategory) -> u64 {
+        match category {
+            OsdCategory::Media => OSD_AUTO_HIDE_MEDIA_MS,
+            _ => OSD_AUTO_HIDE_STANDARD_MS,
+        }
+    }
+
+    pub fn show(&mut self, mut payload: OsdPayload) -> (OsdPayload, u64) {
+        self.gen = self.gen.wrapping_add(1).max(1);
+        payload.gen = self.gen;
+        if let Some(lvl) = payload.level {
+            payload.level = Some(lvl.min(100));
+        }
+        let duration = Self::auto_hide_duration_ms(payload.category);
+        self.visible = true;
+        self.exiting = false;
+        self.current = Some(payload.clone());
+        (payload, duration)
+    }
+
+    /// Updates a currently visible Media OSD capsule's thumbnail in place without bumping `gen`,
+    /// resetting the auto-hide timer, or re-bouncing the capsule.
+    pub fn update_media_thumbnail_in_place(
+        &mut self,
+        title: &str,
+        thumbnail: String,
+    ) -> Option<OsdPayload> {
+        if !self.visible || self.exiting {
+            return None;
+        }
+        let cur = self.current.as_mut()?;
+        if cur.category != OsdCategory::Media || cur.label != normalize_media_osd_title(title) {
+            return None;
+        }
+        if cur.thumbnail.as_deref() == Some(thumbnail.as_str()) {
+            return None;
+        }
+        cur.thumbnail = Some(thumbnail);
+        Some(cur.clone())
+    }
+
+    pub fn begin_hide_if_gen(&mut self, gen: u64) -> bool {
+        if self.gen == gen && self.visible && !self.exiting {
+            self.exiting = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn complete_hide_if_gen(&mut self, gen: u64) -> bool {
+        if self.gen == gen && (self.visible || self.exiting) {
+            self.visible = false;
+            self.exiting = false;
+            self.current = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn force_hide(&mut self) -> u64 {
+        self.gen = self.gen.wrapping_add(1).max(1);
+        self.visible = false;
+        self.exiting = false;
+        self.current = None;
+        self.gen
+    }
+
+    pub fn current_visible_payload(&self) -> Option<OsdPayload> {
+        if self.visible && !self.exiting {
+            self.current.clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.exiting
+    }
+
+    pub fn current_gen(&self) -> u64 {
+        self.gen
+    }
+}
+
+/// Computes physical pixel bounds and effective scale for the dedicated `osd` window across
+/// `100%–225%` DPI + `TextScaleFactor`, anchored cleanly inside the active monitor work area.
+pub fn compute_osd_window_rect(
+    position: OsdPosition,
+    is_media: bool,
+    mon: &MonitorWorkArea,
+    text_scale: f64,
+) -> (PixelRect, f64) {
+    let sf = compute_effective_scale(mon.dpi, text_scale);
+    let wa = if mon.work_area.width() > 0 && mon.work_area.height() > 0 {
+        mon.work_area
+    } else if mon.monitor_rect.width() > 0 && mon.monitor_rect.height() > 0 {
+        mon.monitor_rect
+    } else {
+        PixelRect::new(0, 0, 1920, 1016)
+    };
+    let wa_w = wa.width().max(160);
+    let wa_h = wa.height().max(64);
+    let (logical_w, logical_h) = if is_media {
+        (OSD_MEDIA_WINDOW_WIDTH_LOGICAL, OSD_MEDIA_WINDOW_HEIGHT_LOGICAL)
+    } else {
+        (OSD_WINDOW_WIDTH_LOGICAL, OSD_WINDOW_HEIGHT_LOGICAL)
+    };
+    let w = ((logical_w * sf).round() as i32).clamp(160, wa_w);
+    let h = ((logical_h * sf).round() as i32).clamp(64, wa_h);
+    let margin = (OSD_SCREEN_MARGIN_LOGICAL * sf).round() as i32;
+
+    let (raw_x, raw_y) = match position {
+        OsdPosition::BottomCenter => (wa.left + (wa_w - w) / 2, wa.bottom - h - margin),
+        OsdPosition::TopCenter => (wa.left + (wa_w - w) / 2, wa.top + margin),
+        OsdPosition::TopRight => (wa.right - w - margin, wa.top + margin),
+        OsdPosition::BottomRight => (wa.right - w - margin, wa.bottom - h - margin),
+    };
+
+    let max_x = wa.right.saturating_sub(w).max(wa.left);
+    let max_y = wa.bottom.saturating_sub(h).max(wa.top);
+    let x = raw_x.clamp(wa.left, max_x);
+    let y = raw_y.clamp(wa.top, max_y);
+    (PixelRect::new(x, y, x + w, y + h), sf)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1238,8 +1464,8 @@ impl WindowCoordinator {
     }
 
     /// Returns visible WebView labels that should receive lightweight `audio-master-updated`
-    /// events (AD-6): always `"taskbar"`, `"taskbar-secondary"` when visible, `"start"` when
-    /// visible, and `"flyout"` only when showing `Sound` or `Osd`.
+    /// events (AD-6 / AD-13): always `"taskbar"`, `"taskbar-secondary"` when visible, `"start"`
+    /// when visible, and `"flyout"` only when showing `Sound`.
     pub fn audio_master_targets_with_secondary(
         &self,
         secondary_taskbar_visible: bool,
@@ -1252,10 +1478,7 @@ impl WindowCoordinator {
         if self.is_start_visible() {
             targets.push("start");
         }
-        if matches!(
-            self.active_flyout,
-            Some(FlyoutKind::Sound | FlyoutKind::Osd)
-        ) {
+        if self.active_flyout == Some(FlyoutKind::Sound) {
             targets.push("flyout");
         }
         targets
@@ -1604,14 +1827,6 @@ impl WindowCoordinator {
             self.reconcile_fullscreen_overlay_after_close(&mut actions);
         }
         actions
-    }
-
-    pub fn request_close_osd(&mut self) -> CoordinatorActions {
-        if self.active_flyout == Some(FlyoutKind::Osd) {
-            self.request_close_flyout()
-        } else {
-            CoordinatorActions::default()
-        }
     }
 
     pub fn on_start_focus_lost(&mut self, now_ms: u64) -> CoordinatorActions {
@@ -2299,7 +2514,6 @@ mod tests {
             ("\"telemetry\"", FlyoutKind::Telemetry),
             ("\"context_app\"", FlyoutKind::ContextApp),
             ("\"context_bar\"", FlyoutKind::ContextBar),
-            ("\"osd\"", FlyoutKind::Osd),
         ];
         for (raw, expected) in canonical_cases {
             let parsed: FlyoutKind = serde_json::from_str(raw).unwrap();
@@ -2307,11 +2521,12 @@ mod tests {
             assert_eq!(serde_json::to_string(&expected).unwrap(), raw);
         }
 
+        assert!(serde_json::from_str::<FlyoutKind>("\"osd\"").is_err());
         assert!(serde_json::from_str::<FlyoutKind>("\"unknown_kind\"").is_err());
     }
 
     #[test]
-    fn hover_and_osd_do_not_preempt_click_flyouts() {
+    fn hover_preview_does_not_preempt_click_flyouts() {
         let click_kinds = [
             FlyoutKind::Tray,
             FlyoutKind::Sound,
@@ -2333,10 +2548,6 @@ mod tests {
 
             let preview_act = coord.request_open_flyout(FlyoutKind::Preview, 1050);
             assert_eq!(preview_act, CoordinatorActions::default());
-            assert_eq!(coord.active_flyout(), Some(active_kind));
-
-            let osd_act = coord.request_open_flyout(FlyoutKind::Osd, 1060);
-            assert_eq!(osd_act, CoordinatorActions::default());
             assert_eq!(coord.active_flyout(), Some(active_kind));
         }
     }
@@ -2864,17 +3075,9 @@ mod tests {
         );
         assert_eq!(coord.active_flyout(), None);
         assert!(coord.is_start_open());
-
-        let osd = coord.request_open_flyout(FlyoutKind::Osd, 160);
-        assert_eq!(osd.flyout_visible, Some(true));
-        assert_eq!(osd.flyout_non_activating, Some(true));
-        assert_eq!(osd.start_visible, None);
-        assert!(coord.is_start_open());
-        assert_eq!(coord.active_flyout(), Some(FlyoutKind::Osd));
         let _ = coord.request_toggle_start(Some(false), 170);
-        let _ = coord.request_close_flyout();
 
-        // Transient Preview/Osd opening within 180ms after Sound blur (past 160ms grace) does NOT bypass Sound debounce
+        // Transient Preview opening within 180ms after Sound blur (past 160ms grace) does NOT bypass Sound debounce
         let _ = coord.request_open_flyout(FlyoutKind::Sound, 1000);
         let _ = coord.on_flyout_focus_lost(1200);
         let prev = coord.request_open_flyout(FlyoutKind::Preview, 1250);
@@ -2894,7 +3097,7 @@ mod tests {
         // Blocked while fullscreen_suppressed == true
         let _ = coord.on_fullscreen_changed(true);
         assert_eq!(coord.active_flyout(), None);
-        for kind in [FlyoutKind::Preview, FlyoutKind::Osd, FlyoutKind::Sound] {
+        for kind in [FlyoutKind::Preview, FlyoutKind::Sound] {
             assert_eq!(
                 coord.request_open_flyout(kind, 2000),
                 CoordinatorActions::default()
@@ -2916,12 +3119,7 @@ mod tests {
         assert!(closed.emit_flyout_hide);
         assert_eq!(coord.active_flyout(), None);
 
-        // request_close_preview preserves Osd and Sound; on_flyout_focus_lost ignores Osd
-        let _ = coord.request_open_flyout(FlyoutKind::Osd, 200);
-        assert_eq!(coord.on_flyout_focus_lost(250), CoordinatorActions::default());
-        assert_eq!(coord.request_close_preview(), CoordinatorActions::default());
-        assert_eq!(coord.active_flyout(), Some(FlyoutKind::Osd));
-
+        // request_close_preview preserves Sound
         let _ = coord.request_open_flyout(FlyoutKind::Sound, 300);
         assert_eq!(coord.request_close_preview(), CoordinatorActions::default());
         assert_eq!(coord.active_flyout(), Some(FlyoutKind::Sound));
@@ -3198,14 +3396,6 @@ mod tests {
         assert!(!coord.is_flyout_visible());
         assert_eq!(coord.windows_update_targets(), vec!["taskbar", "start"]);
 
-        let _ = coord.request_open_flyout(FlyoutKind::Osd, 150);
-        assert!(coord.is_start_visible());
-        assert!(coord.is_flyout_visible());
-        assert_eq!(
-            coord.windows_update_targets(),
-            vec!["taskbar", "start", "flyout"]
-        );
-
         let _ = coord.request_open_flyout(FlyoutKind::Sound, 200);
         assert!(!coord.is_start_visible());
         assert!(coord.is_flyout_visible());
@@ -3216,7 +3406,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_master_and_mixer_targets_and_close_osd_guard() {
+    fn audio_master_and_mixer_targets_respect_ad13_sound_flyout_routing() {
         let mut coord = WindowCoordinator::new();
 
         // Idle desktop: master -> taskbar (+ secondary if visible); mixer -> empty!
@@ -3231,31 +3421,16 @@ mod tests {
         let _ = coord.request_open_flyout(FlyoutKind::Tray, 100);
         assert_eq!(coord.audio_master_targets_with_secondary(false), vec!["taskbar"]);
         assert!(coord.audio_mixer_targets().is_empty());
-        // close_osd must NOT dismiss Tray!
-        assert_eq!(coord.request_close_osd(), CoordinatorActions::default());
         assert_eq!(coord.active_flyout(), Some(FlyoutKind::Tray));
         let _ = coord.request_close_flyout();
 
-        // OSD open: master targets taskbar + flyout; mixer stays empty!
-        let _ = coord.request_open_flyout(FlyoutKind::Osd, 200);
-        assert_eq!(
-            coord.audio_master_targets_with_secondary(false),
-            vec!["taskbar", "flyout"]
-        );
-        assert!(coord.audio_mixer_targets().is_empty());
-        // close_osd cleanly closes OSD
-        let close_osd = coord.request_close_osd();
-        assert_eq!(close_osd.flyout_visible, Some(false));
-        assert_eq!(coord.active_flyout(), None);
-
-        // Quick Sound open: both master and mixer target flyout (and OSD cannot preempt it)
+        // Quick Sound open: both master and mixer target flyout
         let _ = coord.request_open_flyout(FlyoutKind::Sound, 300);
         assert_eq!(
             coord.audio_master_targets_with_secondary(true),
             vec!["taskbar", "taskbar-secondary", "flyout"]
         );
         assert_eq!(coord.audio_mixer_targets(), vec!["flyout"]);
-        assert_eq!(coord.request_close_osd(), CoordinatorActions::default());
         assert_eq!(coord.active_flyout(), Some(FlyoutKind::Sound));
 
         // Start open (closes Sound): mixer targets start only
@@ -3553,13 +3728,6 @@ mod tests {
         let open2 = coord.request_toggle_start(None, 600);
         assert_eq!(open2.start_visible, Some(true));
         assert_eq!(open2.taskbar_visible, Some(true));
-
-        let open_osd = coord.request_open_flyout(FlyoutKind::Osd, 620);
-        assert_eq!(open_osd.flyout_visible, Some(true));
-        let close_osd = coord.request_close_osd();
-        assert_eq!(close_osd.flyout_visible, Some(false));
-        assert_eq!(close_osd.taskbar_visible, None, "closing OSD while Start is still open must keep taskbar visible");
-        assert!(coord.is_fullscreen_overlay_active());
 
         let open_sound = coord.request_open_flyout(FlyoutKind::Sound, 650);
         assert_eq!(open_sound.start_visible, Some(false));
@@ -4510,6 +4678,168 @@ mod tests {
         coord.show_shell_window("alttab").unwrap();
         assert!(coord.has_open_overlay());
         coord.hide_shell_window("alttab").unwrap();
+        assert!(!coord.has_open_overlay());
+    }
+
+    #[test]
+    fn osd_session_generation_fencing_late_thumbnail_and_dpi_positioning() {
+        let mut sess = OsdSessionState::new();
+        assert!(!sess.is_visible());
+        assert_eq!(sess.current_visible_payload(), None);
+
+        // 1. Standard Volume OSD uses 1400ms duration and clamps level <= 100
+        let (shown, dur) = sess.show(OsdPayload {
+            gen: 0,
+            category: OsdCategory::Volume,
+            level: Some(120),
+            muted: false,
+            label: "Громкость".into(),
+            value: Some("100%".into()),
+            active: None,
+            lock_key: None,
+            thumbnail: None,
+            source: None,
+            position: OsdPosition::BottomCenter,
+        });
+        assert_eq!(dur, OSD_AUTO_HIDE_STANDARD_MS);
+        assert_eq!(shown.gen, 1);
+        assert_eq!(shown.level, Some(100));
+        assert!(sess.is_visible());
+        assert!(!sess.is_exiting());
+
+        // 2. Begin hide for gen 1, then rapid new trigger cancels hide cleanly!
+        assert!(sess.begin_hide_if_gen(1));
+        assert!(sess.is_exiting());
+        assert_eq!(sess.current_visible_payload(), None);
+
+        let (media_shown, media_dur) = sess.show(OsdPayload {
+            gen: 0,
+            category: OsdCategory::Media,
+            level: None,
+            muted: false,
+            label: "Midnight City".into(),
+            value: Some("M83".into()),
+            active: Some(true),
+            lock_key: None,
+            thumbnail: None,
+            source: Some("Spotify".into()),
+            position: OsdPosition::TopRight,
+        });
+        assert_eq!(media_dur, OSD_AUTO_HIDE_MEDIA_MS);
+        assert_eq!(media_shown.gen, 2);
+        assert!(sess.is_visible());
+        assert!(!sess.is_exiting());
+
+        // Stale gen 1 completion MUST be ignored
+        assert!(!sess.complete_hide_if_gen(1));
+        assert!(sess.is_visible());
+
+        // 3. Late cover art updates visible Media OSD in place WITHOUT bumping gen
+        //    (including padded whitespace and empty-title fallback to "Медиа")
+        let updated = sess
+            .update_media_thumbnail_in_place("  Midnight City  ", "data:image/jpeg;base64,ART".into())
+            .expect("late thumbnail should match trimmed title in place");
+        assert_eq!(updated.gen, 2);
+        assert_eq!(updated.thumbnail.as_deref(), Some("data:image/jpeg;base64,ART"));
+        // Mismatched track title or duplicate thumbnail is ignored
+        assert!(sess
+            .update_media_thumbnail_in_place("Other Track", "data:image/jpeg;base64,X".into())
+            .is_none());
+        assert!(sess
+            .update_media_thumbnail_in_place("Midnight City", "data:image/jpeg;base64,ART".into())
+            .is_none());
+
+        // Empty title with non-empty artist normalizes to "Медиа" in both payload and late thumbnail match
+        let (untitled_media, _) = sess.show(OsdPayload {
+            gen: 0,
+            category: OsdCategory::Media,
+            level: None,
+            muted: false,
+            label: normalize_media_osd_title("   "),
+            value: Some("Radio Artist".into()),
+            active: Some(true),
+            lock_key: None,
+            thumbnail: None,
+            source: Some("Spotify".into()),
+            position: OsdPosition::BottomCenter,
+        });
+        assert_eq!(untitled_media.gen, 3);
+        assert_eq!(untitled_media.label, "Медиа");
+        let untitled_art = sess
+            .update_media_thumbnail_in_place("", "data:image/png;base64,UNTITLED".into())
+            .expect("empty raw title should match normalized 'Медиа' label");
+        assert_eq!(untitled_art.gen, 3);
+        assert_eq!(
+            untitled_art.thumbnail.as_deref(),
+            Some("data:image/png;base64,UNTITLED")
+        );
+
+        // Matching gen 3 completes two-phase hide cleanly
+        assert!(sess.begin_hide_if_gen(3));
+        assert!(sess.complete_hide_if_gen(3));
+        assert!(!sess.is_visible());
+        assert_eq!(sess.current_visible_payload(), None);
+
+        // 4. All 4 screen placements across 100%..=225% DPI + TextScaleFactor
+        let mon_100 = MonitorWorkArea {
+            id: "mon1".into(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 1920, 1080),
+            work_area: PixelRect::new(0, 0, 1920, 1016),
+            dpi: 96,
+        };
+        let (bc, sf1) = compute_osd_window_rect(OsdPosition::BottomCenter, false, &mon_100, 1.0);
+        assert!((sf1 - 1.0).abs() < 1e-6);
+        assert_eq!(bc.width(), 280);
+        assert_eq!(bc.height(), 80);
+        assert_eq!(bc.left, (1920 - 280) / 2);
+        assert_eq!(bc.bottom, 1016 - 12);
+
+        let (tc, _) = compute_osd_window_rect(OsdPosition::TopCenter, false, &mon_100, 1.0);
+        assert_eq!(tc.left, (1920 - 280) / 2);
+        assert_eq!(tc.top, 12);
+
+        let (tr, _) = compute_osd_window_rect(OsdPosition::TopRight, true, &mon_100, 1.0);
+        assert_eq!(tr.width(), 320);
+        assert_eq!(tr.height(), 88);
+        assert_eq!(tr.right, 1920 - 12);
+        assert_eq!(tr.top, 12);
+
+        let (br, _) = compute_osd_window_rect(OsdPosition::BottomRight, true, &mon_100, 1.0);
+        assert_eq!(br.right, 1920 - 12);
+        assert_eq!(br.bottom, 1016 - 12);
+
+        // 150% DPI * 1.25 TextScaleFactor = 1.875x effective scale
+        let mon_hi = MonitorWorkArea {
+            id: "mon_hi".into(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 3840, 2160),
+            work_area: PixelRect::new(0, 0, 3840, 2040),
+            dpi: 144,
+        };
+        let (hi_rect, hi_sf) = compute_osd_window_rect(OsdPosition::BottomCenter, false, &mon_hi, 1.25);
+        assert!((hi_sf - 1.875).abs() < 1e-6);
+        assert_eq!(hi_rect.width(), (280.0 * 1.875_f64).round() as i32);
+        assert_eq!(hi_rect.height(), (80.0 * 1.875_f64).round() as i32);
+        assert!(mon_hi.work_area.covers(hi_rect));
+
+        // 225% DPI stays strictly inside monitor work area even on compact 1280x720 display
+        let mon_225 = MonitorWorkArea {
+            id: "mon_225".into(),
+            is_primary: true,
+            monitor_rect: PixelRect::new(0, 0, 1280, 720),
+            work_area: PixelRect::new(0, 0, 1280, 640),
+            dpi: 216,
+        };
+        let (r225, sf225) = compute_osd_window_rect(OsdPosition::TopRight, true, &mon_225, 1.0);
+        assert!((sf225 - 2.25).abs() < 1e-6);
+        assert!(mon_225.work_area.covers(r225));
+
+        // Dedicated osd window visibility MUST NOT mark WindowCoordinator::has_open_overlay()
+        // so non-activating OSD never triggers click-outside dismissal hooks.
+        let mut coord = WindowCoordinator::new();
+        coord.show_shell_window("osd").unwrap();
+        assert!(coord.is_window_visible("osd"));
         assert!(!coord.has_open_overlay());
     }
 }

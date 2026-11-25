@@ -1,21 +1,27 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{Interface, GUID, HRESULT, PCWSTR, PWSTR};
+use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
+};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
-    AudioSessionStateExpired, EDataFlow, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    ISimpleAudioVolume, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 use crate::icon_cache::{self, IconCache};
 use crate::win_shell::wide;
@@ -31,6 +37,55 @@ pub const AUDIO_SESSION_STATE_EXPIRED: i32 = 2;
 /// Noise floor below which hardware WASAPI peak values snap cleanly to `0.0` so silent devices
 /// never churn diff checks or animate phantom VU bars.
 const PEAK_NOISE_FLOOR: f32 = 0.002;
+
+/// WASAPI event context GUID tagging internal Sound flyout / Start audio card drags so
+/// `IAudioEndpointVolumeCallback::OnNotify` never spawns a duplicate System OSD (`AD-13`).
+pub const PRISMBAR_VOLUME_EVENT_CTX_SILENT: GUID =
+    GUID::from_u128(0x9b4e_2f11_7c3a_4d8e_9120_6e4a_51c8_0001);
+
+/// WASAPI event context GUID tagging taskbar wheel / mute actions that should trigger the
+/// dedicated non-activating `osd` overlay when Sound flyout is not open (`AD-13`).
+pub const PRISMBAR_VOLUME_EVENT_CTX_OSD: GUID =
+    GUID::from_u128(0x9b4e_2f11_7c3a_4d8e_9120_6e4a_51c8_0002);
+
+/// Returns `true` when a WASAPI `AUDIO_VOLUME_NOTIFICATION_DATA::guidEventContext` originated
+/// from a silent in-place PrismBar mixer control (Sound flyout / Start audio card).
+pub fn is_silent_volume_event_context(guid: GUID) -> bool {
+    guid == PRISMBAR_VOLUME_EVENT_CTX_SILENT
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioVolumePushEvent {
+    pub volume_pct: u32,
+    pub muted: bool,
+    pub silent_ctx: bool,
+    pub master: AudioMasterState,
+}
+
+/// Projects an in-worker WASAPI volume notification directly into an `AudioVolumePushEvent`
+/// (including `AudioMasterState`) so callbacks never re-enter `get_audio_master_state()` on the
+/// single-threaded `testbar-audio-mta` worker (`AD-5`, `AD-13`).
+pub fn build_volume_push_event(
+    volume_pct: u32,
+    muted: bool,
+    silent_ctx: bool,
+    mic_muted: bool,
+    default_device_short_name: String,
+) -> AudioVolumePushEvent {
+    let clamped_pct = volume_pct.min(100);
+    AudioVolumePushEvent {
+        volume_pct: clamped_pct,
+        muted,
+        silent_ctx,
+        master: AudioMasterState {
+            available: true,
+            master_volume: clamped_pct,
+            master_muted: muted,
+            mic_muted,
+            default_device_short_name,
+        },
+    }
+}
 
 /// All three Windows audio endpoint roles that `IPolicyConfig::SetDefaultEndpoint` must update (AD-5).
 pub const POLICY_CONFIG_ROLES: [(&str, u32); 3] = [
@@ -542,8 +597,19 @@ struct CachedRenderEndpoint {
     device_id: String,
     short_name: String,
     endpoint_vol: Option<IAudioEndpointVolume>,
+    volume_cb: Option<IAudioEndpointVolumeCallback>,
     meter: Option<IAudioMeterInformation>,
     session_mgr: Option<IAudioSessionManager2>,
+}
+
+impl Drop for CachedRenderEndpoint {
+    fn drop(&mut self) {
+        if let (Some(vol), Some(cb)) = (self.endpoint_vol.as_ref(), self.volume_cb.take()) {
+            unsafe {
+                let _ = vol.UnregisterControlChangeNotify(&cb);
+            }
+        }
+    }
 }
 
 struct CachedCaptureEndpoint {
@@ -553,8 +619,112 @@ struct CachedCaptureEndpoint {
 }
 
 type RawAudioSnapshot = (AudioState, Vec<(AudioSessionInfo, Option<String>)>);
+type VolumeChangeCallbackFn = Arc<dyn Fn(AudioVolumePushEvent) + Send + Sync>;
+
+static VOLUME_CHANGE_CALLBACK: OnceLock<Mutex<Option<VolumeChangeCallbackFn>>> = OnceLock::new();
+
+fn volume_change_callback_store() -> &'static Mutex<Option<VolumeChangeCallbackFn>> {
+    VOLUME_CHANGE_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers a non-blocking callback invoked off the WASAPI RPC thread (from the persistent MTA
+/// audio worker) whenever master volume/mute changes via hardware keys, external apps, or PrismBar.
+pub fn set_volume_change_callback<F>(cb: F)
+where
+    F: Fn(AudioVolumePushEvent) + Send + Sync + 'static,
+{
+    let mut slot = volume_change_callback_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = Some(Arc::new(cb));
+}
+
+/// Starts the persistent MTA WASAPI endpoint + default-device push watcher (0% idle CPU).
+pub fn start_volume_watcher() {
+    let _ = audio_worker().tx.try_send(AudioCommand::StartWatcher);
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct EndpointVolumeCallbackBridge {
+    tx: mpsc::SyncSender<AudioCommand>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for EndpointVolumeCallbackBridge_Impl {
+    fn OnNotify(
+        &self,
+        pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA,
+    ) -> windows::core::Result<()> {
+        if !pnotify.is_null() {
+            // Strictly non-blocking read + bounded try_send: zero COM/IPC inside OnNotify (AD-5).
+            let (volume_pct, muted, silent_ctx) = unsafe {
+                let data = &*pnotify;
+                let pct = (data.fMasterVolume * 100.0).round().clamp(0.0, 100.0) as u32;
+                let muted = data.bMuted.as_bool();
+                let silent_ctx = is_silent_volume_event_context(data.guidEventContext);
+                (pct, muted, silent_ctx)
+            };
+            let _ = self.tx.try_send(AudioCommand::OnVolumeNotify {
+                volume_pct,
+                muted,
+                silent_ctx,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct EndpointNotificationBridge {
+    tx: mpsc::SyncSender<AudioCommand>,
+}
+
+impl IMMNotificationClient_Impl for EndpointNotificationBridge_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        // Strictly non-blocking signal to rebind endpoint volume callback on the MTA worker (AD-5).
+        if flow == eRender && role == eConsole {
+            let _ = self.tx.try_send(AudioCommand::DefaultRenderChanged);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
 
 enum AudioCommand {
+    StartWatcher,
+    DefaultRenderChanged,
+    OnVolumeNotify {
+        volume_pct: u32,
+        muted: bool,
+        silent_ctx: bool,
+    },
     GetMasterState {
         reply: mpsc::SyncSender<AudioMasterState>,
     },
@@ -567,6 +737,7 @@ enum AudioCommand {
     SetMasterVolume {
         volume_pct: u32,
         muted: Option<bool>,
+        event_ctx: Option<GUID>,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
     SetMicMuted {
@@ -596,15 +767,18 @@ static AUDIO_WORKER: OnceLock<AudioWorker> = OnceLock::new();
 fn audio_worker() -> &'static AudioWorker {
     AUDIO_WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<AudioCommand>(AUDIO_WORKER_CHANNEL_CAPACITY);
+        let worker_tx = tx.clone();
         let _ = std::thread::Builder::new()
             .name("testbar-audio-mta".to_string())
-            .spawn(move || audio_worker_main(rx));
+            .spawn(move || audio_worker_main(worker_tx, rx));
         AudioWorker { tx }
     })
 }
 
 struct AudioWorkerState {
+    worker_tx: mpsc::SyncSender<AudioCommand>,
     enumerator: Option<IMMDeviceEnumerator>,
+    notif_client: Option<IMMNotificationClient>,
     render: Option<CachedRenderEndpoint>,
     capture: Option<CachedCaptureEndpoint>,
     friendly_names: HashMap<String, (Instant, String)>,
@@ -613,10 +787,18 @@ struct AudioWorkerState {
     last_peak_default_check: Option<Instant>,
 }
 
+impl Drop for AudioWorkerState {
+    fn drop(&mut self) {
+        self.reset_all_endpoints();
+    }
+}
+
 impl AudioWorkerState {
-    fn new() -> Self {
+    fn new(worker_tx: mpsc::SyncSender<AudioCommand>) -> Self {
         Self {
+            worker_tx,
             enumerator: None,
+            notif_client: None,
             render: None,
             capture: None,
             friendly_names: HashMap::new(),
@@ -629,6 +811,12 @@ impl AudioWorkerState {
     fn reset_all_endpoints(&mut self) {
         self.render = None;
         self.capture = None;
+        if let (Some(enumerator), Some(client)) = (self.enumerator.as_ref(), self.notif_client.take())
+        {
+            unsafe {
+                let _ = enumerator.UnregisterEndpointNotificationCallback(&client);
+            }
+        }
         self.enumerator = None;
         self.last_peak_default_check = None;
     }
@@ -640,6 +828,13 @@ impl AudioWorkerState {
         let created: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("Не удалось создать MMDeviceEnumerator: {e}"))?;
+        let client: IMMNotificationClient = EndpointNotificationBridge {
+            tx: self.worker_tx.clone(),
+        }
+        .into();
+        if created.RegisterEndpointNotificationCallback(&client).is_ok() {
+            self.notif_client = Some(client);
+        }
         self.enumerator = Some(created.clone());
         Ok(created)
     }
@@ -723,12 +918,25 @@ impl AudioWorkerState {
         let friendly = self.resolve_friendly_name(&dev, &device_id, now);
         let short_name = shorten_device_name(&friendly);
         let endpoint_vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+        let volume_cb = endpoint_vol.as_ref().and_then(|vol| {
+            let cb: IAudioEndpointVolumeCallback = EndpointVolumeCallbackBridge {
+                tx: self.worker_tx.clone(),
+            }
+            .into();
+            if vol.RegisterControlChangeNotify(&cb).is_ok() {
+                Some(cb)
+            } else {
+                None
+            }
+        });
         let meter = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
         let session_mgr = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok();
+        // Dropping previous `self.render` unregisters the old `IAudioEndpointVolumeCallback` cleanly.
         self.render = Some(CachedRenderEndpoint {
             device_id,
             short_name,
             endpoint_vol,
+            volume_cb,
             meter,
             session_mgr,
         });
@@ -1166,9 +1374,13 @@ impl AudioWorkerState {
         &mut self,
         volume_pct: u32,
         muted: Option<bool>,
+        event_ctx: Option<GUID>,
     ) -> Result<(), String> {
         self.last_raw_state = None;
         let scalar = (volume_pct.min(100) as f32) / 100.0;
+        let ctx_ptr = event_ctx
+            .as_ref()
+            .map_or(std::ptr::null(), |g| g as *const GUID);
         for attempt in 0..2 {
             if !self.sync_render_endpoint(attempt > 0)? {
                 return Err("Нет активного аудиоустройства вывода".to_string());
@@ -1179,10 +1391,10 @@ impl AudioWorkerState {
                 .and_then(|r| r.endpoint_vol.as_ref())
                 .ok_or_else(|| "IAudioEndpointVolume недоступен".to_string())?;
             let res = vol
-                .SetMasterVolumeLevelScalar(scalar, std::ptr::null())
+                .SetMasterVolumeLevelScalar(scalar, ctx_ptr)
                 .and_then(|()| {
                     if let Some(m) = muted {
-                        vol.SetMute(m, std::ptr::null())
+                        vol.SetMute(m, ctx_ptr)
                     } else {
                         Ok(())
                     }
@@ -1339,16 +1551,23 @@ impl AudioWorkerState {
     }
 }
 
-fn audio_worker_main(rx: mpsc::Receiver<AudioCommand>) {
+fn audio_worker_main(
+    worker_tx: mpsc::SyncSender<AudioCommand>,
+    rx: mpsc::Receiver<AudioCommand>,
+) {
     // CRITICAL COM DROP ORDER: `_com` MUST be declared BEFORE `state` so that all cached COM
-    // interfaces inside `state` drop cleanly BEFORE `AudioComGuard::drop` calls `CoUninitialize()`.
+    // interfaces & registered WASAPI callbacks inside `state` unregister and drop cleanly BEFORE
+    // `AudioComGuard::drop` calls `CoUninitialize()`.
     let _com = AudioComGuard::init_mta();
     let com_ok = _com.is_usable();
-    let mut state = AudioWorkerState::new();
+    let mut state = AudioWorkerState::new(worker_tx);
 
     while let Ok(cmd) = rx.recv() {
         if !com_ok {
             match cmd {
+                AudioCommand::StartWatcher
+                | AudioCommand::DefaultRenderChanged
+                | AudioCommand::OnVolumeNotify { .. } => {}
                 AudioCommand::GetMasterState { reply } => {
                     let _ = reply.send(AudioMasterState::default());
                 }
@@ -1388,6 +1607,43 @@ fn audio_worker_main(rx: mpsc::Receiver<AudioCommand>) {
 
         unsafe {
             match cmd {
+                AudioCommand::StartWatcher => {
+                    let _ = state.ensure_enumerator();
+                    let _ = state.sync_render_endpoint(false);
+                }
+                AudioCommand::DefaultRenderChanged => {
+                    state.last_raw_state = None;
+                    state.last_peak_default_check = None;
+                    let _ = state.sync_render_endpoint(true);
+                    let _ = state.sync_capture_endpoint(true);
+                }
+                AudioCommand::OnVolumeNotify {
+                    volume_pct,
+                    muted,
+                    silent_ctx,
+                } => {
+                    state.last_raw_state = None;
+                    let short_name = state
+                        .render
+                        .as_ref()
+                        .map(|r| r.short_name.clone())
+                        .unwrap_or_default();
+                    let mic_muted = state.read_capture_muted();
+                    let ev = build_volume_push_event(
+                        volume_pct,
+                        muted,
+                        silent_ctx,
+                        mic_muted,
+                        short_name,
+                    );
+                    let cb = volume_change_callback_store()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(cb) = cb {
+                        cb(ev);
+                    }
+                }
                 AudioCommand::GetMasterState { reply } => {
                     let _ = reply.send(state.handle_get_master_state());
                 }
@@ -1400,9 +1656,11 @@ fn audio_worker_main(rx: mpsc::Receiver<AudioCommand>) {
                 AudioCommand::SetMasterVolume {
                     volume_pct,
                     muted,
+                    event_ctx,
                     reply,
                 } => {
-                    let _ = reply.send(state.handle_set_master_volume(volume_pct, muted));
+                    let _ =
+                        reply.send(state.handle_set_master_volume(volume_pct, muted, event_ctx));
                 }
                 AudioCommand::SetMicMuted { muted, reply } => {
                     let _ = reply.send(state.handle_set_mic_muted(muted));
@@ -1622,19 +1880,28 @@ pub fn get_audio_peaks() -> Result<AudioPeaksSnapshot, String> {
         .map_err(|_| "Превышено время ожидания индикаторов громкости".to_string())?
 }
 
-pub fn set_master_volume(volume_pct: u32, muted: Option<bool>) -> Result<(), String> {
+pub fn set_master_volume_with_context(
+    volume_pct: u32,
+    muted: Option<bool>,
+    event_ctx: Option<GUID>,
+) -> Result<(), String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     audio_worker()
         .tx
         .try_send(AudioCommand::SetMasterVolume {
             volume_pct,
             muted,
+            event_ctx,
             reply: reply_tx,
         })
         .map_err(|_| "Аудиоворкер перегружен".to_string())?;
     reply_rx
         .recv_timeout(AUDIO_WORKER_TIMEOUT)
         .map_err(|_| "Превышено время ожидания изменения громкости".to_string())?
+}
+
+pub fn set_master_volume(volume_pct: u32, muted: Option<bool>) -> Result<(), String> {
+    set_master_volume_with_context(volume_pct, muted, None)
 }
 
 pub fn set_mic_muted(muted: bool) -> Result<(), String> {
@@ -2380,6 +2647,21 @@ mod tests {
     }
 
     #[test]
+    fn volume_event_context_guids_distinguish_silent_vs_osd_and_external() {
+        assert_ne!(
+            PRISMBAR_VOLUME_EVENT_CTX_SILENT,
+            PRISMBAR_VOLUME_EVENT_CTX_OSD
+        );
+        assert!(is_silent_volume_event_context(
+            PRISMBAR_VOLUME_EVENT_CTX_SILENT
+        ));
+        assert!(!is_silent_volume_event_context(
+            PRISMBAR_VOLUME_EVENT_CTX_OSD
+        ));
+        assert!(!is_silent_volume_event_context(GUID::zeroed()));
+    }
+
+    #[test]
     fn real_audio_peaks_and_state_with_icons_probe_cleanly() {
         let mut cache = IconCache::new(64);
         let (st, _sources) = get_audio_state_with_icons(&mut cache)
@@ -2483,5 +2765,29 @@ mod tests {
             "15 consecutive persistent MTA audio queries took unexpectedly long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn volume_push_event_projects_master_state_without_worker_reentry() {
+        let ev = build_volume_push_event(142, true, false, true, "Headphones".to_string());
+        assert_eq!(ev.volume_pct, 100);
+        assert!(ev.muted);
+        assert!(!ev.silent_ctx);
+        assert_eq!(
+            ev.master,
+            AudioMasterState {
+                available: true,
+                master_volume: 100,
+                master_muted: true,
+                mic_muted: true,
+                default_device_short_name: "Headphones".to_string(),
+            }
+        );
+
+        let silent = build_volume_push_event(48, false, true, false, "Speakers".to_string());
+        assert!(silent.silent_ctx);
+        assert_eq!(silent.master.master_volume, 48);
+        assert!(!silent.master.master_muted);
+        assert!(silent.master.available);
     }
 }

@@ -43,11 +43,12 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
-    VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RIGHT, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0,
+    INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL,
+    MOD_SHIFT, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LCONTROL,
+    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_NUMLOCK, VK_RBUTTON,
+    VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::Shell::{
     IShellWindows, IWebBrowserApp, SHAppBarMessage, SHQueryUserNotificationState, ShellExecuteW,
@@ -163,6 +164,7 @@ static WINEVENT_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WINEVENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WIN_KEY_HELD_ATOMIC: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_CLICK_FLAG: AtomicBool = AtomicBool::new(false);
+static OSD_MOUSE_DOWN_TAINT_FLAG: AtomicBool = AtomicBool::new(false);
 static LAST_KB_REHOOK_MS: AtomicU64 = AtomicU64::new(0);
 static FG_IS_ELEVATED: AtomicBool = AtomicBool::new(false);
 static LAST_ELEVATED_CHECK_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -377,6 +379,12 @@ pub enum AltTabDirection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdLockKeyKind {
+    CapsLock,
+    NumLock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellHookEvent {
     ToggleStart,
     OpenWinXMenu,
@@ -391,6 +399,235 @@ pub enum ShellHookEvent {
     NativeStartSuppressed(isize),
     EmergencyRestore,
     GlobalMouseDown(i32, i32),
+    OsdVolumeKey,
+    OsdLockKey(OsdLockKeyKind),
+    OsdLayoutHint { allow_cross_window: bool },
+}
+
+/// Reads the toggled state (`GetKeyState(vk) & 1 != 0`) of a lock key (`VK_CAPITAL` / `VK_NUMLOCK`).
+/// Must be called OFF-HOOK after the physical keystroke passes through `WH_KEYBOARD_LL` (`AD-13`).
+pub fn is_lock_key_active(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) & 1) != 0 }
+}
+
+pub const VK_CAPS_LOCK_CODE: u16 = VK_CAPITAL.0;
+pub const VK_NUM_LOCK_CODE: u16 = VK_NUMLOCK.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OsdKeyObserverState {
+    caps_down: bool,
+    num_down: bool,
+    lwin_down: bool,
+    rwin_down: bool,
+    layout_chord_armed: bool,
+    layout_chord_tainted: bool,
+    win_space_used: bool,
+}
+
+impl OsdKeyObserverState {
+    pub const fn new() -> Self {
+        Self {
+            caps_down: false,
+            num_down: false,
+            lwin_down: false,
+            rwin_down: false,
+            layout_chord_armed: false,
+            layout_chord_tainted: false,
+            win_space_used: false,
+        }
+    }
+
+    pub fn is_any_win_down(&self) -> bool {
+        self.lwin_down || self.rwin_down
+    }
+
+    pub fn clear_win_keys(&mut self) {
+        self.lwin_down = false;
+        self.rwin_down = false;
+        self.win_space_used = false;
+    }
+
+    pub fn reconcile_physical_win_keys(&mut self, phys_lwin_down: bool, phys_rwin_down: bool) {
+        if !phys_lwin_down {
+            self.lwin_down = false;
+        }
+        if !phys_rwin_down {
+            self.rwin_down = false;
+        }
+        if !self.lwin_down && !self.rwin_down {
+            self.win_space_used = false;
+        }
+    }
+
+    pub fn taint_layout_chord(&mut self) {
+        self.layout_chord_armed = false;
+        self.layout_chord_tainted = true;
+    }
+
+    /// Observe-only (strictly non-swallowing) detector for hardware volume keys, rising-edge
+    /// `CapsLock`/`NumLock`, and layout switch chords (`Alt+Shift`, `Ctrl+Shift`, `Win+Space`).
+    ///
+    /// For `Alt+Shift` and `Ctrl+Shift`, Windows switches layout on modifier release ONLY when no
+    /// non-modifier key (such as `Tab` in `Alt+Shift+Tab` or `Esc` in `Ctrl+Shift+Esc`), `Win`,
+    /// or a 3rd modifier intervened. Arming on pure 2-modifier `Down`, tainting on intervening
+    /// keys, and emitting on modifier `Up` prevents false Layout OSD flashes during reverse
+    /// `Alt+Shift+Tab` window switching and avoids firing probes before release on held chords.
+    pub fn observe(
+        &mut self,
+        vk: u16,
+        transition: KeyTransition,
+        mods: RouterModifiers,
+        win_down: bool,
+    ) -> Option<ShellHookEvent> {
+        if vk == VK_VOLUME_MUTE.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_UP.0 {
+            if transition == KeyTransition::Down {
+                self.layout_chord_armed = false;
+                self.layout_chord_tainted = true;
+                return Some(ShellHookEvent::OsdVolumeKey);
+            }
+            return None;
+        }
+
+        if vk == VK_CAPITAL.0 {
+            return match transition {
+                KeyTransition::Down => {
+                    self.layout_chord_armed = false;
+                    self.layout_chord_tainted = true;
+                    if !self.caps_down {
+                        self.caps_down = true;
+                        Some(ShellHookEvent::OsdLockKey(OsdLockKeyKind::CapsLock))
+                    } else {
+                        None
+                    }
+                }
+                KeyTransition::Up => {
+                    self.caps_down = false;
+                    None
+                }
+            };
+        }
+
+        if vk == VK_NUMLOCK.0 {
+            return match transition {
+                KeyTransition::Down => {
+                    self.layout_chord_armed = false;
+                    self.layout_chord_tainted = true;
+                    if !self.num_down {
+                        self.num_down = true;
+                        Some(ShellHookEvent::OsdLockKey(OsdLockKeyKind::NumLock))
+                    } else {
+                        None
+                    }
+                }
+                KeyTransition::Up => {
+                    self.num_down = false;
+                    None
+                }
+            };
+        }
+
+        if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+            let is_down = transition == KeyTransition::Down;
+            if vk == VK_LWIN.0 {
+                self.lwin_down = is_down;
+            } else {
+                self.rwin_down = is_down;
+            }
+            return match transition {
+                KeyTransition::Down => {
+                    self.layout_chord_armed = false;
+                    self.layout_chord_tainted = true;
+                    None
+                }
+                KeyTransition::Up => {
+                    self.layout_chord_armed = false;
+                    if !mods.ctrl && !mods.alt && !mods.shift && !self.lwin_down && !self.rwin_down {
+                        self.layout_chord_tainted = false;
+                    }
+                    if self.win_space_used {
+                        self.win_space_used = false;
+                        Some(ShellHookEvent::OsdLayoutHint {
+                            allow_cross_window: true,
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+        }
+
+        let effective_win_down = win_down || self.lwin_down || self.rwin_down;
+
+        if vk == VK_SPACE.0 {
+            if transition == KeyTransition::Down {
+                self.layout_chord_armed = false;
+                self.layout_chord_tainted = true;
+                if effective_win_down && !mods.ctrl && !mods.alt {
+                    self.win_space_used = true;
+                    return Some(ShellHookEvent::OsdLayoutHint {
+                        allow_cross_window: true,
+                    });
+                }
+            }
+            return None;
+        }
+
+        let is_mod_key = is_shift_vk(vk) || is_alt_vk(vk) || is_ctrl_vk(vk);
+        if is_mod_key {
+            let other_ctrl = mods.ctrl && !is_ctrl_vk(vk);
+            let other_alt = mods.alt && !is_alt_vk(vk);
+            let other_shift = mods.shift && !is_shift_vk(vk);
+            return match transition {
+                KeyTransition::Down => {
+                    if effective_win_down {
+                        self.layout_chord_armed = false;
+                        self.layout_chord_tainted = true;
+                        return None;
+                    }
+                    // Starting a fresh modifier chord with no OTHER modifier family held clears prior
+                    // taint (Windows sets LLKHF_ALTDOWN -> mods.alt = true on WM_SYSKEYDOWN for Alt).
+                    if !other_ctrl && !other_alt && !other_shift {
+                        self.layout_chord_tainted = false;
+                    }
+                    let is_three_way = (is_shift_vk(vk) && other_alt && other_ctrl)
+                        || (is_alt_vk(vk) && other_ctrl)
+                        || (is_ctrl_vk(vk) && other_alt);
+                    if is_three_way {
+                        self.layout_chord_armed = false;
+                        self.layout_chord_tainted = true;
+                        return None;
+                    }
+                    if !self.layout_chord_tainted {
+                        let is_layout_pair = (is_shift_vk(vk) && (other_alt ^ other_ctrl))
+                            || (is_alt_vk(vk) && other_shift && !other_ctrl)
+                            || (is_ctrl_vk(vk) && other_shift && !other_alt);
+                        if is_layout_pair {
+                            self.layout_chord_armed = true;
+                        }
+                    }
+                    None
+                }
+                KeyTransition::Up => {
+                    let emit = self.layout_chord_armed;
+                    self.layout_chord_armed = false;
+                    if !other_ctrl && !other_alt && !other_shift && !effective_win_down {
+                        self.layout_chord_tainted = false;
+                    }
+                    emit.then_some(ShellHookEvent::OsdLayoutHint {
+                        allow_cross_window: false,
+                    })
+                }
+            };
+        }
+
+        if transition == KeyTransition::Down {
+            // Any non-modifier key (e.g. Tab in Alt+Shift+Tab, Esc in Ctrl+Shift+Esc) taints chord.
+            self.layout_chord_armed = false;
+            self.layout_chord_tainted = true;
+        }
+
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -725,6 +962,21 @@ pub fn primary_monitor_dpi() -> u32 {
             return dpi_x;
         }
         96
+    }
+}
+
+/// Returns the active monitor `HMONITOR` (under cursor via `MonitorFromPoint`, falling back to
+/// the primary monitor) for monitor-scoped APIs such as DXVA2 display brightness fallback (`AD-13`).
+pub fn active_monitor_hmonitor() -> isize {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            if !hmon.0.is_null() {
+                return hmon.0 as isize;
+            }
+        }
+        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize
     }
 }
 
@@ -4507,6 +4759,7 @@ impl HookEventChannel {
 
 thread_local! {
     static HOOK_WIN_KEY_STATE: Cell<WinKeyStateMachine> = const { Cell::new(WinKeyStateMachine::new()) };
+    static HOOK_OSD_KEY_STATE: Cell<OsdKeyObserverState> = const { Cell::new(OsdKeyObserverState::new()) };
     static HOOK_EVENT_SENDER: RefCell<Option<HookEventSender>> = const { RefCell::new(None) };
 }
 
@@ -4520,6 +4773,7 @@ impl Drop for HookThreadGuard {
             }
         });
         let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|state| state.set(OsdKeyObserverState::new()));
         HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         HOOK_THREAD_ACTIVE.store(false, Ordering::SeqCst);
     }
@@ -5350,11 +5604,13 @@ where
             HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
             WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
+            OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
             ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
             ALTTAB_HELPER_OWNS_SESSION.store(false, Ordering::Release);
             LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
             EMERGENCY_LL_TRIGGERED.store(false, Ordering::Release);
             let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
+            let _ = HOOK_OSD_KEY_STATE.try_with(|state| state.set(OsdKeyObserverState::new()));
             let _ = HOOK_EVENT_SENDER.try_with(|slot| {
                 *slot.borrow_mut() = Some(sender);
             });
@@ -5398,10 +5654,12 @@ where
                     }
                     WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
                     WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
+                    OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
                     ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
                     ALTTAB_HELPER_OWNS_SESSION.store(false, Ordering::Release);
                     LATCHED_MODIFIERS_MASK.store(0, Ordering::Release);
                     let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
+                    let _ = HOOK_OSD_KEY_STATE.try_with(|state| state.set(OsdKeyObserverState::new()));
                     hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0);
                     continue;
                 }
@@ -5486,6 +5744,13 @@ fn dispatch_ll_mouse_event(msg: u32, x: i32, y: i32, overlay_open: bool) {
     if WIN_KEY_HELD_ATOMIC.load(Ordering::Acquire) {
         WIN_COMBO_CLICK_FLAG.store(true, Ordering::Release);
     }
+    // Taint any armed Alt+Shift/Ctrl+Shift layout chord so Ctrl+Shift+Click never emits Layout OSD.
+    OSD_MOUSE_DOWN_TAINT_FLAG.store(true, Ordering::Release);
+    let _ = HOOK_OSD_KEY_STATE.try_with(|osd_cell| {
+        let mut osd_st = osd_cell.get();
+        osd_st.taint_layout_chord();
+        osd_cell.set(osd_st);
+    });
     let _ = HOOK_WIN_KEY_STATE.try_with(|cell| {
         let mut state = cell.get();
         if state.is_any_win_down() {
@@ -5623,10 +5888,7 @@ where
     let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
     let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
 
-    if vk == VK_DUMMY_MASK
-        || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO
-        || (is_injected && !is_win)
-    {
+    if vk == VK_DUMMY_MASK || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO {
         return false;
     }
 
@@ -5638,7 +5900,39 @@ where
         return false;
     }
 
-    let decision = HOOK_WIN_KEY_STATE
+    // Hardware / headset volume keys may arrive either physical or driver-injected: observe
+    // non-swallowing without swallowing the key so media keys always pass to Windows (`AD-13`),
+    // while still tainting any armed layout chord and marking active Win combos as used.
+    if vk == VK_VOLUME_MUTE.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_UP.0 {
+        if transition == KeyTransition::Down {
+            let _ = HOOK_OSD_KEY_STATE.try_with(|osd_cell| {
+                let mut osd_st = osd_cell.get();
+                osd_st.taint_layout_chord();
+                osd_cell.set(osd_st);
+            });
+            let _ = HOOK_WIN_KEY_STATE.try_with(|cell| {
+                let mut state = cell.get();
+                if state.is_any_win_down() {
+                    state.mark_combo_used();
+                    cell.set(state);
+                }
+            });
+            let _ = HOOK_EVENT_SENDER.try_with(|slot| {
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(sender) = guard.as_ref() {
+                        let _ = sender.try_send(ShellHookEvent::OsdVolumeKey);
+                    }
+                }
+            });
+        }
+        return false;
+    }
+
+    if is_injected && !is_win {
+        return false;
+    }
+
+    let (decision, osd_observed) = HOOK_WIN_KEY_STATE
         .try_with(|cell| {
             let mut state = cell.get();
             // Honor external UI/coordinator dismissal and Elevated Helper session ownership immediately (AD-11).
@@ -5659,11 +5953,17 @@ where
                 WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
             }
             let pre_latched = state.latched_modifiers_mask();
+            let win_down_before = state.is_any_win_down();
+            let osd_win_down_before = HOOK_OSD_KEY_STATE
+                .try_with(|osd_cell| osd_cell.get().is_any_win_down())
+                .unwrap_or(false);
             let needs_mods = state.is_alttab_session_active()
-                || state.is_any_win_down()
+                || win_down_before
+                || osd_win_down_before
                 || is_win
                 || vk == VK_ESCAPE.0
                 || vk == VK_TAB.0
+                || vk == VK_SPACE.0
                 || is_ctrl_vk(vk)
                 || is_shift_vk(vk)
                 || is_alt_vk(vk);
@@ -5672,11 +5972,41 @@ where
             } else {
                 RouterModifiers::default()
             };
-            let phys = if transition == KeyTransition::Down && (state.is_any_win_down() || is_win) {
+            let phys = if transition == KeyTransition::Down
+                && (win_down_before || osd_win_down_before || is_win)
+            {
                 query_physical()
             } else {
                 PhysicalKeySnapshot::default()
             };
+            let osd_ev = HOOK_OSD_KEY_STATE
+                .try_with(|osd_cell| {
+                    let mut osd_st = osd_cell.get();
+                    if OSD_MOUSE_DOWN_TAINT_FLAG.swap(false, Ordering::AcqRel) {
+                        osd_st.taint_layout_chord();
+                    }
+                    // Reconcile stuck Win flags after UAC / Secure Desktop dropped Win Up,
+                    // NEVER reconciling while Win is swallowed and unforwarded (GetAsyncKeyState
+                    // reports false for a swallowed Win key).
+                    if transition == KeyTransition::Down
+                        && osd_st.is_any_win_down()
+                        && (!state.is_any_win_down() || state.is_win_forwarded())
+                    {
+                        osd_st.reconcile_physical_win_keys(phys.lwin_down, phys.rwin_down);
+                    }
+                    let osd_win_down = if transition == KeyTransition::Down
+                        && state.is_win_forwarded()
+                    {
+                        phys.lwin_down || phys.rwin_down
+                    } else {
+                        win_down_before
+                    };
+                    let ev = osd_st.observe(vk, transition, mods, osd_win_down);
+                    osd_cell.set(osd_st);
+                    ev
+                })
+                .ok()
+                .flatten();
             let dec = state.on_ll_key_event_routed(
                 vk,
                 transition,
@@ -5687,6 +6017,15 @@ where
                 fg_elevated,
                 effective_router_mask,
             );
+            if dec.action == WinKeyAction::LockWorkstation
+                || dec.action == WinKeyAction::EmergencyRestore
+            {
+                let _ = HOOK_OSD_KEY_STATE.try_with(|osd_cell| {
+                    let mut osd_st = osd_cell.get();
+                    osd_st.clear_win_keys();
+                    osd_cell.set(osd_st);
+                });
+            }
             WIN_KEY_HELD_ATOMIC.store(state.is_any_win_down(), Ordering::Release);
             ALTTAB_SESSION_ACTIVE.store(state.is_alttab_session_active(), Ordering::Release);
             if dec.action == WinKeyAction::EmergencyRestore {
@@ -5707,9 +6046,19 @@ where
                 LATCHED_MODIFIERS_MASK.store(state.latched_modifiers_mask(), Ordering::Release);
             }
             cell.set(state);
-            dec
+            (dec, osd_ev)
         })
-        .unwrap_or(WinHookDecision::PASS);
+        .unwrap_or((WinHookDecision::PASS, None));
+
+    if let Some(osd_ev) = osd_observed {
+        let _ = HOOK_EVENT_SENDER.try_with(|slot| {
+            if let Ok(guard) = slot.try_borrow() {
+                if let Some(sender) = guard.as_ref() {
+                    let _ = sender.try_send(osd_ev);
+                }
+            }
+        });
+    }
 
     if let Some(win_vk) = decision.forward_win_chord_vk {
         if !forward_chord(win_vk, vk, scan_code, flags) {
@@ -8835,5 +9184,313 @@ mod tests {
             r"D:\Work".to_string(),
         ]);
         assert_eq!(deduped.len(), 2);
+    }
+
+    #[test]
+    fn osd_key_observer_detects_volume_rising_edge_locks_and_layout_chords_without_swallowing() {
+        let mut obs = OsdKeyObserverState::new();
+        let no_mods = RouterModifiers::default();
+
+        // Hardware volume keys emit OsdVolumeKey on Down only
+        assert_eq!(
+            obs.observe(VK_VOLUME_UP.0, KeyTransition::Down, no_mods, false),
+            Some(ShellHookEvent::OsdVolumeKey)
+        );
+        assert_eq!(
+            obs.observe(VK_VOLUME_UP.0, KeyTransition::Up, no_mods, false),
+            None
+        );
+        assert_eq!(
+            obs.observe(VK_VOLUME_MUTE.0, KeyTransition::Down, no_mods, false),
+            Some(ShellHookEvent::OsdVolumeKey)
+        );
+
+        // CapsLock rising-edge fires once; held repeats are suppressed until KeyUp
+        assert_eq!(
+            obs.observe(VK_CAPITAL.0, KeyTransition::Down, no_mods, false),
+            Some(ShellHookEvent::OsdLockKey(OsdLockKeyKind::CapsLock))
+        );
+        assert_eq!(
+            obs.observe(VK_CAPITAL.0, KeyTransition::Down, no_mods, false),
+            None
+        );
+        assert_eq!(
+            obs.observe(VK_CAPITAL.0, KeyTransition::Up, no_mods, false),
+            None
+        );
+        assert_eq!(
+            obs.observe(VK_CAPITAL.0, KeyTransition::Down, no_mods, false),
+            Some(ShellHookEvent::OsdLockKey(OsdLockKeyKind::CapsLock))
+        );
+
+        // NumLock rising-edge fires once; repeat suppressed
+        assert_eq!(
+            obs.observe(VK_NUMLOCK.0, KeyTransition::Down, no_mods, false),
+            Some(ShellHookEvent::OsdLockKey(OsdLockKeyKind::NumLock))
+        );
+        assert_eq!(
+            obs.observe(VK_NUMLOCK.0, KeyTransition::Down, no_mods, false),
+            None
+        );
+        assert_eq!(
+            obs.observe(VK_NUMLOCK.0, KeyTransition::Up, no_mods, false),
+            None
+        );
+
+        // 1. Pure Alt+Shift arms on Down (no early emit) and emits allow_cross_window=false on release
+        let alt_only = RouterModifiers { ctrl: false, shift: false, alt: true };
+        let alt_shift = RouterModifiers { ctrl: false, shift: true, alt: true };
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, alt_only, false), None);
+        // Key-repeat while held does not emit early
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, alt_shift, false), None);
+        assert_eq!(
+            obs.observe(VK_LSHIFT.0, KeyTransition::Up, alt_shift, false),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: false
+            })
+        );
+        // Releasing remaining modifier does not emit a duplicate hint
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Up, alt_only, false), None);
+
+        // 2. Pure Ctrl+Shift arms on Down and emits allow_cross_window=false on release
+        let ctrl_only = RouterModifiers { ctrl: true, shift: false, alt: false };
+        let ctrl_shift = RouterModifiers { ctrl: true, shift: true, alt: false };
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, ctrl_only, false), None);
+        assert_eq!(
+            obs.observe(VK_LSHIFT.0, KeyTransition::Up, ctrl_shift, false),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: false
+            })
+        );
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Up, ctrl_only, false), None);
+
+        // 3. Alt+Shift+Tab taints chord on Tab Down so releasing Shift/Alt NEVER emits Layout OSD
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, alt_only, false), None);
+        assert_eq!(obs.observe(VK_TAB.0, KeyTransition::Down, alt_shift, false), None);
+        assert_eq!(obs.observe(VK_TAB.0, KeyTransition::Up, alt_shift, false), None);
+        // Even a held Shift key-repeat after Tab cannot re-arm the tainted chord
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, alt_shift, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Up, alt_shift, false), None);
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Up, alt_only, false), None);
+
+        // 4. Ctrl+Shift+Esc taints chord on Esc Down so releasing modifiers NEVER emits Layout OSD
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, ctrl_only, false), None);
+        assert_eq!(obs.observe(VK_ESCAPE.0, KeyTransition::Down, ctrl_shift, false), None);
+        assert_eq!(obs.observe(VK_ESCAPE.0, KeyTransition::Up, ctrl_shift, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Up, ctrl_shift, false), None);
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Up, ctrl_only, false), None);
+
+        // 5. Win+Space emits allow_cross_window=true on Space Down AND again on Win Up
+        assert_eq!(obs.observe(VK_LWIN.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(
+            obs.observe(VK_SPACE.0, KeyTransition::Down, no_mods, true),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: true
+            })
+        );
+        assert_eq!(obs.observe(VK_SPACE.0, KeyTransition::Up, no_mods, true), None);
+        assert_eq!(
+            obs.observe(VK_LWIN.0, KeyTransition::Up, no_mods, true),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: true
+            })
+        );
+        // Plain Win tap afterwards does NOT emit OsdLayoutHint
+        assert_eq!(obs.observe(VK_LWIN.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LWIN.0, KeyTransition::Up, no_mods, true), None);
+
+        // 6. Ctrl+Alt+Shift is NOT a layout chord
+        let ctrl_alt = RouterModifiers { ctrl: true, shift: false, alt: true };
+        let ctrl_alt_shift = RouterModifiers { ctrl: true, shift: true, alt: true };
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Down, ctrl_only, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, ctrl_alt, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Up, ctrl_alt_shift, false), None);
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Up, ctrl_alt, false), None);
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Up, ctrl_only, false), None);
+
+        // 7. After typing a letter, WM_SYSKEYDOWN for VK_LMENU sets LLKHF_ALTDOWN (`mods.alt = true`):
+        //    taint MUST still clear because no *other* modifier family is held.
+        assert_eq!(obs.observe(b'A' as u16, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(b'A' as u16, KeyTransition::Up, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Down, alt_only, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, alt_only, false), None);
+        assert_eq!(
+            obs.observe(VK_LSHIFT.0, KeyTransition::Up, alt_shift, false),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: false
+            })
+        );
+        assert_eq!(obs.observe(VK_LMENU.0, KeyTransition::Up, alt_only, false), None);
+
+        // 8. Win+Space with bypassed router (`win_down = false`, e.g. elevated foreground or disabled
+        //    Win hotkeys) still works via OsdKeyObserverState's own lwin_down/rwin_down tracking.
+        assert_eq!(obs.observe(VK_LWIN.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(
+            obs.observe(VK_SPACE.0, KeyTransition::Down, no_mods, false),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: true
+            })
+        );
+        assert_eq!(obs.observe(VK_SPACE.0, KeyTransition::Up, no_mods, false), None);
+        assert_eq!(
+            obs.observe(VK_LWIN.0, KeyTransition::Up, no_mods, false),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: true
+            })
+        );
+
+        // 9. Ctrl+Shift+Click taints armed chord via dispatch_ll_mouse_event so Shift Up stays silent
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Down, no_mods, false), None);
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Down, ctrl_only, false), None);
+        obs.taint_layout_chord();
+        assert_eq!(obs.observe(VK_LSHIFT.0, KeyTransition::Up, ctrl_shift, false), None);
+        assert_eq!(obs.observe(VK_LCONTROL.0, KeyTransition::Up, ctrl_only, false), None);
+
+        // 10. Win+L (`LockWorkstation`) clears Win flags via dispatch_ll_keyboard_event_routed so
+        //     subsequent Space never falsely emits OsdLayoutHint and Alt+Shift still works.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ShellHookEvent>(16);
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
+        let _ = HOOK_EVENT_SENDER.try_with(|slot| {
+            *slot.borrow_mut() = Some(HookEventSender {
+                tx,
+                dropped_count: Arc::new(AtomicU64::new(0)),
+            });
+        });
+        let phys_lwin = PhysicalKeySnapshot {
+            lwin_down: true,
+            rwin_down: false,
+            modifier_down: false,
+        };
+        let phys_none = PhysicalKeySnapshot::default();
+        let dispatch_key = |msg: u32,
+                            vk: u16,
+                            fg_elevated: bool,
+                            phys: PhysicalKeySnapshot,
+                            mods: RouterModifiers| {
+            dispatch_ll_keyboard_event_routed(
+                msg,
+                vk as u32,
+                0,
+                0,
+                0,
+                fg_elevated,
+                HOTKEY_MASK_DEFAULT,
+                || phys,
+                |_| mods,
+                |_, _, _, _| true,
+                || {},
+                |_, _| {},
+                |_| {},
+            )
+        };
+
+        // Win Down -> L Down (Win+L -> LockWorkstation clears osd Win flags)
+        let _ = dispatch_key(WM_KEYDOWN, VK_LWIN.0, false, phys_lwin, no_mods);
+        let _ = dispatch_key(WM_KEYDOWN, b'L' as u16, false, phys_lwin, no_mods);
+        assert_eq!(rx.try_recv().ok(), Some(ShellHookEvent::LockWorkstation));
+        assert!(
+            !HOOK_OSD_KEY_STATE.try_with(|c| c.get().is_any_win_down()).unwrap_or(true),
+            "Win+L must clear OsdKeyObserverState Win keys"
+        );
+        // Subsequent Space after unlock does NOT emit OsdLayoutHint
+        let _ = dispatch_key(WM_KEYDOWN, VK_SPACE.0, false, phys_none, no_mods);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        // 11. UAC / forwarded Win Up drop: router win_forwarded == true (or !is_any_win_down())
+        //     reconciles against physical GetAsyncKeyState == false on next KeyDown.
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        // Elevated foreground bypasses router (state.is_any_win_down() stays false) while OSD sees Win Down
+        let _ = dispatch_key(WM_KEYDOWN, VK_LWIN.0, true, phys_lwin, no_mods);
+        assert!(HOOK_OSD_KEY_STATE.try_with(|c| c.get().is_any_win_down()).unwrap_or(false));
+        // Win Up lost during UAC -> next Space Down sees phys_none and reconciles stuck Win away
+        let _ = dispatch_key(WM_KEYDOWN, VK_SPACE.0, false, phys_none, no_mods);
+        assert!(!HOOK_OSD_KEY_STATE.try_with(|c| c.get().is_any_win_down()).unwrap_or(true));
+        assert_eq!(rx.try_recv().ok(), None);
+
+        // 12. Swallowed unforwarded Win+Space preserves osd Win state even when phys reports false
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        let _ = dispatch_key(WM_KEYDOWN, VK_LWIN.0, false, phys_none, no_mods);
+        let _ = dispatch_key(WM_KEYDOWN, VK_SPACE.0, false, phys_none, no_mods);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: true
+            })
+        );
+
+        // 13. Live dispatch_ll_mouse_event taints HOOK_OSD_KEY_STATE for Ctrl+Shift+Click
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
+        let _ = dispatch_key(WM_KEYDOWN, VK_LCONTROL.0, false, phys_none, no_mods);
+        let _ = dispatch_key(WM_KEYDOWN, VK_LSHIFT.0, false, phys_none, ctrl_only);
+        dispatch_ll_mouse_event(WM_LBUTTONDOWN, 50, 50, false);
+        let _ = dispatch_key(WM_KEYUP, VK_LSHIFT.0, false, phys_none, ctrl_shift);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        // 14. Forwarded Win+* chord (`state.is_win_forwarded() == true`) with dropped Win Up:
+        //     reconciles BOTH `osd_st` AND `osd_win_down` against `phys` so plain Space emits None
+        //     without arming `win_space_used` and subsequent Alt+Shift still emits OsdLayoutHint.
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
+        // Win Down -> R Down forwards Win+R to Windows (`state.is_win_forwarded() == true`)
+        let _ = dispatch_key(WM_KEYDOWN, VK_LWIN.0, false, phys_lwin, no_mods);
+        let _ = dispatch_key(WM_KEYDOWN, b'R' as u16, false, phys_lwin, no_mods);
+        assert!(HOOK_WIN_KEY_STATE.try_with(|c| c.get().is_win_forwarded()).unwrap_or(false));
+        assert!(HOOK_OSD_KEY_STATE.try_with(|c| c.get().is_any_win_down()).unwrap_or(false));
+        // Win Up dropped by UAC / Secure Desktop -> subsequent plain Space sees phys_none
+        let _ = dispatch_key(WM_KEYDOWN, VK_SPACE.0, false, phys_none, no_mods);
+        assert!(!HOOK_OSD_KEY_STATE.try_with(|c| c.get().is_any_win_down()).unwrap_or(true));
+        assert_eq!(rx.try_recv().ok(), None);
+        // Subsequent Alt+Shift still works cleanly (was NOT tainted by stuck forwarded Win)
+        let _ = dispatch_key(WM_SYSKEYDOWN, VK_LMENU.0, false, phys_none, alt_only);
+        let _ = dispatch_key(WM_SYSKEYDOWN, VK_LSHIFT.0, false, phys_none, alt_only);
+        let _ = dispatch_key(WM_KEYUP, VK_LSHIFT.0, false, phys_none, alt_shift);
+        let _ = dispatch_key(WM_KEYUP, VK_LMENU.0, false, phys_none, alt_only);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(ShellHookEvent::OsdLayoutHint {
+                allow_cross_window: false
+            })
+        );
+
+        // 15. Volume keys during armed Alt+Shift taint the layout chord, and Win+Volume+WinUp
+        //     marks `combo_used` so Win Up never pops Start.
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
+        let _ = dispatch_key(WM_SYSKEYDOWN, VK_LMENU.0, false, phys_none, alt_only);
+        let _ = dispatch_key(WM_SYSKEYDOWN, VK_LSHIFT.0, false, phys_none, alt_only);
+        let _ = dispatch_key(WM_KEYDOWN, VK_VOLUME_UP.0, false, phys_none, alt_shift);
+        assert_eq!(rx.try_recv().ok(), Some(ShellHookEvent::OsdVolumeKey));
+        let _ = dispatch_key(WM_KEYUP, VK_LSHIFT.0, false, phys_none, alt_shift);
+        let _ = dispatch_key(WM_KEYUP, VK_LMENU.0, false, phys_none, alt_only);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        let _ = dispatch_key(WM_KEYDOWN, VK_LWIN.0, false, phys_lwin, no_mods);
+        let _ = dispatch_key(WM_KEYDOWN, VK_VOLUME_UP.0, false, phys_lwin, no_mods);
+        assert_eq!(rx.try_recv().ok(), Some(ShellHookEvent::OsdVolumeKey));
+        let _ = dispatch_key(WM_KEYUP, VK_LWIN.0, false, phys_none, no_mods);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        // Clean up thread-local test hook state
+        let _ = HOOK_EVENT_SENDER.try_with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
     }
 }

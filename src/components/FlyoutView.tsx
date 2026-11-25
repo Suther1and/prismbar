@@ -36,7 +36,6 @@ import {
   isAppContextKind,
   isBarContextKind,
   isStartContextKind,
-  OSD_AUTO_CLOSE_MS,
   partitionAudioDevices,
   PREVIEW_CARD_CLOSE_MS,
   PREVIEW_LEAVE_COMMAND,
@@ -115,7 +114,6 @@ import {
   type AppContextPayload,
   type BarContextPayload,
   type PreviewFlyoutPayload,
-  type VolumeOsdPayload,
 } from '../lib/taskbarLogic';
 import { useAnimatedPresence } from '../lib/useAnimatedPresence';
 import { resolveSurfaceMotion, useReducedMotion } from '../lib/useReducedMotion';
@@ -307,7 +305,6 @@ export const FlyoutView: React.FC = () => {
   const [scrubOverrideSec, setScrubOverrideSec] = useState<number | null>(null);
   const [devMenuOpen, setDevMenuOpen] = useState(false);
   const [segAnimReady, setSegAnimReady] = useState(false);
-  const [osdState, setOsdState] = useState<VolumeOsdPayload>({ volume: 0, muted: false });
   const [net, setNet] = useState<NetworkInfo | null>(null);
   const [thumbs, setThumbs] = useState<Record<number, string>>({});
   const [previewGroupKey, setPreviewGroupKey] = useState<string>('');
@@ -343,7 +340,6 @@ export const FlyoutView: React.FC = () => {
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
 
   const exitTimerRef = useRef<number | null>(null);
-  const osdTimerRef = useRef<number | null>(null);
   const netCopyTimerRef = useRef<number | null>(null);
   const segReadyRafRef = useRef<number | null>(null);
   const enterRafRef = useRef<number | null>(null);
@@ -431,23 +427,6 @@ export const FlyoutView: React.FC = () => {
     }
   }, [enterReady, anim.phase, cancelFlyoutAnims]);
 
-  const clearOsdTimer = useCallback(() => {
-    if (osdTimerRef.current !== null) {
-      window.clearTimeout(osdTimerRef.current);
-      osdTimerRef.current = null;
-    }
-  }, []);
-
-  const armOsdAutoClose = useCallback(() => {
-    clearOsdTimer();
-    osdTimerRef.current = window.setTimeout(() => {
-      osdTimerRef.current = null;
-      if (activeKindRef.current === 'osd') {
-        ipc('close_osd').catch(() => {});
-      }
-    }, OSD_AUTO_CLOSE_MS);
-  }, [clearOsdTimer]);
-
   const cacheThumb = useCallback((hwnd: number, uri: string) => {
     const map = thumbCacheRef.current;
     if (map.has(hwnd)) {
@@ -498,33 +477,25 @@ export const FlyoutView: React.FC = () => {
 
         const prevKind = activeKindRef.current;
         const isLive = phaseRef.current === 'open';
-        const isInPlaceOsd = r.kind === 'osd' && prevKind === 'osd' && isLive;
         const isInPlacePreview = r.kind === 'preview' && prevKind === 'preview' && isLive;
 
         if (!isInPlacePreview) {
           clearPreviewCloseTimers();
-        }
-        if (!isInPlaceOsd && !isInPlacePreview) {
           cancelFlyoutAnims();
           setEnterReady(false);
         } else {
           setEnterReady(true);
         }
 
-        const nextSeq = isInPlaceOsd || isInPlacePreview ? renderSeqRef.current : renderSeqRef.current + 1;
+        const nextSeq = isInPlacePreview ? renderSeqRef.current : renderSeqRef.current + 1;
         renderSeqRef.current = nextSeq;
         activeKindRef.current = r.kind;
         currentGenRef.current = r.gen ?? 0;
-        if (!isInPlaceOsd) {
-          ackedGenRef.current = -1;
-        }
+        ackedGenRef.current = -1;
         lastResizedHeightRef.current = r.height;
 
         setAnim((prev) => reduceFlyoutShow(prev, r));
 
-        if (r.kind !== 'osd') {
-          clearOsdTimer();
-        }
         setTrayCtxItem((prev) => (prev === null ? prev : null));
         setTrayHover((prev) => (prev === '' ? prev : ''));
         setDevMenuOpen((prev) => (prev ? false : prev));
@@ -581,16 +552,6 @@ export const FlyoutView: React.FC = () => {
               })
               .catch(() => {});
           }
-        } else if (r.kind === 'osd') {
-          const payload = (r.payload ?? {}) as Partial<VolumeOsdPayload>;
-          setOsdState({
-            volume:
-              typeof payload.volume === 'number' && Number.isFinite(payload.volume)
-                ? Math.max(0, Math.min(100, Math.round(payload.volume)))
-                : 0,
-            muted: Boolean(payload.muted),
-          });
-          armOsdAutoClose();
         } else if (r.kind === 'calendar') {
           const now = new Date();
           setCalDir(0);
@@ -744,7 +705,6 @@ export const FlyoutView: React.FC = () => {
         }
       }),
       onEvent<FlyoutHideEvent | void>('flyout-hide', (ev) => {
-        clearOsdTimer();
         clearPreviewCloseTimers();
         clearPendingFlyoutEnter();
         if (exitTimerRef.current !== null) {
@@ -824,7 +784,6 @@ export const FlyoutView: React.FC = () => {
         }, exitMotion.durationMs);
       }),
       onEvent<FlyoutHideEvent | void>('flyout-hide-immediate', () => {
-        clearOsdTimer();
         clearPreviewCloseTimers();
         clearPendingFlyoutEnter();
         cancelFlyoutAnims();
@@ -863,9 +822,6 @@ export const FlyoutView: React.FC = () => {
             micMuted: m.micMuted,
           };
         });
-        if (activeKindRef.current === 'osd') {
-          setOsdState({ volume: m.masterVolume, muted: m.masterMuted });
-        }
       }),
       onEvent<MediaState>('media-updated', (m) => {
         setMedia(m);
@@ -949,7 +905,6 @@ export const FlyoutView: React.FC = () => {
     return () => {
       window.clearTimeout(trayPrewarmTimer);
       window.removeEventListener('keydown', onKey);
-      clearOsdTimer();
       if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current);
       if (netCopyTimerRef.current !== null) window.clearTimeout(netCopyTimerRef.current);
       if (segReadyRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -964,10 +919,8 @@ export const FlyoutView: React.FC = () => {
       subs.forEach((p) => p.then((u) => u()));
     };
   }, [
-    armOsdAutoClose,
     cacheThumb,
     cancelFlyoutAnims,
-    clearOsdTimer,
     clearPendingFlyoutEnter,
     clearPreviewCloseTimers,
   ]);
@@ -1640,35 +1593,7 @@ export const FlyoutView: React.FC = () => {
     );
   }
 
-  // 2. FLOATING NON-ACTIVATING PILL VOLUME OSD (GPU scaleX)
-  if (req.kind === 'osd') {
-    const pct = osdState.muted ? 0 : osdState.volume;
-    return (
-      <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
-        <div
-          key={anim.renderSeq}
-          ref={cardRef}
-          className={`flyout-card osd-card ${osdState.muted ? 'muted' : ''}`}
-          data-phase={dataPhase}
-          data-enter-ready={enterReady ? 'true' : 'false'}
-          style={cardOriginStyle}
-        >
-          <span className="osd-ic">
-            <VolIcon muted={osdState.muted} level={osdState.volume} className="ic16" />
-          </span>
-          <div className="osd-track">
-            <div
-              className="osd-fill"
-              style={{ ['--vol-pct' as string]: pct / 100 } as React.CSSProperties}
-            />
-          </div>
-          <span className="osd-val">{osdState.muted ? 'Выкл' : `${osdState.volume}%`}</span>
-        </div>
-      </div>
-    );
-  }
-
-  // 3. EARTUMPET-PRO QUICK SOUND, MEDIA & PER-APP MIXER (332px)
+  // 2. EARTUMPET-PRO QUICK SOUND, MEDIA & PER-APP MIXER (332px)
   if (req.kind === 'sound' || req.kind === 'quick') {
     const allDevs = audio?.devices ?? [];
     const { primary: primaryDevs, overflow: overflowDevs, activeInPrimaryIdx, activeInOverflow } =
@@ -1725,7 +1650,7 @@ export const FlyoutView: React.FC = () => {
       scheduleThrottledFlyoutAudio(
         '__master__',
         () => {
-          ipc<AudioState>('set_master_volume', { volume: vol, muted })
+          ipc<AudioState>('set_master_volume', { volume: vol, muted, showOsd: false })
             .then((nextState) => {
               if (
                 audioReqSeqRef.current.get('__master__') === reqSeq &&
