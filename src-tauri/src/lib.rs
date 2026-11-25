@@ -6989,6 +6989,23 @@ async fn fs_get_item_inspector(
 }
 
 #[tauri::command]
+async fn quicklook_open(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<file_explorer::QuickLookSession, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.quicklook_open(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn quicklook_close(state: State<AppState>, token: Option<String>) -> Result<(), String> {
+    state.explorer_services.quicklook_close(token.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
 async fn explorer_set_watched_paths(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -7448,6 +7465,7 @@ pub fn run(hide_native: bool) {
         start_hydration_running: Arc::clone(&start_hydration_running),
         explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
     };
+    let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
     let app = tauri::Builder::default()
         // Critical Windows 11 + tao invariant (`tauri-apps/wry#1761`): tao's default
@@ -7457,6 +7475,40 @@ pub fn run(hide_native: bool) {
         // `DeviceEventFilter::Always` maps to `RIDEV_REMOVE` so `WH_KEYBOARD_LL` fires 100% reliably
         // even while PrismBar's own WebView2 overlays hold foreground focus.
         .device_event_filter(tauri::DeviceEventFilter::Always)
+        .register_asynchronous_uri_scheme_protocol("prismql", move |_ctx, req, responder| {
+            let services = Arc::clone(&explorer_for_prismql);
+            let method = req.method().as_str().to_string();
+            let uri_path = req.uri().path().to_string();
+            let range_header = req
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let origin_header = req
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            tauri::async_runtime::spawn_blocking(move || {
+                let res = services.handle_prismql_request(
+                    &method,
+                    &uri_path,
+                    range_header.as_deref(),
+                    origin_header.as_deref(),
+                );
+                let mut builder = tauri::http::Response::builder().status(res.status);
+                for (k, v) in res.headers {
+                    builder = builder.header(k, v);
+                }
+                let http_resp = builder.body(res.body).unwrap_or_else(|_| {
+                    tauri::http::Response::builder()
+                        .status(500)
+                        .body(Vec::new())
+                        .expect("empty 500 response")
+                });
+                responder.respond(http_resp);
+            });
+        })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
@@ -7623,6 +7675,8 @@ pub fn run(hide_native: bool) {
             fs_compute_sha256,
             fs_cancel_sha256,
             fs_get_item_inspector,
+            quicklook_open,
+            quicklook_close,
             explorer_set_watched_paths,
             explorer_start_search,
             explorer_cancel_search,
@@ -10234,6 +10288,32 @@ mod integration_tests {
         assert!(src.contains("show_native_context_menu_on_sta"));
         assert!(src.contains("open_with_dialog_on_sta"));
         assert!(src.contains("invoke_shell_verb_on_sta"));
+    }
+
+    #[test]
+    fn story25_quicklook_protocol_and_csp_invariants() {
+        let src = include_str!("lib.rs");
+        assert!(src.contains("register_asynchronous_uri_scheme_protocol(\"prismql\""));
+        assert!(src.contains("quicklook_open"));
+        assert!(src.contains("quicklook_close"));
+        assert!(src.contains("handle_prismql_request"));
+
+        let tauri_conf = include_str!("../tauri.conf.json");
+        let expected_csp = "default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'";
+        assert!(
+            tauri_conf.contains(expected_csp),
+            "tauri.conf.json must strictly match AD-10 §4 scoped CSP"
+        );
+
+        let main_src = include_str!("main.rs");
+        assert!(
+            main_src.contains("--disable-extensions"),
+            "main.rs must keep --disable-extensions untouched (AD-10 §3)"
+        );
+        assert!(
+            main_src.contains("msPdfOOUI"),
+            "main.rs must keep msPdfOOUI disabled (AD-10 §3)"
+        );
     }
 }
 }

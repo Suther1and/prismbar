@@ -30,6 +30,8 @@ import type {
   ItemInspectorDetails,
   ItemPropertiesDetails,
   OpenWithApp,
+  QuickLookKind,
+  QuickLookSession,
   Sha256Result,
   TransferConflictAction,
   TransferConflictInfo,
@@ -1177,6 +1179,7 @@ export function resetMockFileSystem(): void {
   mockUndoStack = [];
   mockShaCache.clear();
   mockFolderSizeCache.clear();
+  mockQuickLookTokens.clear();
   for (const h of mockActiveTransfers.values()) {
     h.canceled = true;
     h.pendingConflictResolve?.({ action: 'cancel', applyToAll: false });
@@ -3172,5 +3175,576 @@ export function mockGetContextMenuExtras(
     editors: defaultEditors,
     shellVerbs,
     fromCache: false,
+  };
+}
+
+// ======================= STORY 2.5: MOCK QUICKLOOK SESSIONS (5 CATEGORIES) =======================
+
+const MOCK_QUICKLOOK_MAX_TOKENS = 8;
+const MOCK_QUICKLOOK_TEXT_CAP_BYTES = 2 * 1024 * 1024;
+const mockQuickLookTokens = new Set<string>();
+let mockQuickLookSeq = 0;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  if (typeof btoa === 'function') {
+    return btoa(binary);
+  }
+  // Node / Vitest fallback
+  const g = globalThis as unknown as {
+    Buffer?: { from(input: Uint8Array): { toString(enc: string): string } };
+  };
+  return g.Buffer ? g.Buffer.from(bytes).toString('base64') : '';
+}
+
+function utf8ToBase64(text: string): string {
+  return bytesToBase64(new TextEncoder().encode(text));
+}
+
+function mintMockQuickLookToken(): string {
+  mockQuickLookSeq += 1;
+  while (mockQuickLookTokens.size >= MOCK_QUICKLOOK_MAX_TOKENS) {
+    const oldest = mockQuickLookTokens.values().next().value;
+    if (oldest) mockQuickLookTokens.delete(oldest);
+    else break;
+  }
+  const token = `mockql_${mockQuickLookSeq.toString(36).padStart(6, '0')}_obsidian01`;
+  mockQuickLookTokens.add(token);
+  return token;
+}
+
+export function getMockQuickLookActiveTokenCount(): number {
+  return mockQuickLookTokens.size;
+}
+
+export function mockQuickLookClose(token?: string | null): void {
+  const trimmed = token?.trim();
+  if (trimmed) {
+    mockQuickLookTokens.delete(trimmed);
+  } else {
+    mockQuickLookTokens.clear();
+  }
+}
+
+function escapeSvgText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildMockImageDataUri(name: string, ext: string): string {
+  const safeName = escapeSvgText(name);
+  const safeExt = escapeSvgText((ext || 'IMG').toUpperCase());
+  const isSvgFile = ext === 'svg';
+  const w = isSvgFile ? 800 : 960;
+  const h = isSvgFile ? 520 : 600;
+  const svg = isSvgFile
+    ? [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
+        `<rect width="${w}" height="${h}" fill="#0e0e11"/>`,
+        `<rect x="44" y="44" width="712" height="432" rx="18" fill="#17171c" stroke="#2c2c38" stroke-width="1.5"/>`,
+        `<text x="84" y="108" fill="#f4f4f6" font-family="sans-serif" font-size="22" font-weight="600">Architectural Obsidian Swatches</text>`,
+        `<text x="84" y="136" fill="#9494a3" font-family="monospace" font-size="13">${safeName} · SVG Vector</text>`,
+        `<rect x="84" y="176" width="144" height="196" rx="12" fill="#0e0e11" stroke="#30303d"/><text x="100" y="346" fill="#a6a6b2" font-family="monospace" font-size="12">#0E0E11</text>`,
+        `<rect x="246" y="176" width="144" height="196" rx="12" fill="#17171c" stroke="#30303d"/><text x="262" y="346" fill="#a6a6b2" font-family="monospace" font-size="12">#17171C</text>`,
+        `<rect x="408" y="176" width="144" height="196" rx="12" fill="#1f1f26" stroke="#30303d"/><text x="424" y="346" fill="#a6a6b2" font-family="monospace" font-size="12">#1F1F26</text>`,
+        `<rect x="570" y="176" width="144" height="196" rx="12" fill="#d95826"/><text x="586" y="346" fill="#f4f4f6" font-family="monospace" font-size="12">#D95826</text>`,
+        `<text x="84" y="424" fill="#9494a3" font-family="monospace" font-size="12">PrismBar 2.0 · Unified Theme Profile v1</text>`,
+        `</svg>`,
+      ].join('')
+    : [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
+        `<rect width="${w}" height="${h}" fill="#0e0e11"/>`,
+        `<rect x="36" y="36" width="888" height="528" rx="20" fill="#121216" stroke="#2c2c38" stroke-width="1.5"/>`,
+        `<rect x="36" y="36" width="208" height="528" rx="20" fill="#17171c"/>`,
+        `<rect x="244" y="36" width="1" height="528" fill="#272732"/>`,
+        `<rect x="64" y="76" width="148" height="14" rx="7" fill="#282831"/>`,
+        `<rect x="64" y="114" width="152" height="34" rx="8" fill="#2a1914" stroke="#6c311b"/>`,
+        `<rect x="64" y="124" width="4" height="14" rx="2" fill="#d95826"/>`,
+        `<rect x="82" y="126" width="92" height="10" rx="5" fill="#f4f4f6" opacity="0.86"/>`,
+        `<rect x="64" y="162" width="136" height="10" rx="5" fill="#3a3a47"/>`,
+        `<rect x="64" y="188" width="118" height="10" rx="5" fill="#32323d"/>`,
+        `<rect x="280" y="72" width="604" height="44" rx="10" fill="#17171c" stroke="#282834"/>`,
+        `<rect x="298" y="88" width="160" height="12" rx="6" fill="#f4f4f6" opacity="0.82"/>`,
+        `<rect x="752" y="82" width="114" height="24" rx="6" fill="#d95826"/>`,
+        `<rect x="280" y="140" width="290" height="180" rx="14" fill="#17171c" stroke="#282834"/>`,
+        `<polyline points="304,284 352,256 396,266 442,224 492,232 546,184" fill="none" stroke="#d95826" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<rect x="594" y="140" width="290" height="180" rx="14" fill="#17171c" stroke="#282834"/>`,
+        `<rect x="618" y="172" width="242" height="18" rx="6" fill="#24242e"/>`,
+        `<rect x="618" y="204" width="196" height="14" rx="5" fill="#1f1f26"/>`,
+        `<rect x="618" y="232" width="224" height="14" rx="5" fill="#1f1f26"/>`,
+        `<rect x="618" y="268" width="144" height="22" rx="6" fill="#2ea06b" opacity="0.88"/>`,
+        `<rect x="280" y="344" width="604" height="184" rx="14" fill="#17171c" stroke="#282834"/>`,
+        `<text x="308" y="396" fill="#f4f4f6" font-family="sans-serif" font-size="22" font-weight="600">${safeName}</text>`,
+        `<text x="308" y="428" fill="#a6a6b2" font-family="monospace" font-size="14">${safeExt} · ${w} x ${h} px · Architectural Obsidian</text>`,
+        `<rect x="308" y="458" width="220" height="10" rx="5" fill="#282831"/>`,
+        `<rect x="308" y="458" width="154" height="10" rx="5" fill="#d95826"/>`,
+        `</svg>`,
+      ].join('');
+  return `data:image/svg+xml;base64,${utf8ToBase64(svg)}`;
+}
+
+let cachedMockWavDataUri: string | null = null;
+function getMockWavDataUri(): string {
+  if (cachedMockWavDataUri) return cachedMockWavDataUri;
+  const sampleRate = 8000;
+  const durationSec = 2.4;
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const dataSize = numSamples;
+  const buf = new Uint8Array(44 + dataSize);
+  const dv = new DataView(buf.buffer);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) buf[off + i] = s.charCodeAt(i);
+  };
+  writeStr(0, 'RIFF');
+  dv.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  dv.setUint32(16, 16, true); // PCM chunk size
+  dv.setUint16(20, 1, true); // PCM format
+  dv.setUint16(22, 1, true); // mono
+  dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate, true); // byte rate
+  dv.setUint16(32, 1, true); // block align
+  dv.setUint16(34, 8, true); // 8-bit unsigned PCM
+  writeStr(36, 'data');
+  dv.setUint32(40, dataSize, true);
+  for (let i = 0; i < numSamples; i += 1) {
+    const t = i / sampleRate;
+    const env = Math.min(1, t * 5) * Math.min(1, (durationSec - t) * 4);
+    const wave =
+      0.5 * Math.sin(2 * Math.PI * 220 * t) +
+      0.3 * Math.sin(2 * Math.PI * 330 * t) +
+      0.2 * Math.sin(2 * Math.PI * 440 * t);
+    buf[44 + i] = Math.max(0, Math.min(255, Math.round(128 + wave * env * 44)));
+  }
+  cachedMockWavDataUri = `data:audio/wav;base64,${bytesToBase64(buf)}`;
+  return cachedMockWavDataUri;
+}
+
+function sanitizePdfAscii(text: string): string {
+  return text
+    .replace(/[^\x20-\x7e]/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+
+/**
+ * Generates a genuine, spec-compliant 2-page `%PDF-1.4` binary with exact dynamic `xref` offsets
+ * and standard Type1 `/Helvetica` font so bundled `pdfjs-dist` renders real multi-page canvases
+ * in browser preview and Vitest without any external network requests.
+ */
+export function buildMockPdfBytes(title: string, subtitle: string): Uint8Array {
+  const safeTitle = sanitizePdfAscii(title).slice(0, 56);
+  const safeSub = sanitizePdfAscii(subtitle).slice(0, 72);
+
+  const page1Stream = [
+    '0.075 0.075 0.094 rg 0 0 595 842 re f',
+    '0.106 0.106 0.133 rg 42 42 511 758 re f',
+    '0.851 0.345 0.149 rg 42 752 511 48 re f',
+    '0.957 0.957 0.965 rg BT /F1 18 Tf 64 770 Td (PrismBar 2.0 - QuickLook PDF) Tj ET',
+    '0.957 0.957 0.965 rg BT /F1 22 Tf 64 696 Td (' + safeTitle + ') Tj ET',
+    '0.651 0.651 0.698 rg BT /F1 12 Tf 64 668 Td (' + safeSub + ') Tj ET',
+    '0.145 0.145 0.180 rg 64 460 467 176 re f',
+    '0.851 0.345 0.149 rg 84 584 180 10 re f',
+    '0.240 0.240 0.290 rg 84 554 390 8 re f',
+    '0.240 0.240 0.290 rg 84 532 340 8 re f',
+    '0.180 0.627 0.420 rg 84 492 220 14 re f',
+    '0.957 0.957 0.965 rg BT /F1 13 Tf 64 410 Td (Page 1 of 2 - Architectural Obsidian Range Streaming) Tj ET',
+    '0.651 0.651 0.698 rg BT /F1 11 Tf 64 384 Td (Rendered locally via bundled pdfjs-dist canvas engine under AD-10 CSP.) Tj ET',
+  ].join('\n');
+
+  const page2Stream = [
+    '0.075 0.075 0.094 rg 0 0 595 842 re f',
+    '0.106 0.106 0.133 rg 42 42 511 758 re f',
+    '0.180 0.627 0.420 rg 42 752 511 48 re f',
+    '0.957 0.957 0.965 rg BT /F1 18 Tf 64 770 Td (Page 2 - Security & Range Protocol) Tj ET',
+    '0.957 0.957 0.965 rg BT /F1 16 Tf 64 694 Td (AD-10 Token-Gated prismql:// Verification) Tj ET',
+    '0.651 0.651 0.698 rg BT /F1 12 Tf 64 664 Td (128-bit CSPRNG tokens, max 8 active, 2 MiB hard 206 chunk cap.) Tj ET',
+    '0.145 0.145 0.180 rg 64 490 467 140 re f',
+    '0.851 0.345 0.149 rg 84 590 260 12 re f',
+    '0.240 0.240 0.290 rg 84 558 410 8 re f',
+    '0.240 0.240 0.290 rg 84 536 370 8 re f',
+    '0.957 0.957 0.965 rg BT /F1 13 Tf 64 432 Td (Page 2 of 2 - Zero External Origins) Tj ET',
+  ].join('\n');
+
+  const objects: string[] = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `5 0 obj\n<< /Length ${page1Stream.length} >>\nstream\n${page1Stream}\nendstream\nendobj\n`,
+    '6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>\nendobj\n',
+    `7 0 obj\n<< /Length ${page2Stream.length} >>\nstream\n${page2Stream}\nendstream\nendobj\n`,
+  ];
+
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(out.length);
+    out += obj;
+  }
+  const xrefOffset = out.length;
+  out += `xref\n0 ${objects.length + 1}\n`;
+  out += '0000000000 65535 f \n';
+  for (let i = 1; i <= objects.length; i += 1) {
+    out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+
+  const bytes = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i += 1) {
+    bytes[i] = out.charCodeAt(i) & 0xff;
+  }
+  return bytes;
+}
+
+const MOCK_QUICKLOOK_CODE_SAMPLES: Record<string, string> = {
+  'explorerview.tsx': [
+    "import React, { useCallback, useEffect, useMemo, useState } from 'react';",
+    "import { quicklookOpen, quicklookClose, type QuickLookSession } from '../../lib/ipc';",
+    "import { QuickLookModal } from './QuickLookModal';",
+    '',
+    '/** Architectural Obsidian Explorer — Instant Space QuickLook Controller */',
+    'export function useQuickLookController(activeEntries: readonly FileEntry[]) {',
+    '  const [activeEntry, setActiveEntry] = useState<FileEntry | null>(null);',
+    '  const [session, setSession] = useState<QuickLookSession | null>(null);',
+    '',
+    '  const openEntry = useCallback(async (entry: FileEntry) => {',
+    '    setActiveEntry(entry); // Immediate <16ms 3D spring frame mount',
+    '    const next = await quicklookOpen(entry.path);',
+    '    setSession(next);',
+    '  }, []);',
+    '',
+    '  const close = useCallback(() => {',
+    '    setActiveEntry(null);',
+    '    setSession(null);',
+    '    void quicklookClose();',
+    '  }, []);',
+    '',
+    '  return { activeEntry, session, openEntry, close };',
+    '}',
+  ].join('\n'),
+  'file_explorer.rs': [
+    '//! Token-gated `prismql` Range streaming protocol (AD-10)',
+    'pub const PRISMQL_MAX_ACTIVE_TOKENS: usize = 8;',
+    'pub const PRISMQL_MAX_RANGE_CHUNK: u64 = 2 * 1024 * 1024;',
+    '',
+    'pub fn parse_single_http_range(',
+    '    range_header: &str,',
+    '    total_len: u64,',
+    '    max_chunk: u64,',
+    ') -> Result<(u64, u64), HttpRangeError> {',
+    '    let spec = range_header.trim().strip_prefix("bytes=")',
+    '        .ok_or(HttpRangeError::Malformed)?;',
+    '    let (start_s, end_s) = spec.split_once(\'-\').ok_or(HttpRangeError::Malformed)?;',
+    '    let start: u64 = start_s.parse().map_err(|_| HttpRangeError::Malformed)?;',
+    '    if start >= total_len {',
+    '        return Err(HttpRangeError::Unsatisfiable);',
+    '    }',
+    '    let raw_end = if end_s.is_empty() { total_len - 1 } else { end_s.parse().unwrap_or(total_len - 1) };',
+    '    Ok((start, raw_end.min(start + max_chunk - 1).min(total_len - 1)))',
+    '}',
+  ].join('\n'),
+  'notes-sprint.md': [
+    '# PrismBar 2.0 — QuickLook Verification',
+    '',
+    '- `Space` toggles floating `680x480px` 3D spring viewer (`<= 60 ms`)',
+    '- `ArrowLeft` / `ArrowRight` cycles neighbors smoothly without closing',
+    '- Token-gated `http://prismql.localhost/<token>` enforces `<= 2 MiB` 206 Range cap',
+    '',
+    '```json',
+    '{ "protocol": "prismql", "maxTokens": 8, "maxRangeChunk": 2097152 }',
+    '```',
+  ].join('\n'),
+};
+
+function classifyMockQuickLook(
+  isDir: boolean,
+  ext: string,
+): { kind: QuickLookKind; mime: string; language: string | null } {
+  if (isDir) return { kind: 'folder', mime: 'inode/directory', language: null };
+  const e = ext.toLowerCase();
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico', 'avif'].includes(e)) {
+    const mimeMap: Record<string, string> = {
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      webp: 'image/webp',
+      gif: 'image/gif',
+      svg: 'image/svg+xml',
+      bmp: 'image/bmp',
+      ico: 'image/x-icon',
+      avif: 'image/avif',
+    };
+    return { kind: 'image', mime: mimeMap[e] ?? 'image/png', language: null };
+  }
+  if (['mp4', 'm4v', 'webm', 'mkv', 'mov'].includes(e)) {
+    const mimeMap: Record<string, string> = {
+      mp4: 'video/mp4',
+      m4v: 'video/mp4',
+      webm: 'video/webm',
+      mkv: 'video/x-matroska',
+      mov: 'video/quicktime',
+    };
+    return { kind: 'video', mime: mimeMap[e] ?? 'video/mp4', language: null };
+  }
+  if (['mp3', 'wav', 'flac', 'ogg', 'opus', 'm4a', 'aac'].includes(e)) {
+    const mimeMap: Record<string, string> = {
+      mp3: 'audio/mpeg',
+      wav: 'audio/wav',
+      flac: 'audio/flac',
+      ogg: 'audio/ogg',
+      opus: 'audio/ogg',
+      m4a: 'audio/mp4',
+      aac: 'audio/mp4',
+    };
+    return { kind: 'audio', mime: mimeMap[e] ?? 'audio/wav', language: null };
+  }
+  if (e === 'pdf') {
+    return { kind: 'pdf', mime: 'application/pdf', language: null };
+  }
+  const langMap: Record<string, string> = {
+    rs: 'rust',
+    ts: 'typescript',
+    tsx: 'tsx',
+    js: 'javascript',
+    jsx: 'jsx',
+    json: 'json',
+    toml: 'toml',
+    yaml: 'yaml',
+    yml: 'yaml',
+    css: 'css',
+    html: 'html',
+    xml: 'html',
+    md: 'markdown',
+    txt: 'plaintext',
+    py: 'python',
+    sh: 'shell',
+    ps1: 'powershell',
+    ini: 'ini',
+    cfg: 'ini',
+    conf: 'ini',
+    env: 'ini',
+  };
+  if (langMap[e]) {
+    return { kind: 'text', mime: 'text/plain; charset=utf-8', language: langMap[e] };
+  }
+  return { kind: 'binary', mime: 'application/octet-stream', language: null };
+}
+
+export function mockQuickLookOpen(path: string): QuickLookSession {
+  const trimmed = path.trim();
+  if (isVirtualLocation(trimmed)) {
+    const low = normalizeLocationKey(trimmed);
+    return {
+      token: null,
+      url: null,
+      kind: 'folder',
+      mime: 'inode/directory',
+      name: deriveTabLabel(trimmed),
+      path: low,
+      parentPath: null,
+      isDir: true,
+      isHidden: false,
+      isReadonly: true,
+      isVirtual: true,
+      extension: '',
+      category: 'folder',
+      sizeBytes: 0,
+      createdMs: 0,
+      modifiedMs: 0,
+      directChildCount: null,
+      language: null,
+      textContent: null,
+      textTruncated: false,
+      textBytesRead: 0,
+      cachedSha256: null,
+      cachedFolderSize: null,
+    };
+  }
+
+  const key = normalizeLocationKey(trimmed);
+  const overlay = ensureMockOverlay();
+  const entry = findMockEntryByPath(trimmed);
+  const crumbs = buildMockBreadcrumbs(trimmed);
+  const parentPath = crumbs.length > 1 ? crumbs[crumbs.length - 2].path : null;
+
+  if (!entry) {
+    const children = overlay.get(key);
+    if (children) {
+      return {
+        token: null,
+        url: null,
+        kind: 'folder',
+        mime: 'inode/directory',
+        name: deriveTabLabel(trimmed),
+        path: trimmed,
+        parentPath,
+        isDir: true,
+        isHidden: false,
+        isReadonly: mockReadonlySet.has(key),
+        isVirtual: false,
+        extension: '',
+        category: 'folder',
+        sizeBytes: 0,
+        createdMs: MOCK_NOW_MS - 86_400_000 * 14,
+        modifiedMs: MOCK_NOW_MS - 120_000,
+        directChildCount: children.length,
+        language: null,
+        textContent: null,
+        textTruncated: false,
+        textBytesRead: 0,
+        cachedSha256: null,
+        cachedFolderSize: mockFolderSizeCache.get(key) ?? null,
+      };
+    }
+    throw new Error(`Элемент не найден: ${trimmed}`);
+  }
+
+  const { kind, mime, language } = classifyMockQuickLook(entry.isDir, entry.extension);
+  const shaKey = `${key}|${entry.sizeBytes}|${entry.modifiedMs}`;
+  const cachedSha = mockShaCache.get(shaKey) ?? null;
+
+  if (kind === 'folder') {
+    const childList =
+      key === normalizeLocationKey(MOCK_STRESS_10K_PATH)
+        ? getMockStress10kEntries()
+        : (overlay.get(key) ?? []);
+    return {
+      token: null,
+      url: null,
+      kind: 'folder',
+      mime,
+      name: entry.name,
+      path: entry.path,
+      parentPath,
+      isDir: true,
+      isHidden: entry.isHidden,
+      isReadonly: mockReadonlySet.has(key),
+      isVirtual: false,
+      extension: '',
+      category: 'folder',
+      sizeBytes: 0,
+      createdMs: entry.modifiedMs - 86_400_000 * 7,
+      modifiedMs: entry.modifiedMs,
+      directChildCount: childList.length,
+      language: null,
+      textContent: null,
+      textTruncated: false,
+      textBytesRead: 0,
+      cachedSha256: null,
+      cachedFolderSize: mockFolderSizeCache.get(key) ?? null,
+    };
+  }
+
+  if (kind === 'text') {
+    const baseText =
+      MOCK_QUICKLOOK_CODE_SAMPLES[entry.name.toLowerCase()] ??
+      MOCK_TEXT_SNIPPETS[entry.name.toLowerCase()] ??
+      `// ${entry.name}\n// Architectural Obsidian QuickLook preview\nexport const filePath = "${entry.path.replace(/\\/g, '\\\\')}";\n`;
+    const truncated = entry.sizeBytes > MOCK_QUICKLOOK_TEXT_CAP_BYTES;
+    const bytesRead = truncated
+      ? MOCK_QUICKLOOK_TEXT_CAP_BYTES
+      : Math.min(entry.sizeBytes || baseText.length, new TextEncoder().encode(baseText).length);
+    return {
+      token: null,
+      url: null,
+      kind: 'text',
+      mime,
+      name: entry.name,
+      path: entry.path,
+      parentPath,
+      isDir: false,
+      isHidden: entry.isHidden,
+      isReadonly: mockReadonlySet.has(key),
+      isVirtual: false,
+      extension: entry.extension,
+      category: entry.category,
+      sizeBytes: entry.sizeBytes,
+      createdMs: entry.modifiedMs - 86_400_000 * 3,
+      modifiedMs: entry.modifiedMs,
+      directChildCount: null,
+      language,
+      textContent: baseText,
+      textTruncated: truncated,
+      textBytesRead: bytesRead,
+      cachedSha256: cachedSha ? { ...cachedSha, cached: true } : null,
+      cachedFolderSize: null,
+    };
+  }
+
+  if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'pdf') {
+    const token = mintMockQuickLookToken();
+    let url: string;
+    if (kind === 'image') {
+      url = buildMockImageDataUri(entry.name, entry.extension);
+    } else if (kind === 'pdf') {
+      const pdfBytes = buildMockPdfBytes(
+        entry.name,
+        `${entry.path} (${Math.round(entry.sizeBytes / 1024)} KB)`,
+      );
+      url = `data:application/pdf;base64,${bytesToBase64(pdfBytes)}`;
+    } else {
+      // Synthesized valid 2.4s PCM WAV plays cleanly inside both <audio> and <video> in browser preview
+      url = getMockWavDataUri();
+    }
+    return {
+      token,
+      url,
+      kind,
+      mime,
+      name: entry.name,
+      path: entry.path,
+      parentPath,
+      isDir: false,
+      isHidden: entry.isHidden,
+      isReadonly: mockReadonlySet.has(key),
+      isVirtual: false,
+      extension: entry.extension,
+      category: entry.category,
+      sizeBytes: entry.sizeBytes,
+      createdMs: entry.modifiedMs - 86_400_000 * 3,
+      modifiedMs: entry.modifiedMs,
+      directChildCount: null,
+      language: null,
+      textContent: null,
+      textTruncated: false,
+      textBytesRead: 0,
+      cachedSha256: cachedSha ? { ...cachedSha, cached: true } : null,
+      cachedFolderSize: null,
+    };
+  }
+
+  return {
+    token: null,
+    url: null,
+    kind: 'binary',
+    mime,
+    name: entry.name,
+    path: entry.path,
+    parentPath,
+    isDir: false,
+    isHidden: entry.isHidden,
+    isReadonly: mockReadonlySet.has(key),
+    isVirtual: false,
+    extension: entry.extension,
+    category: entry.category,
+    sizeBytes: entry.sizeBytes,
+    createdMs: entry.modifiedMs - 86_400_000 * 3,
+    modifiedMs: entry.modifiedMs,
+    directChildCount: null,
+    language: null,
+    textContent: null,
+    textTruncated: false,
+    textBytesRead: 0,
+    cachedSha256: cachedSha ? { ...cachedSha, cached: true } : null,
+    cachedFolderSize: null,
   };
 }

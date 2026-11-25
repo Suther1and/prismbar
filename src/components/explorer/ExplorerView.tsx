@@ -62,6 +62,8 @@ import {
   mockGetProperties,
   mockGetUndoStatus,
   mockPauseTransfer,
+  mockQuickLookClose,
+  mockQuickLookOpen,
   mockRenameItem,
   mockResolveTransferConflict,
   mockSetAttributes,
@@ -124,6 +126,7 @@ import {
   type ContextMenuActionItem,
   type ContextMenuTargetKind,
 } from '../../lib/explorerContextMenuLogic';
+import { getQuickLookPosition, stepQuickLookNeighbor } from '../../lib/quickLookLogic';
 import { formatIpcError } from '../../lib/flyoutLogic';
 import {
   consumePendingHandoff,
@@ -177,6 +180,8 @@ import {
   onEvent,
   openStyleStudio,
   openTerminalAt,
+  quicklookClose,
+  quicklookOpen,
   saveExplorerSession,
   startFramelessResize,
   toggleMaximizeShellWindow,
@@ -190,6 +195,7 @@ import {
   type ItemInspectorDetails,
   type ItemPropertiesDetails,
   type OpenLocationHandoff,
+  type QuickLookSession,
   type ResizeEdge,
   type Sha256Result,
   type ShellWindowState,
@@ -240,6 +246,7 @@ import { FileInspector } from './FileInspector';
 import { MillerColumnsView, type MillerColumnRecord } from './MillerColumnsView';
 import { PermanentDeleteModal } from './PermanentDeleteModal';
 import { PropertiesModal } from './PropertiesModal';
+import { QuickLookModal } from './QuickLookModal';
 import { SearchFilterPopover } from './SearchFilterPopover';
 import { TransferProgressCard } from './TransferProgressCard';
 
@@ -1520,6 +1527,16 @@ export const ExplorerView: React.FC = () => {
   const [propertiesShaError, setPropertiesShaError] = useState<string | null>(null);
   const [propertiesFolderSizeComputing, setPropertiesFolderSizeComputing] = useState(false);
 
+  // Story 2.5: Instant 3D Spring QuickLook viewer state
+  const [quickLookEntry, setQuickLookEntry] = useState<FileEntry | null>(null);
+  const [quickLookSession, setQuickLookSession] = useState<QuickLookSession | null>(null);
+  const [quickLookLoading, setQuickLookLoading] = useState(false);
+  const [quickLookError, setQuickLookError] = useState<string | null>(null);
+  const quickLookEntryRef = useRef<FileEntry | null>(null);
+  quickLookEntryRef.current = quickLookEntry;
+  const quickLookSeqRef = useRef(0);
+  const quickLookTokenRef = useRef<string | null>(null);
+
   const [transfersById, setTransfersById] = useState<Record<string, TransferProgressEvent>>({});
   const [fileDrag, setFileDrag] = useState<FilePointerDragState | null>(null);
   const fileDragRef = useRef<FilePointerDragState | null>(null);
@@ -2066,6 +2083,13 @@ export const ExplorerView: React.FC = () => {
             setCreateMenuPos(null);
             contextExtrasSeqRef.current += 1;
             setContextMenu(null);
+            quickLookSeqRef.current += 1;
+            quickLookTokenRef.current = null;
+            if (!tauriEnv) mockQuickLookClose();
+            setQuickLookEntry(null);
+            setQuickLookSession(null);
+            setQuickLookLoading(false);
+            setQuickLookError(null);
             setRenameState(null);
             setOsDropTarget(null);
             setPathEditing(false);
@@ -3168,7 +3192,9 @@ export const ExplorerView: React.FC = () => {
             setSha256Computing(false);
             if (
               normalizeLocationKey(inspectorTargetPathRef.current) !==
-              normalizeLocationKey(path)
+                normalizeLocationKey(path) &&
+              normalizeLocationKey(quickLookEntryRef.current?.path ?? '') !==
+                normalizeLocationKey(path)
             ) {
               return;
             }
@@ -3191,7 +3217,9 @@ export const ExplorerView: React.FC = () => {
           setSha256Computing(false);
           if (
             normalizeLocationKey(inspectorTargetPathRef.current) !==
-            normalizeLocationKey(path)
+              normalizeLocationKey(path) &&
+            normalizeLocationKey(quickLookEntryRef.current?.path ?? '') !==
+              normalizeLocationKey(path)
           ) {
             return;
           }
@@ -3544,6 +3572,17 @@ export const ExplorerView: React.FC = () => {
     setFilterPopoverPos(null);
     setCreateMenuPos(null);
     closeContextMenu();
+    quickLookSeqRef.current += 1;
+    quickLookTokenRef.current = null;
+    if (tauriEnv) {
+      void quicklookClose().catch(() => {});
+    } else {
+      mockQuickLookClose();
+    }
+    setQuickLookEntry(null);
+    setQuickLookSession(null);
+    setQuickLookLoading(false);
+    setQuickLookError(null);
     setRenameState(null);
     setOsDropTarget(null);
     fileDragRef.current = null;
@@ -6413,15 +6452,215 @@ export const ExplorerView: React.FC = () => {
           null)
       : null;
 
+  // Story 2.5: QuickLook lifecycle, single-round-trip hydration & neighbor cycling
+  const closeQuickLook = useCallback(() => {
+    quickLookSeqRef.current += 1;
+    quickLookTokenRef.current = null;
+    if (tauriEnv) {
+      void quicklookClose().catch(() => {});
+    } else {
+      mockQuickLookClose();
+    }
+    setQuickLookEntry(null);
+    setQuickLookSession(null);
+    setQuickLookLoading(false);
+    setQuickLookError(null);
+  }, [tauriEnv]);
+
+  useEffect(() => {
+    return () => {
+      if (quickLookTokenRef.current) {
+        if (tauriEnv) {
+          void quicklookClose().catch(() => {});
+        } else {
+          mockQuickLookClose();
+        }
+        quickLookTokenRef.current = null;
+      }
+    };
+  }, [tauriEnv]);
+
+  const openQuickLookForEntry = useCallback(
+    (entry: FileEntry) => {
+      closeContextMenu();
+      setCrumbDropdown(null);
+      setMoreMenuPos(null);
+      setFilterPopoverPos(null);
+      setCreateMenuPos(null);
+      cancelActiveSha256();
+      cancelActiveInspectorFolderSize();
+      setSha256Error(null);
+
+      // Immediate <16ms visual mount with already-known FileEntry metadata
+      setQuickLookEntry(entry);
+      setQuickLookError(null);
+      setQuickLookLoading(true);
+      quickLookSeqRef.current += 1;
+      const seq = quickLookSeqRef.current;
+
+      void (async () => {
+        try {
+          const nextSess = tauriEnv
+            ? await quicklookOpen(entry.path)
+            : mockQuickLookOpen(entry.path);
+          if (!mountedRef.current || quickLookSeqRef.current !== seq) {
+            if (nextSess.token) {
+              if (tauriEnv) {
+                void quicklookClose(nextSess.token).catch(() => {});
+              } else {
+                mockQuickLookClose(nextSess.token);
+              }
+            }
+            return;
+          }
+          const prevTok = quickLookTokenRef.current;
+          if (prevTok && prevTok !== nextSess.token) {
+            if (tauriEnv) {
+              void quicklookClose(prevTok).catch(() => {});
+            } else {
+              mockQuickLookClose(prevTok);
+            }
+          }
+          quickLookTokenRef.current = nextSess.token;
+          setQuickLookSession(nextSess);
+          setQuickLookLoading(false);
+          if (nextSess.cachedSha256) {
+            setSha256Result(nextSess.cachedSha256);
+          }
+          if (nextSess.isDir && nextSess.cachedFolderSize) {
+            const k = normalizeLocationKey(nextSess.path);
+            const cachedSize = nextSess.cachedFolderSize;
+            setFolderSizeMap((prev) => ({
+              ...prev,
+              [k]: cachedSize,
+            }));
+          }
+        } catch (err) {
+          if (!mountedRef.current || quickLookSeqRef.current !== seq) return;
+          setQuickLookLoading(false);
+          setQuickLookError(formatIpcError(err));
+        }
+      })();
+    },
+    [
+      tauriEnv,
+      closeContextMenu,
+      cancelActiveSha256,
+      cancelActiveInspectorFolderSize,
+    ],
+  );
+
+  const quickLookNeighborEntries = useMemo<FileEntry[]>(() => {
+    if (isMillerView && !isSubfolderSearchMode) {
+      const colPath = millerTrail.columnPaths[millerTrail.activeColIndex];
+      if (!colPath) return [];
+      const colKey = normalizeLocationKey(colPath);
+      return filteredMillerRecords[colKey]?.listing?.entries ?? [];
+    }
+    return activeDisplayEntries;
+  }, [
+    isMillerView,
+    isSubfolderSearchMode,
+    millerTrail.columnPaths,
+    millerTrail.activeColIndex,
+    filteredMillerRecords,
+    activeDisplayEntries,
+  ]);
+  const quickLookNeighborEntriesRef = useRef<FileEntry[]>(quickLookNeighborEntries);
+  quickLookNeighborEntriesRef.current = quickLookNeighborEntries;
+
+  const quickLookPosition = useMemo(
+    () =>
+      quickLookEntry
+        ? getQuickLookPosition(quickLookNeighborEntries, quickLookEntry.path)
+        : { index: -1, total: 0, canStep: false },
+    [quickLookEntry, quickLookNeighborEntries],
+  );
+
+  const stepQuickLook = useCallback(
+    (delta: 1 | -1) => {
+      const current = quickLookEntryRef.current;
+      if (!current) return;
+      const entries = quickLookNeighborEntriesRef.current;
+      const nextEntry = stepQuickLookNeighbor(entries, current.path, delta);
+      if (!nextEntry) return;
+
+      const ws = workspaceRef.current;
+      const curLeft = getActiveTab(ws, 'left');
+      const deepest = getMillerDeepestDir(millerTrailRef.current, curLeft.path);
+      const inMillerNow =
+        !ws.dualPane &&
+        curLeft.viewMode === 'columns' &&
+        !(
+          filterRef.current.scope === 'subfolders' &&
+          isSearchOrFilterActive(filterRef.current) &&
+          !isVirtualLocation(deepest)
+        );
+
+      if (inMillerNow) {
+        handleMillerSelectItem(millerTrailRef.current.activeColIndex, nextEntry);
+      } else {
+        const pane = ws.dualPane ? ws.activePane : 'left';
+        const tab = getActiveTab(ws, pane);
+        updateWorkspace(
+          (prev) =>
+            updateTabInPane(prev, pane, tab.id, (t) => ({
+              ...t,
+              selectedPaths: [nextEntry.path],
+              anchorPath: nextEntry.path,
+            })),
+          false,
+        );
+        scrollSeqRef.current += 1;
+        setPendingScroll({
+          tabId: tab.id,
+          path: nextEntry.path,
+          seq: scrollSeqRef.current,
+        });
+      }
+
+      openQuickLookForEntry(nextEntry);
+    },
+    [handleMillerSelectItem, updateWorkspace, openQuickLookForEntry],
+  );
+
+  const handleToggleQuickLook = useCallback(() => {
+    if (quickLookEntryRef.current) {
+      closeQuickLook();
+      return;
+    }
+    const target = inspectorSelectedEntriesRef.current[0] ?? null;
+    if (target) {
+      openQuickLookForEntry(target);
+    }
+  }, [closeQuickLook, openQuickLookForEntry]);
+
+  const handleQuickLookOpenEntry = useCallback(
+    (entry: FileEntry) => {
+      closeQuickLook();
+      handleOpenInspectedEntry(entry);
+    },
+    [closeQuickLook, handleOpenInspectedEntry],
+  );
+
+  const quickLookThumbUri = quickLookEntry
+    ? (thumbMap[makeThumbKey(quickLookEntry, 128)] ??
+        thumbMap[makeThumbKey(quickLookEntry, 32)] ??
+        null)
+    : null;
+  const quickLookFolderSize = quickLookEntry?.isDir
+    ? (folderSizeMap[normalizeLocationKey(quickLookEntry.path)] ?? null)
+    : null;
+
   // Global keyboard & mouse XButton1/2 navigation inside Explorer window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const editing = isEditableTarget(e.target);
       const hasModalOpen = Boolean(
-        permanentDeleteEntries || batchRenameEntries || propertiesPaths,
+        quickLookEntry || permanentDeleteEntries || batchRenameEntries || propertiesPaths,
       );
 
-      // Ctrl+F -> focus inline search input (blocked while any Story 2.3 modal is open)
+      // Ctrl+F -> focus inline search input (blocked while any Story 2.3/2.5 modal is open)
       if (!hasModalOpen && e.ctrlKey && !e.altKey && e.code === 'KeyF') {
         e.preventDefault();
         setCrumbDropdown(null);
@@ -6435,7 +6674,7 @@ export const ExplorerView: React.FC = () => {
         return;
       }
 
-      // Ctrl+L / Alt+D -> focus path bar (blocked while any Story 2.3 modal is open)
+      // Ctrl+L / Alt+D -> focus path bar (blocked while any Story 2.3/2.5 modal is open)
       if (
         !hasModalOpen &&
         ((e.ctrlKey && e.code === 'KeyL') || (e.altKey && e.code === 'KeyD'))
@@ -6446,6 +6685,11 @@ export const ExplorerView: React.FC = () => {
       }
 
       if (e.key === 'Escape') {
+        if (quickLookEntry) {
+          e.preventDefault();
+          closeQuickLook();
+          return;
+        }
         if (permanentDeleteEntries) {
           e.preventDefault();
           if (!permanentDeleteSubmitting) setPermanentDeleteEntries(null);
@@ -6548,8 +6792,31 @@ export const ExplorerView: React.FC = () => {
       }
 
       if (editing) return;
-      if (permanentDeleteEntries || batchRenameEntries || propertiesPaths) return;
+      if (quickLookEntry || permanentDeleteEntries || batchRenameEntries || propertiesPaths) return;
       if (contextMenuRef.current) return;
+
+      // Story 2.5: Space opens QuickLook on the active selected item (ignoring editable inputs & toolbar buttons)
+      if (e.code === 'Space' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        const spaceTarget = e.target instanceof Element ? e.target : null;
+        const onSelectableItem = Boolean(
+          spaceTarget?.closest('.exp-miller-item, .exp-file-row, .exp-grid-tile'),
+        );
+        const onInteractiveChrome =
+          !onSelectableItem &&
+          Boolean(
+            spaceTarget?.closest(
+              'button, a, [role="tab"], [role="radio"], [role="radiogroup"], [role="menu"], [role="menuitem"], [role="menuitemcheckbox"], [role="slider"]',
+            ),
+          );
+        if (!onInteractiveChrome) {
+          const target = inspectorSelectedEntriesRef.current[0] ?? null;
+          if (target) {
+            e.preventDefault();
+            openQuickLookForEntry(target);
+            return;
+          }
+        }
+      }
 
       // Story 2.3 keyboard shortcuts: Ctrl+Shift+N, F2, Ctrl+C/X/V, Ctrl+Z, Del/Shift+Del, Alt+Enter
       if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyN') {
@@ -6879,6 +7146,15 @@ export const ExplorerView: React.FC = () => {
     };
 
     const onMouseUp = (e: MouseEvent) => {
+      if (
+        quickLookEntry ||
+        permanentDeleteEntries ||
+        batchRenameEntries ||
+        propertiesPaths ||
+        contextMenuRef.current
+      ) {
+        return;
+      }
       if (e.button === 3) {
         e.preventDefault();
         handleGoBack();
@@ -6905,6 +7181,9 @@ export const ExplorerView: React.FC = () => {
     batchRenameEntries,
     batchRenameSubmitting,
     propertiesPaths,
+    quickLookEntry,
+    closeQuickLook,
+    openQuickLookForEntry,
     closePropertiesModal,
     cancelInlineRename,
     startPathEdit,
@@ -7687,6 +7966,19 @@ export const ExplorerView: React.FC = () => {
 
               <button
                 type="button"
+                data-quicklook-trigger="true"
+                className={`exp-btn-quicklook${quickLookEntry ? ' is-active' : ''}`}
+                aria-label="Быстрый просмотр"
+                aria-pressed={Boolean(quickLookEntry)}
+                title="Быстрый просмотр (Пробел)"
+                disabled={!quickLookEntry && !singleInspectedEntry}
+                onClick={handleToggleQuickLook}
+              >
+                <EyeIcon className="ic14" />
+              </button>
+
+              <button
+                type="button"
                 className={`exp-btn-subtle${workspace.inspectorOpen ? ' is-active' : ''}`}
                 aria-pressed={workspace.inspectorOpen}
                 title="Боковая панель инспектора файлов"
@@ -7719,6 +8011,7 @@ export const ExplorerView: React.FC = () => {
                 folderSizeComputing={inspectorFolderSizeComputing}
                 onSelectItem={handleMillerSelectItem}
                 onOpenEntry={handleOpenInspectedEntry}
+                onOpenQuickLook={openQuickLookForEntry}
                 onFocusColumn={handleMillerFocusColumn}
                 onRetryColumn={handleMillerRetryColumn}
                 onComputeSha256={handleComputeSha256}
@@ -7903,6 +8196,7 @@ export const ExplorerView: React.FC = () => {
                     onComputeFolderSize={handleComputeInspectorFolderSize}
                     onCancelFolderSize={cancelActiveInspectorFolderSize}
                     onOpenEntry={handleOpenInspectedEntry}
+                    onOpenQuickLook={openQuickLookForEntry}
                     onClose={() =>
                       updateWorkspace((prev) => ({ ...prev, inspectorOpen: false }))
                     }
@@ -8184,6 +8478,7 @@ export const ExplorerView: React.FC = () => {
           extras={contextMenu.extras}
           extrasLoading={contextMenu.extrasLoading}
           onAction={handleContextMenuAction}
+          onQuickLook={openQuickLookForEntry}
           onClose={closeContextMenu}
         />
       )}
@@ -8247,6 +8542,32 @@ export const ExplorerView: React.FC = () => {
           onCancel={() => {
             if (!permanentDeleteSubmitting) setPermanentDeleteEntries(null);
           }}
+        />
+      )}
+
+      {/* Instant 3D Spring QuickLook Viewer (Space / Header / Inspector / Context Menu) */}
+      {quickLookEntry && (
+        <QuickLookModal
+          entry={quickLookEntry}
+          session={quickLookSession}
+          loading={quickLookLoading}
+          error={quickLookError}
+          position={quickLookPosition}
+          previewThumbUri={quickLookThumbUri}
+          sha256={sha256Result}
+          sha256Computing={sha256Computing}
+          sha256Error={sha256Error}
+          folderSize={quickLookFolderSize}
+          folderSizeComputing={inspectorFolderSizeComputing}
+          onPrev={() => stepQuickLook(-1)}
+          onNext={() => stepQuickLook(1)}
+          onClose={closeQuickLook}
+          onOpenEntry={handleQuickLookOpenEntry}
+          onComputeSha256={handleComputeSha256}
+          onCancelSha256={cancelActiveSha256}
+          onComputeFolderSize={handleComputeInspectorFolderSize}
+          onCancelFolderSize={cancelActiveInspectorFolderSize}
+          onCopyText={handleCopyText}
         />
       )}
 

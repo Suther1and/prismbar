@@ -363,9 +363,9 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(html).toContain('2 панели');
     expect(html).toContain('Инспектор');
 
-    // Live Story 2.3 "+ Создать" control is now present; Story 2.5 / 3.4 placeholders remain strictly absent
+    // Live Story 2.3 "+ Создать" and Story 2.5 QuickLook eye trigger are present; Story 3.4 Lock Inspector remains absent
     expect(html).toContain('Создать');
-    expect(html).not.toContain('Быстрый просмотр');
+    expect(html).toContain('data-quicklook-trigger="true"');
     expect(html).not.toContain('Кто держит файл?');
 
     // CSS invariants: @container <560px narrow folding, <70% WCAG scrim, Architectural Obsidian surfaces, zero vertical hover jump

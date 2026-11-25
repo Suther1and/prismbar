@@ -2225,7 +2225,7 @@ mod tests {
 
         assert_eq!(
             conf["app"]["security"]["csp"].as_str(),
-            Some("default-src 'self'; font-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
+            Some("default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'")
         );
 
         // Verify capabilities/default.json grants all 7 required permissions across all 9 labels (AD-9 §1)

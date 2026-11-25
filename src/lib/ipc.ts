@@ -2084,8 +2084,51 @@ export function fsCancelSha256(requestId?: string | null): Promise<void> {
   });
 }
 
+export type QuickLookKind =
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'pdf'
+  | 'text'
+  | 'folder'
+  | 'binary';
+
+export interface QuickLookSession {
+  token: string | null;
+  url: string | null;
+  kind: QuickLookKind;
+  mime: string;
+  name: string;
+  path: string;
+  parentPath: string | null;
+  isDir: boolean;
+  isHidden: boolean;
+  isReadonly: boolean;
+  isVirtual: boolean;
+  extension: string;
+  category: string;
+  sizeBytes: number;
+  createdMs: number;
+  modifiedMs: number;
+  directChildCount: number | null;
+  language: string | null;
+  textContent: string | null;
+  textTruncated: boolean;
+  textBytesRead: number;
+  cachedSha256: Sha256Result | null;
+  cachedFolderSize: FolderSizeUpdate | null;
+}
+
 export function fsGetItemInspector(path: string): Promise<ItemInspectorDetails> {
   return ipc<ItemInspectorDetails>('fs_get_item_inspector', { path });
+}
+
+export function quicklookOpen(path: string): Promise<QuickLookSession> {
+  return ipc<QuickLookSession>('quicklook_open', { path });
+}
+
+export function quicklookClose(token?: string | null): Promise<void> {
+  return ipc<void>('quicklook_close', { token: token ?? null });
 }
 
 export function explorerSetWatchedPaths(paths: string[]): Promise<number> {

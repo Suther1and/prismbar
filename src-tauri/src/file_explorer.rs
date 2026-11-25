@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
@@ -4291,6 +4291,7 @@ pub struct ExplorerRuntimeServices {
     sha256_active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     sha256_seq: AtomicU64,
     context_extras_cache: Mutex<ContextExtrasCache>,
+    quicklook: Mutex<QuickLookTokenStore>,
     suspended: Arc<AtomicBool>,
     pub watcher: ExplorerWatcherManager,
     pub search: ExplorerSearchManager,
@@ -4327,6 +4328,7 @@ impl ExplorerRuntimeServices {
             sha256_active: Arc::new(Mutex::new(HashMap::new())),
             sha256_seq: AtomicU64::new(0),
             context_extras_cache: Mutex::new(ContextExtrasCache::new()),
+            quicklook: Mutex::new(QuickLookTokenStore::new(PRISMQL_MAX_ACTIVE_TOKENS)),
             watcher: ExplorerWatcherManager::with_suspended(Arc::clone(&suspended)),
             search: ExplorerSearchManager::with_suspended(Arc::clone(&suspended)),
             folder_sizes,
@@ -4347,6 +4349,7 @@ impl ExplorerRuntimeServices {
         self.folder_sizes.cancel_all();
         self.cancel_sha256_request(None);
         lock_unpoisoned(&self.context_extras_cache).clear();
+        lock_unpoisoned(&self.quicklook).clear();
     }
 
     pub fn cancel_sha256_request(&self, request_id: Option<&str>) {
@@ -10366,6 +10369,924 @@ pub fn show_native_context_menu_on_sta(
     })
 }
 
+// ======================= STORY 2.5: QUICKLOOK & PRISMQL PROTOCOL (AD-10) =======================
+
+pub const PRISMQL_MAX_ACTIVE_TOKENS: usize = 8;
+pub const PRISMQL_MAX_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
+pub const PRISMQL_TEXT_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const PRISMQL_MAX_FULL_GET_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickLookTokenEntry {
+    pub path: String,
+    pub kind: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub created_seq: u64,
+}
+
+pub struct QuickLookTokenStore {
+    entries: HashMap<String, QuickLookTokenEntry>,
+    seq: u64,
+    capacity: usize,
+}
+
+impl QuickLookTokenStore {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn mint(
+        &mut self,
+        path: String,
+        kind: &str,
+        mime: &str,
+        size_bytes: u64,
+    ) -> Result<String, String> {
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw)
+            .map_err(|e| format!("Не удалось сгенерировать токен быстрого просмотра: {e}"))?;
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(
+            token.clone(),
+            QuickLookTokenEntry {
+                path,
+                kind: kind.to_string(),
+                mime: mime.to_string(),
+                size_bytes,
+                created_seq: self.seq,
+            },
+        );
+        Ok(token)
+    }
+
+    pub fn resolve(&self, token: &str) -> Option<QuickLookTokenEntry> {
+        self.entries.get(token).cloned()
+    }
+
+    pub fn revoke(&mut self, token: Option<&str>) {
+        match token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tok) => {
+                self.entries.remove(tok);
+            }
+            None => {
+                self.entries.clear();
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickLookSession {
+    pub token: Option<String>,
+    pub url: Option<String>,
+    pub kind: String,
+    pub mime: String,
+    pub name: String,
+    pub path: String,
+    pub parent_path: Option<String>,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub is_readonly: bool,
+    pub is_virtual: bool,
+    pub extension: String,
+    pub category: String,
+    pub size_bytes: u64,
+    pub created_ms: u64,
+    pub modified_ms: u64,
+    pub direct_child_count: Option<usize>,
+    pub language: Option<String>,
+    pub text_content: Option<String>,
+    pub text_truncated: bool,
+    pub text_bytes_read: u64,
+    pub cached_sha256: Option<Sha256Result>,
+    pub cached_folder_size: Option<FolderSizeUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrismQlHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl PrismQlHttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpRangeError {
+    Malformed,
+    Unsatisfiable,
+}
+
+/// Classifies an entry into one of QuickLook's 5 v1 categories (`image`, `video`, `audio`, `pdf`, `text`,
+/// `folder`, `binary`) and returns its safe MIME type.
+pub fn classify_quicklook_kind_and_mime(
+    is_dir: bool,
+    ext: &str,
+    name: &str,
+) -> (&'static str, &'static str) {
+    if is_dir {
+        return ("folder", "inode/directory");
+    }
+    let ext_low = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match ext_low.as_str() {
+        // Images (SVG rendered strictly via <img> + Content-Security-Policy: sandbox)
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "webp" => ("image", "image/webp"),
+        "gif" => ("image", "image/gif"),
+        "svg" => ("image", "image/svg+xml"),
+        "bmp" => ("image", "image/bmp"),
+        "ico" => ("image", "image/x-icon"),
+        "avif" => ("image", "image/avif"),
+        // Video
+        "mp4" | "m4v" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mkv" => ("video", "video/x-matroska"),
+        "mov" => ("video", "video/quicktime"),
+        // Audio
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "flac" => ("audio", "audio/flac"),
+        "ogg" | "opus" => ("audio", "audio/ogg"),
+        "m4a" | "aac" => ("audio", "audio/mp4"),
+        // PDF (rendered via locally bundled pdfjs-dist onto <canvas>)
+        "pdf" => ("pdf", "application/pdf"),
+        // Text / Code / Config
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "jsonc" | "toml"
+        | "yaml" | "yml" | "css" | "scss" | "sass" | "less" | "html" | "htm" | "xml" | "md"
+        | "markdown" | "txt" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" | "env"
+        | "py" | "pyw" | "go" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "java" | "kt"
+        | "kts" | "swift" | "rb" | "php" | "sql" | "sh" | "bash" | "zsh" | "ps1" | "bat"
+        | "cmd" | "lua" | "vue" | "svelte" | "zig" | "dart" | "r" | "lock" | "gitignore"
+        | "gitattributes" | "editorconfig" | "dockerfile" | "makefile" | "cmake" | "gradle"
+        | "properties" | "reg" => ("text", "text/plain; charset=utf-8"),
+        "" => {
+            let low_name = name.trim().to_ascii_lowercase();
+            if matches!(
+                low_name.as_str(),
+                "dockerfile"
+                    | "makefile"
+                    | "readme"
+                    | "license"
+                    | "licence"
+                    | "changelog"
+                    | "authors"
+                    | "notice"
+                    | ".gitignore"
+                    | ".gitattributes"
+                    | ".editorconfig"
+                    | ".env"
+                    | ".npmrc"
+                    | ".prettierrc"
+                    | ".eslintrc"
+            ) {
+                ("text", "text/plain; charset=utf-8")
+            } else {
+                ("binary", "application/octet-stream")
+            }
+        }
+        _ => ("binary", "application/octet-stream"),
+    }
+}
+
+pub fn detect_code_language(ext: &str, name: &str) -> &'static str {
+    let ext_low = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match ext_low.as_str() {
+        "rs" => "rust",
+        "ts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "jsx",
+        "json" | "jsonc" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "css" | "scss" | "sass" | "less" => "css",
+        "html" | "htm" | "xml" => "html",
+        "md" | "markdown" => "markdown",
+        "py" | "pyw" => "python",
+        "go" => "go",
+        "c" | "h" | "cpp" | "hpp" | "cc" => "cpp",
+        "cs" => "csharp",
+        "java" | "kt" | "kts" => "java",
+        "sql" => "sql",
+        "sh" | "bash" | "zsh" => "shell",
+        "ps1" => "powershell",
+        "bat" | "cmd" => "batch",
+        "ini" | "cfg" | "conf" | "env" | "properties" | "editorconfig" => "ini",
+        "" => {
+            let low = name.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "dockerfile" => "shell",
+                "makefile" => "shell",
+                ".env" | ".editorconfig" | ".npmrc" => "ini",
+                _ => "plaintext",
+            }
+        }
+        _ => "plaintext",
+    }
+}
+
+/// Strictly extracts an opaque base64url token from a `prismql` request URI path (`/<token>`).
+/// Rejects raw filesystem paths, drive letters, path traversal (`..`), percent-encoding, and nested segments.
+pub fn extract_prismql_token_from_uri_path(raw_uri_path: &str) -> Option<&str> {
+    let rest = raw_uri_path.strip_prefix('/')?;
+    if rest.len() < 16 || rest.len() > 64 {
+        return None;
+    }
+    if rest
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Parses a single RFC 9110 byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`)
+/// and clamps the resulting inclusive `(start, end)` chunk strictly to `<= max_chunk` bytes.
+pub fn parse_single_http_range(
+    range_header: &str,
+    total_len: u64,
+    max_chunk: u64,
+) -> Result<(u64, u64), HttpRangeError> {
+    let trimmed = range_header.trim();
+    let spec = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| {
+            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bytes=") {
+                Some(&trimmed[6..])
+            } else {
+                None
+            }
+        })
+        .ok_or(HttpRangeError::Malformed)?
+        .trim();
+    if spec.is_empty() || spec.contains(',') {
+        return Err(HttpRangeError::Malformed);
+    }
+    let (start_str, end_str) = spec.split_once('-').ok_or(HttpRangeError::Malformed)?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if total_len == 0 {
+        return Err(HttpRangeError::Unsatisfiable);
+    }
+
+    let eff_max = max_chunk.max(1);
+
+    if start_str.is_empty() {
+        if end_str.is_empty() {
+            return Err(HttpRangeError::Malformed);
+        }
+        let suffix: u64 = end_str.parse().map_err(|_| HttpRangeError::Malformed)?;
+        if suffix == 0 {
+            return Err(HttpRangeError::Unsatisfiable);
+        }
+        let clamped_suffix = suffix.min(total_len);
+        let start = total_len - clamped_suffix;
+        let max_end = start.saturating_add(eff_max - 1);
+        let end = (total_len - 1).min(max_end);
+        return Ok((start, end));
+    }
+
+    let start: u64 = start_str.parse().map_err(|_| HttpRangeError::Malformed)?;
+    if start >= total_len {
+        return Err(HttpRangeError::Unsatisfiable);
+    }
+
+    let raw_end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let parsed: u64 = end_str.parse().map_err(|_| HttpRangeError::Malformed)?;
+        if parsed < start {
+            return Err(HttpRangeError::Malformed);
+        }
+        parsed.min(total_len - 1)
+    };
+
+    let max_end = start.saturating_add(eff_max - 1);
+    let end = raw_end.min(max_end);
+    Ok((start, end))
+}
+
+/// Resolves an explicit local Tauri origin for `Access-Control-Allow-Origin` (`AD-10 §2` — never `*`).
+pub fn resolve_prismql_cors_origin(origin_header: Option<&str>) -> &'static str {
+    if let Some(raw) = origin_header.map(str::trim) {
+        if raw.eq_ignore_ascii_case("http://tauri.localhost") {
+            return "http://tauri.localhost";
+        }
+        if raw.eq_ignore_ascii_case("https://tauri.localhost") {
+            return "https://tauri.localhost";
+        }
+        if raw.eq_ignore_ascii_case("tauri://localhost") {
+            return "tauri://localhost";
+        }
+        if raw.eq_ignore_ascii_case("http://localhost:1420") {
+            return "http://localhost:1420";
+        }
+        if raw.eq_ignore_ascii_case("http://127.0.0.1:1420") {
+            return "http://127.0.0.1:1420";
+        }
+    }
+    if cfg!(debug_assertions) {
+        "http://localhost:1420"
+    } else {
+        "http://tauri.localhost"
+    }
+}
+
+/// Reads up to `max_bytes` (`PRISMQL_TEXT_MAX_BYTES = 2 MiB`) non-lockingly (`WIN_FILE_SHARE_ALL`)
+/// before UTF-8 decoding, cleanly trimming multi-byte UTF-8 boundaries and demoting binary/NUL files.
+/// Returns `(text_content, truncated, is_binary, bytes_read)`.
+pub fn read_non_locking_quicklook_text(
+    path: &Path,
+    total_size_bytes: u64,
+    max_bytes: usize,
+) -> Result<(Option<String>, bool, bool, u64), String> {
+    let mut file =
+        open_file_non_locking(path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    let cap_plus_one = max_bytes.saturating_add(1);
+    let initial_cap = (total_size_bytes.min(cap_plus_one as u64) as usize).min(256 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut scratch = [0u8; 64 * 1024];
+    while buf.len() < cap_plus_one {
+        let remain = cap_plus_one - buf.len();
+        let to_read = remain.min(scratch.len());
+        match file.read(&mut scratch[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&scratch[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Ошибка чтения файла: {e}")),
+        }
+    }
+    if buf.is_empty() {
+        return Ok((Some(String::new()), false, false, 0));
+    }
+    let hit_cap = buf.len() > max_bytes;
+    let slice_len = buf.len().min(max_bytes);
+    if buf[..slice_len].contains(&0) {
+        return Ok((None, false, true, 0));
+    }
+
+    let candidate = match std::str::from_utf8(&buf[..slice_len]) {
+        Ok(s) => s,
+        Err(err) => {
+            if err.error_len().is_none() && err.valid_up_to() > 0 {
+                match std::str::from_utf8(&buf[..err.valid_up_to()]) {
+                    Ok(s) => s,
+                    Err(_) => return Ok((None, false, true, 0)),
+                }
+            } else {
+                return Ok((None, false, true, 0));
+            }
+        }
+    };
+
+    // Inspect up to the first 64 KiB for excessive non-whitespace control characters
+    let mut ctrl_count = 0usize;
+    let mut total_chars = 0usize;
+    for ch in candidate.chars().take(65_536) {
+        total_chars += 1;
+        let code = ch as u32;
+        if (code < 0x20 && !matches!(ch, '\n' | '\r' | '\t')) || code == 0x7F {
+            ctrl_count += 1;
+        }
+    }
+    if total_chars > 0 && ctrl_count * 10 > total_chars {
+        return Ok((None, false, true, 0));
+    }
+
+    let truncated = hit_cap || total_size_bytes > max_bytes as u64;
+    let bytes_read = candidate.len() as u64;
+    Ok((Some(candidate.to_string()), truncated, false, bytes_read))
+}
+
+fn prismql_base_headers(cors_origin: &'static str) -> Vec<(String, String)> {
+    vec![
+        ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+        ("Cache-Control".to_string(), "no-store".to_string()),
+        (
+            "Access-Control-Allow-Origin".to_string(),
+            cors_origin.to_string(),
+        ),
+        ("Vary".to_string(), "Origin".to_string()),
+        (
+            "Access-Control-Allow-Methods".to_string(),
+            "GET, HEAD, OPTIONS".to_string(),
+        ),
+        (
+            "Access-Control-Allow-Headers".to_string(),
+            "Range, Content-Type".to_string(),
+        ),
+        (
+            "Access-Control-Expose-Headers".to_string(),
+            "Accept-Ranges, Content-Length, Content-Range, Content-Type".to_string(),
+        ),
+    ]
+}
+
+fn read_exact_or_eof(file: &mut fs::File, max_len: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = vec![0u8; max_len];
+    let mut total = 0usize;
+    while total < max_len {
+        match file.read(&mut out[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    out.truncate(total);
+    Ok(out)
+}
+
+impl ExplorerRuntimeServices {
+    pub fn quicklook_open(&self, path: &str) -> Result<QuickLookSession, String> {
+        if self.suspended.load(AtomicOrdering::Acquire) {
+            return Err("Быстрый просмотр отменён".to_string());
+        }
+        if let Some(virtual_uri) = normalize_virtual_location(path) {
+            let name = match virtual_uri {
+                VIRTUAL_RECENT_URI => "Недавние",
+                VIRTUAL_TRASH_URI => "Корзина",
+                VIRTUAL_NETWORK_URI => "Сеть",
+                _ => "Раздел",
+            };
+            return Ok(QuickLookSession {
+                token: None,
+                url: None,
+                kind: "folder".to_string(),
+                mime: "inode/directory".to_string(),
+                name: name.to_string(),
+                path: virtual_uri.to_string(),
+                parent_path: None,
+                is_dir: true,
+                is_hidden: false,
+                is_readonly: true,
+                is_virtual: true,
+                extension: String::new(),
+                category: "folder".to_string(),
+                size_bytes: 0,
+                created_ms: 0,
+                modified_ms: 0,
+                direct_child_count: None,
+                language: None,
+                text_content: None,
+                text_truncated: false,
+                text_bytes_read: 0,
+                cached_sha256: None,
+                cached_folder_size: None,
+            });
+        }
+
+        let norm = normalize_windows_path(path)?;
+        let p = Path::new(&norm);
+        let meta = fs::metadata(p)
+            .or_else(|_| fs::symlink_metadata(p))
+            .map_err(|e| format!("Элемент не найден ({norm}): {e}"))?;
+
+        let is_dir = meta.is_dir();
+        let attrs = meta.file_attributes();
+        let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0;
+        let is_readonly = meta.permissions().readonly();
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let created_ms = metadata_created_ms(&meta);
+        let modified_ms = metadata_modified_ms(&meta);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| norm.clone());
+        let extension = if is_dir {
+            String::new()
+        } else {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let (category, _has_preview) = classify_entry(is_dir, &extension);
+        let parent_path = compute_parent_path(&norm);
+        let (base_kind, mime) = classify_quicklook_kind_and_mime(is_dir, &extension, &name);
+
+        if base_kind == "folder" {
+            let direct_child_count = fs::read_dir(p).ok().map(|it| it.take(50_000).count());
+            let cached_folder_size = self.folder_sizes.get_cached(&norm, modified_ms);
+            return Ok(QuickLookSession {
+                token: None,
+                url: None,
+                kind: "folder".to_string(),
+                mime: mime.to_string(),
+                name,
+                path: norm,
+                parent_path,
+                is_dir: true,
+                is_hidden,
+                is_readonly,
+                is_virtual: false,
+                extension,
+                category: category.to_string(),
+                size_bytes: 0,
+                created_ms,
+                modified_ms,
+                direct_child_count,
+                language: None,
+                text_content: None,
+                text_truncated: false,
+                text_bytes_read: 0,
+                cached_sha256: None,
+                cached_folder_size,
+            });
+        }
+
+        let cached_sha256 = self.get_cached_sha256(&norm);
+
+        if base_kind == "text" {
+            let (text_content, text_truncated, is_binary, text_bytes_read) =
+                read_non_locking_quicklook_text(p, size_bytes, PRISMQL_TEXT_MAX_BYTES)?;
+            if is_binary {
+                return Ok(QuickLookSession {
+                    token: None,
+                    url: None,
+                    kind: "binary".to_string(),
+                    mime: "application/octet-stream".to_string(),
+                    name,
+                    path: norm,
+                    parent_path,
+                    is_dir: false,
+                    is_hidden,
+                    is_readonly,
+                    is_virtual: false,
+                    extension,
+                    category: category.to_string(),
+                    size_bytes,
+                    created_ms,
+                    modified_ms,
+                    direct_child_count: None,
+                    language: None,
+                    text_content: None,
+                    text_truncated: false,
+                    text_bytes_read: 0,
+                    cached_sha256,
+                    cached_folder_size: None,
+                });
+            }
+            let language = detect_code_language(&extension, &name).to_string();
+            return Ok(QuickLookSession {
+                token: None,
+                url: None,
+                kind: "text".to_string(),
+                mime: mime.to_string(),
+                name,
+                path: norm,
+                parent_path,
+                is_dir: false,
+                is_hidden,
+                is_readonly,
+                is_virtual: false,
+                extension,
+                category: category.to_string(),
+                size_bytes,
+                created_ms,
+                modified_ms,
+                direct_child_count: None,
+                language: Some(language),
+                text_content,
+                text_truncated,
+                text_bytes_read,
+                cached_sha256,
+                cached_folder_size: None,
+            });
+        }
+
+        if matches!(base_kind, "image" | "video" | "audio" | "pdf") {
+            let token = {
+                let mut store = lock_unpoisoned(&self.quicklook);
+                if self.suspended.load(AtomicOrdering::Acquire) {
+                    return Err("Быстрый просмотр отменён".to_string());
+                }
+                store.mint(norm.clone(), base_kind, mime, size_bytes)?
+            };
+            let url = format!("http://prismql.localhost/{token}");
+            return Ok(QuickLookSession {
+                token: Some(token),
+                url: Some(url),
+                kind: base_kind.to_string(),
+                mime: mime.to_string(),
+                name,
+                path: norm,
+                parent_path,
+                is_dir: false,
+                is_hidden,
+                is_readonly,
+                is_virtual: false,
+                extension,
+                category: category.to_string(),
+                size_bytes,
+                created_ms,
+                modified_ms,
+                direct_child_count: None,
+                language: None,
+                text_content: None,
+                text_truncated: false,
+                text_bytes_read: 0,
+                cached_sha256,
+                cached_folder_size: None,
+            });
+        }
+
+        Ok(QuickLookSession {
+            token: None,
+            url: None,
+            kind: "binary".to_string(),
+            mime: mime.to_string(),
+            name,
+            path: norm,
+            parent_path,
+            is_dir: false,
+            is_hidden,
+            is_readonly,
+            is_virtual: false,
+            extension,
+            category: category.to_string(),
+            size_bytes,
+            created_ms,
+            modified_ms,
+            direct_child_count: None,
+            language: None,
+            text_content: None,
+            text_truncated: false,
+            text_bytes_read: 0,
+            cached_sha256,
+            cached_folder_size: None,
+        })
+    }
+
+    pub fn quicklook_close(&self, token: Option<&str>) {
+        lock_unpoisoned(&self.quicklook).revoke(token);
+    }
+
+    #[cfg(test)]
+    pub fn quicklook_active_token_count(&self) -> usize {
+        lock_unpoisoned(&self.quicklook).len()
+    }
+
+    /// Serves a token-gated `prismql` HTTP request (`OPTIONS`, `HEAD`, `GET` `200`/`206`/`416`/`404`).
+    /// Opens files non-lockingly (`WIN_FILE_SHARE_ALL`) and caps every Range chunk strictly at `<= 2 MiB`.
+    pub fn handle_prismql_request(
+        &self,
+        method: &str,
+        uri_path: &str,
+        range_header: Option<&str>,
+        origin_header: Option<&str>,
+    ) -> PrismQlHttpResponse {
+        let cors_origin = resolve_prismql_cors_origin(origin_header);
+
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            let mut headers = prismql_base_headers(cors_origin);
+            headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 204,
+                headers,
+                body: Vec::new(),
+            };
+        }
+
+        let is_head = method.eq_ignore_ascii_case("HEAD");
+        let is_get = method.eq_ignore_ascii_case("GET");
+        if !is_head && !is_get {
+            let mut headers = prismql_base_headers(cors_origin);
+            headers.push(("Allow".to_string(), "GET, HEAD, OPTIONS".to_string()));
+            headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 405,
+                headers,
+                body: Vec::new(),
+            };
+        }
+
+        let Some(token) = extract_prismql_token_from_uri_path(uri_path) else {
+            let mut headers = prismql_base_headers(cors_origin);
+            headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 404,
+                headers,
+                body: Vec::new(),
+            };
+        };
+
+        let Some(entry) = lock_unpoisoned(&self.quicklook).resolve(token) else {
+            let mut headers = prismql_base_headers(cors_origin);
+            headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 404,
+                headers,
+                body: Vec::new(),
+            };
+        };
+
+        let Ok(mut file) = open_file_non_locking(Path::new(&entry.path)) else {
+            let mut headers = prismql_base_headers(cors_origin);
+            headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 404,
+                headers,
+                body: Vec::new(),
+            };
+        };
+        let Ok(meta) = file.metadata() else {
+            let mut headers = prismql_base_headers(cors_origin);
+            headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 404,
+                headers,
+                body: Vec::new(),
+            };
+        };
+        if meta.is_dir() {
+            let mut headers = prismql_base_headers(cors_origin);
+            headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 404,
+                headers,
+                body: Vec::new(),
+            };
+        }
+
+        let total_len = meta.len();
+        let mut headers = prismql_base_headers(cors_origin);
+        headers.push(("Content-Type".to_string(), entry.mime.clone()));
+        headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+        if entry.mime == "image/svg+xml" {
+            headers.push(("Content-Security-Policy".to_string(), "sandbox".to_string()));
+        }
+
+        if is_head {
+            headers.push(("Content-Length".to_string(), total_len.to_string()));
+            return PrismQlHttpResponse {
+                status: 200,
+                headers,
+                body: Vec::new(),
+            };
+        }
+
+        if let Some(range_val) = range_header.map(str::trim).filter(|s| !s.is_empty()) {
+            let Ok((start, end)) =
+                parse_single_http_range(range_val, total_len, PRISMQL_MAX_RANGE_CHUNK)
+            else {
+                headers.push((
+                    "Content-Range".to_string(),
+                    format!("bytes */{total_len}"),
+                ));
+                headers.push(("Content-Length".to_string(), "0".to_string()));
+                return PrismQlHttpResponse {
+                    status: 416,
+                    headers,
+                    body: Vec::new(),
+                };
+            };
+
+            let chunk_len = (end - start + 1) as usize;
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                let mut err_headers = prismql_base_headers(cors_origin);
+                err_headers.push(("Content-Length".to_string(), "0".to_string()));
+                return PrismQlHttpResponse {
+                    status: 404,
+                    headers: err_headers,
+                    body: Vec::new(),
+                };
+            }
+            let Ok(body) = read_exact_or_eof(&mut file, chunk_len) else {
+                let mut err_headers = prismql_base_headers(cors_origin);
+                err_headers.push(("Content-Length".to_string(), "0".to_string()));
+                return PrismQlHttpResponse {
+                    status: 404,
+                    headers: err_headers,
+                    body: Vec::new(),
+                };
+            };
+            if body.is_empty() {
+                headers.push((
+                    "Content-Range".to_string(),
+                    format!("bytes */{total_len}"),
+                ));
+                headers.push(("Content-Length".to_string(), "0".to_string()));
+                return PrismQlHttpResponse {
+                    status: 416,
+                    headers,
+                    body: Vec::new(),
+                };
+            }
+            let actual_end = start + body.len() as u64 - 1;
+            headers.push((
+                "Content-Range".to_string(),
+                format!("bytes {start}-{actual_end}/{total_len}"),
+            ));
+            headers.push(("Content-Length".to_string(), body.len().to_string()));
+            return PrismQlHttpResponse {
+                status: 206,
+                headers,
+                body,
+            };
+        }
+
+        // Un-ranged GET: strictly cap large video/audio (> 2 MiB) or oversized assets (> 64 MiB) to 206 <= 2 MiB
+        let is_streaming_media = entry.kind == "video" || entry.kind == "audio";
+        if (is_streaming_media && total_len > PRISMQL_MAX_RANGE_CHUNK)
+            || total_len > PRISMQL_MAX_FULL_GET_BYTES
+        {
+            let cap_len = total_len.min(PRISMQL_MAX_RANGE_CHUNK) as usize;
+            let Ok(body) = read_exact_or_eof(&mut file, cap_len) else {
+                let mut err_headers = prismql_base_headers(cors_origin);
+                err_headers.push(("Content-Length".to_string(), "0".to_string()));
+                return PrismQlHttpResponse {
+                    status: 404,
+                    headers: err_headers,
+                    body: Vec::new(),
+                };
+            };
+            if body.is_empty() {
+                headers.push((
+                    "Content-Range".to_string(),
+                    format!("bytes */{total_len}"),
+                ));
+                headers.push(("Content-Length".to_string(), "0".to_string()));
+                return PrismQlHttpResponse {
+                    status: 416,
+                    headers,
+                    body: Vec::new(),
+                };
+            }
+            let actual_end = body.len().saturating_sub(1) as u64;
+            headers.push((
+                "Content-Range".to_string(),
+                format!("bytes 0-{actual_end}/{total_len}"),
+            ));
+            headers.push(("Content-Length".to_string(), body.len().to_string()));
+            return PrismQlHttpResponse {
+                status: 206,
+                headers,
+                body,
+            };
+        }
+
+        let Ok(body) = read_exact_or_eof(&mut file, total_len as usize) else {
+            let mut err_headers = prismql_base_headers(cors_origin);
+            err_headers.push(("Content-Length".to_string(), "0".to_string()));
+            return PrismQlHttpResponse {
+                status: 404,
+                headers: err_headers,
+                body: Vec::new(),
+            };
+        };
+        headers.push(("Content-Length".to_string(), body.len().to_string()));
+        PrismQlHttpResponse {
+            status: 200,
+            headers,
+            body,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12114,6 +13035,353 @@ mod tests {
         assert!(exe3.to_ascii_lowercase().ends_with(r"\system32\notepad.exe"));
         assert!(!exe3.contains("%SystemRoot%"));
         assert_eq!(args3, r#""C:\Temp\my file.txt""#);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story25_quicklook_token_store_csprng_lru_eviction_and_revocation() {
+        let mut store = QuickLookTokenStore::new(PRISMQL_MAX_ACTIVE_TOKENS);
+        assert_eq!(PRISMQL_MAX_ACTIVE_TOKENS, 8);
+        assert!(store.is_empty());
+
+        let mut tokens = Vec::new();
+        for i in 0..10 {
+            let tok = store
+                .mint(
+                    format!(r"C:\tmp\media_{i}.png"),
+                    "image",
+                    "image/png",
+                    1024 + i as u64,
+                )
+                .expect("CSPRNG mint must succeed");
+            assert_eq!(tok.len(), 22, "128-bit base64url no-pad token must be 22 chars");
+            assert!(
+                extract_prismql_token_from_uri_path(&format!("/{tok}")).is_some(),
+                "minted token must satisfy strict URI token syntax"
+            );
+            assert!(!tokens.contains(&tok), "CSPRNG tokens must be unique");
+            tokens.push(tok);
+        }
+
+        // Bounded at max = 8 active tokens; oldest 2 evicted
+        assert_eq!(store.len(), 8);
+        assert!(store.resolve(&tokens[0]).is_none());
+        assert!(store.resolve(&tokens[1]).is_none());
+        for tok in &tokens[2..] {
+            assert!(store.resolve(tok).is_some());
+        }
+
+        // Targeted single-token revocation
+        store.revoke(Some(&tokens[2]));
+        assert!(store.resolve(&tokens[2]).is_none());
+        assert_eq!(store.len(), 7);
+
+        // Full revocation
+        store.revoke(None);
+        assert!(store.is_empty());
+
+        // ExplorerRuntimeServices::suspend_all clears active QuickLook tokens immediately
+        let root = unique_test_dir("story25_tokens");
+        let img = root.join("sample.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\n1234").unwrap();
+        let services = ExplorerRuntimeServices::new();
+        let session = services.quicklook_open(&img.to_string_lossy()).unwrap();
+        let tok = session.token.clone().expect("image must mint token");
+        assert_eq!(
+            session.url.as_deref(),
+            Some(format!("http://prismql.localhost/{tok}").as_str())
+        );
+        assert_eq!(services.quicklook_active_token_count(), 1);
+        services.suspend_all();
+        assert_eq!(services.quicklook_active_token_count(), 0);
+        let after_hide =
+            services.handle_prismql_request("GET", &format!("/{tok}"), None, Some("http://tauri.localhost"));
+        assert_eq!(after_hide.status, 404);
+        // While suspended (after SW_HIDE), quicklook_open must fail and mint 0 tokens
+        assert!(
+            services.quicklook_open(&img.to_string_lossy()).is_err(),
+            "quicklook_open must reject while ExplorerRuntimeServices is suspended"
+        );
+        assert_eq!(
+            services.quicklook_active_token_count(),
+            0,
+            "quicklook_open must mint 0 tokens while suspended"
+        );
+        services.resume();
+        let after_resume = services.quicklook_open(&img.to_string_lossy()).unwrap();
+        assert!(after_resume.token.is_some());
+        assert_eq!(services.quicklook_active_token_count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story25_prismql_security_raw_paths_traversal_cors_and_svg_sandbox() {
+        // Strict URI token extractor rejects raw paths, traversal, encoding, nested slashes
+        for bad in [
+            "",
+            "/",
+            "/short",
+            "/C:\\Windows\\win.ini",
+            "/../secret_token_123456",
+            "/..%2fsecret_token_123456",
+            "/valid_token_123456/nested",
+            "/token.with.dot.123456",
+            "/token with spaces 1234",
+        ] {
+            assert!(
+                extract_prismql_token_from_uri_path(bad).is_none(),
+                "must reject unsafe prismql URI path `{bad}`"
+            );
+        }
+
+        // Scoped CORS origin resolution never returns '*'
+        assert_eq!(
+            resolve_prismql_cors_origin(Some("http://tauri.localhost")),
+            "http://tauri.localhost"
+        );
+        assert_eq!(
+            resolve_prismql_cors_origin(Some("http://localhost:1420")),
+            "http://localhost:1420"
+        );
+        assert_ne!(resolve_prismql_cors_origin(Some("https://evil.example")), "*");
+        assert_ne!(
+            resolve_prismql_cors_origin(Some("https://evil.example")),
+            "https://evil.example"
+        );
+
+        let root = unique_test_dir("story25_security");
+        let svg = root.join("icon.svg");
+        fs::write(&svg, br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#).unwrap();
+
+        let services = ExplorerRuntimeServices::new();
+        let sess = services.quicklook_open(&svg.to_string_lossy()).unwrap();
+        assert_eq!(sess.kind, "image");
+        assert_eq!(sess.mime, "image/svg+xml");
+        let tok = sess.token.as_ref().unwrap();
+
+        // OPTIONS preflight returns 204 with explicit scoped CORS
+        let opt = services.handle_prismql_request(
+            "OPTIONS",
+            &format!("/{tok}"),
+            None,
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(opt.status, 204);
+        assert_eq!(opt.header("Access-Control-Allow-Origin"), Some("http://tauri.localhost"));
+        assert_eq!(opt.header("X-Content-Type-Options"), Some("nosniff"));
+
+        // SVG GET includes Content-Security-Policy: sandbox + nosniff + no-store
+        let res = services.handle_prismql_request(
+            "GET",
+            &format!("/{tok}"),
+            None,
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(res.status, 200);
+        assert_eq!(res.header("Content-Type"), Some("image/svg+xml"));
+        assert_eq!(res.header("Content-Security-Policy"), Some("sandbox"));
+        assert_eq!(res.header("X-Content-Type-Options"), Some("nosniff"));
+        assert_eq!(res.header("Cache-Control"), Some("no-store"));
+        assert_eq!(res.header("Accept-Ranges"), Some("bytes"));
+
+        // Raw filesystem path request always 404s cleanly
+        let raw_path_res = services.handle_prismql_request(
+            "GET",
+            &format!("/{}", svg.to_string_lossy()),
+            None,
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(raw_path_res.status, 404);
+        assert_eq!(raw_path_res.header("X-Content-Type-Options"), Some("nosniff"));
+        assert!(raw_path_res.body.is_empty());
+
+        // Unsupported method returns 405
+        let post_res = services.handle_prismql_request("POST", &format!("/{tok}"), None, None);
+        assert_eq!(post_res.status, 405);
+
+        // Revoking via quicklook_close makes subsequent request 404
+        services.quicklook_close(Some(tok));
+        let revoked_res = services.handle_prismql_request("GET", &format!("/{tok}"), None, None);
+        assert_eq!(revoked_res.status, 404);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story25_prismql_bounded_range_streaming_and_non_locking_access() {
+        // Pure RFC 9110 Range parser tests including 20 GiB open-ended cap <= 2 MiB
+        let twenty_gib = 20u64 * 1024 * 1024 * 1024;
+        assert_eq!(
+            parse_single_http_range("bytes=0-", twenty_gib, PRISMQL_MAX_RANGE_CHUNK),
+            Ok((0, PRISMQL_MAX_RANGE_CHUNK - 1))
+        );
+        assert_eq!(
+            parse_single_http_range("bytes=1024-2047", 10_000, PRISMQL_MAX_RANGE_CHUNK),
+            Ok((1024, 2047))
+        );
+        assert_eq!(
+            parse_single_http_range("bytes=-512", 10_000, PRISMQL_MAX_RANGE_CHUNK),
+            Ok((9_488, 9_999))
+        );
+        assert_eq!(
+            parse_single_http_range("bytes=999999999-", 10_000, PRISMQL_MAX_RANGE_CHUNK),
+            Err(HttpRangeError::Unsatisfiable)
+        );
+        assert_eq!(
+            parse_single_http_range("bytes=0-10, 20-30", 10_000, PRISMQL_MAX_RANGE_CHUNK),
+            Err(HttpRangeError::Malformed)
+        );
+
+        let root = unique_test_dir("story25_range");
+        // Create a 2.5 MiB deterministic video payload to exercise the 2 MiB hard chunk cap
+        let media_size: usize = (PRISMQL_MAX_RANGE_CHUNK as usize) + 512 * 1024;
+        let mut payload = vec![0u8; media_size];
+        for (idx, b) in payload.iter_mut().enumerate() {
+            *b = (idx % 251) as u8;
+        }
+        let video_path = root.join("clip.mp4");
+        fs::write(&video_path, &payload).unwrap();
+
+        let services = ExplorerRuntimeServices::new();
+        let sess = services.quicklook_open(&video_path.to_string_lossy()).unwrap();
+        assert_eq!(sess.kind, "video");
+        assert_eq!(sess.mime, "video/mp4");
+        let tok = sess.token.as_ref().unwrap();
+        let uri = format!("/{tok}");
+
+        // HEAD returns 200 + full Content-Length + empty body
+        let head = services.handle_prismql_request("HEAD", &uri, None, Some("http://tauri.localhost"));
+        assert_eq!(head.status, 200);
+        assert_eq!(head.header("Accept-Ranges"), Some("bytes"));
+        assert_eq!(head.header("Content-Length"), Some(media_size.to_string().as_str()));
+        assert!(head.body.is_empty());
+
+        // Open-ended Range: bytes=0- clamps strictly to <= 2 MiB
+        let open_r = services.handle_prismql_request(
+            "GET",
+            &uri,
+            Some("bytes=0-"),
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(open_r.status, 206);
+        assert_eq!(open_r.body.len() as u64, PRISMQL_MAX_RANGE_CHUNK);
+        assert_eq!(
+            open_r.header("Content-Range"),
+            Some(format!("bytes 0-{}/{media_size}", PRISMQL_MAX_RANGE_CHUNK - 1).as_str())
+        );
+        assert_eq!(open_r.body.as_slice(), &payload[..PRISMQL_MAX_RANGE_CHUNK as usize]);
+
+        // Bounded Range: bytes=1024-2047
+        let mid_r = services.handle_prismql_request(
+            "GET",
+            &uri,
+            Some("bytes=1024-2047"),
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(mid_r.status, 206);
+        assert_eq!(mid_r.body.len(), 1024);
+        assert_eq!(mid_r.body.as_slice(), &payload[1024..=2047]);
+
+        // Suffix Range: bytes=-512
+        let suf_r = services.handle_prismql_request(
+            "GET",
+            &uri,
+            Some("bytes=-512"),
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(suf_r.status, 206);
+        assert_eq!(suf_r.body.len(), 512);
+        assert_eq!(suf_r.body.as_slice(), &payload[media_size - 512..]);
+
+        // Out-of-bounds Range -> 416 with bytes */<total>
+        let oob = services.handle_prismql_request(
+            "GET",
+            &uri,
+            Some("bytes=999999999-"),
+            Some("http://tauri.localhost"),
+        );
+        assert_eq!(oob.status, 416);
+        assert_eq!(
+            oob.header("Content-Range"),
+            Some(format!("bytes */{media_size}").as_str())
+        );
+
+        // Un-ranged GET on > 2 MiB video returns 206 capped at <= 2 MiB (no full-RAM buffering)
+        let unranged = services.handle_prismql_request("GET", &uri, None, None);
+        assert_eq!(unranged.status, 206);
+        assert_eq!(unranged.body.len() as u64, PRISMQL_MAX_RANGE_CHUNK);
+
+        // Non-locking access: keep a non-locking handle open while renaming the file on disk
+        let hold = open_file_non_locking(&video_path).unwrap();
+        let renamed = root.join("clip_renamed.mp4");
+        fs::rename(&video_path, &renamed)
+            .expect("WIN_FILE_SHARE_ALL must permit concurrent rename while previewing");
+        drop(hold);
+
+        // Original path now missing -> prismql returns clean 404
+        let gone = services.handle_prismql_request("GET", &uri, Some("bytes=0-15"), None);
+        assert_eq!(gone.status, 404);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn story25_quicklook_text_truncation_binary_demotion_and_sha256_reuse() {
+        let root = unique_test_dir("story25_text_and_meta");
+
+        // 1) Large UTF-8 file (> 2 MiB) with 2-byte Cyrillic chars straddling 2 MiB boundary
+        let big_rs = root.join("big.rs");
+        let mut big_bytes = Vec::with_capacity(PRISMQL_TEXT_MAX_BYTES + 2048);
+        // Push 1 ASCII byte so every 2-byte 'Ж' (0xD0 0x96) straddles even boundary 2_097_152
+        big_bytes.push(b'/');
+        while big_bytes.len() < PRISMQL_TEXT_MAX_BYTES + 1024 {
+            big_bytes.extend_from_slice("Ж".as_bytes());
+        }
+        fs::write(&big_rs, &big_bytes).unwrap();
+
+        let services = ExplorerRuntimeServices::new();
+        let big_sess = services.quicklook_open(&big_rs.to_string_lossy()).unwrap();
+        assert_eq!(big_sess.kind, "text");
+        assert_eq!(big_sess.language.as_deref(), Some("rust"));
+        assert!(big_sess.text_truncated, "> 2 MiB text must flag text_truncated");
+        assert!(big_sess.text_bytes_read <= PRISMQL_TEXT_MAX_BYTES as u64);
+        assert!(big_sess.text_bytes_read >= (PRISMQL_TEXT_MAX_BYTES as u64) - 4);
+        assert!(big_sess.token.is_none());
+        let txt = big_sess.text_content.as_deref().unwrap();
+        assert!(txt.starts_with("/Ж"));
+
+        // 2) Binary / NUL-byte file disguised with .txt extension demotes cleanly to binary
+        let fake_txt = root.join("fake.txt");
+        fs::write(&fake_txt, b"header\0\x01\x02\x03binarypayload").unwrap();
+        let fake_sess = services.quicklook_open(&fake_txt.to_string_lossy()).unwrap();
+        assert_eq!(fake_sess.kind, "binary");
+        assert!(fake_sess.text_content.is_none());
+
+        // 3) Reuses Story 2.2 cached SHA-256 without recomputation
+        let bin_file = root.join("app.bin");
+        fs::write(&bin_file, b"obsidian-binary-payload").unwrap();
+        let sha = services
+            .compute_file_sha256(&bin_file.to_string_lossy(), None)
+            .unwrap();
+        let bin_sess = services.quicklook_open(&bin_file.to_string_lossy()).unwrap();
+        assert_eq!(bin_sess.kind, "binary");
+        assert_eq!(
+            bin_sess.cached_sha256.as_ref().map(|s| s.hash.as_str()),
+            Some(sha.hash.as_str())
+        );
+
+        // 4) Folder & virtual URI summaries
+        let folder_sess = services.quicklook_open(&root.to_string_lossy()).unwrap();
+        assert_eq!(folder_sess.kind, "folder");
+        assert_eq!(folder_sess.direct_child_count, Some(3));
+        assert!(!folder_sess.is_virtual);
+
+        let virt_sess = services.quicklook_open(VIRTUAL_TRASH_URI).unwrap();
+        assert_eq!(virt_sess.kind, "folder");
+        assert!(virt_sess.is_virtual);
+        assert!(virt_sess.token.is_none());
+        assert!(virt_sess.cached_sha256.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

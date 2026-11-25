@@ -3204,6 +3204,7 @@ dependencies = [
  "base64 0.22.1",
  "cc",
  "dirs 5.0.1",
+ "getrandom 0.4.3",
  "ignore",
  "notify",
  "png 0.17.16",

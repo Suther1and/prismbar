@@ -96,8 +96,14 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
       expect(w.url).toBe(`index.html?view=${overlay}`);
     }
 
-    // Strict local CSP remains untouched until Story 2.4
-    expect(tauriConf.app.security.csp).not.toMatch(/https?:\/\//i);
+    // AD-10 §4 strict local CSP: permits only 'self' + local token-gated prismql protocol (zero external origins)
+    expect(tauriConf.app.security.csp).toBe(
+      "default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'",
+    );
+    const urlsInCsp = tauriConf.app.security.csp.match(/https?:\/\/[^\s;]+/gi) ?? [];
+    for (const u of urlsInCsp) {
+      expect(u.toLowerCase()).toBe('http://prismql.localhost');
+    }
   });
 
   it('classifies all 8 borderless resize hit zones (6px edges, 10px corners) and ignores interior clicks', () => {

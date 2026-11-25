@@ -360,7 +360,8 @@
 .flyout-card.ctx-card.tile-ctx-menu,
 .tile-edit-pop,
 .fx-ctx-menu,
-.exp-ctx-menu {
+.exp-ctx-menu,
+.exp-ql-card {
   background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
 }
 
@@ -506,8 +507,10 @@
 :root[data-motion="none"] .cal-days-grid,
 :root[data-motion="none"] .preview-track,
 :root[data-motion="none"] .ctx-power-bar,
-:root[data-motion="none"] .start-toast:not([data-phase]) {
+:root[data-motion="none"] .start-toast:not([data-phase]),
+:root[data-motion="none"] .exp-ql-card {
   animation-name: spaceFadeIn !important;
+  transform: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -558,8 +561,10 @@
   .cal-days-grid,
   .preview-track,
   .ctx-power-bar,
-  .start-toast:not([data-phase]) {
+  .start-toast:not([data-phase]),
+  .exp-ql-card {
     animation-name: spaceFadeIn !important;
+    transform: none !important;
   }
 }
 

@@ -25,6 +25,9 @@ export default defineConfig({
           if (normalized.endsWith('.css')) {
             return undefined;
           }
+          if (normalized.includes('/node_modules/pdfjs-dist/')) {
+            return 'vendor-pdfjs';
+          }
           if (
             normalized.includes('/node_modules/react/') ||
             normalized.includes('/node_modules/react-dom/') ||

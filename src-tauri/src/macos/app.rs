@@ -2764,6 +2764,23 @@ async fn fs_get_item_inspector(
 }
 
 #[tauri::command]
+async fn quicklook_open(
+    state: State<'_, MacAppState>,
+    path: String,
+) -> Result<file_explorer::QuickLookSession, String> {
+    let services = Arc::clone(&state.explorer_services);
+    tauri::async_runtime::spawn_blocking(move || services.quicklook_open(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn quicklook_close(state: State<MacAppState>, token: Option<String>) -> Result<(), String> {
+    state.explorer_services.quicklook_close(token.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
 async fn explorer_set_watched_paths(
     app: AppHandle,
     state: State<'_, MacAppState>,
@@ -3005,8 +3022,43 @@ pub fn run() {
         tray_icon: Mutex::new(None),
         explorer_services: Arc::new(file_explorer::ExplorerRuntimeServices::new()),
     };
+    let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
     let app = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("prismql", move |_ctx, req, responder| {
+            let services = Arc::clone(&explorer_for_prismql);
+            let method = req.method().as_str().to_string();
+            let uri_path = req.uri().path().to_string();
+            let range_header = req
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let origin_header = req
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            tauri::async_runtime::spawn_blocking(move || {
+                let res = services.handle_prismql_request(
+                    &method,
+                    &uri_path,
+                    range_header.as_deref(),
+                    origin_header.as_deref(),
+                );
+                let mut builder = tauri::http::Response::builder().status(res.status);
+                for (k, v) in res.headers {
+                    builder = builder.header(k, v);
+                }
+                let http_resp = builder.body(res.body).unwrap_or_else(|_| {
+                    tauri::http::Response::builder()
+                        .status(500)
+                        .body(Vec::new())
+                        .expect("empty 500 response")
+                });
+                responder.respond(http_resp);
+            });
+        })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
@@ -3146,6 +3198,8 @@ pub fn run() {
             fs_compute_sha256,
             fs_cancel_sha256,
             fs_get_item_inspector,
+            quicklook_open,
+            quicklook_close,
             explorer_set_watched_paths,
             explorer_start_search,
             explorer_cancel_search,
