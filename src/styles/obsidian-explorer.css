@@ -1480,13 +1480,13 @@
 .exp-popover[data-phase="entering"],
 .exp-popover[data-phase="hidden"] {
   opacity: 0;
-  transform: translate3d(0, -5px, 0) scale(0.965);
+  transform: translate3d(0, -5px, 0);
   transition: none;
 }
 
 .exp-popover[data-phase="open"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
+  transform: translate3d(0, 0, 0);
   transition:
     opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
     transform var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
@@ -1494,7 +1494,7 @@
 
 .exp-popover[data-phase="closing"] {
   opacity: 0;
-  transform: translate3d(0, -4px, 0) scale(0.975);
+  transform: translate3d(0, -4px, 0);
   pointer-events: none;
   transition:
     opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),

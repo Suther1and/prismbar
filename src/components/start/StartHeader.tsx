@@ -1356,7 +1356,7 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
                   pointerEvents: 'none',
                   transform: reducedMotion
                     ? 'translate3d(-50%, -50%, 0)'
-                    : 'translate3d(-50%, -50%, 0) translate3d(-6px, 0, 0) scale(0.985)',
+                    : 'translate3d(-50%, -50%, 0) translate3d(-6px, 0, 0)',
                   transition: reducedMotion
                     ? 'opacity 110ms ease'
                     : 'opacity 140ms var(--ease-out), transform 140ms var(--ease-out)',

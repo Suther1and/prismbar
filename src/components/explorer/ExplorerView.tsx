@@ -2011,6 +2011,7 @@ export const ExplorerView: React.FC = () => {
   const contextMenuRef = useRef<ExplorerContextMenuState | null>(null);
   contextMenuRef.current = contextMenu;
   const contextExtrasSeqRef = useRef(0);
+  const contextExtrasCacheRef = useRef<Map<string, ContextMenuExtras>>(new Map());
   const clipboardHasFilesRef = useRef(false);
   const [cutPathSet, setCutPathSet] = useState<Set<string>>(() => new Set());
   const [undoStatus, setUndoStatus] = useState<UndoStatus>({
@@ -6606,19 +6607,32 @@ export const ExplorerView: React.FC = () => {
       contextExtrasSeqRef.current += 1;
       const seq = contextExtrasSeqRef.current;
 
-      // Open immediately (<= 30ms) with built-in actions; hydrate Windows verbs & Open With asynchronously
-      setContextMenu({
-        anchorX: params.anchorX,
-        anchorY: params.anchorY,
-        pane: params.pane,
-        tabId: params.tabId,
-        targetKind: params.targetKind,
-        dirPath: params.dirPath,
-        entries: params.entries,
-        hasClipboardFiles: initialClipHasFiles,
-        extras: null,
-        extrasLoading: canHydrate,
-      });
+      const singleTarget = params.targetKind === 'item' && params.entries.length === 1 ? params.entries[0] : null;
+      const extrasCacheKey =
+        params.targetKind === 'canvas'
+          ? 'canvas'
+          : singleTarget
+            ? singleTarget.isDir
+              ? 'dir'
+              : `ext:${(singleTarget.extension || '').trim().toLowerCase() || 'none'}`
+            : 'multi';
+      const cachedExtras = canHydrate ? (contextExtrasCacheRef.current.get(extrasCacheKey) ?? null) : null;
+
+      const openWithExtras = (initialExtras: ContextMenuExtras | null) => {
+        if (!mountedRef.current || contextExtrasSeqRef.current !== seq) return;
+        setContextMenu({
+          anchorX: params.anchorX,
+          anchorY: params.anchorY,
+          pane: params.pane,
+          tabId: params.tabId,
+          targetKind: params.targetKind,
+          dirPath: params.dirPath,
+          entries: params.entries,
+          hasClipboardFiles: initialClipHasFiles,
+          extras: initialExtras,
+          extrasLoading: false,
+        });
+      };
 
       if (tauriEnv) {
         void fsGetClipboardFiles()
@@ -6633,21 +6647,78 @@ export const ExplorerView: React.FC = () => {
           .catch(() => {});
       }
 
-      if (!canHydrate) return;
+      if (!canHydrate || cachedExtras) {
+        openWithExtras(cachedExtras);
+        return;
+      }
 
       const reqPaths = params.targetKind === 'item' ? realPaths : [];
       const reqDir = isRealFsPath(params.dirPath) ? params.dirPath : null;
+
+      // Avoid rewriting an open root menu 500ms later: wait briefly (<= 95ms) for fast shell verbs;
+      // if slower, open stable menu immediately and only hydrate the hidden Open With sub-panel while caching full extras for next open.
+      let menuOpened = false;
+      let openTimer = 0;
+      const cleanupPendingOpen = () => {
+        window.clearTimeout(openTimer);
+        window.removeEventListener('pointerdown', onEarlyPointerDown, true);
+        window.removeEventListener('keydown', onEarlyKeyDown, true);
+      };
+      const onEarlyPointerDown = (ev: PointerEvent) => {
+        if (ev.button === 2) return;
+        contextExtrasSeqRef.current += 1;
+        cleanupPendingOpen();
+      };
+      const onEarlyKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key !== 'Escape') return;
+        contextExtrasSeqRef.current += 1;
+        cleanupPendingOpen();
+      };
+      window.addEventListener('pointerdown', onEarlyPointerDown, true);
+      window.addEventListener('keydown', onEarlyKeyDown, true);
+
+      openTimer = window.setTimeout(() => {
+        cleanupPendingOpen();
+        if (menuOpened || !mountedRef.current || contextExtrasSeqRef.current !== seq) return;
+        menuOpened = true;
+        openWithExtras(null);
+      }, 95);
 
       void (async () => {
         try {
           const extras = tauriEnv
             ? await fsGetContextMenuExtras(reqPaths, reqDir)
             : await Promise.resolve(mockGetContextMenuExtras(reqPaths, reqDir));
+          cleanupPendingOpen();
+          contextExtrasCacheRef.current.set(extrasCacheKey, extras);
           if (!mountedRef.current || contextExtrasSeqRef.current !== seq) return;
-          setContextMenu((prev) => (prev ? { ...prev, extras, extrasLoading: false } : null));
+          if (!menuOpened) {
+            menuOpened = true;
+            openWithExtras(extras);
+          } else {
+            // Freeze root rows (editors/shellVerbs) on the already-visible menu so items never jump under the cursor
+            setContextMenu((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    extras: {
+                      openWith: extras.openWith,
+                      editors: prev.extras?.editors ?? [],
+                      shellVerbs: prev.extras?.shellVerbs ?? [],
+                      fromCache: extras.fromCache,
+                    },
+                    extrasLoading: false,
+                  }
+                : null,
+            );
+          }
         } catch {
+          cleanupPendingOpen();
           if (!mountedRef.current || contextExtrasSeqRef.current !== seq) return;
-          setContextMenu((prev) => (prev ? { ...prev, extrasLoading: false } : null));
+          if (!menuOpened) {
+            menuOpened = true;
+            openWithExtras(null);
+          }
         }
       })();
     },

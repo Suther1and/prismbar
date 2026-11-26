@@ -493,7 +493,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
 .start-chassis[data-phase="arming"],
 .start-chassis[data-phase="entering"] {
   opacity: 0;
-  transform: translate3d(0, 20px, 0) scale(0.96);
+  transform: translate3d(0, 14px, 0);
   pointer-events: none;
 }
 .start-chassis[data-phase="open"] {
@@ -546,11 +546,11 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
   backface-visibility: hidden; will-change: transform, opacity;
 }
 .periph-pop[data-phase="entering"],
-.periph-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.965); transition: none; }
-.periph-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out); }
-.periph-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.975); pointer-events: none; transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit); }
+.periph-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -5px, 0); transition: none; }
+.periph-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0); transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out); }
+.periph-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0); pointer-events: none; transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit); }
 .periph-pop:not([data-phase]) { animation: popDownIn var(--dur-panel) var(--ease-out) both; }
-@keyframes popDownIn { from { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.965); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }
+@keyframes popDownIn { from { opacity: 0; transform: translate3d(0, -5px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 
 .periph-pop-title, .pp-sec { font-size: 11px; font-weight: 600; color: var(--t3); letter-spacing: 0.05em; text-transform: uppercase; }
 .periph-pop-title { margin-bottom: 6px; }
@@ -631,13 +631,13 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
 .space-pop-anchor .space-create-pop[data-phase="entering"],
 .space-pop-anchor .space-create-pop[data-phase="hidden"],
 .space-pop-anchor .space-manage-pop[data-phase="entering"],
-.space-pop-anchor .space-manage-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -5px, 0) scale(0.965); transition: none; }
+.space-pop-anchor .space-manage-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -5px, 0); transition: none; }
 .space-pop-anchor .space-create-pop[data-phase="open"],
-.space-pop-anchor .space-manage-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out); }
+.space-pop-anchor .space-manage-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0); transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out); }
 .space-pop-anchor .space-create-pop[data-phase="closing"],
-.space-pop-anchor .space-manage-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.975); pointer-events: none; transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit); }
+.space-pop-anchor .space-manage-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0); pointer-events: none; transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit); }
 .start-chassis > .space-create-pop:not([data-phase]) { animation: popDrop var(--dur-panel) var(--ease-out) both; }
-@keyframes popDrop { from { opacity: 0; transform: translate3d(-50%, -5px, 0) scale(0.965); } to { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); } }
+@keyframes popDrop { from { opacity: 0; transform: translate3d(-50%, -5px, 0); } to { opacity: 1; transform: translate3d(-50%, 0, 0); } }
 
 .space-create-head { font-size: 12px; font-weight: 600; color: var(--t1); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .space-create-input {
@@ -713,14 +713,14 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
   background: var(--bg-elevated, rgba(24, 24, 30, 0.97)); border: 1px solid rgba(var(--danger-rgb), 0.42);
   box-shadow: var(--shadow-pop);
   transform-origin: right center; backface-visibility: hidden;
-  pointer-events: none; opacity: 0; transform: translate3d(8px, 0, 0) scale(0.96);
+  pointer-events: none; opacity: 0; transform: translate3d(8px, 0, 0);
   transition: transform var(--dur-panel) var(--ease-spring), opacity var(--dur-micro) var(--ease-out);
 }
 .start-chassis[data-phase="open"] .power-strip {
   will-change: transform, opacity;
 }
 .power-capsule.open .power-strip {
-  pointer-events: auto; opacity: 1; transform: translate3d(0, 0, 0) scale(1);
+  pointer-events: auto; opacity: 1; transform: translate3d(0, 0, 0);
 }
 .pwr-item {
   border: none; background: transparent; color: var(--t1); font-family: inherit; font-size: 11.5px; font-weight: 500;
@@ -769,8 +769,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
 .space-panel-single { grid-template-columns: 1fr; }
 
 @keyframes spaceSlideIn {
-  from { opacity: 0.22; transform: translate3d(calc(var(--space-dir, 1) * 32px), 0, 0) scale(0.992); }
-  to   { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  from { opacity: 0.22; transform: translate3d(calc(var(--space-dir, 1) * 32px), 0, 0); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 @keyframes spaceColCascade {
   from { opacity: 0.45; transform: translate3d(calc(var(--space-dir, 1) * 10px), 0, 0); }
@@ -1159,9 +1159,9 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
 .qs-dev-dropdown .ucm-scroll,
 .qs-dev-list-inflow .ucm-scroll { max-height: 100%; }
 .qs-dev-dropdown[data-phase="entering"], .qs-dev-dropdown[data-phase="hidden"],
-.qs-dev-list-inflow[data-phase="entering"], .qs-dev-list-inflow[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.98); transition: none; }
-.qs-dev-dropdown[data-phase="open"], .qs-dev-list-inflow[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out); }
-.qs-dev-dropdown[data-phase="closing"], .qs-dev-list-inflow[data-phase="closing"] { opacity: 0; transform: translate3d(0, -3px, 0) scale(0.98); pointer-events: none; transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit); }
+.qs-dev-list-inflow[data-phase="entering"], .qs-dev-list-inflow[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -4px, 0); transition: none; }
+.qs-dev-dropdown[data-phase="open"], .qs-dev-list-inflow[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0); transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out); }
+.qs-dev-dropdown[data-phase="closing"], .qs-dev-list-inflow[data-phase="closing"] { opacity: 0; transform: translate3d(0, -3px, 0); pointer-events: none; transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit); }
 
 /* Compact Mixer Rows — stable non-jumping height across hydration & playback */
 .mixer-list { display: flex; flex-direction: column; gap: 4.5px; }
@@ -1285,9 +1285,9 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
 }
 .combo-builder-sheet .space-create-input, .combo-builder-sheet .qs-input-select, .combo-builder-sheet .url-input { height: 28px; font-size: 12px; }
 .combo-builder-sheet .space-create-cancel, .combo-builder-sheet .space-create-submit { height: 28px; }
-.combo-builder-sheet[data-phase="entering"], .combo-builder-sheet[data-phase="hidden"] { opacity: 0; transform: translate3d(0, 8px, 0) scale(0.98); transition: none; }
-.combo-builder-sheet[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity calc(165ms * var(--motion-duration-scale, 1)) var(--spring), transform calc(165ms * var(--motion-duration-scale, 1)) var(--spring); }
-.combo-builder-sheet[data-phase="closing"] { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.985); pointer-events: none; transition: opacity calc(105ms * var(--motion-duration-scale, 1)) var(--ease-exit), transform calc(105ms * var(--motion-duration-scale, 1)) var(--ease-exit); }
+.combo-builder-sheet[data-phase="entering"], .combo-builder-sheet[data-phase="hidden"] { opacity: 0; transform: translate3d(0, 8px, 0); transition: none; }
+.combo-builder-sheet[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0); transition: opacity calc(165ms * var(--motion-duration-scale, 1)) var(--spring), transform calc(165ms * var(--motion-duration-scale, 1)) var(--spring); }
+.combo-builder-sheet[data-phase="closing"] { opacity: 0; transform: translate3d(0, 6px, 0); pointer-events: none; transition: opacity calc(105ms * var(--motion-duration-scale, 1)) var(--ease-exit), transform calc(105ms * var(--motion-duration-scale, 1)) var(--ease-exit); }
 .combo-step-list { flex: 1; min-height: 52px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
 .combo-step-chip { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5.5px 9px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--stroke-subtle); font-size: 11px; color: var(--t1); }
 .combo-picker-row { display: flex; align-items: center; gap: 6px; }
@@ -1701,27 +1701,26 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-flyout), var(--bevel-inset-highlight, inset 0 1px 0 rgba(255, 255, 255, 0));
   transform-origin: center bottom;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
 }
 
-/* Single-step WAAPI-owned enter & exit (zero 2-step resize jump, zero SVG scale jitter!) */
+/* Single-step WAAPI-owned enter & exit (continuous compositor layer — zero SVG snap on settle!) */
 .flyout-card[data-phase="hidden"],
 .flyout-card[data-phase="entering"],
 .flyout-card[data-enter-ready="false"] {
   opacity: 0;
   transform: translate3d(0, 8px, 0);
   pointer-events: none;
-  will-change: transform, opacity;
 }
 .flyout-card[data-enter-ready="true"] {
   opacity: 1;
   transform: translate3d(0, 0, 0);
-  backface-visibility: hidden;
   pointer-events: auto;
 }
 .flyout-card[data-phase="closing"],
 .flyout-card.closing {
   pointer-events: none;
-  will-change: transform, opacity;
 }
 
 /* Unified Context Menu (Start, Taskbar, Tray, Flyout, Explorer, Task Manager) — Origin-Aware GPU Motion */
@@ -1731,11 +1730,6 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
   color-scheme: dark;
   min-width: 224px;
   outline: none;
-}
-.ucm-root svg,
-.ucm-root .ucm-app-icon {
-  transform: translateZ(0);
-  backface-visibility: hidden;
 }
 .ucm-floating,
 .tile-ctx-menu,
@@ -1761,19 +1755,19 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
 .flyout-card.ctx-card.tile-ctx-menu[data-phase="entering"],
 .flyout-card.ctx-card.tile-ctx-menu[data-phase="hidden"] {
   opacity: 0;
-  transform: translate3d(0, var(--ucm-enter-y, -4px), 0) scale(0.965);
+  transform: translate3d(0, var(--ucm-enter-y, -4px), 0);
   transition: none;
 }
 .ucm-floating[data-phase="open"],
 .flyout-card.ctx-card.tile-ctx-menu[data-phase="open"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
+  transform: translate3d(0, 0, 0);
   transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out);
 }
 .ucm-floating[data-phase="closing"],
 .flyout-card.ctx-card.tile-ctx-menu[data-phase="closing"] {
   opacity: 0;
-  transform: translate3d(0, var(--ucm-exit-y, -3px), 0) scale(0.975);
+  transform: translate3d(0, var(--ucm-exit-y, -3px), 0);
   pointer-events: none;
   transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit);
 }

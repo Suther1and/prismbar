@@ -714,7 +714,7 @@ describe('Dedicated Volume OSD vs open Quick Sound & wheel volume math (AD-13)',
 describe('Taskbar optional widgets: weather, peripheral batteries, mini telemetry & flyout preemption', () => {
   it('registers weather and battery as interactive flyouts with fixed dimensions', () => {
     expect(WEATHER_FLYOUT_WIDTH).toBe(340);
-    expect(WEATHER_FLYOUT_HEIGHT).toBe(404);
+    expect(WEATHER_FLYOUT_HEIGHT).toBe(430);
     expect(BATTERY_FLYOUT_WIDTH).toBe(304);
     expect(BATTERY_FLYOUT_HEIGHT).toBe(250);
 

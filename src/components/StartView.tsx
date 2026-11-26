@@ -926,12 +926,14 @@ export const StartView: React.FC = () => {
         setPeriphs(next);
       }),
       onEvent<WeatherSnapshot>('weather-updated', (next) => {
+        if (next?.available) {
+          lastWeatherFetchMsRef.current = Date.now();
+        }
         if (!startActiveRef.current) {
           pendingHiddenRef.current.weather = next;
           hasPendingHiddenRef.current = true;
           return;
         }
-        lastWeatherFetchMsRef.current = Date.now();
         setWeather(next);
       }),
       onEvent<StartShownEvent>('start-shown', (ev) => {
@@ -1035,8 +1037,8 @@ export const StartView: React.FC = () => {
 
               animateSurfaceIn('start', openGen, {
                 durationMs: enterMotion.durationMs,
-                offsetY: enterMotion.opacityOnly ? 0 : 20,
-                fromScale: enterMotion.opacityOnly ? 1 : 0.96,
+                offsetY: enterMotion.opacityOnly ? 0 : 14,
+                fromScale: 1,
               }).catch(() => {});
 
               const el = chassisRef.current;
@@ -1068,8 +1070,8 @@ export const StartView: React.FC = () => {
               } else {
                 const transformAnim = el.animate(
                   [
-                    { transform: 'translate3d(0, 20px, 0) scale(0.96)' },
-                    { transform: 'translate3d(0, 0, 0) scale(1)' },
+                    { transform: 'translate3d(0, 14px, 0)' },
+                    { transform: 'translate3d(0, 0, 0)' },
                   ],
                   {
                     duration: enterMotion.durationMs,
@@ -1137,7 +1139,7 @@ export const StartView: React.FC = () => {
             const exitGen = ev.gen;
             const el = chassisRef.current;
             let liveOpacity = '1';
-            let liveTransform = 'translate3d(0, 0, 0) scale(1)';
+            let liveTransform = 'translate3d(0, 0, 0)';
             if (el && typeof window !== 'undefined') {
               const cs = window.getComputedStyle(el);
               liveOpacity = cs.opacity || '1';
@@ -1150,8 +1152,8 @@ export const StartView: React.FC = () => {
             const exitMotion = resolveSurfaceMotion(START_EXIT_ANIM_MS);
             animateSurfaceOut('start', exitGen, {
               durationMs: exitMotion.durationMs,
-              offsetY: exitMotion.opacityOnly ? 0 : 12,
-              toScale: exitMotion.opacityOnly ? 1 : 0.975,
+              offsetY: exitMotion.opacityOnly ? 0 : 10,
+              toScale: 1,
             }).catch(() => {});
 
             const exitDuration = exitMotion.durationMs;
@@ -1171,7 +1173,7 @@ export const StartView: React.FC = () => {
                 : el.animate(
                     [
                       { opacity: Number(liveOpacity), transform: liveTransform },
-                      { opacity: 0, transform: 'translate3d(0, 12px, 0) scale(0.975)' },
+                      { opacity: 0, transform: 'translate3d(0, 10px, 0)' },
                     ],
                     {
                       duration: exitDuration,
@@ -1297,6 +1299,27 @@ export const StartView: React.FC = () => {
       if (mountedRef.current) setPeriphsRefreshing(false);
     }
   }, [showToast]);
+
+  // Pre-warm header weather shortly after boot even while Start is hidden (hits Rust cache or warms in background)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!mountedRef.current) return;
+      if (lastWeatherFetchMsRef.current > 0) return;
+      lastWeatherFetchMsRef.current = Date.now();
+      getWeather({ force: false })
+        .then((next) => {
+          if (!mountedRef.current || !next?.available) return;
+          if (!startActiveRef.current) {
+            pendingHiddenRef.current.weather = next;
+            hasPendingHiddenRef.current = true;
+          } else {
+            setWeather(next);
+          }
+        })
+        .catch(() => {});
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   // Always keep header weather fresh while Start is open
   const needsWeather = anim.phase !== 'hidden';

@@ -434,7 +434,7 @@ export const FlyoutView: React.FC = () => {
       .then((next) => setConfig((prev) => applyConfigUpdate(prev, next)))
       .catch(() => {});
 
-    // Background idle pre-warm for Tray apps & icons so first `^` click renders instantly with zero empty flash
+    // Background idle pre-warm for Tray apps & Weather snapshot so first clicks render instantly with zero empty flash
     const trayPrewarmTimer = window.setTimeout(() => {
       ipc<TrayAppItem[]>('get_tray_apps')
         .then((items) => {
@@ -442,7 +442,17 @@ export const FlyoutView: React.FC = () => {
           setTrayHydrated(true);
         })
         .catch(() => {});
-    }, 1600);
+      if (!weatherRef.current?.available) {
+        getWeather({ force: false })
+          .then((snap) => {
+            if (snap?.available) {
+              weatherRef.current = snap;
+              setWeather(snap);
+            }
+          })
+          .catch(() => {});
+      }
+    }, 1200);
 
     const subs = [
       onEvent<TrayAppItem[]>('tray-updated', (items) => {
@@ -550,26 +560,30 @@ export const FlyoutView: React.FC = () => {
           setWeatherCityQuery('');
           setWeatherCityResults([]);
           setWeatherCityError(null);
-          // Avoid immediate `.spinning` icon twitch when cached weather data is already present
-          const hasCachedWeather = Boolean(weatherRef.current?.available);
+          const payload = (r.payload ?? {}) as { weather?: WeatherSnapshot };
+          const seededWeather = payload.weather?.available ? payload.weather : null;
+          if (seededWeather) {
+            weatherRef.current = seededWeather;
+            setWeather(seededWeather);
+            setWeatherLoading(false);
+          }
+          const hasCachedWeather = Boolean(seededWeather || weatherRef.current?.available);
           if (!hasCachedWeather) {
             setWeatherLoading(true);
+            getWeather({ force: false })
+              .then((snap) => {
+                if (renderSeqRef.current === nextSeq || activeKindRef.current === 'weather') {
+                  weatherRef.current = snap;
+                  setWeather(snap);
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                if (renderSeqRef.current === nextSeq || activeKindRef.current === 'weather') {
+                  setWeatherLoading(false);
+                }
+              });
           }
-          ipc<TestBarConfig>('get_config')
-            .then((next) => setConfig((prev) => applyConfigUpdate(prev, next)))
-            .catch(() => {});
-          getWeather({ force: false })
-            .then((snap) => {
-              if (renderSeqRef.current === nextSeq || activeKindRef.current === 'weather') {
-                setWeather(snap);
-              }
-            })
-            .catch(() => {})
-            .finally(() => {
-              if (renderSeqRef.current === nextSeq || activeKindRef.current === 'weather') {
-                setWeatherLoading(false);
-              }
-            });
         } else if (r.kind === 'battery') {
           ipc<TestBarConfig>('get_config')
             .then((next) => setConfig((prev) => applyConfigUpdate(prev, next)))
@@ -712,7 +726,7 @@ export const FlyoutView: React.FC = () => {
 
         const el = cardRef.current;
         let liveOpacity = 1;
-        let liveTransform = 'translate3d(0, 0, 0) scale(1)';
+        let liveTransform = 'translate3d(0, 0, 0)';
         if (el && typeof window !== 'undefined') {
           const cs = window.getComputedStyle(el);
           const parsedOp = Number.parseFloat(cs.opacity);
@@ -1242,8 +1256,6 @@ export const FlyoutView: React.FC = () => {
   // Auto-fit flyout height for dynamic post-open content (Jump List, audio sessions, media strip, alerts, weather, battery)
   useEffect(() => {
     if (!req || isClosing || anim.phase === 'closed' || !jumpListReady) return;
-    // Defer non-urgent Weather flyout height resizes until entrance settles to prevent mid-spring icon jitter
-    if (req.kind === 'weather' && !enterReady) return;
     const needsAutoHeight =
       isAppContextKind(req.kind) ||
       isBarContextKind(req.kind) ||

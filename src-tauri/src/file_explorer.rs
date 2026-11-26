@@ -4504,7 +4504,6 @@ impl ExplorerRuntimeServices {
         self.search.cancel_all();
         self.folder_sizes.cancel_all();
         self.cancel_sha256_request(None);
-        lock_unpoisoned(&self.context_extras_cache).clear();
         lock_unpoisoned(&self.quicklook).clear();
     }
 
@@ -7133,7 +7132,7 @@ pub fn start_outbound_ole_drag_on_sta(paths: Vec<String>) -> Result<String, Stri
 
 // ======================= STORY 2.4: ZIP, OPEN WITH, SHELL VERBS & NATIVE ICONTEXTMENU =======================
 
-const CONTEXT_EXTRAS_CACHE_TTL_SECS: u64 = 60;
+const CONTEXT_EXTRAS_CACHE_TTL_SECS: u64 = 300;
 const CONTEXT_EXTRAS_CACHE_CAPACITY: usize = 64;
 const CONTEXT_SHELL_VERB_MAX: usize = 6;
 const CONTEXT_OPEN_WITH_MAX: usize = 12;
@@ -7275,10 +7274,6 @@ impl ContextExtrasCache {
             tick: 0,
             entries: HashMap::with_capacity(16),
         }
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
     }
 
     fn get(&mut self, key: &str) -> Option<(Vec<OpenWithApp>, Vec<ContextShellVerb>)> {

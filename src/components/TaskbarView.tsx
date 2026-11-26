@@ -1596,6 +1596,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
                   WEATHER_FLYOUT_WIDTH,
                   WEATHER_FLYOUT_HEIGHT,
                   false,
+                  weather?.available ? { weather } : {},
                 )
               }
             >

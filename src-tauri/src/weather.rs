@@ -997,6 +997,26 @@ fn fetch_live_weather(
     parse_open_meteo_forecast(&body, &resolved_city, resolved_lat, resolved_lon, now_unix_ms())
 }
 
+/// Fast non-blocking lookup in `WEATHER_CACHE` (never hits the network).
+/// Returns a fresh entry if within `WEATHER_CACHE_TTL`, or the last known entry marked `stale: true`.
+pub fn get_cached_weather(
+    city: Option<&str>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+) -> Option<(WeatherSnapshot, bool)> {
+    let key = normalize_location_key(city, lat, lon);
+    let cache = WEATHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(&key)?;
+    if let Some(fresh) = evaluate_cache_entry(Some(entry), Instant::now(), false, WEATHER_CACHE_TTL)
+    {
+        return Some((fresh, true));
+    }
+    let mut stale = entry.snapshot.clone();
+    stale.stale = true;
+    Some((stale, false))
+}
+
 pub fn get_weather(
     city: Option<&str>,
     lat: Option<f64>,
@@ -1300,6 +1320,51 @@ mod tests {
             normalize_location_key(Some("Москва"), Some(55.7522), Some(37.6156)),
             "coords:55.752,37.616:москва"
         );
+    }
+
+    #[test]
+    fn get_cached_weather_returns_fresh_hit_and_miss_without_network() {
+        let city = "__test_cached_weather_city__";
+        assert!(get_cached_weather(Some(city), Some(11.111), Some(22.222)).is_none());
+
+        let key = normalize_location_key(Some(city), Some(11.111), Some(22.222));
+        let snap = WeatherSnapshot {
+            available: true,
+            stale: false,
+            city: city.to_string(),
+            lat: 11.111,
+            lon: 22.222,
+            temp_c: 12.5,
+            feels_like_c: 11.0,
+            humidity: 55,
+            wind_kmh: 7.2,
+            condition_code: 0,
+            condition_icon: "sun".to_string(),
+            condition_label: "Ясно".to_string(),
+            is_day: true,
+            hourly: Vec::new(),
+            daily: Vec::new(),
+            updated_at_ms: 99999,
+            error: None,
+        };
+        let cache = WEATHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(
+                key.clone(),
+                CachedWeatherEntry {
+                    fetched_at: Instant::now(),
+                    snapshot: snap.clone(),
+                },
+            );
+        }
+
+        let hit = get_cached_weather(Some(city), Some(11.111), Some(22.222));
+        assert_eq!(hit, Some((snap, true)));
+
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove(&key);
+        }
+        assert!(get_cached_weather(Some(city), Some(11.111), Some(22.222)).is_none());
     }
 
     #[test]

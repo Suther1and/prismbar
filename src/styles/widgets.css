@@ -359,10 +359,6 @@
   padding: 12px 14px;
   gap: 9px;
 }
-.weather-card svg {
-  transform: translateZ(0);
-  backface-visibility: hidden;
-}
 
 .weather-city-drawer {
   padding: 8px;
@@ -380,17 +376,17 @@
 .weather-city-drawer[data-phase="entering"],
 .weather-city-drawer[data-phase="hidden"] {
   opacity: 0;
-  transform: translate3d(0, -5px, 0) scale(0.985);
+  transform: translate3d(0, -4px, 0);
   transition: none;
 }
 .weather-city-drawer[data-phase="open"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
+  transform: translate3d(0, 0, 0);
   transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out);
 }
 .weather-city-drawer[data-phase="closing"] {
   opacity: 0;
-  transform: translate3d(0, -4px, 0) scale(0.985);
+  transform: translate3d(0, -3px, 0);
   pointer-events: none;
   transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit);
 }
@@ -695,6 +691,7 @@
 }
 
 .weather-empty {
+  min-height: 332px;
   padding: 28px 14px;
   border-radius: 12px;
   background: var(--surface-well);

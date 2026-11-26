@@ -2982,6 +2982,36 @@ fn apply_coordinator_actions(
                     enriched.height = compute_tray_flyout_height_logical(cached_tray.len());
                     embed_tray_apps_into_payload(&mut enriched.payload, &cached_tray);
                 }
+            } else if req.kind == FlyoutKind::Weather {
+                let has_payload_weather = enriched
+                    .payload
+                    .get("weather")
+                    .and_then(|v| v.get("available"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !has_payload_weather {
+                    let (city_opt, lat_opt, lon_opt) = {
+                        let cfg = lock_unpoisoned(&st.config);
+                        let trimmed = cfg.taskbar_widgets.weather_city.trim();
+                        let city = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        (
+                            city,
+                            cfg.taskbar_widgets.weather_lat,
+                            cfg.taskbar_widgets.weather_lon,
+                        )
+                    };
+                    if let Some((snap, _fresh)) =
+                        weather::get_cached_weather(city_opt.as_deref(), lat_opt, lon_opt)
+                    {
+                        if let Ok(val) = serde_json::to_value(&snap) {
+                            if let Some(obj) = enriched.payload.as_object_mut() {
+                                obj.insert("weather".to_string(), val);
+                            } else {
+                                enriched.payload = serde_json::json!({ "weather": val });
+                            }
+                        }
+                    }
+                }
             } else if req.kind == FlyoutKind::ContextApp {
                 let target = enriched
                     .payload
@@ -3170,26 +3200,41 @@ fn apply_coordinator_actions(
                     let _ = app.emit_to("flyout", "session-alerts-updated", &alerts);
                 }
                 FlyoutKind::Weather => {
-                    let h_weather = app.clone();
-                    let _ = tauri::async_runtime::spawn_blocking(move || {
-                        let st_w = h_weather.state::<AppState>();
-                        let (city_opt, lat_opt, lon_opt) = {
-                            let cfg = lock_unpoisoned(&st_w.config);
-                            let trimmed = cfg.taskbar_widgets.weather_city.trim();
-                            let city = (!trimmed.is_empty()).then(|| trimmed.to_string());
-                            (
-                                city,
-                                cfg.taskbar_widgets.weather_lat,
-                                cfg.taskbar_widgets.weather_lon,
-                            )
-                        };
-                        let snap = weather::get_weather(city_opt.as_deref(), lat_opt, lon_opt, false);
-                        if lock_unpoisoned(&st_w.coordinator).active_flyout()
-                            == Some(FlyoutKind::Weather)
-                        {
-                            let _ = h_weather.emit_to("flyout", "weather-updated", &snap);
-                        }
-                    });
+                    let (city_opt, lat_opt, lon_opt) = {
+                        let cfg = lock_unpoisoned(&st.config);
+                        let trimmed = cfg.taskbar_widgets.weather_city.trim();
+                        let city = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        (
+                            city,
+                            cfg.taskbar_widgets.weather_lat,
+                            cfg.taskbar_widgets.weather_lon,
+                        )
+                    };
+                    let has_fresh_cache = matches!(
+                        weather::get_cached_weather(city_opt.as_deref(), lat_opt, lon_opt),
+                        Some((_, true))
+                    );
+                    if !has_fresh_cache {
+                        let h_weather = app.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            let snap = weather::get_weather(
+                                city_opt.as_deref(),
+                                lat_opt,
+                                lon_opt,
+                                false,
+                            );
+                            let st_w = h_weather.state::<AppState>();
+                            if lock_unpoisoned(&st_w.coordinator).active_flyout()
+                                == Some(FlyoutKind::Weather)
+                            {
+                                let _ = h_weather.emit_to("flyout", "weather-updated", &snap);
+                            }
+                            if snap.available {
+                                let _ = h_weather.emit_to("taskbar", "weather-updated", &snap);
+                                let _ = h_weather.emit_to("start", "weather-updated", &snap);
+                            }
+                        });
+                    }
                 }
                 FlyoutKind::Battery => {
                     let h_bat = app.clone();
@@ -11114,7 +11159,13 @@ async fn get_weather(
                 cfg.taskbar_widgets.weather_lon,
             )
         };
-        weather::get_weather(eff_city.as_deref(), eff_lat, eff_lon, force.unwrap_or(false))
+        let snap =
+            weather::get_weather(eff_city.as_deref(), eff_lat, eff_lon, force.unwrap_or(false));
+        if snap.available && !has_explicit_city && !has_explicit_coords {
+            let _ = app.emit_to("flyout", "weather-updated", &snap);
+            let _ = app.emit_to("start", "weather-updated", &snap);
+        }
+        snap
     })
     .await
     .map_err(|e| format!("task join error: {e}"))
