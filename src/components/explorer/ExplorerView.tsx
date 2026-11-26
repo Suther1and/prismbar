@@ -812,7 +812,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       colResizeCleanupRef.current?.();
 
       const headEl = headRef.current;
-      const paneInnerWidth = headEl ? Math.max(0, headEl.clientWidth - 22) : undefined;
+      const paneInnerWidth = headEl ? Math.max(0, headEl.clientWidth - 20) : undefined;
       const cells = headEl
         ? Array.from(headEl.querySelectorAll<HTMLElement>('.exp-col-cell'))
         : [];

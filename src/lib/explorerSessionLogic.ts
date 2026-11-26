@@ -4452,21 +4452,23 @@ export interface ExplorerRenderedColumnWidths {
   size: number;
 }
 
-export const EXPLORER_COL_WIDTHS_STORAGE_KEY = 'prismbar:explorer:col-widths:v1';
+export const EXPLORER_COL_WIDTHS_STORAGE_KEY = 'prismbar:explorer:col-widths:v2';
 
 export const DEFAULT_EXPLORER_COL_WIDTHS: ExplorerListColumnWidths = {
   name: null,
-  date: 132,
-  type: 118,
-  size: 84,
+  date: 142,
+  type: 124,
+  size: 92,
 };
 
 export const EXPLORER_COL_BOUNDS: Record<ExplorerListColumnKey, { min: number; max: number }> = {
   name: { min: 130, max: 3200 },
-  date: { min: 92, max: 240 },
-  type: { min: 76, max: 280 },
-  size: { min: 64, max: 180 },
+  date: { min: 104, max: 260 },
+  type: { min: 80, max: 280 },
+  size: { min: 72, max: 180 },
 };
+
+const EXPLORER_COL_ORDER: readonly ExplorerListColumnKey[] = ['name', 'date', 'type', 'size'];
 
 function clampColPx(val: number, col: ExplorerListColumnKey): number {
   const { min, max } = EXPLORER_COL_BOUNDS[col];
@@ -4516,105 +4518,82 @@ export function buildExplorerListGridTemplate(widths: ExplorerListColumnWidths):
   return `${nameTrack} ${dateTrack} ${typeTrack} ${sizeTrack}`;
 }
 
+/**
+ * Unified left-to-right column resize (Windows Explorer feel + zero horizontal overflow):
+ * - Every divider (`name` | `date` | `type`) controls the right edge of its left column.
+ * - Dragging LEFT shrinks that column down to its min and pulls all trailing columns LEFT 1:1.
+ * - Dragging RIGHT widens that column: first pushes trailing columns into available pane slack,
+ *   then borrows excess width from trailing columns (nearest neighbor first, down to their mins)
+ *   so widening "Имя" right into empty space inside "Изменён" is never blocked.
+ * - When dragging right fills the full pane edge-to-edge, snaps `name` back to `null` (`1fr`).
+ */
 export function resizeExplorerColumn(
-  current: ExplorerListColumnWidths,
+  _current: ExplorerListColumnWidths,
   divider: ExplorerListDividerKey,
   rendered: ExplorerRenderedColumnWidths,
   deltaX: number,
   paneInnerWidthPx?: number,
 ): ExplorerListColumnWidths {
-  const dRaw = Math.round(deltaX);
-  const startName = clampColPx(rendered.name, 'name');
-  const startDate = clampColPx(rendered.date, 'date');
-  const startType = clampColPx(rendered.type, 'type');
-  const startSize = clampColPx(rendered.size, 'size');
+  const d = Math.round(deltaX);
+  const widths: [number, number, number, number] = [
+    clampColPx(rendered.name, 'name'),
+    clampColPx(rendered.date, 'date'),
+    clampColPx(rendered.type, 'type'),
+    clampColPx(rendered.size, 'size'),
+  ];
+  const idx = EXPLORER_COL_ORDER.indexOf(divider);
+  if (idx < 0 || idx > 2) {
+    return { name: widths[0], date: widths[1], type: widths[2], size: widths[3] };
+  }
+
   const innerW =
     typeof paneInnerWidthPx === 'number' && Number.isFinite(paneInnerWidthPx) && paneInnerWidthPx > 0
       ? Math.floor(paneInnerWidthPx)
       : null;
+  const colBounds = EXPLORER_COL_BOUNDS[EXPLORER_COL_ORDER[idx]];
 
-  if (divider === 'name') {
-    const maxForPane =
-      innerW !== null
-        ? Math.max(
-            EXPLORER_COL_BOUNDS.name.min,
-            Math.min(EXPLORER_COL_BOUNDS.name.max, innerW - startDate - startType - startSize),
-          )
-        : EXPLORER_COL_BOUNDS.name.max;
-    const rawNext = startName + dRaw;
-    if (innerW !== null && dRaw > 0 && rawNext >= maxForPane - 4) {
-      return { name: null, date: startDate, type: startType, size: startSize };
-    }
+  if (d < 0) {
+    widths[idx] = Math.max(colBounds.min, widths[idx] + d);
     return {
-      name: Math.max(EXPLORER_COL_BOUNDS.name.min, Math.min(maxForPane, rawNext)),
-      date: startDate,
-      type: startType,
-      size: startSize,
+      name: widths[0],
+      date: widths[1],
+      type: widths[2],
+      size: widths[3],
     };
   }
 
-  if (divider === 'date') {
-    if (current.name === null) {
-      // Right-anchored auto-fill mode: trade width 1:1 between date and type so divider tracks pointer
-      const minDelta = Math.max(
-        EXPLORER_COL_BOUNDS.date.min - startDate,
-        startType - EXPLORER_COL_BOUNDS.type.max,
-      );
-      const maxDelta = Math.min(
-        EXPLORER_COL_BOUNDS.date.max - startDate,
-        startType - EXPLORER_COL_BOUNDS.type.min,
-      );
-      const d = Math.max(minDelta, Math.min(maxDelta, dRaw));
-      return {
-        name: null,
-        date: startDate + d,
-        type: startType - d,
-        size: startSize,
-      };
+  if (d > 0) {
+    const maxOwnGrow = Math.max(0, colBounds.max - widths[idx]);
+    const totalBefore = widths[0] + widths[1] + widths[2] + widths[3];
+    const slack = innerW !== null ? Math.max(0, innerW - totalBefore) : Number.POSITIVE_INFINITY;
+    let borrowable = 0;
+    for (let j = idx + 1; j < 4; j++) {
+      const b = EXPLORER_COL_BOUNDS[EXPLORER_COL_ORDER[j]];
+      borrowable += Math.max(0, widths[j] - b.min);
     }
+    const maxAllowedGrow = innerW !== null ? Math.min(maxOwnGrow, slack + borrowable) : maxOwnGrow;
+    const grow = Math.min(d, maxAllowedGrow);
+    widths[idx] += grow;
 
-    // Fixed-name (pulled-left) mode: resize date 1:1 into available slack, then trade overflow with type
-    const slack =
-      innerW !== null ? Math.max(0, innerW - (startName + startDate + startType + startSize)) : Number.POSITIVE_INFINITY;
-    if (dRaw <= slack) {
-      const nextDate = clampColPx(startDate + dRaw, 'date');
-      return {
-        name: startName,
-        date: nextDate,
-        type: startType,
-        size: startSize,
-      };
+    if (innerW !== null && grow > slack) {
+      let need = grow - slack;
+      for (let j = idx + 1; j < 4 && need > 0; j++) {
+        const b = EXPLORER_COL_BOUNDS[EXPLORER_COL_ORDER[j]];
+        const canGive = Math.max(0, widths[j] - b.min);
+        const take = Math.min(canGive, need);
+        widths[j] -= take;
+        need -= take;
+      }
     }
-    const maxExtraFromType = Math.max(0, startType - EXPLORER_COL_BOUNDS.type.min);
-    const maxDateDelta = Math.min(
-      EXPLORER_COL_BOUNDS.date.max - startDate,
-      slack + maxExtraFromType,
-    );
-    const d = Math.max(0, Math.min(dRaw, maxDateDelta));
-    const overflow = Math.max(0, d - slack);
-    return {
-      name: startName,
-      date: startDate + d,
-      type: startType - overflow,
-      size: startSize,
-    };
   }
 
-  // divider === 'type' (Тип | Размер): trade 1:1 between type and size in both modes
-  const minDelta = Math.max(
-    EXPLORER_COL_BOUNDS.type.min - startType,
-    startSize - EXPLORER_COL_BOUNDS.size.max,
-  );
-  const maxDelta = Math.min(
-    EXPLORER_COL_BOUNDS.type.max - startType,
-    startSize - EXPLORER_COL_BOUNDS.size.min,
-  );
-  const d = Math.max(minDelta, Math.min(maxDelta, dRaw));
+  const totalAfter = widths[0] + widths[1] + widths[2] + widths[3];
+  const snapFull = innerW !== null && d >= 0 && totalAfter >= innerW - 2 && widths[0] >= 150;
   return {
-    name: current.name === null ? null : startName,
-    date: startDate,
-    type: startType + d,
-    size: startSize - d,
+    name: snapFull ? null : widths[0],
+    date: widths[1],
+    type: widths[2],
+    size: widths[3],
   };
 }
 

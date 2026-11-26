@@ -706,64 +706,78 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(resolveFolderTagColor(tags[folder.toLowerCase()], tagMap)).toBeUndefined();
   });
 
-  it('resizes Explorer list columns 1:1 with pointer, handles 4K panes, snaps name to auto-fill, never clips, and keeps header transparent without WebView2 blur box', async () => {
+  it('resizes Explorer list columns 1:1 with pointer, borrows from trailing columns on right drag, handles 4K panes, never clips, and keeps header transparent without WebView2 blur box', async () => {
     expect(buildExplorerListGridTemplate(DEFAULT_EXPLORER_COL_WIDTHS)).toBe(
-      'minmax(150px, 1fr) minmax(92px, 132px) minmax(76px, 118px) minmax(64px, 84px)',
+      'minmax(150px, 1fr) minmax(104px, 142px) minmax(80px, 124px) minmax(72px, 92px)',
     );
 
-    const renderedDefault = { name: 600, date: 132, type: 118, size: 84 };
-    // Dragging "Имя | Изменён" left locks a narrower track so "Изменён / Тип / Размер" pull left
-    const narrower = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'name', renderedDefault, -280, 934);
-    expect(narrower.name).toBe(320);
+    const renderedDefault = { name: 576, date: 142, type: 124, size: 92 };
+    // Dragging "Имя | Изменён" left narrows "Имя" and pulls "Изменён / Тип / Размер" left together
+    const narrower = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'name', renderedDefault, -256, 934);
+    expect(narrower).toEqual({ name: 320, date: 142, type: 124, size: 92 });
     expect(buildExplorerListGridTemplate(narrower)).toBe(
-      'minmax(130px, 320px) minmax(92px, 132px) minmax(76px, 118px) minmax(64px, 84px)',
+      'minmax(130px, 320px) minmax(104px, 142px) minmax(80px, 124px) minmax(72px, 92px)',
     );
 
     // Dragging "Имя | Изменён" back to the right edge snaps cleanly to auto-fill `null`
-    const snapped = resizeExplorerColumn(narrower, 'name', { ...renderedDefault, name: 320 }, 300, 934);
+    const snapped = resizeExplorerColumn(narrower, 'name', { ...renderedDefault, name: 320 }, 256, 934);
     expect(snapped.name).toBeNull();
 
-    // Wide 4K monitor (innerW=1600, rendered name=1266): dragging -5px moves smoothly to 1261 without jumping to 960
+    // Critical user-reported scenario: "Изменён" was stretched wide (240px) with empty space;
+    // dragging "Имя | Изменён" RIGHT borrows smoothly from "Изменён" instead of getting stuck!
+    const borrowedRight = resizeExplorerColumn(
+      { name: null, date: 240, type: 124, size: 92 },
+      'name',
+      { name: 304, date: 240, type: 124, size: 92 },
+      100,
+      760,
+    );
+    expect(borrowedRight).toEqual({ name: null, date: 140, type: 124, size: 92 });
+
+    // Dragging even further right borrows past "Изменён" min (104) into "Тип"
+    const borrowedCascade = resizeExplorerColumn(
+      { name: null, date: 240, type: 124, size: 92 },
+      'name',
+      { name: 304, date: 240, type: 124, size: 92 },
+      160,
+      760,
+    );
+    expect(borrowedCascade).toEqual({ name: null, date: 104, type: 100, size: 92 });
+
+    // Wide 4K monitor (innerW=1600, rendered name=1242): dragging -5px moves smoothly to 1237 without jumping
     const wide4k = resizeExplorerColumn(
       DEFAULT_EXPLORER_COL_WIDTHS,
       'name',
-      { name: 1266, date: 132, type: 118, size: 84 },
+      { name: 1242, date: 142, type: 124, size: 92 },
       -5,
       1600,
     );
-    expect(wide4k.name).toBe(1261);
+    expect(wide4k.name).toBe(1237);
 
-    // Default 1fr mode: dragging "Изменён | Тип" right trades 1:1 with "Тип" (divider tracks cursor)
-    const tradedDate = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'date', renderedDefault, 24, 934);
-    expect(tradedDate).toEqual({ name: null, date: 156, type: 94, size: 84 });
+    // Dragging "Изменён | Тип" left shrinks "Изменён" and pulls "Тип" & "Размер" left without moving "Имя" or "Изменён" text
+    const shrinkDate = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'date', renderedDefault, -22, 934);
+    expect(shrinkDate).toEqual({ name: 576, date: 120, type: 124, size: 92 });
 
-    // Both modes: dragging "Тип | Размер" left widens "Размер" and narrows "Тип" 1:1
-    const tradedSize = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'type', renderedDefault, -30, 934);
-    expect(tradedSize).toEqual({ name: null, date: 132, type: 88, size: 114 });
+    // Dragging "Изменён | Тип" right at full width borrows from "Тип" 1:1
+    const growDate = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'date', renderedDefault, 24, 934);
+    expect(growDate).toEqual({ name: null, date: 166, type: 100, size: 92 });
 
-    // Pulled-left mode: dragging "Изменён | Тип" right grows "Изменён" into available slack without shrinking "Тип"
+    // Dragging "Тип | Размер" left shrinks "Тип" and pulls "Размер" closer without leaving a dead gap
+    const shrinkType = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'type', renderedDefault, -24, 934);
+    expect(shrinkType).toEqual({ name: 576, date: 142, type: 100, size: 92 });
+
+    // Pulled-left mode: dragging "Изменён | Тип" right uses slack before touching "Тип"
     const widerDateInSlack = resizeExplorerColumn(narrower, 'date', { ...renderedDefault, name: 320 }, 48, 934);
-    expect(widerDateInSlack).toEqual({ name: 320, date: 180, type: 118, size: 84 });
-
-    // Narrowed window with CSS-compressed name: dragging "Изменён | Тип" uses rendered name (316), never snapping down
-    const compressedPane = resizeExplorerColumn(
-      { name: 450, date: 132, type: 118, size: 84 },
-      'date',
-      { name: 316, date: 132, type: 118, size: 84 },
-      10,
-      650,
-    );
-    expect(compressedPane.date).toBe(142);
-    expect(compressedPane.type).toBe(108);
+    expect(widerDateInSlack).toEqual({ name: 320, date: 190, type: 124, size: 92 });
 
     // Normalization rejects NaN and clamps out-of-range persisted widths
     expect(
       normalizeExplorerColWidths({ name: 40, date: Number.NaN, type: 500, size: 12 }),
     ).toEqual({
       name: 130,
-      date: 132,
+      date: 142,
       type: 280,
-      size: 64,
+      size: 72,
     });
 
     // Regression guard: `.exp-tbl-head` must stay transparent without `backdrop-filter` so transparent WebView2 never paints a black rectangle

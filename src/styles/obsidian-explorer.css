@@ -1497,7 +1497,7 @@ body.exp-col-resizing * {
   display: grid;
   grid-template-columns: var(
     --exp-list-cols,
-    minmax(150px, 1fr) minmax(92px, 132px) minmax(76px, 118px) minmax(64px, 84px)
+    minmax(150px, 1fr) minmax(104px, 142px) minmax(80px, 124px) minmax(72px, 92px)
   );
   align-items: center;
   padding: 5px 10px 6px;
@@ -1512,7 +1512,11 @@ body.exp-col-resizing * {
   display: flex;
   align-items: center;
   min-width: 0;
-  padding-right: 10px;
+  padding: 0 10px;
+}
+
+.exp-col-cell:first-child {
+  padding-left: 0;
 }
 
 .exp-col-cell.is-right {
@@ -1555,8 +1559,8 @@ body.exp-col-resizing * {
   position: absolute;
   top: 2px;
   bottom: 2px;
-  right: 0;
-  width: 9px;
+  right: -5px;
+  width: 10px;
   cursor: col-resize;
   touch-action: none;
   display: flex;
@@ -1598,7 +1602,7 @@ body.exp-col-resizing * {
   display: grid;
   grid-template-columns: var(
     --exp-list-cols,
-    minmax(150px, 1fr) minmax(92px, 132px) minmax(76px, 118px) minmax(64px, 84px)
+    minmax(150px, 1fr) minmax(104px, 142px) minmax(80px, 124px) minmax(72px, 92px)
   );
   align-items: center;
   cursor: pointer;
@@ -1623,7 +1627,7 @@ body.exp-col-resizing * {
   align-items: center;
   gap: 9px;
   min-width: 0;
-  padding-right: 8px;
+  padding-right: 10px;
 }
 
 .exp-row-thumb {
@@ -1712,17 +1716,17 @@ body.exp-col-resizing * {
   color: var(--ink-primary, #f4f4f6);
 }
 
-.exp-col-date,
-.exp-col-type {
+.exp-file-row .exp-col-date,
+.exp-file-row .exp-col-type {
   font-size: 12px;
   color: var(--ink-secondary, #a6a6b2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding-right: 8px;
+  padding: 0 10px;
 }
 
-.exp-col-date {
+.exp-file-row .exp-col-date {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11.5px;
@@ -1735,6 +1739,7 @@ body.exp-col-resizing * {
   font-size: 12px;
   color: var(--ink-secondary, #a6a6b2);
   white-space: nowrap;
+  padding-left: 10px;
 }
 
 /* @container Narrow Column Folding (< 560px pane / < 1040px dual-pane window) */
@@ -1748,6 +1753,11 @@ body.exp-col-resizing * {
   .exp-col-type,
   .exp-col-resizer {
     display: none !important;
+  }
+
+  .exp-col-cell.is-right,
+  .exp-col-size {
+    padding-left: 0;
   }
 }
 
