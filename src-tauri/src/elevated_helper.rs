@@ -4287,62 +4287,70 @@ pub fn trigger_helper_scheduled_task() -> Result<bool, String> {
     if !com.is_usable() {
         return Err("Не удалось инициализировать COM для Планировщика заданий Windows".to_string());
     }
-    unsafe {
-        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("Не удалось открыть Планировщик заданий Windows: {e}"))?;
-        let empty = VARIANT::default();
-        service
-            .Connect(&empty, &empty, &empty, &empty)
-            .map_err(|e| format!("Не удалось подключиться к Планировщику заданий Windows: {e}"))?;
+    let result = (|| -> Result<bool, String> {
+        unsafe {
+            let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("Не удалось открыть Планировщик заданий Windows: {e}"))?;
+            let empty = VARIANT::default();
+            service
+                .Connect(&empty, &empty, &empty, &empty)
+                .map_err(|e| format!("Не удалось подключиться к Планировщику заданий Windows: {e}"))?;
 
-        let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
-            Ok(f) => f,
-            Err(err) if is_task_not_found(err.code()) => return Ok(false),
-            Err(err) if is_task_access_denied(err.code()) => {
-                return Err(
-                    "Windows не разрешила доступ к задаче помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
-                        .to_string(),
-                );
-            }
-            Err(err) => {
-                return Err(format!("Не удалось найти папку задачи помощника: {err}"));
-            }
-        };
+            let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+                Ok(f) => f,
+                Err(err) if is_task_not_found(err.code()) => return Ok(false),
+                Err(err) if is_task_access_denied(err.code()) => {
+                    return Err(
+                        "Windows не разрешила доступ к задаче помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    return Err(format!("Не удалось найти папку задачи помощника: {err}"));
+                }
+            };
 
-        let task = match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
-            Ok(t) => t,
-            Err(err) if is_task_not_found(err.code()) => return Ok(false),
-            Err(err) if is_task_access_denied(err.code()) => {
-                return Err(
+            let task = match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+                Ok(t) => t,
+                Err(err) if is_task_not_found(err.code()) => return Ok(false),
+                Err(err) if is_task_access_denied(err.code()) => {
+                    return Err(
+                        "Windows не разрешила запустить задачу помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    return Err(format!("Не удалось получить задачу помощника: {err}"));
+                }
+            };
+
+            if let Ok(enabled) = task.Enabled() {
+                if enabled == VARIANT_FALSE {
+                    return Err(
+                        "Задача помощника отключена в Планировщике заданий. Нажмите «Обновить задачу помощника (UAC)»."
+                            .to_string(),
+                    );
+                }
+            }
+
+            let run_out = match task.Run(&empty) {
+                Ok(running) => {
+                    drop(running);
+                    Ok(true)
+                }
+                Err(err) if is_task_access_denied(err.code()) => Err(
                     "Windows не разрешила запустить задачу помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
                         .to_string(),
-                );
-            }
-            Err(err) => {
-                return Err(format!("Не удалось получить задачу помощника: {err}"));
-            }
-        };
-
-        if let Ok(enabled) = task.Enabled() {
-            if enabled == VARIANT_FALSE {
-                return Err(
-                    "Задача помощника отключена в Планировщике заданий. Нажмите «Обновить задачу помощника (UAC)»."
-                        .to_string(),
-                );
-            }
+                ),
+                Err(err) => Err(format!(
+                    "Не удалось запустить задачу помощника в Планировщике заданий: {err}"
+                )),
+            };
+            run_out
         }
-
-        match task.Run(&empty) {
-            Ok(_) => Ok(true),
-            Err(err) if is_task_access_denied(err.code()) => Err(
-                "Windows не разрешила запустить задачу помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
-                    .to_string(),
-            ),
-            Err(err) => Err(format!(
-                "Не удалось запустить задачу помощника в Планировщике заданий: {err}"
-            )),
-        }
-    }
+    })();
+    drop(com);
+    result
 }
 
 fn format_helper_exec_path(exe_path: &Path) -> Result<(String, Option<String>), String> {
@@ -4370,25 +4378,33 @@ pub fn query_helper_task_registered() -> bool {
     if !com.is_usable() {
         return false;
     }
-    unsafe {
-        let Ok(service): Result<ITaskService, _> =
-            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-        else {
-            return false;
-        };
-        let empty = VARIANT::default();
-        if service.Connect(&empty, &empty, &empty, &empty).is_err() {
-            return false;
+    let registered = (|| -> bool {
+        unsafe {
+            let Ok(service): Result<ITaskService, _> =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            else {
+                return false;
+            };
+            let empty = VARIANT::default();
+            if service.Connect(&empty, &empty, &empty, &empty).is_err() {
+                return false;
+            }
+            let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+                Ok(f) => f,
+                Err(err) => return is_task_access_denied(err.code()),
+            };
+            let found = match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+                Ok(task) => {
+                    drop(task);
+                    true
+                }
+                Err(err) => is_task_access_denied(err.code()),
+            };
+            found
         }
-        let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
-            Ok(f) => f,
-            Err(err) => return is_task_access_denied(err.code()),
-        };
-        match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
-            Ok(_) => true,
-            Err(err) => is_task_access_denied(err.code()),
-        }
-    }
+    })();
+    drop(com);
+    registered
 }
 
 /// Registers `\PrismBar\ElevatedHelper` with `TASK_TRIGGER_LOGON` (current user SID),
@@ -8559,5 +8575,18 @@ mod tests {
         assert!(!is_task_access_denied(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)));
         assert!(is_task_not_found(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)));
         assert!(is_task_not_found(HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)));
+    }
+
+    #[test]
+    fn query_helper_task_registered_releases_com_objects_before_co_uninitialize() {
+        // Fresh OS thread guarantees ComGuard owns the sole STA apartment refcount and
+        // invokes CoUninitialize on Drop; any COM temporary outliving ComGuard would AV (0xC0000005).
+        std::thread::spawn(|| {
+            let first = query_helper_task_registered();
+            let second = query_helper_task_registered();
+            assert_eq!(first, second);
+        })
+        .join()
+        .expect("query_helper_task_registered must not crash on STA CoUninitialize");
     }
 }
