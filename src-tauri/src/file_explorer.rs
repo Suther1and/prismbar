@@ -99,6 +99,7 @@ const DRIVE_REMOTE_TYPE: u32 = 4;
 const DRIVE_CDROM_TYPE: u32 = 5;
 const DRIVE_RAMDISK_TYPE: u32 = 6;
 
+pub const VIRTUAL_NEWTAB_URI: &str = "explorer://newtab";
 pub const VIRTUAL_RECENT_URI: &str = "explorer://recent";
 pub const VIRTUAL_TRASH_URI: &str = "explorer://trash";
 pub const VIRTUAL_NETWORK_URI: &str = "explorer://network";
@@ -307,6 +308,7 @@ fn pwstr_to_string_and_free(ptr: PWSTR) -> Option<String> {
 
 pub fn normalize_virtual_location(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().trim_end_matches('/') {
+        "explorer://newtab" => Some(VIRTUAL_NEWTAB_URI),
         "explorer://recent" => Some(VIRTUAL_RECENT_URI),
         "explorer://trash" => Some(VIRTUAL_TRASH_URI),
         "explorer://network" => Some(VIRTUAL_NETWORK_URI),
@@ -1137,6 +1139,7 @@ fn list_virtual_directory(
     let drives = list_drives();
     let quick_roots = list_quick_roots();
     let (title, mut entries) = match virtual_uri {
+        VIRTUAL_NEWTAB_URI => ("Новая вкладка", Vec::new()),
         VIRTUAL_RECENT_URI => ("Недавние", list_recent_entries()),
         VIRTUAL_TRASH_URI => ("Корзина", list_recycle_bin_entries()),
         VIRTUAL_NETWORK_URI => ("Сеть", list_network_entries(&drives)),
@@ -4642,6 +4645,7 @@ impl ExplorerRuntimeServices {
     pub fn get_item_inspector_details(&self, path: &str) -> Result<ItemInspectorDetails, String> {
         if let Some(virtual_uri) = normalize_virtual_location(path) {
             let name = match virtual_uri {
+                VIRTUAL_NEWTAB_URI => "Новая вкладка",
                 VIRTUAL_RECENT_URI => "Недавние",
                 VIRTUAL_TRASH_URI => "Корзина",
                 VIRTUAL_NETWORK_URI => "Сеть",
@@ -4844,6 +4848,7 @@ impl ExplorerRuntimeServices {
         if paths.len() == 1 {
             if let Some(virtual_uri) = normalize_virtual_location(&paths[0]) {
                 let name = match virtual_uri {
+                    VIRTUAL_NEWTAB_URI => "Новая вкладка",
                     VIRTUAL_RECENT_URI => "Недавние",
                     VIRTUAL_TRASH_URI => "Корзина",
                     VIRTUAL_NETWORK_URI => "Сеть",
@@ -11018,6 +11023,7 @@ impl ExplorerRuntimeServices {
         }
         if let Some(virtual_uri) = normalize_virtual_location(path) {
             let name = match virtual_uri {
+                VIRTUAL_NEWTAB_URI => "Новая вкладка",
                 VIRTUAL_RECENT_URI => "Недавние",
                 VIRTUAL_TRASH_URI => "Корзина",
                 VIRTUAL_NETWORK_URI => "Сеть",
@@ -11892,9 +11898,20 @@ mod tests {
         assert!(all_subs.iter().any(|p| p.name == "HiddenDir"));
 
         // Virtual roots return empty subfolders instantaneously
+        assert!(list_subfolders(VIRTUAL_NEWTAB_URI, false).unwrap().is_empty());
         assert!(list_subfolders(VIRTUAL_RECENT_URI, false).unwrap().is_empty());
         assert!(list_subfolders(VIRTUAL_TRASH_URI, false).unwrap().is_empty());
         assert!(list_subfolders(VIRTUAL_NETWORK_URI, false).unwrap().is_empty());
+
+        // Smart New Tab virtual URI resolves safely without errors
+        assert_eq!(
+            normalize_virtual_location("EXPLORER://NewTab/"),
+            Some(VIRTUAL_NEWTAB_URI)
+        );
+        let newtab_listing = list_directory(VIRTUAL_NEWTAB_URI, None, None, false).unwrap();
+        assert_eq!(newtab_listing.current_path, VIRTUAL_NEWTAB_URI);
+        assert!(newtab_listing.entries.is_empty());
+        assert_eq!(newtab_listing.breadcrumbs[0].name, "Новая вкладка");
 
         unsafe {
             let _ = SetFileAttributesW(PCWSTR(hidden_w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(0));

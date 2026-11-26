@@ -12,21 +12,27 @@ import {
   buildTagCountsMap,
   clampGridTileSize,
   closeTab,
+  computeFolderFrecencyScore,
   computeGridRowHeightForTileSize,
   createExplorerTab,
   cycleActiveTab,
   DEFAULT_EXPLORER_COL_WIDTHS,
   DEFAULT_EXPLORER_TAGS,
   deriveTabLabel,
+  dismissVisitedFolder,
   getActiveTab,
   getMockDirectoryListing,
+  getMockRecentFiles,
   getMockSubfolders,
   getMockTaggedDirectoryListing,
+  getMockVisitedFolders,
+  getSmartFolderSuggestions,
   getTagIdFromLocation,
   GRID_TILE_DEFAULT_PX,
   GRID_TILE_MAX_PX,
   GRID_TILE_MIN_PX,
   hydrateWorkspaceFromConfig,
+  isNewTabLocation,
   isTagLocation,
   isVirtualLocation,
   makeTagLocation,
@@ -38,11 +44,13 @@ import {
   openNewTab,
   pinFavorite,
   pinFavoritesAt,
+  recordFolderVisit,
   removeFileTagsForPaths,
   reopenLastClosedTab,
   reorderFavorites,
   reorderTabs,
   resizeExplorerColumn,
+  resolveExplorerTabDisplay,
   resolveFolderSortPref,
   resolveFolderTagColor,
   restoreDefaultFavorites,
@@ -57,13 +65,16 @@ import {
   toggleTagForPaths,
   unpinFavorite,
   updateFavoriteStyle,
+  VIRTUAL_NEWTAB_URI,
   VIRTUAL_NETWORK_URI,
   VIRTUAL_RECENT_URI,
   VIRTUAL_TRASH_URI,
+  type ExplorerTabIconKind,
 } from './explorerSessionLogic';
 import { RESIZE_HANDLES } from './shellHostLogic';
+import { ExplorerNewTabHub } from '../components/explorer/ExplorerNewTabHub';
 import { ExplorerView } from '../components/explorer/ExplorerView';
-import { renderFileCategoryIcon } from '../components/explorer/explorerIcons';
+import { renderExplorerTabIcon, renderFileCategoryIcon } from '../components/explorer/explorerIcons';
 
 async function readTextAsset(relPath: string): Promise<string> {
   // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
@@ -785,5 +796,220 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     const themesCss = await readTextAsset('../styles/themes.css');
     expect(explorerCss).toMatch(/\.exp-tbl-head\s*\{[^}]*background:\s*transparent;/);
     expect(themesCss).not.toMatch(/\.exp-tbl-head\s*\{[^}]*backdrop-filter:/);
+  });
+
+  it('resolves Smart New Tab Hub URI, localized Russian tab names, icons, and folder tag colors across all locations', () => {
+    expect(isNewTabLocation(VIRTUAL_NEWTAB_URI)).toBe(true);
+    expect(isNewTabLocation('EXPLORER://NewTab/')).toBe(true);
+    expect(isNewTabLocation(VIRTUAL_RECENT_URI)).toBe(false);
+    expect(isVirtualLocation(VIRTUAL_NEWTAB_URI)).toBe(true);
+    expect(deriveTabLabel(VIRTUAL_NEWTAB_URI)).toBe('Новая вкладка');
+
+    const mockListing = getMockDirectoryListing(MOCK_DEFAULT_PATH);
+    const tagDefsMap = new Map(DEFAULT_EXPLORER_TAGS.map((t) => [t.id, t]));
+    const fileTags: Record<string, string[]> = {
+      'd:\\projects\\prismbar': ['orange'],
+      'c:\\users\\loki2\\documents': ['blue', 'green'],
+    };
+
+    const resolve = (path: string) =>
+      resolveExplorerTabDisplay({
+        path,
+        quickRoots: mockListing.quickRoots,
+        drives: mockListing.drives,
+        tagDefs: DEFAULT_EXPLORER_TAGS,
+        tagDefsMap,
+        fileTags,
+      });
+
+    // Standard Windows user folders resolve to Russian names & icons even for arbitrary usernames
+    expect(resolve('C:\\Users\\loki2\\Desktop')).toMatchObject({
+      label: 'Рабочий стол',
+      iconKind: 'desktop',
+    });
+    expect(resolve('C:\\Users\\loki2\\Documents')).toMatchObject({
+      label: 'Документы',
+      iconKind: 'documents',
+      tagColor: '#2ea06b',
+    });
+    expect(resolve('C:\\Users\\loki2\\Downloads')).toMatchObject({
+      label: 'Загрузки',
+      iconKind: 'downloads',
+    });
+    expect(resolve('C:\\Users\\loki2\\Pictures')).toMatchObject({
+      label: 'Изображения',
+      iconKind: 'pictures',
+    });
+    expect(resolve('C:\\Users\\loki2\\Music')).toMatchObject({
+      label: 'Музыка',
+      iconKind: 'music',
+    });
+    expect(resolve('C:\\Users\\loki2\\Videos')).toMatchObject({
+      label: 'Видео',
+      iconKind: 'videos',
+    });
+    expect(resolve('C:\\Users\\loki2')).toMatchObject({
+      label: 'Профиль',
+      iconKind: 'home',
+    });
+
+    // Drives use volume label when present and fall back to Диск X:
+    expect(resolve('C:\\')).toMatchObject({
+      label: 'Система (C:)',
+      iconKind: 'drive',
+    });
+    expect(resolve('D:\\')).toMatchObject({
+      label: 'Проекты (D:)',
+      iconKind: 'drive',
+    });
+    expect(resolve('Z:\\')).toMatchObject({
+      label: 'Диск Z:',
+      iconKind: 'drive',
+    });
+
+    // Virtual & tag tabs
+    expect(resolve(VIRTUAL_NEWTAB_URI)).toMatchObject({
+      label: 'Новая вкладка',
+      iconKind: 'newtab',
+      isNewTab: true,
+    });
+    expect(resolve(makeTagLocation('red'))).toMatchObject({
+      label: 'Тег: Красный',
+      iconKind: 'tag',
+      tagColor: '#e05252',
+    });
+    expect(resolve(VIRTUAL_RECENT_URI)).toMatchObject({ label: 'Недавние', iconKind: 'recent' });
+    expect(resolve(VIRTUAL_TRASH_URI)).toMatchObject({ label: 'Корзина', iconKind: 'trash' });
+    expect(resolve(VIRTUAL_NETWORK_URI)).toMatchObject({ label: 'Сеть', iconKind: 'network' });
+
+    // Tagged regular folder inherits folder tag color and keeps folder basename
+    expect(resolve('D:\\Projects\\PrismBar')).toMatchObject({
+      label: 'PrismBar',
+      iconKind: 'folder',
+      tagColor: '#d95826',
+    });
+    const unknownRes = resolve('D:\\Custom\\UnknownFolder');
+    expect(unknownRes).toMatchObject({
+      label: 'UnknownFolder',
+      iconKind: 'folder',
+    });
+    expect(unknownRes.tagColor).toBeUndefined();
+
+    // Every ExplorerTabIconKind renders a crisp SVG without throwing
+    const allKinds: ExplorerTabIconKind[] = [
+      'newtab',
+      'desktop',
+      'downloads',
+      'documents',
+      'pictures',
+      'music',
+      'videos',
+      'home',
+      'drive',
+      'recent',
+      'trash',
+      'network',
+      'tag',
+      'folder',
+    ];
+    for (const kind of allKinds) {
+      const svgHtml = renderToStaticMarkup(
+        React.createElement(React.Fragment, null, renderExplorerTabIcon(kind, 'ic13', '#e05252')),
+      );
+      expect(svgHtml, `renderExplorerTabIcon(${kind})`).toContain('<svg');
+    }
+  });
+
+  it('tracks folder visit frecency, supports dismissal, and renders ExplorerNewTabHub cleanly for populated & empty history', async () => {
+    const t0 = 1_760_000_000_000;
+    let visits = recordFolderVisit([], 'D:\\Projects\\PrismBar', t0);
+    visits = recordFolderVisit(visits, 'D:\\Projects\\PrismBar', t0 + 10_000);
+    visits = recordFolderVisit(visits, 'D:\\Archive', t0 - 14 * 86_400_000);
+    visits = recordFolderVisit(visits, VIRTUAL_NEWTAB_URI, t0 + 20_000); // virtual ignored
+    expect(visits).toHaveLength(2);
+    expect(visits[0].path).toBe('D:\\Projects\\PrismBar');
+    expect(visits[0].visits).toBe(2);
+    expect(computeFolderFrecencyScore(visits[0], t0 + 30_000)).toBeGreaterThan(
+      computeFolderFrecencyScore(visits[1], t0 + 30_000),
+    );
+
+    visits = dismissVisitedFolder(visits, 'd:/archive/');
+    expect(visits).toHaveLength(1);
+
+    const mockListing = getMockDirectoryListing(MOCK_DEFAULT_PATH);
+    // Empty history cleanly falls back to quickRoots without empty broken widgets
+    const emptySuggestions = getSmartFolderSuggestions({
+      visits: [],
+      quickRoots: mockListing.quickRoots,
+      favorites: [],
+      limit: 6,
+      nowMs: t0,
+    });
+    expect(emptySuggestions.length).toBeGreaterThanOrEqual(4);
+    expect(emptySuggestions.every((s) => s.source === 'quickroot')).toBe(true);
+
+    const tagDefsMap = new Map(DEFAULT_EXPLORER_TAGS.map((t) => [t.id, t]));
+    const populatedHtml = renderToStaticMarkup(
+      React.createElement(ExplorerNewTabHub, {
+        paneId: 'left',
+        isActivePane: true,
+        visitedFolders: getMockVisitedFolders(),
+        recentFiles: getMockRecentFiles(),
+        drives: mockListing.drives,
+        quickRoots: mockListing.quickRoots,
+        favorites: [],
+        tagDefs: DEFAULT_EXPLORER_TAGS,
+        tagDefsMap,
+        tagCountsMap: { red: 2, orange: 1 },
+        fileTags: { 'd:\\projects\\prismbar': ['orange'] },
+        onNavigate: () => {},
+        onOpenFile: () => {},
+        onRevealFileFolder: () => {},
+        onDismissVisitedFolder: () => {},
+      }),
+    );
+    expect(populatedHtml).toContain('Продолжить работу');
+    expect(populatedHtml).toContain('Недавние файлы');
+    expect(populatedHtml).toContain('Диски');
+    expect(populatedHtml).toContain('Теги и коллекции');
+    expect(populatedHtml).toContain('Красный');
+
+    // Empty history + zero tags omits tags section cleanly and switches to Быстрый старт
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(ExplorerNewTabHub, {
+        paneId: 'left',
+        isActivePane: true,
+        visitedFolders: [],
+        recentFiles: [],
+        drives: mockListing.drives,
+        quickRoots: mockListing.quickRoots,
+        favorites: [],
+        tagDefs: DEFAULT_EXPLORER_TAGS,
+        tagDefsMap,
+        tagCountsMap: {},
+        fileTags: {},
+        onNavigate: () => {},
+        onOpenFile: () => {},
+        onRevealFileFolder: () => {},
+        onDismissVisitedFolder: () => {},
+      }),
+    );
+    expect(emptyHtml).toContain('Быстрый старт');
+    expect(emptyHtml).not.toContain('data-hub-tags="true"');
+    expect(emptyHtml).toContain('Система (C:)');
+
+    // ExplorerView pins + button outside .exp-tab-list scroll container & exposes matte loading skeleton CSS
+    const viewHtml = renderToStaticMarkup(React.createElement(ExplorerView));
+    expect(viewHtml).toContain('exp-tab-bar-group');
+    expect(viewHtml).toContain('exp-tab-add-btn');
+    expect(viewHtml).toContain('exp-tab-icon');
+    expect(viewHtml).toContain('exp-loading-skeleton');
+    expect(viewHtml).toContain('aria-busy="true"');
+
+    // Opt-in glass mode preserves Explorer tab tag colors instead of overriding them
+    const themesCss = await readTextAsset('../styles/themes.css');
+    expect(themesCss).toContain(':root[data-glass-opaque="false"] .exp-tab:not(.is-active):not(.has-tag-color)');
+    expect(themesCss).toContain(':root[data-glass-opaque="false"] .exp-tab.is-active:not(.has-tag-color)');
+    expect(themesCss).toContain(':root[data-glass-opaque="false"] .exp-tab:hover:not(.has-tag-color)');
   });
 });

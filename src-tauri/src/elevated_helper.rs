@@ -3951,6 +3951,76 @@ fn is_task_not_found(hr: HRESULT) -> bool {
         || hr == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
 }
 
+fn is_task_access_denied(hr: HRESULT) -> bool {
+    hr == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) || hr == HRESULT(0x8007_0005u32 as i32)
+}
+
+/// Attempts to start an already-registered `\PrismBar\ElevatedHelper` task via Windows Task Scheduler.
+/// Returns `Ok(true)` if `Run()` was dispatched, `Ok(false)` if the task does not exist,
+/// or `Err(russian_message)` if disabled or rejected by Task Scheduler permissions.
+pub fn trigger_helper_scheduled_task() -> Result<bool, String> {
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err("Не удалось инициализировать COM для Планировщика заданий Windows".to_string());
+    }
+    unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Не удалось открыть Планировщик заданий Windows: {e}"))?;
+        let empty = VARIANT::default();
+        service
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(|e| format!("Не удалось подключиться к Планировщику заданий Windows: {e}"))?;
+
+        let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+            Ok(f) => f,
+            Err(err) if is_task_not_found(err.code()) => return Ok(false),
+            Err(err) if is_task_access_denied(err.code()) => {
+                return Err(
+                    "Windows не разрешила доступ к задаче помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                return Err(format!("Не удалось найти папку задачи помощника: {err}"));
+            }
+        };
+
+        let task = match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+            Ok(t) => t,
+            Err(err) if is_task_not_found(err.code()) => return Ok(false),
+            Err(err) if is_task_access_denied(err.code()) => {
+                return Err(
+                    "Windows не разрешила запустить задачу помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                return Err(format!("Не удалось получить задачу помощника: {err}"));
+            }
+        };
+
+        if let Ok(enabled) = task.Enabled() {
+            if enabled == VARIANT_FALSE {
+                return Err(
+                    "Задача помощника отключена в Планировщике заданий. Нажмите «Обновить задачу помощника (UAC)»."
+                        .to_string(),
+                );
+            }
+        }
+
+        match task.Run(&empty) {
+            Ok(_) => Ok(true),
+            Err(err) if is_task_access_denied(err.code()) => Err(
+                "Windows не разрешила запустить задачу помощника без прав администратора. Нажмите «Обновить задачу помощника (UAC)» или «Запустить один раз (UAC)»."
+                    .to_string(),
+            ),
+            Err(err) => Err(format!(
+                "Не удалось запустить задачу помощника в Планировщике заданий: {err}"
+            )),
+        }
+    }
+}
+
 fn format_helper_exec_path(exe_path: &Path) -> Result<(String, Option<String>), String> {
     let raw = exe_path.to_string_lossy();
     let trimmed = raw
@@ -3986,15 +4056,13 @@ pub fn query_helper_task_registered() -> bool {
         if service.Connect(&empty, &empty, &empty, &empty).is_err() {
             return false;
         }
-        let Ok(folder) = service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) else {
-            return false;
+        let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+            Ok(f) => f,
+            Err(err) => return is_task_access_denied(err.code()),
         };
         match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
-            Ok(task) => task
-                .Enabled()
-                .map(|v| v != VARIANT_FALSE)
-                .unwrap_or(true),
-            Err(_) => false,
+            Ok(_) => true,
+            Err(err) => is_task_access_denied(err.code()),
         }
     }
 }
@@ -5511,6 +5579,68 @@ impl HelperRuntime {
 
     pub fn try_connect_once(self: &Arc<Self>) -> HelperStatusSnapshot {
         self.try_connect_with_task_flag(true)
+    }
+
+    /// Reconnects to the Elevated Helper pipe, and when a scheduled task is registered
+    /// but stopped, triggers Task Scheduler `Run()` and waits briefly for handshake.
+    pub fn reconnect_or_start_task(self: &Arc<Self>) -> HelperStatusSnapshot {
+        let _conn_guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let initial = self.try_connect_with_task_flag_locked(true);
+        if initial.connected {
+            self.wake_reconnect();
+            return initial;
+        }
+
+        match trigger_helper_scheduled_task() {
+            Ok(true) => {
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let st = self.try_connect_with_task_flag_locked(false);
+                    if st.connected {
+                        self.wake_reconnect();
+                        return st;
+                    }
+                }
+                let final_st = self.try_connect_with_task_flag_locked(true);
+                if final_st.connected {
+                    self.wake_reconnect();
+                    return final_st;
+                }
+                let mut next = HelperStatusSnapshot::disconnected(
+                    self.app_version.clone(),
+                    final_st.task_registered,
+                );
+                next.last_error = Some(
+                    "Задача помощника запущена, но канал не ответил вовремя. Попробуйте «Обновить задачу помощника (UAC)»."
+                        .to_string(),
+                );
+                self.wake_reconnect();
+                self.emit_status_if_changed(next)
+            }
+            Ok(false) => {
+                let mut next = HelperStatusSnapshot::disconnected(self.app_version.clone(), false);
+                next.last_error = Some(
+                    "Задача планировщика помощника не найдена. Включите режим администратора заново."
+                        .to_string(),
+                );
+                self.emit_status_if_changed(next)
+            }
+            Err(reason) => {
+                let retry_st = self.try_connect_with_task_flag_locked(true);
+                if retry_st.connected {
+                    self.wake_reconnect();
+                    return retry_st;
+                }
+                let mut next = HelperStatusSnapshot::disconnected(
+                    self.app_version.clone(),
+                    retry_st.task_registered,
+                );
+                next.last_error = Some(reason);
+                self.wake_reconnect();
+                self.emit_status_if_changed(next)
+            }
+        }
     }
 
     fn try_connect_with_task_flag(
@@ -7684,5 +7814,14 @@ mod tests {
             g.desired_alttab_active,
             "stale post-lock teardown must not clear newly opened session"
         );
+    }
+
+    #[test]
+    fn recognizes_task_scheduler_access_denied_and_not_found_hresults() {
+        assert!(is_task_access_denied(HRESULT::from_win32(ERROR_ACCESS_DENIED.0)));
+        assert!(is_task_access_denied(HRESULT(0x8007_0005u32 as i32)));
+        assert!(!is_task_access_denied(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)));
+        assert!(is_task_not_found(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)));
+        assert!(is_task_not_found(HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)));
     }
 }

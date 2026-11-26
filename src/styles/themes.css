@@ -519,7 +519,7 @@
 :root[data-glass-opaque="false"] .app-tile:not(.hero):not(.has-custom-color),
 :root[data-glass-opaque="false"] .folder-card,
 :root[data-glass-opaque="false"] .qlink:not(.has-custom-color),
-:root[data-glass-opaque="false"] .exp-tab:not(.is-active),
+:root[data-glass-opaque="false"] .exp-tab:not(.is-active):not(.has-tag-color),
 :root[data-glass-opaque="false"] .exp-crumbs-wrap,
 :root[data-glass-opaque="false"] .exp-search-box,
 :root[data-glass-opaque="false"] .exp-btn-subtle:not(.is-active),
@@ -574,13 +574,13 @@
   border-color: rgba(244, 244, 246, 0.16);
 }
 
-:root[data-glass-opaque="false"] .exp-tab.is-active,
+:root[data-glass-opaque="false"] .exp-tab.is-active:not(.has-tag-color),
 :root[data-glass-opaque="false"] .ss-card:hover,
 :root[data-glass-opaque="false"] .spot-card:hover,
 :root[data-glass-opaque="false"] .app-tile:not(.hero):not(.has-custom-color):hover,
 :root[data-glass-opaque="false"] .folder-card:hover,
 :root[data-glass-opaque="false"] .qlink:not(.has-custom-color):hover,
-:root[data-glass-opaque="false"] .exp-tab:hover,
+:root[data-glass-opaque="false"] .exp-tab:hover:not(.has-tag-color),
 :root[data-glass-opaque="false"] .exp-btn-subtle:hover,
 :root[data-glass-opaque="false"] .exp-sidebar-btn:hover,
 :root[data-glass-opaque="false"] .exp-drive-btn:hover,

@@ -6468,8 +6468,11 @@ async fn unregister_elevated_helper(app: AppHandle) -> Result<HelperStatusSnapsh
 async fn reconnect_elevated_helper(app: AppHandle) -> Result<HelperStatusSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<AppState>();
-        let next = st.helper.try_connect_once();
+        let next = st.helper.reconnect_or_start_task();
         let _ = app.emit_to("task_manager", "helper-status-updated", &next);
+        if next.connected && !next.version_mismatch {
+            st.tm_poller.request_immediate_tick();
+        }
         next
     })
     .await

@@ -392,7 +392,9 @@ export const ProcessContextMenu: React.FC<ProcessContextMenuProps> = ({
               }}
             >
               <span className="tm-ctx-item-left">
-                {renderIconForAction(item.id as ProcessContextActionId, target.isSuspended)}
+                <span className="tm-ctx-icon" aria-hidden="true">
+                  {renderIconForAction(item.id as ProcessContextActionId, target.isSuspended)}
+                </span>
                 <span>{item.label}</span>
               </span>
               {item.shortcut && <span className="tm-ctx-shortcut">{item.shortcut}</span>}

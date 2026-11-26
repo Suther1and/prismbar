@@ -81,6 +81,7 @@ import {
 } from '../../lib/fileExplorerLogic';
 import { RESIZE_HANDLES } from '../../lib/shellHostLogic';
 import {
+  buildProcessColumnTotals,
   buildProcessRows,
   buildTelemetryStripCells,
   createMockHelperStatus,
@@ -98,6 +99,7 @@ import {
   formatMemoryMbRu,
   formatProcessActionErrorRu,
   formatProcessDiskRu,
+  formatProcessGpuPctRu,
   formatProcessNetRu,
   formatStartupSourceBadgeRu,
   formatVramShortRu,
@@ -120,6 +122,7 @@ import {
   TASK_MANAGER_POLL_OPTIONS,
   TASK_MANAGER_SECTIONS,
   validateDroppedStartupPaths,
+  type MockHelperPreset,
   type MockLockPreviewPreset,
   type MockSensorPreset,
   type MockStartupPreviewPreset,
@@ -146,13 +149,11 @@ import {
   type ProcessSparkSample,
 } from './ProcessDetailsDrawer';
 import { StartupWorkspace } from './StartupWorkspace';
-import { GenericProcessGlyph, PowerGlyph, ShieldGlyph } from './taskManagerIcons';
+import { GenericProcessGlyph, PowerGlyph, RefreshGlyph, ShieldGlyph } from './taskManagerIcons';
 
 const HISTORY_CAPACITY = 60;
 const SPARK_HISTORY_CAPACITY = 30;
 const SPARK_PID_LIMIT = 16;
-
-type MockHelperPreset = 'non_admin' | 'admin_scheduled' | 'admin_once' | 'version_mismatch';
 
 interface BrowserPreviewParams {
   helperPreset: MockHelperPreset;
@@ -224,6 +225,7 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
     rawHelper === 'admin_scheduled' ||
     rawHelper === 'admin_once' ||
     rawHelper === 'version_mismatch' ||
+    rawHelper === 'disconnected_registered' ||
     rawHelper === 'non_admin'
       ? rawHelper
       : lockState && lockState !== 'nonadmin' && lockState !== 'idle'
@@ -659,12 +661,13 @@ export const TaskManagerView: React.FC = () => {
   const sparkMapRef = useRef<Map<number, ProcessSparkSample[]>>(new Map());
   const [sparkTick, setSparkTick] = useState(0);
 
-  // Virtualization scroll & container height
+  // Virtualization scroll & container height + scrollbar width sync (`--tm-sb-w`)
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const procListRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(440);
+  const [tableSbWidth, setTableSbWidth] = useState(0);
   const [rowHeight, setRowHeight] = useState(36);
 
   const [toast, setToast] = useState<string | null>(null);
@@ -1061,6 +1064,8 @@ export const TaskManagerView: React.FC = () => {
     const syncDims = () => {
       const h = el.clientHeight;
       if (h > 0) setViewportHeight(h);
+      const sb = Math.max(0, Math.round(el.offsetWidth - el.clientWidth));
+      setTableSbWidth((prev) => (prev === sb ? prev : sb));
       const rawRowH = getComputedStyle(document.documentElement)
         .getPropertyValue('--row-height')
         .trim();
@@ -1831,7 +1836,9 @@ export const TaskManagerView: React.FC = () => {
                 ? createMockHelperStatus('admin_once')
                 : kind === 'unregister'
                   ? createMockHelperStatus('non_admin')
-                  : helperStatus;
+                  : helperStatus.taskRegistered
+                    ? createMockHelperStatus('admin_scheduled')
+                    : helperStatus;
           const elev = mockNext.connected && !mockNext.versionMismatch;
           setHelperStatus(mockNext);
           const nextHist = createMockPerformanceHistory(elev, mockSensorPreset, HISTORY_CAPACITY);
@@ -3519,6 +3526,16 @@ export const TaskManagerView: React.FC = () => {
     }
   }, [addStartupProgramsFromPaths, showToast, tauriEnv]);
 
+  const colTotals = useMemo(() => buildProcessColumnTotals(telemetry), [telemetry]);
+
+  // Keep header scrollbar offset synced whenever row count toggles the vertical scrollbar
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const sb = Math.max(0, Math.round(el.offsetWidth - el.clientWidth));
+    setTableSbWidth((prev) => (prev === sb ? prev : sb));
+  }, [displayedRows.length, nav.section, rowHeight]);
+
   const navBadgeFor = (section: TaskManagerSection): string => {
     if (section === 'processes') {
       const count = procSnapshot?.totalCount ?? telemetry?.totalProcessCount;
@@ -3610,11 +3627,12 @@ export const TaskManagerView: React.FC = () => {
     const ramHeat = ramGb >= 0.8 ? Math.min(1, ramGb / 8) : 0;
     const gpuHeat = gpuPct >= 5 ? Math.min(1, gpuPct / 100) : 0;
     const vramShort = formatVramShortRu(vramBytes);
-    const gpuDisplay = usesGpu
-      ? gpuPct >= 0.1
-        ? `${gpuPct.toFixed(1)}%`
-        : vramShort || 'Акт.'
-      : '0%';
+    const gpuDisplay = formatProcessGpuPctRu(gpuPct);
+    const gpuTooltip = vramShort
+      ? `ГП: ${gpuDisplay} · VRAM: ${vramShort}`
+      : usesGpu
+        ? `ГП: ${gpuDisplay}`
+        : undefined;
 
     return (
       <div
@@ -3732,7 +3750,7 @@ export const TaskManagerView: React.FC = () => {
 
         <span
           className={`tm-num tm-heat-cell${gpuPct >= 10 ? ' is-hot' : ''}`}
-          title={vramShort ? `VRAM: ${vramShort}` : undefined}
+          title={gpuTooltip}
         >
           {gpuHeat > 0 && (
             <span
@@ -3830,25 +3848,77 @@ export const TaskManagerView: React.FC = () => {
           </nav>
 
           <div className="tm-sidebar-footer">
-            <button
-              type="button"
-              className={`tm-helper-card${helperPanelOpen ? ' is-open' : ''}`}
-              aria-expanded={helperPanelOpen}
-              title={tmSettings.sidebarCollapsed ? `${helperVm.sidebarTitle} — ${helperVm.sidebarSubtitle}` : undefined}
-              onClick={() => setHelperPanelOpen((v) => !v)}
-            >
-              {tmSettings.sidebarCollapsed ? (
-                <span className={`tm-dot is-${helperVm.roleTone}`} />
-              ) : (
-                <>
+            {tmSettings.sidebarCollapsed ? (
+              <>
+                <button
+                  type="button"
+                  className={`tm-helper-card${helperPanelOpen ? ' is-open' : ''}`}
+                  aria-expanded={helperPanelOpen}
+                  title={`${helperVm.sidebarTitle} — ${helperVm.sidebarSubtitle}`}
+                  onClick={() => setHelperPanelOpen((v) => !v)}
+                >
+                  <span className={`tm-dot is-${helperVm.roleTone}`} />
+                </button>
+                {helperVm.showReconnectButton && (
+                  <button
+                    type="button"
+                    className="tm-helper-collapsed-reconnect"
+                    disabled={helperBusy}
+                    title="Переподключить помощник"
+                    aria-label="Переподключить помощник"
+                    data-helper-inline-reconnect="true"
+                    onClick={() =>
+                      void runHelperAction(
+                        'reconnect',
+                        'Привилегированный помощник подключён',
+                      )
+                    }
+                  >
+                    <RefreshGlyph size={14} />
+                  </button>
+                )}
+              </>
+            ) : (
+              <div
+                className={`tm-helper-card-shell${helperPanelOpen ? ' is-open' : ''}${
+                  helperVm.showReconnectButton ? ' has-inline-action' : ''
+                }`}
+              >
+                <button
+                  type="button"
+                  className="tm-helper-card-trigger"
+                  aria-expanded={helperPanelOpen}
+                  onClick={() => setHelperPanelOpen((v) => !v)}
+                >
                   <div className="tm-helper-top">
                     <span className={`tm-dot is-${helperVm.roleTone}`} />
                     <span className="tm-helper-title">{helperVm.sidebarTitle}</span>
                   </div>
                   <span className="tm-helper-sub">{helperVm.sidebarSubtitle}</span>
-                </>
-              )}
-            </button>
+                </button>
+
+                {helperVm.showReconnectButton && (
+                  <div className="tm-helper-card-actions">
+                    <button
+                      type="button"
+                      className="tm-btn tm-btn-primary tm-btn-xs tm-helper-reconnect-btn"
+                      disabled={helperBusy}
+                      data-helper-inline-reconnect="true"
+                      onClick={() =>
+                        void runHelperAction(
+                          'reconnect',
+                          'Привилегированный помощник подключён',
+                        )
+                      }
+                    >
+                      <span className="tm-btn-text">
+                        {helperBusy ? 'Подключение…' : 'Переподключить'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {!tmSettings.sidebarCollapsed && (
               <>
@@ -4163,57 +4233,95 @@ export const TaskManagerView: React.FC = () => {
                   </div>
                 )}
 
-                {/* Fixed Sortable Table Header */}
-                <div className="tm-proc-head-wrap">
+                {/* Fixed Sortable Table Header with Live System Load Totals */}
+                <div
+                  className="tm-proc-head-wrap"
+                  style={{ '--tm-sb-w': `${tableSbWidth}px` } as React.CSSProperties}
+                >
                   <div className="tm-proc-head" role="row">
                     <button
                       type="button"
                       className={`tm-col-sort is-left${sortBy === 'name' ? ' is-sorted' : ''}`}
                       onClick={() => handleSortClick('name')}
                     >
-                      Имя процесса{sortIndicator('name')}
+                      <span className="tm-col-label">Имя процесса{sortIndicator('name')}</span>
                     </button>
                     <button
                       type="button"
                       className={`tm-col-sort tm-col-pid${sortBy === 'pid' ? ' is-sorted' : ''}`}
                       onClick={() => handleSortClick('pid')}
                     >
-                      PID{sortIndicator('pid')}
+                      <span className="tm-col-label">PID{sortIndicator('pid')}</span>
                     </button>
                     <button
                       type="button"
-                      className={`tm-col-sort${sortBy === 'cpu' ? ' is-sorted' : ''}`}
+                      className={`tm-col-sort has-total${sortBy === 'cpu' ? ' is-sorted' : ''}`}
+                      title={colTotals.cpu.tooltip}
                       onClick={() => handleSortClick('cpu')}
                     >
-                      ЦП %{sortIndicator('cpu')}
+                      <span className="tm-col-label">ЦП{sortIndicator('cpu')}</span>
+                      <span
+                        className={`tm-col-total tm-mono tone-${colTotals.cpu.tone}`}
+                        data-col-total="cpu"
+                      >
+                        {colTotals.cpu.value}
+                      </span>
                     </button>
                     <button
                       type="button"
-                      className={`tm-col-sort${sortBy === 'ram' ? ' is-sorted' : ''}`}
+                      className={`tm-col-sort has-total${sortBy === 'ram' ? ' is-sorted' : ''}`}
+                      title={colTotals.ram.tooltip}
                       onClick={() => handleSortClick('ram')}
                     >
-                      ОЗУ{sortIndicator('ram')}
+                      <span className="tm-col-label">ОЗУ{sortIndicator('ram')}</span>
+                      <span
+                        className={`tm-col-total tm-mono tone-${colTotals.ram.tone}`}
+                        data-col-total="ram"
+                      >
+                        {colTotals.ram.value}
+                      </span>
                     </button>
                     <button
                       type="button"
-                      className={`tm-col-sort${sortBy === 'gpu' ? ' is-sorted' : ''}`}
+                      className={`tm-col-sort has-total${sortBy === 'gpu' ? ' is-sorted' : ''}`}
+                      title={colTotals.gpu.tooltip}
                       onClick={() => handleSortClick('gpu')}
                     >
-                      ГП %{sortIndicator('gpu')}
+                      <span className="tm-col-label">ГП{sortIndicator('gpu')}</span>
+                      <span
+                        className={`tm-col-total tm-mono tone-${colTotals.gpu.tone}`}
+                        data-col-total="gpu"
+                      >
+                        {colTotals.gpu.value}
+                      </span>
                     </button>
                     <button
                       type="button"
-                      className={`tm-col-sort tm-col-disk${sortBy === 'disk' ? ' is-sorted' : ''}`}
+                      className={`tm-col-sort tm-col-disk has-total${sortBy === 'disk' ? ' is-sorted' : ''}`}
+                      title={colTotals.disk.tooltip}
                       onClick={() => handleSortClick('disk')}
                     >
-                      Диск{sortIndicator('disk')}
+                      <span className="tm-col-label">Диск{sortIndicator('disk')}</span>
+                      <span
+                        className={`tm-col-total tm-mono tone-${colTotals.disk.tone}`}
+                        data-col-total="disk"
+                      >
+                        {colTotals.disk.value}
+                      </span>
                     </button>
                     <button
                       type="button"
-                      className={`tm-col-sort tm-col-net${sortBy === 'net' ? ' is-sorted' : ''}`}
+                      className={`tm-col-sort tm-col-net has-total${sortBy === 'net' ? ' is-sorted' : ''}`}
+                      title={colTotals.net.tooltip}
                       onClick={() => handleSortClick('net')}
                     >
-                      Сеть{sortIndicator('net')}
+                      <span className="tm-col-label">Сеть{sortIndicator('net')}</span>
+                      <span
+                        className={`tm-col-total tm-mono tone-${colTotals.net.tone}`}
+                        data-col-total="net"
+                      >
+                        {colTotals.net.value}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -4602,13 +4710,16 @@ export const TaskManagerView: React.FC = () => {
                   {!helperStatus.connected && helperStatus.taskRegistered && (
                     <button
                       type="button"
-                      className="tm-btn"
+                      className="tm-btn tm-btn-primary"
                       disabled={helperBusy}
                       onClick={() =>
-                        void runHelperAction('reconnect', 'Попытка переподключения выполнена')
+                        void runHelperAction(
+                          'reconnect',
+                          'Привилегированный помощник подключён',
+                        )
                       }
                     >
-                      Переподключить канал
+                      Переподключить
                     </button>
                   )}
 

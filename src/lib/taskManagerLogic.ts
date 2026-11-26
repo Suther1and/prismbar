@@ -332,6 +332,7 @@ export interface HelperViewModel {
   elevatedReady: boolean;
   showRegisterButton: boolean;
   showRunOnceButton: boolean;
+  showReconnectButton: boolean;
   showRefreshVersionButton: boolean;
   showUnregisterButton: boolean;
   bannerText: string | null;
@@ -352,6 +353,7 @@ export function deriveHelperViewModel(
       elevatedReady: false,
       showRegisterButton: !taskReg,
       showRunOnceButton: true,
+      showReconnectButton: taskReg,
       showRefreshVersionButton: taskReg,
       showUnregisterButton: taskReg,
       bannerText: null,
@@ -368,6 +370,7 @@ export function deriveHelperViewModel(
       elevatedReady: false,
       showRegisterButton: false,
       showRunOnceButton: false,
+      showReconnectButton: false,
       showRefreshVersionButton: true,
       showUnregisterButton: status.taskRegistered,
       bannerText: `Версия помощника (${hv}) устарела относительно PrismBar (${status.appVersion}). Обновите задачу в один клик.`,
@@ -385,6 +388,7 @@ export function deriveHelperViewModel(
     elevatedReady: true,
     showRegisterButton: isOnce && !status.taskRegistered,
     showRunOnceButton: false,
+    showReconnectButton: false,
     showRefreshVersionButton: false,
     showUnregisterButton: status.taskRegistered,
     bannerText: null,
@@ -577,8 +581,136 @@ export function filterTopProcesses(
   });
 }
 
+export interface ProcessColumnTotalCell {
+  value: string;
+  tone: 'normal' | 'warn' | 'danger';
+  tooltip: string;
+}
+
+export interface ProcessColumnTotals {
+  cpu: ProcessColumnTotalCell;
+  ram: ProcessColumnTotalCell;
+  gpu: ProcessColumnTotalCell;
+  disk: ProcessColumnTotalCell;
+  net: ProcessColumnTotalCell;
+}
+
+/**
+ * Builds live system resource totals rendered directly below `ЦП`, `ОЗУ`, `ГП`, `Диск`, `Сеть`
+ * column labels in the Processes table header. Falls back honestly to `—` when telemetry is absent,
+ * GPU is unavailable, or network is offline.
+ */
+export function buildProcessColumnTotals(
+  snap: UnifiedTelemetrySnapshot | null | undefined,
+): ProcessColumnTotals {
+  if (!snap) {
+    const empty: ProcessColumnTotalCell = {
+      value: '—',
+      tone: 'normal',
+      tooltip: 'Нет данных телеметрии',
+    };
+    return { cpu: empty, ram: empty, gpu: empty, disk: empty, net: empty };
+  }
+
+  const cpuPct = Number.isFinite(snap.cpuPct)
+    ? Math.max(0, Math.min(100, Math.round(snap.cpuPct)))
+    : 0;
+  const ramPct = Number.isFinite(snap.ramPct)
+    ? Math.max(0, Math.min(100, Math.round(snap.ramPct)))
+    : 0;
+
+  const gpus = snap.gpus ?? [];
+  const primaryGpu = gpus.length > 0 ? gpus[selectPrimaryGpuIndex(gpus)] : null;
+  const gpuAvail = Boolean(primaryGpu) || snap.gpuAvailable;
+  const rawGpuPct = primaryGpu?.utilizationPct ?? snap.gpuPct;
+  const gpuPct = Number.isFinite(rawGpuPct)
+    ? Math.max(0, Math.min(100, Math.round(rawGpuPct)))
+    : 0;
+  const gpuName = primaryGpu?.name ?? snap.gpuName;
+  const vramUsed = primaryGpu?.vramUsedGb ?? snap.vramUsedGb;
+  const vramTotal = primaryGpu?.vramTotalGb ?? snap.vramTotalGb;
+  const vramTotalStr = vramTotal < 2 ? vramTotal.toFixed(1) : String(Math.round(vramTotal));
+
+  const diskVal = formatDiskThroughput(snap.diskReadBytesPerSec, snap.diskWriteBytesPerSec);
+  const maxDiskActive = (snap.disks ?? []).reduce(
+    (max, d) =>
+      Math.max(max, typeof d.activePct === 'number' && Number.isFinite(d.activePct) ? d.activePct : 0),
+    0,
+  );
+
+  const netOnline = Boolean(snap.network?.online);
+  const netVal = formatNetworkSpeedRu(
+    snap.network?.rxBytesPerSec ?? 0,
+    snap.network?.txBytesPerSec ?? 0,
+    netOnline,
+  );
+  const netPeakBitsPerSec =
+    Math.max(
+      Math.max(0, snap.network?.rxBytesPerSec ?? 0),
+      Math.max(0, snap.network?.txBytesPerSec ?? 0),
+    ) * 8;
+  const linkSpeedBps = snap.network?.linkSpeedBps ?? 0;
+  const netUtilPct =
+    netOnline && Number.isFinite(linkSpeedBps) && linkSpeedBps > 0
+      ? Math.min(100, (netPeakBitsPerSec / linkSpeedBps) * 100)
+      : 0;
+
+  return {
+    cpu: {
+      value: `${cpuPct}%`,
+      tone: usageTone(cpuPct),
+      tooltip:
+        typeof snap.cpuFreqGhz === 'number' && Number.isFinite(snap.cpuFreqGhz) && snap.cpuFreqGhz > 0
+          ? `ЦП (${snap.cpuName}): ${cpuPct}% · ${snap.cpuFreqGhz.toFixed(2)} ГГц`
+          : `ЦП (${snap.cpuName}): ${cpuPct}%`,
+    },
+    ram: {
+      value: `${ramPct}%`,
+      tone: usageTone(ramPct),
+      tooltip: `ОЗУ: ${formatRamPairRu(snap.ramUsedGb, snap.ramTotalGb)} (${ramPct}%)`,
+    },
+    gpu: gpuAvail
+      ? {
+          value: `${gpuPct}%`,
+          tone: usageTone(gpuPct),
+          tooltip:
+            vramTotal > 0
+              ? `ГП (${gpuName}): ${gpuPct}% · VRAM ${vramUsed.toFixed(1)}/${vramTotalStr} ГБ`
+              : `ГП (${gpuName}): ${gpuPct}%`,
+        }
+      : {
+          value: '—',
+          tone: 'normal',
+          tooltip: 'Видеоадаптер недоступен',
+        },
+    disk: {
+      value: diskVal,
+      tone: usageTone(maxDiskActive),
+      tooltip: `Диск: ${diskVal} · активность ${Math.round(maxDiskActive)}%`,
+    },
+    net: netOnline
+      ? {
+          value: netVal,
+          tone: usageTone(netUtilPct),
+          tooltip: `Сеть (${snap.network.adapterName || 'Активна'}): ${netVal}`,
+        }
+      : {
+          value: '—',
+          tone: 'warn',
+          tooltip: 'Сеть: Офлайн',
+        },
+  };
+}
+
+export type MockHelperPreset =
+  | 'non_admin'
+  | 'admin_scheduled'
+  | 'admin_once'
+  | 'version_mismatch'
+  | 'disconnected_registered';
+
 export function createMockHelperStatus(
-  preset: 'non_admin' | 'admin_scheduled' | 'admin_once' | 'version_mismatch' = 'non_admin',
+  preset: MockHelperPreset = 'non_admin',
 ): HelperStatusSnapshot {
   switch (preset) {
     case 'admin_scheduled':
@@ -620,6 +752,19 @@ export function createMockHelperStatus(
         elevatedRelayActive: false,
         lastError:
           'Версия помощника (3.3.1) отличается от PrismBar (3.3.2). Обновите задачу помощника.',
+      };
+    case 'disconnected_registered':
+      return {
+        connected: false,
+        mode: 'none',
+        taskRegistered: true,
+        helperPid: null,
+        helperVersion: null,
+        appVersion: '3.3.2',
+        versionMismatch: false,
+        etwActive: false,
+        elevatedRelayActive: false,
+        lastError: null,
       };
     case 'non_admin':
     default:
@@ -1213,6 +1358,17 @@ export function formatVramShortRu(bytes: number): string {
   const mb = bytes / (1024 * 1024);
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} ГБ`;
   return `${Math.round(mb)} МБ`;
+}
+
+/**
+ * Formats per-process GPU utilization strictly as uniform `%` (`0.0%`, `3.0%`),
+ * never mixing `МБ` VRAM values into the `%` column (VRAM stays in tooltip & Details).
+ */
+export function formatProcessGpuPctRu(gpuPct: number | null | undefined): string {
+  if (typeof gpuPct !== 'number' || !Number.isFinite(gpuPct) || gpuPct <= 0) {
+    return '0.0%';
+  }
+  return `${Math.min(100, gpuPct).toFixed(1)}%`;
 }
 
 export function formatProcessDiskRu(bytesPerSec: number): string {
