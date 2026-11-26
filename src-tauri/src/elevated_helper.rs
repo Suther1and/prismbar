@@ -105,15 +105,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, IsWindow, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_HIDE,
-    WH_KEYBOARD_LL, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::coordinator::LockTarget;
 use crate::win_shell::{
     build_dummy_mask_inputs, build_masked_keyup_inputs, build_modifier_release_inputs,
-    build_win_chord_forward_inputs, is_alt_vk, is_bare_modifier_vk, is_ctrl_vk, is_shift_vk, wide,
-    AltTabDirection, SingleInstanceGuard, HOTKEY_MASK_ALTTAB, HOTKEY_MASK_OSD_SWALLOW_VOLUME,
-    HOTKEY_MASK_START_WIN, HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC, LATCHED_MOD_LALT,
+    build_native_win_tap_inputs, build_win_chord_forward_inputs, is_alt_vk, is_bare_modifier_vk,
+    is_ctrl_vk, is_shift_vk, wide, AltTabDirection, SingleInstanceGuard, HOTKEY_MASK_ALTTAB,
+    HOTKEY_MASK_CLIPBOARD_WIN_V, HOTKEY_MASK_EXPLORER_WIN_E, HOTKEY_MASK_OSD_SWALLOW_VOLUME,
+    HOTKEY_MASK_START_WIN,
+    HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC, HOTKEY_MASK_WIN_X, LATCHED_MOD_LALT,
     LATCHED_MOD_LCTRL, LATCHED_MOD_LSHIFT, LATCHED_MOD_LWIN, LATCHED_MOD_RALT, LATCHED_MOD_RCTRL,
     LATCHED_MOD_RSHIFT, LATCHED_MOD_RWIN, LLKHF_ALTDOWN_FLAG, LLKHF_EXTENDED_FLAG,
     LLKHF_INJECTED_FLAG, LLKHF_LOWER_IL_INJECTED_FLAG, TESTBAR_INJECTED_EXTRA_INFO, VK_DUMMY_MASK,
@@ -595,6 +598,9 @@ pub enum HelperRpcResponse {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HelperRelayAction {
     ToggleStart,
+    OpenWinXMenu,
+    OpenExplorer,
+    ToggleClipboard,
     ToggleTaskManager,
     OsdVolumeStep { delta: i32 },
     AltTabStep { reverse: bool },
@@ -1248,11 +1254,20 @@ extern "system" {
 }
 
 const HELPER_ALLOWED_RELAY_MASK: u32 = HOTKEY_MASK_START_WIN
+    | HOTKEY_MASK_WIN_X
+    | HOTKEY_MASK_EXPLORER_WIN_E
+    | HOTKEY_MASK_CLIPBOARD_WIN_V
     | HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC
     | HOTKEY_MASK_ALTTAB
     | HOTKEY_MASK_OSD_SWALLOW_VOLUME;
 
-static HELPER_FG_ELEVATED: AtomicBool = AtomicBool::new(false);
+const HELPER_ANY_WIN_CHORD_MASK: u32 =
+    HOTKEY_MASK_START_WIN | HOTKEY_MASK_WIN_X | HOTKEY_MASK_EXPLORER_WIN_E | HOTKEY_MASK_CLIPBOARD_WIN_V;
+
+/// Single packed atomic holding `((hwnd_raw as u64) << 1) | (elevated as u64)` so the WinEvent
+/// thread and `WH_KEYBOARD_LL` thread can never observe a torn `(hwnd, elevated)` pair.
+static HELPER_FG_STATE: AtomicU64 = AtomicU64::new(0);
+static HELPER_WIN_COMBO_CLICK_FLAG: AtomicBool = AtomicBool::new(false);
 static HELPER_RELAY_MASK: AtomicU32 = AtomicU32::new(0);
 static HELPER_RELAY_ALTTAB_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HELPER_CTRL_SHIFT_ESC_HELD: AtomicBool = AtomicBool::new(false);
@@ -1261,6 +1276,7 @@ static HELPER_LATCHED_MODS: AtomicU8 = AtomicU8::new(0);
 static HELPER_RELAY_UI_PID: AtomicU32 = AtomicU32::new(0);
 static HELPER_RELAY_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 const TRACKED_MOD_ASYNC_LAG_GRACE_MS: u64 = 250;
+const HELPER_WIN_STALE_HOLD_MS: u64 = 1500;
 
 #[inline]
 fn monotonic_helper_tick_ms() -> u64 {
@@ -1280,8 +1296,11 @@ static HELPER_RELAY_TX: OnceLock<Mutex<Option<mpsc::SyncSender<HelperRelayWork>>
 pub struct HelperHookKeyState {
     pub lwin_down: bool,
     pub rwin_down: bool,
+    pub last_win_down_ms: u64,
     pub win_forwarded: bool,
     pub win_combo_used: bool,
+    pub suppress_start_on_win_up: bool,
+    pub swallowed_chord_vk: Option<u16>,
     pub lctrl_down: bool,
     pub rctrl_down: bool,
     pub lshift_down: bool,
@@ -1303,8 +1322,11 @@ impl HelperHookKeyState {
         Self {
             lwin_down: false,
             rwin_down: false,
+            last_win_down_ms: 0,
             win_forwarded: false,
             win_combo_used: false,
+            suppress_start_on_win_up: false,
+            swallowed_chord_vk: None,
             lctrl_down: false,
             rctrl_down: false,
             lshift_down: false,
@@ -1334,8 +1356,11 @@ impl HelperHookKeyState {
             self.rwin_down = false;
         }
         if !self.lwin_down && !self.rwin_down {
+            self.last_win_down_ms = 0;
             self.win_forwarded = false;
             self.win_combo_used = false;
+            self.suppress_start_on_win_up = false;
+            self.swallowed_chord_vk = None;
         }
     }
 
@@ -1535,6 +1560,9 @@ pub struct HelperHookDecision {
     pub suppress_alt_mask: bool,
     /// When `Some(win_vk)`, inject `[win_vk DOWN, vk DOWN]` before passing elevated Win+chord.
     pub forward_win_chord_vk: Option<u16>,
+    /// When `Some(win_vk)`, inject `[win_vk DOWN, win_vk UP]` (tagged) so lone Win still opens
+    /// native Windows Start over elevated windows when PrismBar Start override is disabled.
+    pub forward_native_win_tap_vk: Option<u16>,
     /// When `true`, invoke native `LockWorkStation()` off-hook (`Win+L` over elevated windows).
     pub lock_workstation: bool,
 }
@@ -1580,6 +1608,30 @@ fn query_hwnd_is_elevated_off_hook(hwnd: HWND) -> bool {
     }
 }
 
+#[inline]
+pub(crate) fn pack_helper_fg_state(hwnd_raw: isize, elevated: bool) -> u64 {
+    if hwnd_raw == 0 {
+        0
+    } else {
+        ((hwnd_raw as usize as u64) << 1) | u64::from(elevated)
+    }
+}
+
+#[inline]
+pub(crate) fn unpack_helper_fg_state(packed: u64) -> (isize, bool) {
+    ((packed >> 1) as usize as isize, (packed & 1) != 0)
+}
+
+#[inline]
+fn store_helper_fg_state(hwnd_raw: isize, elevated: bool) {
+    HELPER_FG_STATE.store(pack_helper_fg_state(hwnd_raw, elevated), Ordering::Release);
+}
+
+#[inline]
+fn load_helper_fg_elevated() -> bool {
+    unpack_helper_fg_state(HELPER_FG_STATE.load(Ordering::Acquire)).1
+}
+
 unsafe extern "system" fn helper_fg_win_event_proc(
     _hook: isize,
     event: u32,
@@ -1594,7 +1646,27 @@ unsafe extern "system" fn helper_fg_win_event_proc(
     }
     // Runs strictly out-of-band on the dedicated WinEvent thread — NEVER inside WH_KEYBOARD_LL.
     let elevated = query_hwnd_is_elevated_off_hook(hwnd);
-    HELPER_FG_ELEVATED.store(elevated, Ordering::Release);
+    store_helper_fg_state(hwnd.0 as isize, elevated);
+}
+
+/// Returns whether the live foreground window is elevated with zero syscalls on cache hit
+/// (`GetForegroundWindow() == cached_hwnd`) using a single torn-read-free `AtomicU64`.
+#[inline]
+fn resolve_helper_fg_elevated_fast() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_raw = fg.0 as isize;
+    if fg_raw == 0 {
+        store_helper_fg_state(0, false);
+        return false;
+    }
+    let (cached_hwnd, cached_elevated) =
+        unpack_helper_fg_state(HELPER_FG_STATE.load(Ordering::Acquire));
+    if fg_raw == cached_hwnd {
+        return cached_elevated;
+    }
+    let elevated = query_hwnd_is_elevated_off_hook(fg);
+    store_helper_fg_state(fg_raw, elevated);
+    elevated
 }
 
 #[inline]
@@ -1662,12 +1734,28 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
     } = input;
     let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
     let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
-    if vk == VK_DUMMY_MASK || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO {
-        return HelperHookDecision::default();
-    }
-
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if vk == VK_DUMMY_MASK || dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO {
+        // If Medium-IL PrismBar released/masked Win UP via a tagged SendInput batch (e.g. after
+        // focus left an elevated window mid-hold), clear our matching tracked Win key so helper's
+        // state never stays wedged and hijacks subsequent Medium-IL typing.
+        if dw_extra_info == TESTBAR_INJECTED_EXTRA_INFO && is_win && is_up {
+            if vk == VK_LWIN.0 {
+                state.lwin_down = false;
+            } else {
+                state.rwin_down = false;
+            }
+            if !state.is_any_win_down() {
+                state.last_win_down_ms = 0;
+                state.win_forwarded = false;
+                state.win_combo_used = false;
+                state.suppress_start_on_win_up = false;
+                state.swallowed_chord_vk = None;
+            }
+        }
+        return HelperHookDecision::default();
+    }
 
     // Hardware / USB headset / wheel volume keys may arrive either physical or driver-injected.
     // Evaluate BEFORE `is_injected && !is_win` so elevated foreground windows never leak the
@@ -1740,9 +1828,7 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
                 swallow: true,
                 action: Some(HelperRelayAction::AltTabCommit),
                 masked_keyup_vk: Some(vk),
-                suppress_alt_mask: false,
-                forward_win_chord_vk: None,
-                lock_workstation: false,
+                ..HelperHookDecision::default()
             };
         }
         // Safety valve: if Alt UP was lost (e.g. UAC / Secure Desktop), auto-cancel without swallowing key
@@ -1751,10 +1837,7 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
             return HelperHookDecision {
                 swallow: false,
                 action: Some(HelperRelayAction::AltTabCancel),
-                masked_keyup_vk: None,
-                suppress_alt_mask: false,
-                forward_win_chord_vk: None,
-                lock_workstation: false,
+                ..HelperHookDecision::default()
             };
         }
         if is_down {
@@ -1770,10 +1853,8 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
                 return HelperHookDecision {
                     swallow: true,
                     action: Some(HelperRelayAction::AltTabCancel),
-                    masked_keyup_vk: None,
                     suppress_alt_mask: true,
-                    forward_win_chord_vk: None,
-                    lock_workstation: false,
+                    ..HelperHookDecision::default()
                 };
             }
             let nav = match vk {
@@ -1809,35 +1890,78 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
 
     // Lone Win tap & Win+<chord> Hold-and-Forward over an elevated foreground window
     // (or completing an already-swallowed Win hold if foreground changed before Win Up).
-    if is_win && (fg_elevated || state.is_any_win_down()) && (relay_mask & HOTKEY_MASK_START_WIN) != 0
+    if is_win && (fg_elevated || state.is_any_win_down()) && (relay_mask & HELPER_ANY_WIN_CHORD_MASK) != 0
     {
         if is_down {
-            let was_this_down = if vk == VK_LWIN.0 {
+            let mut was_this_down = if vk == VK_LWIN.0 {
                 state.lwin_down
             } else {
                 state.rwin_down
             };
+            if was_this_down
+                && !state.win_forwarded
+                && state.last_win_down_ms != 0
+                && now_ms.saturating_sub(state.last_win_down_ms) > HELPER_WIN_STALE_HOLD_MS
+            {
+                was_this_down = false;
+                state.lwin_down = false;
+                state.rwin_down = false;
+                state.win_combo_used = false;
+                state.suppress_start_on_win_up = false;
+                state.swallowed_chord_vk = None;
+            }
             let other_down = if vk == VK_LWIN.0 {
                 state.rwin_down
             } else {
                 state.lwin_down
             };
-            if !state.is_any_win_down() && (eff_ctrl || eff_shift || eff_alt) {
-                return HelperHookDecision::default();
-            }
             if vk == VK_LWIN.0 {
                 state.lwin_down = true;
             } else {
                 state.rwin_down = true;
             }
-            if !was_this_down && !other_down {
-                state.win_forwarded = false;
-                state.win_combo_used = false;
-            } else if other_down {
-                state.win_combo_used = true;
+            state.last_win_down_ms = now_ms;
+
+            if was_this_down {
+                if eff_alt {
+                    state.win_combo_used = true;
+                }
+                return HelperHookDecision {
+                    swallow: !state.win_forwarded,
+                    ..HelperHookDecision::default()
+                };
             }
+
+            if other_down {
+                state.win_combo_used = true;
+                if state.win_forwarded {
+                    state.suppress_start_on_win_up = true;
+                }
+                return HelperHookDecision {
+                    swallow: !state.win_forwarded,
+                    ..HelperHookDecision::default()
+                };
+            }
+
+            if eff_ctrl || eff_shift || eff_alt {
+                // Swallow Win DOWN while another modifier is already held (matching Medium-IL)
+                // so releasing the modifier before Win can never leak native Windows Start.
+                state.win_combo_used = true;
+                state.win_forwarded = false;
+                state.suppress_start_on_win_up = false;
+                state.swallowed_chord_vk = None;
+                return HelperHookDecision {
+                    swallow: true,
+                    ..HelperHookDecision::default()
+                };
+            }
+
+            state.win_forwarded = false;
+            state.win_combo_used = false;
+            state.suppress_start_on_win_up = false;
+            state.swallowed_chord_vk = None;
             return HelperHookDecision {
-                swallow: !state.win_forwarded,
+                swallow: true,
                 ..HelperHookDecision::default()
             };
         }
@@ -1858,10 +1982,35 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
                 state.rwin_down = false;
             }
             if !was_this_down {
+                if !other_down {
+                    state.last_win_down_ms = 0;
+                    state.win_forwarded = false;
+                    state.win_combo_used = false;
+                    state.suppress_start_on_win_up = false;
+                    state.swallowed_chord_vk = None;
+                    // Orphan Win UP over an elevated window (e.g. Win DOWN happened on Medium-IL
+                    // before focus switched to an elevated window): swallow raw Win UP and emit
+                    // atomic `[0xE8 DOWN, 0xE8 UP, vk UP]` so native Windows Start never pops.
+                    if fg_elevated
+                        && (relay_mask & HOTKEY_MASK_START_WIN) != 0
+                        && !(eff_ctrl || eff_shift || eff_alt)
+                    {
+                        return HelperHookDecision {
+                            swallow: true,
+                            masked_keyup_vk: Some(vk),
+                            ..HelperHookDecision::default()
+                        };
+                    }
+                } else if state.win_forwarded {
+                    state.suppress_start_on_win_up = true;
+                }
                 return HelperHookDecision::default();
             }
             if other_down {
                 state.win_combo_used = true;
+                if state.win_forwarded {
+                    state.suppress_start_on_win_up = true;
+                }
                 return HelperHookDecision {
                     swallow: !state.win_forwarded,
                     ..HelperHookDecision::default()
@@ -1869,15 +2018,35 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
             }
             let was_forwarded = state.win_forwarded;
             let was_combo = state.win_combo_used || eff_alt;
+            let suppress_mask = state.suppress_start_on_win_up;
+            state.last_win_down_ms = 0;
             state.win_forwarded = false;
             state.win_combo_used = false;
+            state.suppress_start_on_win_up = false;
+            state.swallowed_chord_vk = None;
             if was_forwarded {
+                if suppress_mask {
+                    return HelperHookDecision {
+                        swallow: true,
+                        masked_keyup_vk: Some(vk),
+                        ..HelperHookDecision::default()
+                    };
+                }
                 return HelperHookDecision::default();
             }
             if !was_combo {
+                if (relay_mask & HOTKEY_MASK_START_WIN) != 0 {
+                    return HelperHookDecision {
+                        swallow: true,
+                        action: Some(HelperRelayAction::ToggleStart),
+                        ..HelperHookDecision::default()
+                    };
+                }
+                // Start override is disabled, while Win+E/Win+V/Win+X remain enabled: replay a
+                // clean native Win tap so Windows Start still works over elevated windows.
                 return HelperHookDecision {
                     swallow: true,
-                    action: Some(HelperRelayAction::ToggleStart),
+                    forward_native_win_tap_vk: Some(vk),
                     ..HelperHookDecision::default()
                 };
             }
@@ -1890,7 +2059,92 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
 
     if !is_win && state.is_any_win_down() {
         if !is_down {
+            if state.swallowed_chord_vk == Some(vk) {
+                state.swallowed_chord_vk = None;
+                return HelperHookDecision {
+                    swallow: true,
+                    ..HelperHookDecision::default()
+                };
+            }
             return HelperHookDecision::default();
+        }
+        // If foreground exited an elevated window (or an unforwarded Win hold went stale) without
+        // helper seeing physical Win UP (e.g. focus moved to Medium-IL and Medium-IL consumed Win UP),
+        // clear the stale unforwarded Win state immediately so normal Medium-IL typing ('l', 'e', etc.)
+        // is NEVER hijacked as Win+<key>!
+        let stale_unforwarded = !state.win_forwarded
+            && state.last_win_down_ms != 0
+            && now_ms.saturating_sub(state.last_win_down_ms) > HELPER_WIN_STALE_HOLD_MS;
+        if (!fg_elevated && !state.win_forwarded) || stale_unforwarded {
+            state.lwin_down = false;
+            state.rwin_down = false;
+            state.last_win_down_ms = 0;
+            state.win_forwarded = false;
+            state.win_combo_used = false;
+            state.suppress_start_on_win_up = false;
+            state.swallowed_chord_vk = None;
+            return HelperHookDecision::default();
+        }
+        // Intercept PrismBar Win+E, Win+V, Win+X over elevated windows too (including chained
+        // after an earlier forwarded chord via 0xE8 Start suppression).
+        if !eff_ctrl && !eff_shift && !eff_alt {
+            if vk == b'E' as u16 && (relay_mask & HOTKEY_MASK_EXPLORER_WIN_E) != 0 {
+                let is_repeat = state.swallowed_chord_vk == Some(vk);
+                state.win_combo_used = true;
+                state.swallowed_chord_vk = Some(vk);
+                let need_mask = state.win_forwarded;
+                if need_mask {
+                    state.suppress_start_on_win_up = true;
+                }
+                return HelperHookDecision {
+                    swallow: true,
+                    action: if is_repeat {
+                        None
+                    } else {
+                        Some(HelperRelayAction::OpenExplorer)
+                    },
+                    suppress_alt_mask: need_mask,
+                    ..HelperHookDecision::default()
+                };
+            }
+            if vk == b'V' as u16 && (relay_mask & HOTKEY_MASK_CLIPBOARD_WIN_V) != 0 {
+                let is_repeat = state.swallowed_chord_vk == Some(vk);
+                state.win_combo_used = true;
+                state.swallowed_chord_vk = Some(vk);
+                let need_mask = state.win_forwarded;
+                if need_mask {
+                    state.suppress_start_on_win_up = true;
+                }
+                return HelperHookDecision {
+                    swallow: true,
+                    action: if is_repeat {
+                        None
+                    } else {
+                        Some(HelperRelayAction::ToggleClipboard)
+                    },
+                    suppress_alt_mask: need_mask,
+                    ..HelperHookDecision::default()
+                };
+            }
+            if vk == b'X' as u16 && (relay_mask & HOTKEY_MASK_WIN_X) != 0 {
+                let is_repeat = state.swallowed_chord_vk == Some(vk);
+                state.win_combo_used = true;
+                state.swallowed_chord_vk = Some(vk);
+                let need_mask = state.win_forwarded;
+                if need_mask {
+                    state.suppress_start_on_win_up = true;
+                }
+                return HelperHookDecision {
+                    swallow: true,
+                    action: if is_repeat {
+                        None
+                    } else {
+                        Some(HelperRelayAction::OpenWinXMenu)
+                    },
+                    suppress_alt_mask: need_mask,
+                    ..HelperHookDecision::default()
+                };
+            }
         }
         if state.win_forwarded || is_bare_modifier_vk(vk) {
             state.win_combo_used = true;
@@ -1901,8 +2155,11 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
         if vk == b'L' as u16 && !eff_ctrl && !eff_shift && !eff_alt {
             state.lwin_down = false;
             state.rwin_down = false;
+            state.last_win_down_ms = 0;
             state.win_forwarded = false;
             state.win_combo_used = false;
+            state.suppress_start_on_win_up = false;
+            state.swallowed_chord_vk = None;
             return HelperHookDecision {
                 swallow: true,
                 lock_workstation: true,
@@ -1954,14 +2211,40 @@ pub fn evaluate_helper_ll_key_event_stateful_at(
         return HelperHookDecision {
             swallow: true,
             action: Some(HelperRelayAction::AltTabStep { reverse: eff_shift }),
-            masked_keyup_vk: None,
             suppress_alt_mask: true,
-            forward_win_chord_vk: None,
-            lock_workstation: false,
+            ..HelperHookDecision::default()
         };
     }
 
     HelperHookDecision::default()
+}
+
+/// Strictly lock-free `WH_MOUSE_LL` observer for elevated windows: records mouse button clicks
+/// while `Win` is held so `Win + Click` marks `win_combo_used` and never opens PrismBar Start.
+unsafe extern "system" fn helper_ll_mouse_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            HELPER_WIN_COMBO_CLICK_FLAG.store(true, Ordering::Release);
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Returns `true` only when a non-injected (physical) keyboard event should reconcile forwarded
+/// `Win` key state against `GetAsyncKeyState`. Skipping injected events prevents the helper's own
+/// forwarded `[Win DOWN, Space DOWN]` replay from seeing stale `GetAsyncKeyState == 0` and wiping
+/// `win_forwarded` before physical `Win UP` arrives.
+pub fn should_reconcile_helper_physical_win_keys(flags: u32, state: &HelperHookKeyState) -> bool {
+    let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
+    !is_injected && state.is_any_win_down() && state.win_forwarded
 }
 
 unsafe extern "system" fn helper_ll_keyboard_proc(
@@ -1986,7 +2269,18 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
             }
         }
 
-        let fg_elevated = HELPER_FG_ELEVATED.load(Ordering::Acquire);
+        let is_hotkey_trigger_vk = vk == VK_LWIN.0
+            || vk == VK_RWIN.0
+            || vk == VK_ESCAPE.0
+            || vk == VK_TAB.0
+            || vk == VK_VOLUME_UP.0
+            || vk == VK_VOLUME_DOWN.0
+            || vk == VK_VOLUME_MUTE.0;
+        let fg_elevated = if is_hotkey_trigger_vk {
+            resolve_helper_fg_elevated_fast()
+        } else {
+            load_helper_fg_elevated()
+        };
         let mask = HELPER_RELAY_MASK.load(Ordering::Acquire);
         let reset_gen = HELPER_HOOK_RESET_GEN.load(Ordering::Acquire);
         let mut state = HELPER_HOOK_LOCAL_STATE
@@ -2002,13 +2296,27 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
         state.alttab_session_active = HELPER_RELAY_ALTTAB_ACTIVE.load(Ordering::Acquire);
         state.ctrl_shift_esc_held = HELPER_CTRL_SHIFT_ESC_HELD.load(Ordering::Acquire);
 
+        // Reconcile Win+MouseClick over elevated windows (zero IPC/locks; physical events only).
+        let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
+        let is_win_vk = vk == VK_LWIN.0 || vk == VK_RWIN.0;
+        let is_down_msg = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if !is_injected {
+            if is_win_vk && is_down_msg && !state.is_any_win_down() {
+                HELPER_WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
+            } else if state.is_any_win_down()
+                && HELPER_WIN_COMBO_CLICK_FLAG.swap(false, Ordering::AcqRel)
+            {
+                state.win_combo_used = true;
+            }
+        }
+
         if mask != 0
             || state.alttab_session_active
             || state.ctrl_shift_esc_held
             || state.is_any_win_down()
             || state.has_any_tracked_modifier()
         {
-            if state.is_any_win_down() && state.win_forwarded {
+            if should_reconcile_helper_physical_win_keys(flags, &state) {
                 state.reconcile_physical_win_keys(
                     is_vk_down_async(VK_LWIN.0),
                     is_vk_down_async(VK_RWIN.0),
@@ -2116,6 +2424,9 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
                             .fetch_and(!(LATCHED_MOD_LALT | LATCHED_MOD_RALT), Ordering::AcqRel);
                     }
                     HelperRelayAction::ToggleStart
+                    | HelperRelayAction::OpenWinXMenu
+                    | HelperRelayAction::OpenExplorer
+                    | HelperRelayAction::ToggleClipboard
                     | HelperRelayAction::OsdVolumeStep { .. }
                     | HelperRelayAction::AltTabNavigate { .. } => {}
                 }
@@ -2127,8 +2438,14 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
                 }
             }
 
-            if let Some(mk_vk) = decision.masked_keyup_vk {
-                let extended = (flags & LLKHF_EXTENDED_FLAG) != 0 || mk_vk == VK_RMENU.0;
+            if let Some(tap_vk) = decision.forward_native_win_tap_vk {
+                let inputs = build_native_win_tap_inputs(tap_vk);
+                let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+            } else if let Some(mk_vk) = decision.masked_keyup_vk {
+                let extended = (flags & LLKHF_EXTENDED_FLAG) != 0
+                    || mk_vk == VK_LWIN.0
+                    || mk_vk == VK_RWIN.0
+                    || mk_vk == VK_RMENU.0;
                 let inputs = build_masked_keyup_inputs(mk_vk, extended);
                 let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
             } else if decision.suppress_alt_mask {
@@ -2173,9 +2490,10 @@ impl ElevatedRelayHooks {
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
                 we_tid_clone.store(tid, Ordering::Release);
-                HELPER_FG_ELEVATED.store(
-                    query_hwnd_is_elevated_off_hook(GetForegroundWindow()),
-                    Ordering::Release,
+                let initial_fg = GetForegroundWindow();
+                store_helper_fg_state(
+                    initial_fg.0 as isize,
+                    query_hwnd_is_elevated_off_hook(initial_fg),
                 );
                 let hook = SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
@@ -2208,10 +2526,16 @@ impl ElevatedRelayHooks {
                 let hmod = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
                 let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(helper_ll_keyboard_proc), hmod, 0)
                     .unwrap_or_default();
+                let mouse_hook =
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(helper_ll_mouse_proc), hmod, 0)
+                        .unwrap_or_default();
                 let mut msg = MSG::default();
                 while !stop_kb.load(Ordering::Acquire) && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if !mouse_hook.is_invalid() {
+                    let _ = UnhookWindowsHookEx(mouse_hook);
                 }
                 if !hook.is_invalid() {
                     let _ = UnhookWindowsHookEx(hook);
@@ -7684,5 +8008,417 @@ mod tests {
             g.desired_alttab_active,
             "stale post-lock teardown must not clear newly opened session"
         );
+    }
+
+    #[test]
+    fn elevated_win_key_hardening_covers_orphan_mod_before_and_chords() {
+        let full_mask = HELPER_ALLOWED_RELAY_MASK;
+        let mut st = HelperHookKeyState::new();
+
+        // 1. Orphan Win UP over elevated window masks Start with atomic [0xE8, VK_LWIN UP]
+        let orphan_up = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            100,
+        );
+        assert!(orphan_up.swallow);
+        assert_eq!(orphan_up.masked_keyup_vk, Some(VK_LWIN.0));
+        assert_eq!(orphan_up.action, None);
+
+        // 2. Modifier-before-Win (Ctrl down -> Win down -> Ctrl up -> Win up) swallows Win cleanly
+        let _ = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_LCONTROL.0,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: true,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            200,
+        );
+        let win_with_ctrl = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: true,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            210,
+        );
+        assert!(win_with_ctrl.swallow);
+        let _ = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LCONTROL.0,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            220,
+        );
+        let win_up_after_ctrl = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            240,
+        );
+        assert!(win_up_after_ctrl.swallow);
+        assert_eq!(win_up_after_ctrl.action, None);
+
+        // 3. Win+E, Win+V, Win+X over elevated window relay PrismBar actions and swallow cleanly
+        for (ch, expected) in [
+            (b'E', HelperRelayAction::OpenExplorer),
+            (b'V', HelperRelayAction::ToggleClipboard),
+            (b'X', HelperRelayAction::OpenWinXMenu),
+        ] {
+            let _ = evaluate_helper_ll_key_event_stateful_at(
+                &HelperLlKeyEventInput {
+                    msg: WM_KEYDOWN,
+                    vk: VK_LWIN.0,
+                    flags: LLKHF_EXTENDED_FLAG,
+                    dw_extra_info: 0,
+                    fg_elevated: true,
+                    relay_mask: full_mask,
+                    ctrl_down: false,
+                    shift_down: false,
+                    alt_down: false,
+                },
+                &mut st,
+                1_000,
+            );
+            let chord = evaluate_helper_ll_key_event_stateful_at(
+                &HelperLlKeyEventInput {
+                    msg: WM_KEYDOWN,
+                    vk: ch as u16,
+                    flags: 0,
+                    dw_extra_info: 0,
+                    fg_elevated: true,
+                    relay_mask: full_mask,
+                    ctrl_down: false,
+                    shift_down: false,
+                    alt_down: false,
+                },
+                &mut st,
+                1_020,
+            );
+            assert!(chord.swallow);
+            assert_eq!(chord.action, Some(expected));
+            let chord_up = evaluate_helper_ll_key_event_stateful_at(
+                &HelperLlKeyEventInput {
+                    msg: WM_KEYUP,
+                    vk: ch as u16,
+                    flags: 0,
+                    dw_extra_info: 0,
+                    fg_elevated: true,
+                    relay_mask: full_mask,
+                    ctrl_down: false,
+                    shift_down: false,
+                    alt_down: false,
+                },
+                &mut st,
+                1_040,
+            );
+            assert!(chord_up.swallow);
+            let win_up = evaluate_helper_ll_key_event_stateful_at(
+                &HelperLlKeyEventInput {
+                    msg: WM_KEYUP,
+                    vk: VK_LWIN.0,
+                    flags: LLKHF_EXTENDED_FLAG,
+                    dw_extra_info: 0,
+                    fg_elevated: true,
+                    relay_mask: full_mask,
+                    ctrl_down: false,
+                    shift_down: false,
+                    alt_down: false,
+                },
+                &mut st,
+                1_060,
+            );
+            assert!(win_up.swallow);
+            assert_eq!(win_up.action, None);
+        }
+
+        // 4. Chained Win+D (forwarded) -> Win+E over elevated window masks Win UP with 0xE8
+        let _ = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            2_000,
+        );
+        let fwd_d = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: b'D' as u16,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            2_010,
+        );
+        assert_eq!(fwd_d.forward_win_chord_vk, Some(VK_LWIN.0));
+        let chained_e = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: b'E' as u16,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            2_040,
+        );
+        assert!(chained_e.swallow);
+        assert!(chained_e.suppress_alt_mask);
+        assert_eq!(chained_e.action, Some(HelperRelayAction::OpenExplorer));
+        let final_up = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st,
+            2_070,
+        );
+        assert!(final_up.swallow);
+        assert_eq!(final_up.masked_keyup_vk, Some(VK_LWIN.0));
+
+        // 4. Atomic packed (hwnd, elevated) roundtrip prevents torn reads
+        let packed_elev = pack_helper_fg_state(0x0004_1234, true);
+        assert_eq!(unpack_helper_fg_state(packed_elev), (0x0004_1234, true));
+        let packed_med = pack_helper_fg_state(0x0004_1234, false);
+        assert_eq!(unpack_helper_fg_state(packed_med), (0x0004_1234, false));
+        assert_eq!(unpack_helper_fg_state(pack_helper_fg_state(0, true)), (0, false));
+
+        // 5. Lone Win over elevated window when Start override is OFF but Win+E is ON replays native Win tap!
+        let mut st_no_start = HelperHookKeyState::new();
+        let explorer_only_mask = HOTKEY_MASK_EXPLORER_WIN_E;
+        let _ = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: explorer_only_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_no_start,
+            3_000,
+        );
+        let tap_up = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: explorer_only_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_no_start,
+            3_050,
+        );
+        assert!(tap_up.swallow);
+        assert_eq!(tap_up.action, None);
+        assert_eq!(tap_up.forward_native_win_tap_vk, Some(VK_LWIN.0));
+
+        // 6. Win+Space over elevated window: injected [Win DOWN, Space DOWN] MUST NOT trigger
+        //    reconcile_physical_win_keys, so physical Win UP stays unmasked and commits layout!
+        let mut st_space = HelperHookKeyState::new();
+        let _ = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_space,
+            4_000,
+        );
+        let fwd_space = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_space,
+            4_015,
+        );
+        assert_eq!(fwd_space.forward_win_chord_vk, Some(VK_LWIN.0));
+        // Injected replay arrives while GetAsyncKeyState may still be false -> MUST NOT reconcile!
+        assert!(!should_reconcile_helper_physical_win_keys(
+            LLKHF_INJECTED_FLAG | LLKHF_EXTENDED_FLAG,
+            &st_space
+        ));
+        assert!(should_reconcile_helper_physical_win_keys(
+            LLKHF_EXTENDED_FLAG,
+            &st_space
+        ));
+        // Physical Win UP after forwarded Win+Space must pass through unmasked
+        let space_up = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_space,
+            4_060,
+        );
+        assert!(!space_up.swallow);
+        assert_eq!(space_up.masked_keyup_vk, None);
+
+        // 7. Medium-IL tagged Win UP clears helper's tracked Win state so helper never wedges
+        let mut st_tagged = HelperHookKeyState::new();
+        let _ = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_tagged,
+            5_000,
+        );
+        assert!(st_tagged.is_any_win_down());
+        let tagged_up = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYUP,
+                vk: VK_LWIN.0,
+                flags: LLKHF_INJECTED_FLAG | LLKHF_EXTENDED_FLAG,
+                dw_extra_info: TESTBAR_INJECTED_EXTRA_INFO,
+                fg_elevated: false,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_tagged,
+            5_020,
+        );
+        assert!(!tagged_up.swallow);
+        assert!(!st_tagged.is_any_win_down());
+
+        // 8. Focus exiting elevated window before Win UP never hijacks normal Medium-IL typing ('l'/'e')
+        let mut st_exit = HelperHookKeyState::new();
+        let _ = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: VK_LWIN.0,
+                flags: LLKHF_EXTENDED_FLAG,
+                dw_extra_info: 0,
+                fg_elevated: true,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_exit,
+            6_000,
+        );
+        assert!(st_exit.is_any_win_down());
+        let med_l = evaluate_helper_ll_key_event_stateful_at(
+            &HelperLlKeyEventInput {
+                msg: WM_KEYDOWN,
+                vk: b'L' as u16,
+                flags: 0,
+                dw_extra_info: 0,
+                fg_elevated: false,
+                relay_mask: full_mask,
+                ctrl_down: false,
+                shift_down: false,
+                alt_down: false,
+            },
+            &mut st_exit,
+            6_050,
+        );
+        assert!(!med_l.swallow);
+        assert!(!med_l.lock_workstation);
+        assert_eq!(med_l.action, None);
+        assert!(!st_exit.is_any_win_down());
     }
 }

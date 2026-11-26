@@ -40,6 +40,11 @@ import {
 } from '../../lib/ipc';
 import '../../styles/explorer.css';
 import {
+  UNIFIED_CONTEXT_MENU_WIDTH,
+  UnifiedContextMenu,
+  type UnifiedContextEntry,
+} from '../UnifiedContextMenu';
+import {
   ArrowLeftIcon,
   ArrowRightIcon,
   ArrowUpIcon,
@@ -111,14 +116,6 @@ interface ExplorerCtxMenuState {
   x: number;
   y: number;
   entry: FileEntry;
-}
-
-interface ExplorerCtxAction {
-  id: string;
-  label: string;
-  danger?: boolean;
-  icon: React.ReactNode;
-  run: () => void;
 }
 
 function normalizePathKey(p: string | null | undefined): string {
@@ -263,7 +260,6 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
 
   // Context menu
   const [ctxMenu, setCtxMenu] = useState<ExplorerCtxMenuState | null>(null);
-  const [ctxIdx, setCtxIdx] = useState(0);
 
   // Pinning guard
   const [pinningFolder, setPinningFolder] = useState(false);
@@ -1014,10 +1010,9 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
     e.stopPropagation();
     setSelectedPath(entry.path);
     setRenamingPath(null);
-    setCtxIdx(0);
 
     const rect = rootRef.current?.getBoundingClientRect();
-    const menuW = 248;
+    const menuW = UNIFIED_CONTEXT_MENU_WIDTH;
     const estH = entry.isDir ? 264 : 228;
     const relX = rect ? e.clientX - rect.left : e.clientX;
     const relY = rect ? e.clientY - rect.top : e.clientY;
@@ -1035,7 +1030,7 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
   useLayoutEffect(() => {
     if (!ctxMenu || !ctxMenuRef.current || !rootRef.current) return;
     const rootRect = rootRef.current.getBoundingClientRect();
-    const menuW = ctxMenuRef.current.offsetWidth || 248;
+    const menuW = ctxMenuRef.current.offsetWidth || UNIFIED_CONTEXT_MENU_WIDTH;
     const menuH = ctxMenuRef.current.offsetHeight || 240;
     const clampedX = Math.max(8, Math.min(ctxMenu.x, rootRect.width - menuW - 8));
     const clampedY = Math.max(8, Math.min(ctxMenu.y, rootRect.height - menuH - 8));
@@ -1056,36 +1051,40 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
     return () => window.removeEventListener('mousedown', onOutsideDown);
   }, [ctxMenu]);
 
-  const ctxActions = useMemo<ExplorerCtxAction[]>(() => {
+  const ctxEntries = useMemo<UnifiedContextEntry[]>(() => {
     if (!ctxMenu) return [];
     const target = ctxMenu.entry;
-    const items: ExplorerCtxAction[] = [
+    const items: UnifiedContextEntry[] = [
       {
+        kind: 'item',
         id: 'open',
         label: 'Открыть',
         icon: <ExternalWindowIcon className="ic14" />,
-        run: () => openEntry(target),
+        onSelect: () => openEntry(target),
       },
       {
+        kind: 'item',
         id: 'rename',
         label: 'Переименовать',
         icon: <RenameIcon className="ic14" />,
-        run: () => startRenameEntry(target),
+        onSelect: () => startRenameEntry(target),
       },
       {
+        kind: 'item',
         id: 'copy-file',
         label: 'Копировать файл',
         icon: <CopyIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setCtxMenu(null);
           copyEntryFile(target);
         },
       },
       {
+        kind: 'item',
         id: 'copy-path',
         label: 'Скопировать путь',
         icon: <CopyIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setCtxMenu(null);
           copyEntryPath(target);
         },
@@ -1094,10 +1093,11 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
 
     if (target.isDir) {
       items.push({
+        kind: 'item',
         id: 'terminal',
         label: 'Открыть в терминале',
         icon: <TerminalIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setCtxMenu(null);
           ipc('open_terminal_at', { path: target.path }).catch((err) =>
             onShowToast(formatIpcError(err)),
@@ -1107,21 +1107,24 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
     }
 
     items.push({
+      kind: 'item',
       id: 'reveal',
       label: isMac ? 'Показать в Finder' : 'Показать в Проводнике Windows',
       icon: <FolderSvg className="ic14" />,
-      run: () => {
+      onSelect: () => {
         setCtxMenu(null);
         fsOpenInExplorer(target.path).catch((err) => onShowToast(formatIpcError(err)));
       },
     });
 
+    items.push({ kind: 'separator', id: 'sep-trash' });
     items.push({
+      kind: 'item',
       id: 'trash',
       label: 'Удалить в Корзину',
       danger: true,
       icon: <TrashIcon className="ic14" />,
-      run: () => {
+      onSelect: () => {
         setCtxMenu(null);
         void trashEntry(target);
       },
@@ -1211,27 +1214,8 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
       }
     }
 
-    // Context menu keyboard navigation
-    if (ctxMenu && ctxActions.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        e.stopPropagation();
-        setCtxIdx((i) => (i + 1) % ctxActions.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        e.stopPropagation();
-        setCtxIdx((i) => (i - 1 + ctxActions.length) % ctxActions.length);
-        return;
-      }
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        e.stopPropagation();
-        ctxActions[ctxIdx]?.run();
-        return;
-      }
-    }
+    // Context menu keyboard navigation is handled uniformly by UnifiedContextMenu
+    if (ctxMenu) return;
 
     const inInput = isEditableTarget(e.target);
 
@@ -2144,33 +2128,24 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
         </footer>
       </div>
 
-      {/* RIGHT-CLICK CONTEXT MENU (clamped inside Explorer bounds) */}
+      {/* RIGHT-CLICK CONTEXT MENU (clamped inside Explorer bounds via UnifiedContextMenu) */}
       {ctxMenu && (
-        <div
-          ref={ctxMenuRef}
+        <UnifiedContextMenu
+          mode="floating"
+          phase="open"
+          resetKey={ctxMenu.entry.path}
           className="fx-ctx-menu"
-          role="menu"
-          aria-label={ctxMenu.entry.name}
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          header={ctxMenu.entry.name}
+          ariaLabel={ctxMenu.entry.name}
+          entries={ctxEntries}
+          menuRef={ctxMenuRef}
+          style={{ position: 'absolute', left: ctxMenu.x, top: ctxMenu.y }}
+          onClose={() => {
+            setCtxMenu(null);
+            focusRoot();
+          }}
           onClick={(e) => e.stopPropagation()}
-        >
-          <div className="ctx-sec">{ctxMenu.entry.name}</div>
-          {ctxActions.map((act, idx) => (
-            <React.Fragment key={act.id}>
-              {act.danger && <div className="ctx-sep" />}
-              <button
-                type="button"
-                role="menuitem"
-                className={`ctx-item ${act.danger ? 'danger' : ''} ${idx === ctxIdx ? 'focused' : ''}`}
-                onMouseEnter={() => setCtxIdx(idx)}
-                onClick={act.run}
-              >
-                {act.icon}
-                <span className="ctx-item-label">{act.label}</span>
-              </button>
-            </React.Fragment>
-          ))}
-        </div>
+        />
       )}
     </div>
   );

@@ -75,6 +75,8 @@ pub struct SteamGame {
     #[serde(default)]
     pub cover_path: Option<String>,
     pub last_updated: u64,
+    #[serde(default)]
+    pub last_played: u64,
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1121,9 +1123,11 @@ pub fn parse_libraryfolders_vdf(content: &str) -> Vec<PathBuf> {
     dirs
 }
 
-/// Parses a Steam `appmanifest_<appid>.acf` file into `(app_id, name, last_activity_ts)`.
+/// Parses a Steam `appmanifest_<appid>.acf` file into `(app_id, name, last_updated, last_played)`.
+/// Keeping `last_played` strictly separate from `last_updated` ensures background Steam patches
+/// never outrank actually played games in "Недавние".
 /// Skips Steamworks Common Redistributables (`appid == 228980`).
-pub fn parse_appmanifest_acf(content: &str) -> Option<(String, String, u64)> {
+pub fn parse_appmanifest_acf_detailed(content: &str) -> Option<(String, String, u64, u64)> {
     let mut app_id: Option<String> = None;
     let mut name: Option<String> = None;
     let mut last_updated: u64 = 0;
@@ -1156,7 +1160,135 @@ pub fn parse_appmanifest_acf(content: &str) -> Option<(String, String, u64)> {
         return None;
     }
     let title = name?;
+    Some((id, title, last_updated, last_played))
+}
+
+/// Legacy wrapper returning `(app_id, name, last_updated.max(last_played))`.
+pub fn parse_appmanifest_acf(content: &str) -> Option<(String, String, u64)> {
+    let (id, title, last_updated, last_played) = parse_appmanifest_acf_detailed(content)?;
     Some((id, title, last_updated.max(last_played)))
+}
+
+/// Parses Steam `userdata/<id>/config/localconfig.vdf` to extract per-app `LastPlayed` Unix
+/// timestamps (Steam frequently leaves `LastPlayed` at `0` in `appmanifest_*.acf` while updating
+/// `localconfig.vdf` on every real launch).
+pub fn parse_steam_localconfig_last_played(content: &str) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let mut section_stack: Vec<String> = Vec::new();
+    let mut pending_key: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line == "{" {
+            let key = pending_key.take().unwrap_or_default();
+            section_stack.push(key);
+            continue;
+        }
+        if line == "}" {
+            section_stack.pop();
+            pending_key = None;
+            continue;
+        }
+
+        let mut tokens: Vec<String> = Vec::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                let mut buf = String::new();
+                while let Some(nc) = chars.next() {
+                    if nc == '\\' {
+                        if let Some(esc) = chars.next() {
+                            buf.push(esc);
+                        }
+                    } else if nc == '"' {
+                        break;
+                    } else {
+                        buf.push(nc);
+                    }
+                }
+                tokens.push(buf);
+            } else if c == '{' {
+                if let Some(k) = tokens.pop().or_else(|| pending_key.take()) {
+                    section_stack.push(k);
+                } else {
+                    section_stack.push(String::new());
+                }
+            } else if c == '}' {
+                section_stack.pop();
+                pending_key = None;
+            }
+        }
+
+        if tokens.len() == 1 {
+            pending_key = Some(tokens.remove(0));
+        } else if tokens.len() >= 2 {
+            pending_key = None;
+            let k = &tokens[0];
+            let v = &tokens[1];
+            if k.eq_ignore_ascii_case("lastplayed") {
+                if let Ok(ts) = v.trim().parse::<u64>() {
+                    if ts > 0 {
+                        if let Some(app_id) = section_stack.last() {
+                            if !app_id.is_empty() && app_id.chars().all(|c| c.is_ascii_digit()) {
+                                let in_apps = section_stack.len() >= 2
+                                    && section_stack[section_stack.len() - 2]
+                                        .eq_ignore_ascii_case("apps");
+                                if in_apps {
+                                    let entry = out.entry(app_id.clone()).or_insert(0);
+                                    *entry = (*entry).max(ts);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_steam_localconfig_last_played(steam_roots: &[PathBuf]) -> HashMap<String, u64> {
+    let mut merged: HashMap<String, u64> = HashMap::new();
+    for root in steam_roots {
+        let userdata = root.join("userdata");
+        let Ok(entries) = fs::read_dir(&userdata) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let cfg = entry.path().join("config").join("localconfig.vdf");
+            if !cfg.is_file() {
+                continue;
+            }
+            // Guard against huge anomalous VDF files (> 12 MB)
+            if fs::metadata(&cfg).map(|m| m.len()).unwrap_or(u64::MAX) > 12 * 1024 * 1024 {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&cfg) {
+                for (app_id, ts) in parse_steam_localconfig_last_played(&text) {
+                    let slot = merged.entry(app_id).or_insert(0);
+                    *slot = (*slot).max(ts);
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// Sorts discovered games strictly by actual play/launch recency first (`last_played > 0`),
+/// preventing background Steam auto-updates (`last_updated`) from crowding out real played games.
+pub fn sort_games_by_recent(games: &mut [SteamGame]) {
+    games.sort_by(|a, b| {
+        let a_played = a.last_played > 0;
+        let b_played = b.last_played > 0;
+        b_played
+            .cmp(&a_played)
+            .then_with(|| b.last_played.cmp(&a.last_played))
+            .then_with(|| b.last_updated.cmp(&a.last_updated))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
 }
 
 fn detect_cover_image_mime(bytes: &[u8], path: &Path) -> Option<&'static str> {
@@ -1282,6 +1414,7 @@ fn scan_steam_games_in_roots_mode(steam_roots: &[PathBuf], inline_covers: bool) 
         }
     }
 
+    let localconfig_played = collect_steam_localconfig_last_played(steam_roots);
     let mut games = Vec::new();
     let mut seen_app_ids = HashSet::new();
 
@@ -1299,12 +1432,16 @@ fn scan_steam_games_in_roots_mode(steam_roots: &[PathBuf], inline_covers: bool) 
                     continue;
                 }
                 if let Ok(content) = fs::read_to_string(&p) {
-                    let Some((app_id, name, last_updated)) = parse_appmanifest_acf(&content) else {
+                    let Some((app_id, name, last_updated, acf_last_played)) =
+                        parse_appmanifest_acf_detailed(&content)
+                    else {
                         continue;
                     };
                     if !seen_app_ids.insert(app_id.clone()) {
                         continue;
                     }
+                    let last_played = acf_last_played
+                        .max(localconfig_played.get(&app_id).copied().unwrap_or(0));
                     let cover_path = primary_steam
                         .as_deref()
                         .and_then(|sr| find_steam_cover_path(sr, &app_id))
@@ -1324,17 +1461,14 @@ fn scan_steam_games_in_roots_mode(steam_roots: &[PathBuf], inline_covers: bool) 
                         cover_data,
                         cover_path,
                         last_updated,
+                        last_played,
                     });
                 }
             }
         }
     }
 
-    games.sort_by(|a, b| {
-        b.last_updated
-            .cmp(&a.last_updated)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    sort_games_by_recent(&mut games);
     games
 }
 
@@ -1413,6 +1547,7 @@ pub fn parse_epic_manifest_item(content: &str, fallback_ts: u64) -> Option<Steam
         cover_data: None,
         cover_path: None,
         last_updated: fallback_ts,
+        last_played: 0,
     })
 }
 
@@ -1513,6 +1648,7 @@ pub fn build_gog_game_entry(
         cover_data: None,
         cover_path: None,
         last_updated: 0,
+        last_played: 0,
     })
 }
 
@@ -1604,34 +1740,696 @@ fn scan_gog_games() -> Vec<SteamGame> {
     out
 }
 
-/// Lightweight multi-launcher game discovery (Steam + Epic Games + GOG Galaxy).
+fn newest_file_mtime_in_dir(dir: &Path, max_entries: usize) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut best = 0u64;
+    for entry in entries.flatten().take(max_entries) {
+        if let Ok(meta) = entry.metadata() {
+            best = best.max(file_modified_ts(&meta));
+        }
+    }
+    best
+}
+
+fn battlenet_product_code_for_name(name: &str) -> Option<&'static str> {
+    let low = name.trim().to_ascii_lowercase();
+    if low.contains("hearthstone") {
+        Some("WTCG")
+    } else if low.contains("overwatch") {
+        Some("Pro")
+    } else if low.contains("world of warcraft") {
+        Some("WoW")
+    } else if low.contains("diablo iv") || low.contains("diablo 4") {
+        Some("Fen")
+    } else if low.contains("diablo iii") || low.contains("diablo 3") {
+        Some("D3")
+    } else if low.contains("diablo ii") || low.contains("diablo 2") {
+        Some("OSI")
+    } else if low.contains("starcraft ii") || low.contains("starcraft 2") {
+        Some("S2")
+    } else if low.contains("starcraft") {
+        Some("S1")
+    } else if low.contains("heroes of the storm") {
+        Some("Hero")
+    } else if low.contains("warcraft iii") {
+        Some("W3")
+    } else if low.contains("call of duty") {
+        Some("AUKS")
+    } else {
+        None
+    }
+}
+
+fn clean_registry_icon_exe(raw: Option<&str>) -> Option<PathBuf> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let without_idx = s.split(',').next().unwrap_or(s).trim();
+    let unquoted = without_idx.trim_matches('"').trim();
+    if unquoted.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(unquoted);
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        .then_some(p)
+}
+
+/// Pure builder converting a Windows Uninstall registry entry into a Battle.net `SteamGame`.
+/// Skips the Battle.net launcher itself and non-Blizzard apps.
+pub fn build_battlenet_game_entry(
+    subkey_name: &str,
+    display_name: Option<&str>,
+    publisher: Option<&str>,
+    install_location: Option<&str>,
+    display_icon: Option<&str>,
+    last_played_ts: u64,
+    last_updated_ts: u64,
+) -> Option<SteamGame> {
+    let name = display_name.map(str::trim).filter(|s| !s.is_empty())?;
+    let name_low = name.to_ascii_lowercase();
+    if name_low == "battle.net" || name_low.starts_with("battle.net ") {
+        return None;
+    }
+    let sub_low = subkey_name.trim().to_ascii_lowercase();
+    let loc_low = install_location.unwrap_or("").trim().to_ascii_lowercase();
+    let icon_low = display_icon.unwrap_or("").trim().to_ascii_lowercase();
+    if sub_low.starts_with("steam app ")
+        || loc_low.contains("\\steamapps\\")
+        || loc_low.contains("/steamapps/")
+        || icon_low.contains("\\steam\\")
+        || icon_low.contains("\\steamapps\\")
+    {
+        return None;
+    }
+    let pub_low = publisher.unwrap_or("").trim().to_ascii_lowercase();
+    let is_blizzard = pub_low.contains("blizzard")
+        || pub_low.contains("battle.net")
+        || pub_low.contains("activision");
+    let has_bnet_path = loc_low.contains("battle.net")
+        || loc_low.contains("blizzard")
+        || icon_low.contains("battle.net")
+        || icon_low.contains("blizzard");
+    let prod_code = battlenet_product_code_for_name(name);
+    if !is_blizzard && !has_bnet_path {
+        return None;
+    }
+    if !pub_low.contains("blizzard") && !pub_low.contains("battle.net") && prod_code.is_none() {
+        return None;
+    }
+
+    let direct_exe = clean_registry_icon_exe(display_icon)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let loc = install_location.map(str::trim).filter(|s| !s.is_empty())?;
+            let dir = Path::new(loc);
+            let launcher_candidate = dir.join(format!("{name} Launcher.exe"));
+            if launcher_candidate.is_file() {
+                return Some(launcher_candidate);
+            }
+            let direct_candidate = dir.join(format!("{name}.exe"));
+            direct_candidate.is_file().then_some(direct_candidate)
+        })
+        .map(|p| p.to_string_lossy().to_string());
+
+    let target = if let Some(code) = prod_code {
+        format!("battlenet://{code}")
+    } else {
+        direct_exe?
+    };
+
+    let slug = prod_code
+        .map(|c| c.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            let clean: String = subkey_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if clean.is_empty() {
+                name_low.replace(' ', "_")
+            } else {
+                clean.to_ascii_lowercase()
+            }
+        });
+
+    Some(SteamGame {
+        app_id: format!("bnet:{slug}"),
+        name: name.to_string(),
+        launcher: "Battle.net".to_string(),
+        target,
+        cover_data: None,
+        cover_path: None,
+        last_updated: last_updated_ts,
+        last_played: last_played_ts,
+    })
+}
+
+/// Pure builder converting a Windows Uninstall registry entry or Riot metadata product into a
+/// Riot Games `SteamGame` (League of Legends, VALORANT, Legends of Runeterra, etc.).
+pub fn build_riot_game_entry(
+    product_id: &str,
+    display_name: Option<&str>,
+    publisher: Option<&str>,
+    install_location: Option<&str>,
+    riot_client_exe: Option<&str>,
+    display_icon: Option<&str>,
+    last_played_ts: u64,
+    last_updated_ts: u64,
+) -> Option<SteamGame> {
+    let raw_name = display_name.map(str::trim).filter(|s| !s.is_empty())?;
+    let name_low = raw_name.to_ascii_lowercase();
+    if name_low == "riot client"
+        || name_low.contains("riot vanguard")
+        || name_low == "vanguard"
+    {
+        return None;
+    }
+    let pub_low = publisher.unwrap_or("").trim().to_ascii_lowercase();
+    let prod_low = product_id.trim().to_ascii_lowercase();
+    let known_product = if prod_low.contains("league_of_legends") || name_low.contains("league of legends") {
+        Some(("league_of_legends", "League of Legends"))
+    } else if prod_low.contains("valorant") || name_low.contains("valorant") {
+        Some(("valorant", "VALORANT"))
+    } else if prod_low.contains("bacon") || name_low.contains("legends of runeterra") {
+        Some(("bacon", "Legends of Runeterra"))
+    } else if prod_low.contains("lion") || name_low.contains("2xko") {
+        Some(("lion", "2XKO"))
+    } else {
+        None
+    };
+
+    if !pub_low.contains("riot games") && known_product.is_none() {
+        return None;
+    }
+
+    let (slug, nice_name) = known_product
+        .map(|(s, n)| (s.to_string(), n.to_string()))
+        .unwrap_or_else(|| (prod_low.replace(' ', "_"), raw_name.to_string()));
+
+    let target = if let Some(rc) = riot_client_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("\"{rc}\" --launch-product={slug} --launch-patchline=live")
+    } else if let Some(exe) = clean_registry_icon_exe(display_icon).filter(|p| p.is_file()) {
+        exe.to_string_lossy().to_string()
+    } else if let Some(loc) = install_location.map(str::trim).filter(|s| !s.is_empty()) {
+        let lol_client = Path::new(loc).join("LeagueClient.exe");
+        if lol_client.is_file() {
+            lol_client.to_string_lossy().to_string()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    Some(SteamGame {
+        app_id: format!("riot:{slug}"),
+        name: nice_name,
+        launcher: "Riot Games".to_string(),
+        target,
+        cover_data: None,
+        cover_path: None,
+        last_updated: last_updated_ts,
+        last_played: last_played_ts,
+    })
+}
+
+fn find_riot_client_exe(installs_json_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(installs_json_path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    for key in ["rc_live", "rc_default", "rc_beta"] {
+        if let Some(p) = json.get(key).and_then(|v| v.as_str()).map(str::trim) {
+            if !p.is_empty() && Path::new(p).is_file() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn probe_game_activity_timestamps(install_dir: Option<&str>, extra_log_dirs: &[PathBuf]) -> (u64, u64) {
+    let mut last_played = 0u64;
+    let mut last_updated = 0u64;
+    if let Some(dir_str) = install_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let dir = Path::new(dir_str);
+        if let Ok(meta) = fs::metadata(dir) {
+            last_updated = last_updated.max(file_modified_ts(&meta));
+        }
+        for sub in ["Logs", "Log", "Config", "Saved\\Logs"] {
+            let sub_dir = dir.join(sub);
+            if sub_dir.is_dir() {
+                last_played = last_played.max(newest_file_mtime_in_dir(&sub_dir, 64));
+            }
+        }
+    }
+    for log_dir in extra_log_dirs {
+        if log_dir.is_dir() {
+            last_played = last_played.max(newest_file_mtime_in_dir(log_dir, 64));
+        }
+    }
+    (last_played, last_updated)
+}
+
+fn scan_uninstall_branch_for_bnet_and_riot(
+    root: HKEY,
+    base_subkey: &str,
+    riot_client_exe: Option<&str>,
+) -> Vec<SteamGame> {
+    let mut hkey = HKEY::default();
+    let subkey_w = wide(base_subkey);
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_status != ERROR_SUCCESS || hkey.is_invalid() {
+        return Vec::new();
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let local_app_data = dirs::data_local_dir();
+    let mut out = Vec::new();
+    let mut index = 0u32;
+    let mut name_buf = [0u16; 256];
+
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        index = index.saturating_add(1);
+        if status == ERROR_NO_MORE_ITEMS || status != ERROR_SUCCESS {
+            break;
+        }
+        let sub_name = String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())])
+            .trim()
+            .to_string();
+        if sub_name.is_empty() {
+            continue;
+        }
+        let full_subkey = format!("{base_subkey}\\{sub_name}");
+        let display_name = read_registry_sz(root, &full_subkey, "DisplayName");
+        let publisher = read_registry_sz(root, &full_subkey, "Publisher");
+        let install_loc = read_registry_sz(root, &full_subkey, "InstallLocation");
+        let display_icon = read_registry_sz(root, &full_subkey, "DisplayIcon");
+
+        let pub_low = publisher.as_deref().unwrap_or("").to_ascii_lowercase();
+        let name_low = display_name.as_deref().unwrap_or("").to_ascii_lowercase();
+
+        if pub_low.contains("blizzard")
+            || pub_low.contains("battle.net")
+            || battlenet_product_code_for_name(&name_low).is_some()
+        {
+            let mut extra_logs = Vec::new();
+            if let (Some(lad), Some(dn)) = (local_app_data.as_ref(), display_name.as_deref()) {
+                extra_logs.push(lad.join("Blizzard").join(dn).join("Logs"));
+                extra_logs.push(lad.join("Blizzard").join(dn));
+            }
+            let (lp, lu) = probe_game_activity_timestamps(install_loc.as_deref(), &extra_logs);
+            if let Some(g) = build_battlenet_game_entry(
+                &sub_name,
+                display_name.as_deref(),
+                publisher.as_deref(),
+                install_loc.as_deref(),
+                display_icon.as_deref(),
+                lp,
+                lu,
+            ) {
+                out.push(g);
+            }
+        } else if pub_low.contains("riot games")
+            || name_low.contains("league of legends")
+            || name_low.contains("valorant")
+        {
+            let mut extra_logs = Vec::new();
+            if let Some(lad) = local_app_data.as_ref() {
+                if name_low.contains("valorant") {
+                    extra_logs.push(lad.join("VALORANT").join("Saved").join("Logs"));
+                    extra_logs.push(lad.join("VALORANT").join("Saved").join("Config"));
+                }
+            }
+            if let Some(loc) = install_loc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let loc_p = Path::new(loc);
+                extra_logs.push(loc_p.join("Logs").join("GameLogs"));
+                extra_logs.push(loc_p.join("Config"));
+            }
+            let (lp, lu) = probe_game_activity_timestamps(install_loc.as_deref(), &extra_logs);
+            if let Some(g) = build_riot_game_entry(
+                &sub_name,
+                display_name.as_deref(),
+                publisher.as_deref(),
+                install_loc.as_deref(),
+                riot_client_exe,
+                display_icon.as_deref(),
+                lp,
+                lu,
+            ) {
+                out.push(g);
+            }
+        }
+    }
+    out
+}
+
+fn riot_metadata_product_info(folder_name: &str) -> Option<(&'static str, &'static str)> {
+    let low = folder_name.trim().to_ascii_lowercase();
+    if low == "valorant.live" {
+        Some(("valorant", "VALORANT"))
+    } else if low == "league_of_legends.live" {
+        Some(("league_of_legends", "League of Legends"))
+    } else if low == "bacon.live" {
+        Some(("bacon", "Legends of Runeterra"))
+    } else if low == "lion.live" {
+        Some(("lion", "2XKO"))
+    } else {
+        None
+    }
+}
+
+fn parse_riot_install_path_from_yaml(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("product_install_full_path:") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Scans `C:\ProgramData\Riot Games\Metadata\*.live\*.product_settings.yaml` (and `.data_store`)
+/// to discover installed Riot Games even when Windows Uninstall registry entries are missing.
+pub fn scan_riot_metadata_games(
+    metadata_dir: &Path,
+    riot_client_exe: Option<&str>,
+) -> Vec<SteamGame> {
+    let Ok(entries) = fs::read_dir(metadata_dir) else {
+        return Vec::new();
+    };
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((prod_id, display_name)) = riot_metadata_product_info(folder_name) else {
+            continue;
+        };
+
+        let mut install_loc: Option<String> = None;
+        if let Ok(sub) = fs::read_dir(&path) {
+            for f in sub.flatten() {
+                let fp = f.path();
+                if !fp.is_file() {
+                    continue;
+                }
+                let fname = fp
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if fname.ends_with(".product_settings.yaml") || fname.ends_with(".yaml") {
+                    if let Ok(content) = fs::read_to_string(&fp) {
+                        if let Some(p) = parse_riot_install_path_from_yaml(&content) {
+                            install_loc = Some(p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut extra_logs = Vec::new();
+        if prod_id == "valorant" {
+            if let Some(lad) = local_app_data.as_ref() {
+                extra_logs.push(lad.join("VALORANT").join("Saved").join("Logs"));
+                extra_logs.push(lad.join("VALORANT").join("Saved").join("Config"));
+            }
+        }
+        if let Some(loc) = install_loc.as_deref() {
+            let loc_p = Path::new(loc);
+            extra_logs.push(loc_p.join("Logs").join("GameLogs"));
+            extra_logs.push(loc_p.join("Config"));
+        }
+        let (lp, lu) = probe_game_activity_timestamps(install_loc.as_deref(), &extra_logs);
+        if let Some(g) = build_riot_game_entry(
+            folder_name,
+            Some(display_name),
+            Some("Riot Games"),
+            install_loc.as_deref(),
+            riot_client_exe,
+            None,
+            lp,
+            lu,
+        ) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+fn battlenet_known_uid_info(uid: &str) -> Option<(&'static str, &'static str)> {
+    match uid.trim().to_ascii_lowercase().as_str() {
+        "wow" | "wow_classic" | "wow_classic_era" => Some(("WoW", "World of Warcraft")),
+        "wtcg" | "hs_beta" => Some(("WTCG", "Hearthstone")),
+        "pro" => Some(("Pro", "Overwatch")),
+        "fen" | "fenris" => Some(("Fen", "Diablo IV")),
+        "d3" => Some(("D3", "Diablo III")),
+        "osi" => Some(("OSI", "Diablo II: Resurrected")),
+        "s2" => Some(("S2", "StarCraft II")),
+        "s1" => Some(("S1", "StarCraft")),
+        "hero" => Some(("Hero", "Heroes of the Storm")),
+        "w3" => Some(("W3", "Warcraft III")),
+        "auks" | "cod" => Some(("AUKS", "Call of Duty")),
+        _ => None,
+    }
+}
+
+fn extract_existing_windows_dir_token(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            let candidate = raw[i..].trim();
+            if Path::new(candidate).is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn push_valid_utf8_tokens(slice: &[u8], out: &mut Vec<String>) {
+    let mut rest = slice;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                if valid.len() >= 2 && valid.len() <= 520 {
+                    out.push(valid.to_string());
+                }
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len >= 2 && valid_len <= 520 {
+                    if let Ok(valid) = std::str::from_utf8(&rest[..valid_len]) {
+                        out.push(valid.to_string());
+                    }
+                }
+                let skip = valid_len + err.error_len().unwrap_or(1);
+                if skip >= rest.len() {
+                    break;
+                }
+                rest = &rest[skip..];
+            }
+        }
+    }
+}
+
+/// Scans `C:\ProgramData\Battle.net\Agent\product.db` (protobuf wire strings) for installed
+/// Battle.net products whose directories exist on disk, supplementing Windows Uninstall entries.
+/// Splits on ASCII control bytes and preserves full UTF-8 paths (including Cyrillic folders).
+pub fn scan_battlenet_product_db(product_db_path: &Path) -> Vec<SteamGame> {
+    let Ok(bytes) = fs::read(product_db_path) else {
+        return Vec::new();
+    };
+    let mut tokens: Vec<String> = Vec::new();
+    for slice in bytes.split(|&b| {
+        b < 0x20 || b == 0x7F || matches!(b, b'"' | b'*' | b'<' | b'>' | b'?' | b'|')
+    }) {
+        if slice.len() >= 2 {
+            push_valid_utf8_tokens(slice, &mut tokens);
+        }
+    }
+
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let mut out = Vec::new();
+    let mut seen_codes = HashSet::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let Some((code, display_name)) = battlenet_known_uid_info(tok) else {
+            continue;
+        };
+        if seen_codes.contains(code) {
+            continue;
+        }
+        // Look ahead within a small protobuf record window for an install directory path.
+        // Note: protobuf length prefixes 0x20..=0x7E can immediately precede "C:/...", so extract
+        // from the drive letter onwards.
+        let window_end = (idx + 12).min(tokens.len());
+        let install_dir = tokens[idx + 1..window_end]
+            .iter()
+            .find_map(|cand| extract_existing_windows_dir_token(cand));
+        let Some(install_str) = install_dir else {
+            continue;
+        };
+        seen_codes.insert(code);
+        let mut extra_logs = Vec::new();
+        if let Some(lad) = local_app_data.as_ref() {
+            extra_logs.push(lad.join("Blizzard").join(display_name).join("Logs"));
+            extra_logs.push(lad.join("Blizzard").join(display_name));
+        }
+        let (lp, lu) = probe_game_activity_timestamps(Some(install_str), &extra_logs);
+        if let Some(g) = build_battlenet_game_entry(
+            tok,
+            Some(display_name),
+            Some("Blizzard Entertainment"),
+            Some(install_str),
+            None,
+            lp,
+            lu,
+        ) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+fn scan_battlenet_and_riot_games() -> Vec<SteamGame> {
+    let riot_client = find_riot_client_exe(Path::new(
+        r"C:\ProgramData\Riot Games\RiotClientInstalls.json",
+    ));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let branches: [(HKEY, &str); 3] = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+    for (root, branch) in branches {
+        for g in scan_uninstall_branch_for_bnet_and_riot(root, branch, riot_client.as_deref()) {
+            if seen.insert(g.app_id.to_ascii_lowercase()) {
+                out.push(g);
+            }
+        }
+    }
+    for g in scan_riot_metadata_games(
+        Path::new(r"C:\ProgramData\Riot Games\Metadata"),
+        riot_client.as_deref(),
+    ) {
+        if seen.insert(g.app_id.to_ascii_lowercase()) {
+            out.push(g);
+        }
+    }
+    for g in scan_battlenet_product_db(Path::new(
+        r"C:\ProgramData\Battle.net\Agent\product.db",
+    )) {
+        if seen.insert(g.app_id.to_ascii_lowercase()) {
+            out.push(g);
+        }
+    }
+    out
+}
+
+fn normalize_game_dedupe_title(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Deduplicates discovered games by both `app_id` and normalized title across launchers
+/// (retaining the entry with higher `last_played` if the same game appears in multiple stores).
+pub fn dedupe_games_cross_launcher(games: Vec<SteamGame>) -> Vec<SteamGame> {
+    let mut out: Vec<SteamGame> = Vec::with_capacity(games.len());
+    let mut seen_ids: HashMap<String, usize> = HashMap::new();
+    let mut seen_titles: HashMap<String, usize> = HashMap::new();
+
+    for game in games {
+        let id_key = game.app_id.to_ascii_lowercase();
+        let title_key = normalize_game_dedupe_title(&game.name);
+        if let Some(&idx) = seen_ids
+            .get(&id_key)
+            .or_else(|| (!title_key.is_empty()).then(|| seen_titles.get(&title_key)).flatten())
+        {
+            if game.last_played > out[idx].last_played {
+                out[idx].last_played = game.last_played;
+            }
+            if game.last_updated > out[idx].last_updated {
+                out[idx].last_updated = game.last_updated;
+            }
+            if out[idx].cover_path.is_none() && game.cover_path.is_some() {
+                out[idx].cover_path = game.cover_path;
+            }
+            continue;
+        }
+        let idx = out.len();
+        seen_ids.insert(id_key, idx);
+        if !title_key.is_empty() {
+            seen_titles.insert(title_key, idx);
+        }
+        out.push(game);
+    }
+    out
+}
+
+/// Lightweight multi-launcher game discovery (Steam + Epic Games + GOG Galaxy + Battle.net + Riot Games).
 /// Leaves `cover_data: None` and populates `cover_path` so IPC payloads stay ~15 KB
 /// while UI hydrates covers lazily via `load_game_cover_data`.
 pub fn scan_games_lightweight() -> Vec<SteamGame> {
     let mut combined = Vec::new();
-    let mut seen = HashSet::new();
-
-    let mut push_unique = |list: Vec<SteamGame>| {
-        for game in list {
-            let key = game.app_id.to_ascii_lowercase();
-            if seen.insert(key) {
-                combined.push(game);
-            }
-        }
-    };
-
-    push_unique(scan_steam_games_lightweight_in_roots(&all_steam_root_candidates()));
-    push_unique(scan_epic_games_in_dir(Path::new(
+    combined.extend(scan_steam_games_lightweight_in_roots(&all_steam_root_candidates()));
+    combined.extend(scan_epic_games_in_dir(Path::new(
         r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests",
     )));
-    push_unique(scan_gog_games());
+    combined.extend(scan_gog_games());
+    combined.extend(scan_battlenet_and_riot_games());
 
-    combined.sort_by(|a, b| {
-        b.last_updated
-            .cmp(&a.last_updated)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    combined
+    let mut deduped = dedupe_games_cross_launcher(combined);
+    sort_games_by_recent(&mut deduped);
+    deduped
 }
 
 pub fn pick_folder_dialog() -> Option<String> {
@@ -2028,7 +2826,8 @@ mod tests {
         assert_eq!(games[0].app_id, "2694490");
         assert_eq!(games[0].name, "Path of Exile 2");
         assert_eq!(games[0].target, "steam://rungameid/2694490");
-        assert_eq!(games[0].last_updated, 1_732_500_000);
+        assert_eq!(games[0].last_updated, 1_732_000_000);
+        assert_eq!(games[0].last_played, 1_732_500_000);
         assert!(games[0]
             .cover_data
             .as_deref()
@@ -2220,5 +3019,220 @@ mod tests {
             "",
             r"C:\SomeApp\data"
         ));
+    }
+
+    #[test]
+    fn recent_games_sorting_prefers_real_last_played_and_parses_localconfig_bnet_and_riot() {
+        // 1. Parse Steam localconfig.vdf LastPlayed timestamps
+        let local_vdf = r#"
+"UserLocalConfigStore"
+{
+    "Software"
+    {
+        "Valve"
+        {
+            "Steam"
+            {
+                "apps"
+                {
+                    "570"
+                    {
+                        "LastPlayed" "1733100000"
+                    }
+                    "730"
+                    {
+                        "LastPlayed" "0"
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+        let parsed = parse_steam_localconfig_last_played(local_vdf);
+        assert_eq!(parsed.get("570").copied(), Some(1_733_100_000));
+        assert_eq!(parsed.get("730"), None);
+
+        // 2. Background Steam patch (high last_updated, last_played=0) MUST NOT outrank actually played game
+        let mut list = vec![
+            SteamGame {
+                app_id: "patched".into(),
+                name: "Auto Patched Game".into(),
+                launcher: "Steam".into(),
+                target: "steam://rungameid/1".into(),
+                cover_data: None,
+                cover_path: None,
+                last_updated: 1_900_000_000,
+                last_played: 0,
+            },
+            SteamGame {
+                app_id: "played".into(),
+                name: "Actually Played Game".into(),
+                launcher: "Steam".into(),
+                target: "steam://rungameid/2".into(),
+                cover_data: None,
+                cover_path: None,
+                last_updated: 1_700_000_000,
+                last_played: 1_750_000_000,
+            },
+        ];
+        sort_games_by_recent(&mut list);
+        assert_eq!(list[0].app_id, "played");
+        assert_eq!(list[1].app_id, "patched");
+
+        // 3. Battle.net builder discovers Hearthstone & skips Battle.net launcher itself
+        assert!(build_battlenet_game_entry(
+            "Battle.net",
+            Some("Battle.net"),
+            Some("Blizzard Entertainment"),
+            None,
+            None,
+            0,
+            0
+        )
+        .is_none());
+        let hs = build_battlenet_game_entry(
+            "Hearthstone",
+            Some("Hearthstone"),
+            Some("Blizzard Entertainment"),
+            None,
+            None,
+            1_760_000_000,
+            1_750_000_000,
+        )
+        .expect("Hearthstone should be discovered");
+        assert_eq!(hs.app_id, "bnet:wtcg");
+        assert_eq!(hs.launcher, "Battle.net");
+        assert_eq!(hs.target, "battlenet://WTCG");
+        assert_eq!(hs.last_played, 1_760_000_000);
+
+        // 4. Riot Games builder discovers League of Legends & skips Riot Client / Vanguard
+        assert!(build_riot_game_entry(
+            "Riot Vanguard",
+            Some("Riot Vanguard"),
+            Some("Riot Games, Inc."),
+            None,
+            Some(r"C:\Riot Games\Riot Client\RiotClientServices.exe"),
+            None,
+            0,
+            0
+        )
+        .is_none());
+        let lol = build_riot_game_entry(
+            "Riot Game league_of_legends.live",
+            Some("League of Legends"),
+            Some("Riot Games, Inc."),
+            None,
+            Some(r"C:\Riot Games\Riot Client\RiotClientServices.exe"),
+            None,
+            1_765_000_000,
+            1_760_000_000,
+        )
+        .expect("League of Legends should be discovered");
+        assert_eq!(lol.app_id, "riot:league_of_legends");
+        assert_eq!(lol.launcher, "Riot Games");
+        assert!(lol.target.contains("--launch-product=league_of_legends"));
+        assert_eq!(lol.last_played, 1_765_000_000);
+
+        // 5. Diablo III vs Diablo II prefix ordering never misroutes Diablo III to OSI!
+        assert_eq!(battlenet_product_code_for_name("Diablo III"), Some("D3"));
+        assert_eq!(
+            battlenet_product_code_for_name("Diablo II: Resurrected"),
+            Some("OSI")
+        );
+        assert_eq!(battlenet_product_code_for_name("Diablo IV"), Some("Fen"));
+
+        // 6. Riot Metadata *.live/*.product_settings.yaml & Battle.net product.db fallback discovery
+        let tmp_base = std::env::temp_dir().join(format!("prismbar-bnet-riot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_base);
+        let meta_val = tmp_base.join("Metadata").join("valorant.live");
+        let val_install = tmp_base.join("VALORANT_install");
+        let wow_install = tmp_base.join("WoW_install");
+        fs::create_dir_all(&meta_val).unwrap();
+        fs::create_dir_all(&val_install).unwrap();
+        fs::create_dir_all(&wow_install).unwrap();
+        fs::write(
+            meta_val.join("valorant.live.product_settings.yaml"),
+            format!("product_install_full_path: \"{}\"\n", val_install.display()),
+        )
+        .unwrap();
+        let riot_found = scan_riot_metadata_games(
+            &tmp_base.join("Metadata"),
+            Some(r"C:\Riot Games\Riot Client\RiotClientServices.exe"),
+        );
+        assert_eq!(riot_found.len(), 1);
+        assert_eq!(riot_found[0].app_id, "riot:valorant");
+        assert_eq!(riot_found[0].name, "VALORANT");
+
+        let db_path = tmp_base.join("product.db");
+        let cyr_diablo = tmp_base.join("Игры").join("Diablo IV");
+        fs::create_dir_all(&cyr_diablo).unwrap();
+        let mut fake_pb = Vec::new();
+        fake_pb.extend_from_slice(&[0x0A, 0x03]);
+        fake_pb.extend_from_slice(b"wow");
+        fake_pb.extend_from_slice(&[0x00, 0x12, 0x20]);
+        fake_pb.extend_from_slice(wow_install.to_string_lossy().as_bytes());
+        fake_pb.extend_from_slice(&[0x00, 0x0A, 0x03]);
+        fake_pb.extend_from_slice(b"fen");
+        // Prefix Cyrillic UTF-8 install path with an invalid protobuf varint byte (0x8A)
+        fake_pb.extend_from_slice(&[0x00, 0x12, 0x8A]);
+        fake_pb.extend_from_slice(cyr_diablo.to_string_lossy().as_bytes());
+        fake_pb.push(0x00);
+        fs::write(&db_path, &fake_pb).unwrap();
+        let bnet_found = scan_battlenet_product_db(&db_path);
+        assert_eq!(bnet_found.len(), 2);
+        assert_eq!(bnet_found[0].app_id, "bnet:wow");
+        assert_eq!(bnet_found[0].target, "battlenet://WoW");
+        assert_eq!(bnet_found[1].app_id, "bnet:fen");
+        assert_eq!(bnet_found[1].target, "battlenet://Fen");
+
+        // 7. Steam-installed "Call of Duty" must NOT be registered as Battle.net and cross-launcher
+        //    duplicates collapse cleanly by normalized title!
+        assert!(build_battlenet_game_entry(
+            "Steam App 1938090",
+            Some("Call of Duty"),
+            Some("Activision"),
+            Some(r"C:\Program Files (x86)\Steam\steamapps\common\Call of Duty HQ"),
+            None,
+            0,
+            0
+        )
+        .is_none());
+        assert!(build_battlenet_game_entry(
+            "ThirdPartyCoD",
+            Some("Call of Duty"),
+            Some("Some Other Studio"),
+            Some(r"C:\Games\CoD"),
+            None,
+            0,
+            0
+        )
+        .is_none());
+        let deduped = dedupe_games_cross_launcher(vec![
+            SteamGame {
+                app_id: "1938090".into(),
+                name: "Call of Duty".into(),
+                launcher: "Steam".into(),
+                target: "steam://rungameid/1938090".into(),
+                cover_data: None,
+                cover_path: None,
+                last_updated: 100,
+                last_played: 500,
+            },
+            SteamGame {
+                app_id: "bnet:auks".into(),
+                name: "Call of Duty".into(),
+                launcher: "Battle.net".into(),
+                target: "battlenet://AUKS".into(),
+                cover_data: None,
+                cover_path: None,
+                last_updated: 200,
+                last_played: 600,
+            },
+        ]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].launcher, "Steam");
+        assert_eq!(deduped[0].last_played, 600);
+        let _ = fs::remove_dir_all(&tmp_base);
     }
 }

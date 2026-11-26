@@ -21,7 +21,6 @@ import {
   collectAppContextPids,
   computeCardOriginX,
   computeFlyoutCardHeight,
-  computeNextContextFocusIdx,
   computeTrayFlyoutHeight,
   computeWeatherTempBarRange,
   formatCityOptionSubtitle,
@@ -70,6 +69,7 @@ import {
   minimizeOtherWindows,
   onEvent,
   openTaskManager,
+  openTrayAppNativeMenu,
   refreshPeripheralBatteries,
   searchWeatherCities,
   seekMedia,
@@ -177,22 +177,9 @@ import {
   XIcon10,
 } from './Icons';
 import { ObsidianSlider } from './ObsidianSlider';
+import { UnifiedContextMenu, type UnifiedContextEntry } from './UnifiedContextMenu';
 
 const MAX_THUMB_CACHE_ENTRIES = 24;
-
-interface ContextActionEntry {
-  key: string;
-  label: string;
-  title?: string;
-  icon: React.ReactNode;
-  danger?: boolean;
-  onActivate: () => void;
-}
-
-type ContextBlock =
-  | { kind: 'subsec'; key: string; label: string }
-  | { kind: 'sep'; key: string }
-  | { kind: 'action'; entry: ContextActionEntry; actionIdx: number };
 
 function formatCompactNetworkLabel(net: NetworkInfo | null): string {
   if (!net) return 'Сеть';
@@ -333,7 +320,6 @@ export const FlyoutView: React.FC = () => {
   const [telemSnap, setTelemSnap] = useState<TelemetryState | null>(null);
   const [telemRefreshing, setTelemRefreshing] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [ctxFocusIdx, setCtxFocusIdx] = useState<number>(-1);
   const [startPowerOpen, setStartPowerOpen] = useState<boolean>(false);
   const [calDir, setCalDir] = useState<-1 | 0 | 1>(0);
   const [calView, setCalView] = useState<CalendarMonthRef>(() => {
@@ -366,8 +352,6 @@ export const FlyoutView: React.FC = () => {
   const weatherCityOpenRef = useRef<boolean>(false);
   const weatherCitySearchSeqRef = useRef<number>(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const ctxActionsRef = useRef<ContextActionEntry[]>([]);
-  const ctxFocusIdxRef = useRef<number>(-1);
   const seekSeqRef = useRef<number>(0);
   const audioDragLocksRef = useRef<Map<string, number>>(new Map());
   const draggingAudioKeysRef = useRef<Set<string>>(new Set());
@@ -388,7 +372,6 @@ export const FlyoutView: React.FC = () => {
   trayCtxItemRef.current = trayCtxItem;
   devMenuOpenRef.current = devMenuOpen;
   weatherCityOpenRef.current = weatherCityOpen;
-  ctxFocusIdxRef.current = ctxFocusIdx;
 
   const trayCtxPresence = useAnimatedPresence(Boolean(trayCtxItem), 95);
   const devMenuPresence = useAnimatedPresence(devMenuOpen, 95);
@@ -504,7 +487,6 @@ export const FlyoutView: React.FC = () => {
         setDevMenuOpen((prev) => (prev ? false : prev));
         setStartPowerOpen((prev) => (prev ? false : prev));
         setActionError((prev) => (prev === null ? prev : null));
-        setCtxFocusIdx((prev) => (prev === -1 ? prev : -1));
         setJumpList((prev) => (prev.length === 0 ? prev : []));
         if (!isAppContextKind(r.kind)) {
           setJumpListReady((prev) => (prev ? prev : true));
@@ -741,7 +723,7 @@ export const FlyoutView: React.FC = () => {
         animateSurfaceOut('flyout', hideGen, {
           durationMs: exitMotion.durationMs,
           offsetY: exitMotion.opacityOnly ? 0 : 6,
-          toScale: exitMotion.opacityOnly ? 1 : 0.975,
+          toScale: 1,
         }).catch(() => {});
 
         if (exitMotion.durationMs > 0 && el && typeof el.animate === 'function') {
@@ -760,7 +742,7 @@ export const FlyoutView: React.FC = () => {
             : el.animate(
                 [
                   { opacity: liveOpacity, transform: liveTransform },
-                  { opacity: 0, transform: 'translate3d(0, 6px, 0) scale(0.975)' },
+                  { opacity: 0, transform: 'translate3d(0, 6px, 0)' },
                 ],
                 {
                   duration: exitMotion.durationMs,
@@ -782,7 +764,6 @@ export const FlyoutView: React.FC = () => {
           setWeatherCityOpen(false);
           setActionError(null);
           setClosingHwnds({});
-          setCtxFocusIdx(-1);
           surfaceExitAck('flyout', hideGen).catch(() => {});
         }, exitMotion.durationMs);
       }),
@@ -804,7 +785,6 @@ export const FlyoutView: React.FC = () => {
         setWeatherCityOpen(false);
         setActionError(null);
         setClosingHwnds({});
-        setCtxFocusIdx(-1);
         setAnim((prev) => reduceFlyoutHideImmediate(prev));
       }),
       onEvent<AudioState>('audio-mixer-updated', (st) => {
@@ -867,6 +847,7 @@ export const FlyoutView: React.FC = () => {
     ];
 
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === 'Escape') {
         if (trayCtxItemRef.current) {
           e.preventDefault();
@@ -882,25 +863,6 @@ export const FlyoutView: React.FC = () => {
           ipc('close_flyout').catch(() => {});
         }
         return;
-      }
-
-      const kind = activeKindRef.current as FlyoutKind;
-      if (isAppContextKind(kind) || isBarContextKind(kind) || isStartContextKind(kind)) {
-        const actions = ctxActionsRef.current;
-        if (actions.length === 0) return;
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          setCtxFocusIdx((cur) => computeNextContextFocusIdx(cur, 1, actions.length));
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          setCtxFocusIdx((cur) => computeNextContextFocusIdx(cur, -1, actions.length));
-        } else if (e.key === 'Enter') {
-          const idx = ctxFocusIdxRef.current;
-          if (idx >= 0 && idx < actions.length) {
-            e.preventDefault();
-            actions[idx].onActivate();
-          }
-        }
       }
     };
 
@@ -983,8 +945,8 @@ export const FlyoutView: React.FC = () => {
 
           animateSurfaceIn('flyout', gen, {
             durationMs: enterMotion.durationMs,
-            offsetY: enterMotion.opacityOnly ? 0 : 10,
-            fromScale: enterMotion.opacityOnly ? 1 : 0.97,
+            offsetY: enterMotion.opacityOnly ? 0 : 8,
+            fromScale: 1,
           }).catch(() => {});
 
           if (enterMotion.durationMs === 0 || !el || typeof el.animate !== 'function') {
@@ -1013,8 +975,8 @@ export const FlyoutView: React.FC = () => {
           } else {
             const transformAnim = el.animate(
               [
-                { transform: 'translate3d(0, 10px, 0) scale(0.97)' },
-                { transform: 'translate3d(0, 0, 0) scale(1)' },
+                { transform: 'translate3d(0, 8px, 0)' },
+                { transform: 'translate3d(0, 0, 0)' },
               ],
               {
                 duration: enterMotion.durationMs,
@@ -1339,10 +1301,11 @@ export const FlyoutView: React.FC = () => {
     telemSnap?.disks?.length,
   ]);
 
-  // Dynamic compact tray height (128px min normally, smoothly expands to 184px+ ONLY while tray right-click menu is open)
+  // Dynamic compact tray height (128px min normally; stays expanded across the full closing
+  // animation via `trayCtxPresence.mounted` so bottom items never clip while fading out)
   useEffect(() => {
     if (!req || req.kind !== 'tray' || anim.phase !== 'open') return;
-    const ctxOpen = Boolean(trayCtxItem);
+    const ctxOpen = trayCtxPresence.mounted;
     let targetH = computeTrayFlyoutHeight(trayApps.length, ctxOpen);
     if (ctxOpen && cardRef.current) {
       const sheet = cardRef.current.querySelector<HTMLElement>('.tray-ctx-sheet');
@@ -1354,7 +1317,7 @@ export const FlyoutView: React.FC = () => {
       lastResizedHeightRef.current = targetH;
       ipc('resize_flyout', { width: TRAY_CARD_WIDTH, height: targetH }).catch(() => {});
     }
-  }, [req?.kind, anim.phase, anim.renderSeq, trayApps.length, trayCtxItem, actionError]);
+  }, [req?.kind, anim.phase, anim.renderSeq, trayApps.length, trayCtxPresence.mounted, actionError]);
 
   const isCalendarOpen = anim.phase !== 'closed' && anim.req?.kind === 'calendar';
   const today = useMemo(() => new Date(), [anim.renderSeq]);
@@ -1375,9 +1338,6 @@ export const FlyoutView: React.FC = () => {
     }
     return m;
   }, [peaks]);
-
-  // Clear context keyboard action list unless rendering a context menu
-  ctxActionsRef.current = [];
 
   if (!req || anim.phase === 'closed') return null;
 
@@ -1403,12 +1363,102 @@ export const FlyoutView: React.FC = () => {
       .catch((err) => setActionError(formatIpcError(err)));
   };
 
-  // 1. COMPACT 6-COLUMN TRAY OVERFLOW (^) — ZERO JUMPING / HIDE FROM LIST
+  // 1. COMPACT 6-COLUMN TRAY OVERFLOW (^) — NATIVE APP MENU + UNIFIED CONTEXT SHEET
   if (req.kind === 'tray') {
     const headerLabel = formatTrayHeaderLabel(trayHover, trayApps.length);
     const activeCtxTray = trayCtxItem ?? lastTrayCtxRef.current;
 
-    const trayCardStyle: React.CSSProperties | undefined = trayCtxItem
+    const triggerNativeTrayMenu = (item: TrayAppItem) => {
+      setActionError(null);
+      openTrayAppNativeMenu({
+        name: item.name,
+        initialTooltip: item.initialTooltip ?? null,
+        exePath: item.exePath ?? '',
+        pid: item.pid ?? 0,
+      })
+        .then(() => {
+          setTrayCtxItem(null);
+        })
+        .catch((err) => {
+          setTrayCtxItem(item);
+          setActionError(formatIpcError(err));
+        });
+    };
+
+    const trayCtxEntries: UnifiedContextEntry[] = activeCtxTray
+      ? [
+          {
+            kind: 'item',
+            id: 'native-menu',
+            label: 'Меню приложения',
+            hint: 'Shift+ПКМ',
+            icon: <NativeTrayIcon className="ic14" />,
+            onSelect: () => triggerNativeTrayMenu(activeCtxTray),
+          },
+          {
+            kind: 'item',
+            id: 'open',
+            label: 'Открыть',
+            icon: <ExternalWindowIcon />,
+            onSelect: () => {
+              setActionError(null);
+              ipc('activate_tray_app', {
+                hwnd: activeCtxTray.hwnd ?? null,
+                exePath: activeCtxTray.exePath,
+              }).catch((err) => setActionError(formatIpcError(err)));
+            },
+          },
+          ...(canOpenFileLocation(activeCtxTray.exePath)
+            ? [
+                {
+                  kind: 'item' as const,
+                  id: 'open-location',
+                  label: 'Открыть расположение',
+                  icon: <FolderSvg className="ic14" />,
+                  onSelect: () =>
+                    runActionAndClose(ipc('open_location', { path: activeCtxTray.exePath })),
+                },
+              ]
+            : []),
+          {
+            kind: 'item',
+            id: 'hide',
+            label: 'Скрыть из списка',
+            icon: <EyeOffIcon className="ic14" />,
+            onSelect: () => {
+              setActionError(null);
+              const hideKey = resolveTrayHideKey(activeCtxTray);
+              hideTrayApp(hideKey)
+                .then(() => {
+                  setTrayApps((prev) => prev.filter((x) => x.id !== activeCtxTray.id));
+                  setTrayCtxItem(null);
+                })
+                .catch((err) => setActionError(formatIpcError(err)));
+            },
+          },
+          { kind: 'separator', id: 'sep-kill' },
+          {
+            kind: 'item',
+            id: 'kill',
+            label: 'Завершить задачу',
+            icon: <KillIcon />,
+            danger: true,
+            onSelect: () => {
+              setActionError(null);
+              const pids =
+                activeCtxTray.allPids.length > 0 ? activeCtxTray.allPids : [activeCtxTray.pid];
+              ipc('end_tray_app_task', { pids })
+                .then(() => {
+                  setTrayApps((prev) => prev.filter((x) => x.id !== activeCtxTray.id));
+                  setTrayCtxItem(null);
+                })
+                .catch((err) => setActionError(formatIpcError(err)));
+            },
+          },
+        ]
+      : [];
+
+    const trayCardStyle: React.CSSProperties | undefined = trayCtxPresence.mounted
       ? { ...cardOriginStyle, minHeight: TRAY_CTX_OPEN_MIN_HEIGHT }
       : cardOriginStyle;
 
@@ -1464,6 +1514,10 @@ export const FlyoutView: React.FC = () => {
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      if (e.shiftKey) {
+                        triggerNativeTrayMenu(t);
+                        return;
+                      }
                       setActionError(null);
                       setTrayCtxItem(t);
                     }}
@@ -1489,105 +1543,31 @@ export const FlyoutView: React.FC = () => {
               }}
             >
               <div className="tray-ctx-sheet" onClick={(e) => e.stopPropagation()}>
-                <div className="tray-ctx-head">
-                  <span className="ctx-sec" style={{ padding: 0 }}>{activeCtxTray.name}</span>
-                  <button
-                    type="button"
-                    className="tray-ctx-close"
-                    title="Закрыть меню"
-                    onClick={() => {
-                      setActionError(null);
-                      setTrayCtxItem(null);
-                    }}
-                  >
-                    <XIcon10 />
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  className="ctx-item"
-                  onClick={() => {
-                    setActionError(null);
-                    ipc('activate_tray_app', {
-                      hwnd: activeCtxTray.hwnd ?? null,
-                      exePath: activeCtxTray.exePath,
-                    }).catch((err) => setActionError(formatIpcError(err)));
-                  }}
-                >
-                  <ExternalWindowIcon />
-                  <span className="ctx-item-label">Открыть</span>
-                </button>
-
-                {canOpenFileLocation(activeCtxTray.exePath) && (
-                  <button
-                    type="button"
-                    className="ctx-item"
-                    onClick={() =>
-                      runActionAndClose(ipc('open_location', { path: activeCtxTray.exePath }))
-                    }
-                  >
-                    <FolderSvg className="ic14" />
-                    <span className="ctx-item-label">Открыть расположение</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="ctx-item"
-                  onClick={() => {
-                    setActionError(null);
-                    const hideKey = resolveTrayHideKey(activeCtxTray);
-                    hideTrayApp(hideKey)
-                      .then(() => {
-                        setTrayApps((prev) => {
-                          const next = prev.filter((x) => x.id !== activeCtxTray.id);
-                          const nextH = computeTrayFlyoutHeight(next.length);
-                          lastResizedHeightRef.current = nextH;
-                          ipc('resize_flyout', { width: TRAY_CARD_WIDTH, height: nextH }).catch(() => {});
-                          return next;
-                        });
+                <UnifiedContextMenu
+                  mode="embedded"
+                  resetKey={activeCtxTray.id}
+                  header={activeCtxTray.name}
+                  headerRight={
+                    <button
+                      type="button"
+                      className="tray-ctx-close"
+                      title="Закрыть меню"
+                      onClick={() => {
+                        setActionError(null);
                         setTrayCtxItem(null);
-                      })
-                      .catch((err) => setActionError(formatIpcError(err)));
-                  }}
-                >
-                  <EyeOffIcon className="ic14" />
-                  <span className="ctx-item-label">Скрыть из списка</span>
-                </button>
-
-                <div className="ctx-sep" />
-
-                <button
-                  type="button"
-                  className="ctx-item danger"
-                  onClick={() => {
+                      }}
+                    >
+                      <XIcon10 />
+                    </button>
+                  }
+                  entries={trayCtxEntries}
+                  error={actionError}
+                  keyboardEnabled={Boolean(trayCtxItem)}
+                  onClose={() => {
                     setActionError(null);
-                    const pids =
-                      activeCtxTray.allPids.length > 0 ? activeCtxTray.allPids : [activeCtxTray.pid];
-                    ipc('end_tray_app_task', { pids })
-                      .then(() => {
-                        setTrayApps((prev) => {
-                          const next = prev.filter((x) => x.id !== activeCtxTray.id);
-                          const nextH = computeTrayFlyoutHeight(next.length);
-                          lastResizedHeightRef.current = nextH;
-                          ipc('resize_flyout', { width: TRAY_CARD_WIDTH, height: nextH }).catch(() => {});
-                          return next;
-                        });
-                        setTrayCtxItem(null);
-                      })
-                      .catch((err) => setActionError(formatIpcError(err)));
+                    setTrayCtxItem(null);
                   }}
-                >
-                  <KillIcon />
-                  <span className="ctx-item-label">Завершить задачу</span>
-                </button>
-
-                {actionError && (
-                  <div className="ctx-err" role="alert">
-                    {actionError}
-                  </div>
-                )}
+                />
               </div>
             </div>
           )}
@@ -3229,23 +3209,20 @@ export const FlyoutView: React.FC = () => {
     const recents = jumpList.filter((i) => i.kind === 'recent');
     const hasPinSection = Boolean((p.pinned && p.pinId) || launchTarget);
 
-    const blocks: ContextBlock[] = [];
-    const actions: ContextActionEntry[] = [];
-    const pushAction = (entry: ContextActionEntry) => {
-      const actionIdx = actions.length;
-      actions.push(entry);
-      blocks.push({ kind: 'action', entry, actionIdx });
-    };
+    const entries: UnifiedContextEntry[] = [];
+    let hasActions = false;
 
     if (tasks.length > 0) {
-      blocks.push({ kind: 'subsec', key: 'sub-tasks', label: 'Задачи' });
+      entries.push({ kind: 'label', id: 'sub-tasks', text: 'Задачи', variant: 'sub' });
       tasks.forEach((item, idx) => {
-        pushAction({
-          key: `task-${idx}-${item.title}`,
+        hasActions = true;
+        entries.push({
+          kind: 'item',
+          id: `task-${idx}-${item.title}`,
           label: item.title,
           title: item.title,
           icon: <ExternalWindowIcon />,
-          onActivate: () =>
+          onSelect: () =>
             runActionAndClose(
               ipc('launch_item', {
                 target: item.target,
@@ -3259,14 +3236,16 @@ export const FlyoutView: React.FC = () => {
     }
 
     if (recents.length > 0) {
-      blocks.push({ kind: 'subsec', key: 'sub-recents', label: 'Недавние' });
+      entries.push({ kind: 'label', id: 'sub-recents', text: 'Недавние', variant: 'sub' });
       recents.forEach((item, idx) => {
-        pushAction({
-          key: `recent-${idx}-${item.target}`,
+        hasActions = true;
+        entries.push({
+          kind: 'item',
+          id: `recent-${idx}-${item.target}`,
           label: item.title,
           title: item.target,
           icon: <ClockRecentIcon />,
-          onActivate: () =>
+          onSelect: () =>
             runActionAndClose(
               ipc('launch_item', {
                 target: item.target,
@@ -3280,15 +3259,17 @@ export const FlyoutView: React.FC = () => {
     }
 
     if (jumpList.length > 0 && (launchTarget || showAdmin || showLocation)) {
-      blocks.push({ kind: 'sep', key: 'sep-jump' });
+      entries.push({ kind: 'separator', id: 'sep-jump' });
     }
 
     if (launchTarget) {
-      pushAction({
-        key: 'open-app',
+      hasActions = true;
+      entries.push({
+        kind: 'item',
+        id: 'open-app',
         label: 'Открыть',
         icon: <PlaySmallIcon className="ic14" />,
-        onActivate: () =>
+        onSelect: () =>
           runActionAndClose(
             primaryWin
               ? ipc('focus_window', { hwnd: primaryWin.hwnd, toggleMinimize: false })
@@ -3305,22 +3286,25 @@ export const FlyoutView: React.FC = () => {
           ),
       });
       if (!isPrismBarShellWindow) {
-        pushAction({
-          key: 'new-window',
+        entries.push({
+          kind: 'item',
+          id: 'new-window',
           label: 'Новое окно',
           icon: <ExternalWindowIcon />,
-          onActivate: () =>
+          onSelect: () =>
             runActionAndClose(launchNewWindow(launchTarget, p.args ?? null, false)),
         });
       }
     }
 
     if (showAdmin) {
-      pushAction({
-        key: 'run-admin',
+      hasActions = true;
+      entries.push({
+        kind: 'item',
+        id: 'run-admin',
         label: 'Запустить от имени администратора',
         icon: <ShieldIcon />,
-        onActivate: () =>
+        onSelect: () =>
           runActionAndClose(
             ipc('launch_item', {
               target: p.target,
@@ -3333,11 +3317,13 @@ export const FlyoutView: React.FC = () => {
     }
 
     if (showLocation) {
-      pushAction({
-        key: 'open-location',
+      hasActions = true;
+      entries.push({
+        kind: 'item',
+        id: 'open-location',
         label: 'Открыть расположение файла',
         icon: <FolderSvg className="ic14" />,
-        onActivate: () => runActionAndClose(ipc('open_location', { path: p.target })),
+        onSelect: () => runActionAndClose(ipc('open_location', { path: p.target })),
       });
     }
 
@@ -3350,23 +3336,27 @@ export const FlyoutView: React.FC = () => {
         hasPinSection,
       })
     ) {
-      blocks.push({ kind: 'sep', key: 'sep-pin' });
+      entries.push({ kind: 'separator', id: 'sep-pin' });
     }
 
     if (p.pinned && p.pinId) {
-      pushAction({
-        key: 'unpin',
+      hasActions = true;
+      entries.push({
+        kind: 'item',
+        id: 'unpin',
         label: isSecondaryMonitor ? 'Открепить с основной панели' : 'Открепить с панели',
         icon: <UnpinIcon />,
-        onActivate: () =>
+        onSelect: () =>
           runActionAndClose(ipc('remove_pin', { space: 'taskbar', itemId: p.pinId })),
       });
     } else if (launchTarget) {
-      pushAction({
-        key: 'pin',
+      hasActions = true;
+      entries.push({
+        kind: 'item',
+        id: 'pin',
         label: isSecondaryMonitor ? 'Закрепить на основной панели' : 'Закрепить на панели',
         icon: <PinIcon />,
-        onActivate: () =>
+        onSelect: () =>
           runActionAndClose(
             ipc('add_pin', {
               space: 'taskbar',
@@ -3377,32 +3367,35 @@ export const FlyoutView: React.FC = () => {
     }
 
     if (p.windows.length > 0 && primaryWin) {
-      if (actions.length > 0) {
-        blocks.push({ kind: 'sep', key: 'sep-win-prod' });
+      if (hasActions) {
+        entries.push({ kind: 'separator', id: 'sep-win-prod' });
       }
-      pushAction({
-        key: 'toggle-topmost',
+      entries.push({
+        kind: 'item',
+        id: 'toggle-topmost',
         label: primaryWin.isTopmost ? 'Убрать поверх всех окон' : 'Поверх всех окон',
         icon: <TopmostIcon active={Boolean(primaryWin.isTopmost)} />,
-        onActivate: () => runActionAndClose(toggleWindowTopmost(primaryWin.hwnd)),
+        onSelect: () => runActionAndClose(toggleWindowTopmost(primaryWin.hwnd)),
       });
-      pushAction({
-        key: 'minimize-others',
+      entries.push({
+        kind: 'item',
+        id: 'minimize-others',
         label: 'Свернуть остальные',
         icon: <MinimizeOthersIcon />,
-        onActivate: () => runActionAndClose(minimizeOtherWindows(primaryWin.hwnd)),
+        onSelect: () => runActionAndClose(minimizeOtherWindows(primaryWin.hwnd)),
       });
 
-      blocks.push({ kind: 'sep', key: 'sep-close' });
+      entries.push({ kind: 'separator', id: 'sep-close' });
 
-      pushAction({
-        key: 'close-windows',
+      entries.push({
+        kind: 'item',
+        id: 'close-windows',
         label:
           p.windows.length > 1
             ? `Закрыть все окна (${p.windows.length})`
             : 'Закрыть окно',
         icon: <CloseWindowIcon />,
-        onActivate: () => {
+        onSelect: () => {
           p.windows.forEach((w) => {
             ipc('close_window_hwnd', { hwnd: w.hwnd }).catch(() => {});
           });
@@ -3411,17 +3404,16 @@ export const FlyoutView: React.FC = () => {
       });
 
       if (allPids.length > 0) {
-        pushAction({
-          key: 'kill-group',
+        entries.push({
+          kind: 'item',
+          id: 'kill-group',
           label: 'Завершить задачу',
           icon: <KillIcon />,
           danger: true,
-          onActivate: () => runActionAndClose(ipc('kill_process_group', { pids: allPids })),
+          onSelect: () => runActionAndClose(ipc('kill_process_group', { pids: allPids })),
         });
       }
     }
-
-    ctxActionsRef.current = actions;
 
     return (
       <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
@@ -3432,89 +3424,61 @@ export const FlyoutView: React.FC = () => {
           data-phase={dataPhase}
           data-enter-ready={enterReady ? 'true' : 'false'}
           style={cardOriginStyle}
-          role="menu"
         >
-          <div className="ctx-sec">{p.name}</div>
-
-          <div className="ctx-scroll">
-            {blocks.map((block) => {
-              if (block.kind === 'subsec') {
-                return (
-                  <div key={block.key} className="ctx-subsec">
-                    {block.label}
-                  </div>
-                );
-              }
-              if (block.kind === 'sep') {
-                return <div key={block.key} className="ctx-sep" />;
-              }
-              const { entry, actionIdx } = block;
-              return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  role="menuitem"
-                  className={`ctx-item ${entry.danger ? 'danger' : ''} ${ctxFocusIdx === actionIdx ? 'focused' : ''}`}
-                  title={entry.title}
-                  onMouseEnter={() => setCtxFocusIdx(actionIdx)}
-                  onClick={entry.onActivate}
-                >
-                  {entry.icon}
-                  <span className="ctx-item-label">{entry.label}</span>
-                </button>
-              );
-            })}
-
-            {actionError && (
-              <div className="ctx-err" role="alert">
-                {actionError}
-              </div>
-            )}
-          </div>
+          <UnifiedContextMenu
+            mode="embedded"
+            header={p.name}
+            entries={entries}
+            error={actionError}
+            onClose={close}
+          />
         </div>
       </div>
     );
   }
 
-  // 7. RIGHT-CLICK ON EMPTY TASKBAR (WITH KEYBOARD NAVIGATION)
+  // 7. RIGHT-CLICK ON EMPTY TASKBAR (UNIFIED CONTEXT MENU)
   if (isBarContextKind(req.kind)) {
     const p = req.payload as BarContextPayload;
     const isEdge = p.barMode === 'edge';
     const nextMode = isEdge ? 'dock' : 'edge';
 
-    const barActions: ContextActionEntry[] = [
+    const barEntries: UnifiedContextEntry[] = [
       {
-        key: 'taskmgr',
+        kind: 'item',
+        id: 'taskmgr',
         label: 'Диспетчер задач',
         icon: <TaskmgrIcon />,
-        onActivate: () => runActionAndClose(openTaskManager('processes')),
+        onSelect: () => runActionAndClose(openTaskManager('processes')),
       },
       {
-        key: 'bar-mode',
+        kind: 'item',
+        id: 'bar-mode',
         label: isEdge ? 'Переключить: Парящий док' : 'Переключить: Во всю ширину',
         icon: <LayoutBarIcon />,
-        onActivate: () => runActionAndClose(ipc('set_bar_mode', { mode: nextMode })),
+        onSelect: () => runActionAndClose(ipc('set_bar_mode', { mode: nextMode })),
       },
       {
-        key: 'settings',
+        kind: 'item',
+        id: 'settings',
         label: 'Настройки PrismBar',
         icon: <SettingsGearIcon />,
-        onActivate: () => {
+        onSelect: () => {
           ipc('open_start_settings').catch(() => {});
         },
       },
+      { kind: 'separator', id: 'sep-restore' },
       {
-        key: 'restore-windows',
+        kind: 'item',
+        id: 'restore-windows',
         label: 'Вернуть панель Windows',
         icon: <KillIcon />,
         danger: true,
-        onActivate: () => {
+        onSelect: () => {
           ipc('restore_windows_taskbar_and_exit').catch(() => {});
         },
       },
     ];
-
-    ctxActionsRef.current = barActions;
 
     return (
       <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
@@ -3525,44 +3489,14 @@ export const FlyoutView: React.FC = () => {
           data-phase={dataPhase}
           data-enter-ready={enterReady ? 'true' : 'false'}
           style={cardOriginStyle}
-          role="menu"
         >
-          <div className="ctx-sec">Панель задач</div>
-
-          <div className="ctx-scroll">
-            {barActions.slice(0, 3).map((entry, idx) => (
-              <button
-                key={entry.key}
-                type="button"
-                role="menuitem"
-                className={`ctx-item ${ctxFocusIdx === idx ? 'focused' : ''}`}
-                onMouseEnter={() => setCtxFocusIdx(idx)}
-                onClick={entry.onActivate}
-              >
-                {entry.icon}
-                <span className="ctx-item-label">{entry.label}</span>
-              </button>
-            ))}
-
-            <div className="ctx-sep" />
-
-            <button
-              type="button"
-              role="menuitem"
-              className={`ctx-item danger ${ctxFocusIdx === 3 ? 'focused' : ''}`}
-              onMouseEnter={() => setCtxFocusIdx(3)}
-              onClick={barActions[3].onActivate}
-            >
-              {barActions[3].icon}
-              <span className="ctx-item-label">{barActions[3].label}</span>
-            </button>
-
-            {actionError && (
-              <div className="ctx-err" role="alert">
-                {actionError}
-              </div>
-            )}
-          </div>
+          <UnifiedContextMenu
+            mode="embedded"
+            header="Панель задач"
+            entries={barEntries}
+            error={actionError}
+            onClose={close}
+          />
         </div>
       </div>
     );
@@ -3577,142 +3511,70 @@ export const FlyoutView: React.FC = () => {
       });
     };
 
-    const systemGroup: ContextActionEntry[] = [
+    const powerSubActions: Array<{
+      id: string;
+      label: string;
+      icon: React.ReactNode;
+      danger?: boolean;
+      onSelect: () => void;
+    }> = [
+      { id: 'lock', label: 'Блок', icon: <LockIcon />, onSelect: () => triggerWinX('lock') },
+      { id: 'sleep', label: 'Сон', icon: <SleepIcon />, onSelect: () => triggerWinX('sleep') },
+      { id: 'reboot', label: 'Рестарт', icon: <RebootIcon />, onSelect: () => triggerWinX('reboot') },
       {
-        key: 'apps',
-        label: 'Установленные приложения',
-        icon: <AppsGridIcon />,
-        onActivate: () => triggerWinX('apps'),
-      },
-      {
-        key: 'system',
-        label: 'Система',
-        icon: <LayoutBarIcon />,
-        onActivate: () => triggerWinX('system'),
-      },
-      {
-        key: 'device_manager',
-        label: 'Диспетчер устройств',
-        icon: <SettingsGearIcon />,
-        onActivate: () => triggerWinX('device_manager'),
-      },
-      {
-        key: 'disk_management',
-        label: 'Управление дисками',
-        icon: <DiskIcon />,
-        onActivate: () => triggerWinX('disk_management'),
-      },
-      {
-        key: 'computer_management',
-        label: 'Управление компьютером',
-        icon: <TaskmgrIcon />,
-        onActivate: () => triggerWinX('computer_management'),
-      },
-      {
-        key: 'event_viewer',
-        label: 'Просмотр событий',
-        icon: <ClockRecentIcon />,
-        onActivate: () => triggerWinX('event_viewer'),
-      },
-      {
-        key: 'network_connections',
-        label: 'Сетевые подключения',
-        icon: <EthernetIcon />,
-        onActivate: () => triggerWinX('network_connections'),
-      },
-    ];
-
-    const toolsGroup: ContextActionEntry[] = [
-      {
-        key: 'terminal',
-        label: 'Терминал',
-        icon: <TerminalIcon />,
-        onActivate: () => triggerWinX('terminal'),
-      },
-      {
-        key: 'terminal_admin',
-        label: 'Терминал (Администратор)',
-        icon: <ShieldIcon />,
-        onActivate: () => triggerWinX('terminal_admin'),
-      },
-      {
-        key: 'task_manager',
-        label: 'Диспетчер задач',
-        icon: <TaskmgrIcon />,
-        onActivate: () => triggerWinX('task_manager'),
-      },
-      {
-        key: 'settings',
-        label: 'Параметры',
-        icon: <SettingsGearIcon />,
-        onActivate: () => triggerWinX('settings'),
-      },
-      {
-        key: 'explorer',
-        label: 'Проводник',
-        icon: <FolderSvg />,
-        onActivate: () => triggerWinX('explorer'),
-      },
-      {
-        key: 'run',
-        label: 'Выполнить',
-        icon: <ExternalWindowIcon />,
-        onActivate: () => triggerWinX('run'),
-      },
-    ];
-
-    const powerSubActions: ContextActionEntry[] = [
-      {
-        key: 'lock',
-        label: 'Блок',
-        icon: <LockIcon />,
-        onActivate: () => triggerWinX('lock'),
-      },
-      {
-        key: 'sleep',
-        label: 'Сон',
-        icon: <SleepIcon />,
-        onActivate: () => triggerWinX('sleep'),
-      },
-      {
-        key: 'reboot',
-        label: 'Рестарт',
-        icon: <RebootIcon />,
-        onActivate: () => triggerWinX('reboot'),
-      },
-      {
-        key: 'shutdown',
+        id: 'shutdown',
         label: 'Выкл',
         icon: <PowerIcon />,
         danger: true,
-        onActivate: () => triggerWinX('shutdown'),
+        onSelect: () => triggerWinX('shutdown'),
       },
     ];
 
-    const desktopEntry: ContextActionEntry = {
-      key: 'desktop',
-      label: 'Рабочий стол',
-      icon: <MinimizeOthersIcon />,
-      onActivate: () => triggerWinX('desktop'),
-    };
-    const powerToggleEntry: ContextActionEntry = {
-      key: 'power-toggle',
-      label: 'Завершение работы',
-      icon: <PowerIcon />,
-      onActivate: () => setStartPowerOpen(true),
-    };
-
-    const allStartActions: ContextActionEntry[] = [
-      ...systemGroup,
-      ...toolsGroup,
-      desktopEntry,
-      ...(startPowerOpen ? powerSubActions : [powerToggleEntry]),
+    const startEntries: UnifiedContextEntry[] = [
+      { kind: 'item', id: 'apps', label: 'Установленные приложения', icon: <AppsGridIcon />, onSelect: () => triggerWinX('apps') },
+      { kind: 'item', id: 'system', label: 'Система', icon: <LayoutBarIcon />, onSelect: () => triggerWinX('system') },
+      { kind: 'item', id: 'device_manager', label: 'Диспетчер устройств', icon: <SettingsGearIcon />, onSelect: () => triggerWinX('device_manager') },
+      { kind: 'item', id: 'disk_management', label: 'Управление дисками', icon: <DiskIcon />, onSelect: () => triggerWinX('disk_management') },
+      { kind: 'item', id: 'computer_management', label: 'Управление компьютером', icon: <TaskmgrIcon />, onSelect: () => triggerWinX('computer_management') },
+      { kind: 'item', id: 'event_viewer', label: 'Просмотр событий', icon: <ClockRecentIcon />, onSelect: () => triggerWinX('event_viewer') },
+      { kind: 'item', id: 'network_connections', label: 'Сетевые подключения', icon: <EthernetIcon />, onSelect: () => triggerWinX('network_connections') },
+      { kind: 'separator', id: 'sep-tools' },
+      { kind: 'item', id: 'terminal', label: 'Терминал', icon: <TerminalIcon />, onSelect: () => triggerWinX('terminal') },
+      { kind: 'item', id: 'terminal_admin', label: 'Терминал (Администратор)', icon: <ShieldIcon />, onSelect: () => triggerWinX('terminal_admin') },
+      { kind: 'item', id: 'task_manager', label: 'Диспетчер задач', icon: <TaskmgrIcon />, onSelect: () => triggerWinX('task_manager') },
+      { kind: 'item', id: 'settings', label: 'Параметры', icon: <SettingsGearIcon />, onSelect: () => triggerWinX('settings') },
+      { kind: 'item', id: 'explorer', label: 'Проводник', icon: <FolderSvg />, onSelect: () => triggerWinX('explorer') },
+      { kind: 'item', id: 'run', label: 'Выполнить', icon: <ExternalWindowIcon />, onSelect: () => triggerWinX('run') },
+      { kind: 'separator', id: 'sep-desktop' },
+      { kind: 'item', id: 'desktop', label: 'Рабочий стол', icon: <MinimizeOthersIcon />, onSelect: () => triggerWinX('desktop') },
+      ...(!startPowerOpen
+        ? [
+            {
+              kind: 'item' as const,
+              id: 'power-toggle',
+              label: 'Завершение работы',
+              icon: <PowerIcon />,
+              chevron: true,
+              onSelect: () => setStartPowerOpen(true),
+            },
+          ]
+        : [
+            {
+              kind: 'row' as const,
+              id: 'power-bar',
+              ariaLabel: 'Питание',
+              items: powerSubActions.map((entry) => ({
+                kind: 'item' as const,
+                id: entry.id,
+                label: entry.label,
+                icon: entry.icon,
+                danger: entry.danger,
+                onSelect: entry.onSelect,
+              })),
+              onBack: () => setStartPowerOpen(false),
+            },
+          ]),
     ];
-    ctxActionsRef.current = allStartActions;
-
-    const toolsOffset = systemGroup.length;
-    const desktopIdx = toolsOffset + toolsGroup.length;
-    const powerRowOffset = desktopIdx + 1;
 
     return (
       <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
@@ -3723,112 +3585,20 @@ export const FlyoutView: React.FC = () => {
           data-phase={dataPhase}
           data-enter-ready={enterReady ? 'true' : 'false'}
           style={cardOriginStyle}
-          role="menu"
         >
-          <div className="ctx-sec">Меню системы</div>
-
-          <div className="ctx-scroll">
-            {systemGroup.map((entry, idx) => (
-              <button
-                key={entry.key}
-                type="button"
-                role="menuitem"
-                className={`ctx-item ${ctxFocusIdx === idx ? 'focused' : ''}`}
-                onMouseEnter={() => setCtxFocusIdx(idx)}
-                onClick={entry.onActivate}
-              >
-                {entry.icon}
-                <span className="ctx-item-label">{entry.label}</span>
-              </button>
-            ))}
-
-            <div className="ctx-sep" />
-
-            {toolsGroup.map((entry, i) => {
-              const idx = toolsOffset + i;
-              return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  role="menuitem"
-                  className={`ctx-item ${ctxFocusIdx === idx ? 'focused' : ''}`}
-                  onMouseEnter={() => setCtxFocusIdx(idx)}
-                  onClick={entry.onActivate}
-                >
-                  {entry.icon}
-                  <span className="ctx-item-label">{entry.label}</span>
-                </button>
-              );
-            })}
-
-            <div className="ctx-sep" />
-
-            <button
-              type="button"
-              role="menuitem"
-              className={`ctx-item ${ctxFocusIdx === desktopIdx ? 'focused' : ''}`}
-              onMouseEnter={() => setCtxFocusIdx(desktopIdx)}
-              onClick={desktopEntry.onActivate}
-            >
-              {desktopEntry.icon}
-              <span className="ctx-item-label">{desktopEntry.label}</span>
-            </button>
-
-            <div className="ctx-power-slot">
-              {!startPowerOpen ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  aria-expanded={false}
-                  className={`ctx-item ${ctxFocusIdx === powerRowOffset ? 'focused' : ''}`}
-                  onMouseEnter={() => setCtxFocusIdx(powerRowOffset)}
-                  onClick={powerToggleEntry.onActivate}
-                >
-                  {powerToggleEntry.icon}
-                  <span className="ctx-item-label">{powerToggleEntry.label}</span>
-                  <span className="ctx-item-chevron" aria-hidden="true">
-                    <ChevronRightIcon />
-                  </span>
-                </button>
-              ) : (
-                <div className="ctx-power-bar" role="group" aria-label="Питание">
-                  {powerSubActions.map((entry, i) => {
-                    const idx = powerRowOffset + i;
-                    return (
-                      <button
-                        key={entry.key}
-                        type="button"
-                        role="menuitem"
-                        className={`ctx-power-pill ${entry.danger ? 'danger' : ''} ${ctxFocusIdx === idx ? 'focused' : ''}`.trim()}
-                        onMouseEnter={() => setCtxFocusIdx(idx)}
-                        onClick={entry.onActivate}
-                      >
-                        {entry.icon}
-                        <span>{entry.label}</span>
-                      </button>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    className="ctx-power-back"
-                    aria-label="Назад"
-                    onClick={() => {
-                      setStartPowerOpen(false);
-                      setCtxFocusIdx(powerRowOffset);
-                    }}
-                  >
-                    <XIcon10 />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {actionError && (
-              <div className="ctx-err" role="alert">
-                {actionError}
-              </div>
-            )}
-          </div>
+          <UnifiedContextMenu
+            mode="embedded"
+            header="Меню системы"
+            entries={startEntries}
+            error={actionError}
+            onClose={() => {
+              if (startPowerOpen) {
+                setStartPowerOpen(false);
+              } else {
+                close();
+              }
+            }}
+          />
         </div>
       </div>
     );

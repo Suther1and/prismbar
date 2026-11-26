@@ -8506,9 +8506,53 @@ fn get_indexed_files(state: State<AppState>) -> Vec<IndexedFile> {
     lock_unpoisoned(&state.indexed_files).clone()
 }
 
+fn normalize_game_frecency_target(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    let stripped = low.strip_prefix("target:").unwrap_or(&low);
+    stripped.replace('\\', "/")
+}
+
 #[tauri::command]
 fn get_steam_games(state: State<AppState>) -> Vec<SteamGame> {
-    lock_unpoisoned(&state.steam_games).clone()
+    let mut games = lock_unpoisoned(&state.steam_games).clone();
+    let frecency = lock_unpoisoned(&state.config).frecency.clone();
+    if !frecency.is_empty() {
+        let lower_frecency: std::collections::HashMap<String, u64> = frecency
+            .iter()
+            .fold(std::collections::HashMap::new(), |mut acc, (k, v)| {
+                let kl = k.trim().to_ascii_lowercase();
+                acc.entry(kl.clone())
+                    .and_modify(|ms| *ms = (*ms).max(v.last_used_ms))
+                    .or_insert(v.last_used_ms);
+                let norm = normalize_game_frecency_target(&kl);
+                if !norm.is_empty() && norm != kl {
+                    acc.entry(norm)
+                        .and_modify(|ms| *ms = (*ms).max(v.last_used_ms))
+                        .or_insert(v.last_used_ms);
+                }
+                acc
+            });
+        for g in &mut games {
+            let key_id = format!("game:{}", g.app_id.trim().to_ascii_lowercase());
+            let key_target = g.target.trim().to_ascii_lowercase();
+            let norm_target = normalize_game_frecency_target(&g.target);
+            let mut best_ms = 0u64;
+            if let Some(&ms) = lower_frecency.get(&key_id) {
+                best_ms = best_ms.max(ms);
+            }
+            if let Some(&ms) = lower_frecency.get(&key_target) {
+                best_ms = best_ms.max(ms);
+            }
+            if let Some(&ms) = lower_frecency.get(&norm_target) {
+                best_ms = best_ms.max(ms);
+            }
+            if best_ms > 0 {
+                g.last_played = g.last_played.max(best_ms / 1000);
+            }
+        }
+        apps_indexer::sort_games_by_recent(&mut games);
+    }
+    games
 }
 
 #[tauri::command]
@@ -9126,6 +9170,160 @@ fn delete_game_combo(
         config::delete_game_combo(cfg, &id)
     })?;
     Ok(updated)
+}
+
+#[tauri::command]
+fn add_featured_game(
+    app: AppHandle,
+    state: State<AppState>,
+    mut item: config::FeaturedGameItem,
+) -> Result<TestBarConfig, String> {
+    if item.id.trim().is_empty() {
+        item.id = format!("fgame-{}", now_ms());
+    }
+    let mut inner_err: Option<String> = None;
+    let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
+        match config::add_featured_game(cfg, item.clone()) {
+            Ok(changed) => changed,
+            Err(err) => {
+                inner_err = Some(err);
+                false
+            }
+        }
+    })?;
+    if let Some(err) = inner_err {
+        return Err(err);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn update_featured_game(
+    app: AppHandle,
+    state: State<AppState>,
+    id: String,
+    name: Option<String>,
+    target: Option<String>,
+    args: Option<String>,
+    launcher: Option<String>,
+    cover_path: Option<String>,
+    cover_data: Option<String>,
+    clear_cover: Option<bool>,
+    accent_rgb: Option<String>,
+) -> Result<TestBarConfig, String> {
+    let mut inner_err: Option<String> = None;
+    let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
+        match config::update_featured_game(
+            cfg,
+            &id,
+            name.clone(),
+            target.clone(),
+            args.clone(),
+            launcher.clone(),
+            cover_path.clone(),
+            cover_data.clone(),
+            clear_cover.unwrap_or(false),
+            accent_rgb.clone(),
+        ) {
+            Ok(changed) => changed,
+            Err(err) => {
+                inner_err = Some(err);
+                false
+            }
+        }
+    })?;
+    if let Some(err) = inner_err {
+        return Err(err);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn remove_featured_game(
+    app: AppHandle,
+    state: State<AppState>,
+    id: String,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
+        config::remove_featured_game(cfg, &id)
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn reorder_featured_games(
+    app: AppHandle,
+    state: State<AppState>,
+    from_idx: usize,
+    to_idx: usize,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, |cfg| {
+        config::reorder_featured_games(cfg, from_idx, to_idx)
+    })?;
+    Ok(updated)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickedGameCover {
+    cover_path: String,
+    preview_data: String,
+}
+
+#[tauri::command]
+async fn pick_game_cover_image(app: AppHandle) -> Result<Option<PickedGameCover>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _modal_guard = ModalPickerGuard::acquire(&state.coordinator);
+        let picked = rfd::FileDialog::new()
+            .set_title("Выбери обложку игры")
+            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp"])
+            .pick_file();
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            refocus_start_if_open(&h, &h.state::<AppState>());
+        });
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let path_str = path.to_string_lossy().to_string();
+        let preview_data = apps_indexer::load_game_cover_data(&path_str).ok_or_else(|| {
+            "Не удалось загрузить обложку (поддерживаются PNG/JPG/WebP до 1.8 МБ)".to_string()
+        })?;
+
+        // Persist a local copy inside PrismBar's data dir so `config.json` stores only a tiny
+        // `coverPath` string (never bloating config backups past the 4 MiB import limit).
+        let raw_bytes = std::fs::read(&path)
+            .map_err(|e| format!("Не удалось прочитать файл обложки: {e}"))?;
+        let mut h_val: u64 = 0xcbf29ce484222325;
+        for &b in &raw_bytes {
+            h_val ^= b as u64;
+            h_val = h_val.wrapping_mul(0x100000001b3);
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+            .unwrap_or_else(|| "png".to_string());
+        let covers_dir = config::config_path()
+            .parent()
+            .map(|p| p.join("game-covers"))
+            .unwrap_or_else(|| std::env::temp_dir().join("prismbar-game-covers"));
+        std::fs::create_dir_all(&covers_dir)
+            .map_err(|e| format!("Не удалось создать папку обложек: {e}"))?;
+        let dest = covers_dir.join(format!("cover-{h_val:016x}.{ext}"));
+        std::fs::write(&dest, &raw_bytes)
+            .map_err(|e| format!("Не удалось сохранить копию обложки: {e}"))?;
+
+        Ok(Some(PickedGameCover {
+            cover_path: dest.to_string_lossy().to_string(),
+            preview_data,
+        }))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -10985,6 +11183,87 @@ async fn open_native_windows_tray(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_tray_app_native_menu(
+    app: AppHandle,
+    name: String,
+    initial_tooltip: Option<String>,
+    exe_path: String,
+    pid: u32,
+) -> Result<bool, String> {
+    struct NativeTrayProbeGuard;
+    impl Drop for NativeTrayProbeGuard {
+        fn drop(&mut self) {
+            system_widgets::set_native_tray_probe_in_progress(false);
+        }
+    }
+    system_widgets::set_native_tray_probe_in_progress(true);
+    let probe_guard = NativeTrayProbeGuard;
+
+    // Temporarily withdraw ONLY the raw Win32 flyout surface (keeping coordinator + React tray
+    // menu state intact) so PrismBar does not cover the native overflow or steal right-clicks,
+    // while still able to pop back immediately with error feedback if native lookup fails.
+    let (hide_tx, hide_rx) = tokio::sync::oneshot::channel::<bool>();
+    let h_hide = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = h_hide.state::<AppState>();
+        let was_tray =
+            lock_unpoisoned(&st.coordinator).active_flyout() == Some(coordinator::FlyoutKind::Tray);
+        if was_tray {
+            backdrop::set_visible("flyout", false);
+            if let Some(fly) = h_hide.get_webview_window("flyout") {
+                if let Some(hwnd) = win_hwnd(&fly) {
+                    win_shell::set_window_visible(hwnd, false, true);
+                }
+            }
+        }
+        let _ = hide_tx.send(was_tray);
+    });
+    let was_tray = hide_rx.await.unwrap_or(false);
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        system_widgets::open_tray_app_native_menu(&name, initial_tooltip.as_deref(), &exe_path, pid)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?;
+
+    match res {
+        Ok(matched) => {
+            drop(probe_guard);
+            let h_close = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                close_start_and_flyout(&h_close, false, true);
+            });
+            Ok(matched)
+        }
+        Err(err) => {
+            if was_tray {
+                let (show_tx, show_rx) = tokio::sync::oneshot::channel::<()>();
+                let h_show = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let st = h_show.state::<AppState>();
+                    if lock_unpoisoned(&st.coordinator).active_flyout()
+                        == Some(coordinator::FlyoutKind::Tray)
+                    {
+                        if let Some(fly) = h_show.get_webview_window("flyout") {
+                            if let Some(hwnd) = win_hwnd(&fly) {
+                                win_shell::set_window_visible(hwnd, true, false);
+                                backdrop::set_visible("flyout", true);
+                                backdrop::sync_z_order("flyout", hwnd);
+                                let _ = fly.set_focus();
+                            }
+                        }
+                    }
+                    let _ = show_tx.send(());
+                });
+                let _ = show_rx.await;
+            }
+            drop(probe_guard);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
 async fn empty_recycle_bin() -> Result<QuickTogglesState, String> {
     tauri::async_runtime::spawn_blocking(quick_toggles::empty_recycle_bin_and_refresh)
         .await
@@ -11472,6 +11751,11 @@ pub fn run(hide_native: bool) {
             add_game_combo,
             update_game_combo,
             delete_game_combo,
+            add_featured_game,
+            update_featured_game,
+            remove_featured_game,
+            reorder_featured_games,
+            pick_game_cover_image,
             hide_tray_app,
             restore_tray_app,
             restore_all_tray_apps,
@@ -11570,6 +11854,7 @@ pub fn run(hide_native: bool) {
             activate_tray_app,
             end_tray_app_task,
             open_native_windows_tray,
+            open_tray_app_native_menu,
             empty_recycle_bin,
             open_screen_snip,
             trigger_screenshot,
@@ -11675,11 +11960,25 @@ pub fn run(hide_native: bool) {
                                             }
                                             _ => {}
                                         }
+                                        if matches!(
+                                            ev,
+                                            ShellAppBarEvent::DisplayChanged
+                                                | ShellAppBarEvent::DpiChanged(_)
+                                                | ShellAppBarEvent::TaskbarCreated
+                                        ) {
+                                            let _ = win_shell::request_reinstall_keyboard_hook_if_idle(
+                                                monotonic_ms(),
+                                            );
+                                        }
                                         let actions = reevaluate_fullscreen(&h, None);
                                         // If fullscreen just exited, apply_coordinator_actions already
                                         // repositioned the taskbar with the latest DPI/mode/width before showing it.
                                         if actions.taskbar_visible != Some(true) {
                                             position_taskbar_window(&h);
+                                        } else {
+                                            let _ = win_shell::request_reinstall_keyboard_hook_if_idle(
+                                                monotonic_ms(),
+                                            );
                                         }
                                         if actions.secondary_taskbar_visible != Some(true) {
                                             sync_secondary_taskbar(&h);
@@ -11794,6 +12093,9 @@ pub fn run(hide_native: bool) {
                         }
                     }
                     tauri::WindowEvent::Focused(false) => {
+                        if system_widgets::is_native_tray_probe_in_progress() {
+                            return;
+                        }
                         let _ = win_shell::refresh_foreground_elevated_state();
                         let moved_to_taskbar =
                             is_focus_or_cursor_on_shell_surface(&h_blur, false, false);
@@ -12169,42 +12471,71 @@ pub fn run(hide_native: bool) {
                     });
                 }
                 ShellHookEvent::NativeStartSuppressed(start_menu_hwnd) => {
+                    static LAST_NATIVE_START_TAKEOVER_MS: AtomicU64 = AtomicU64::new(0);
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
                         let now = monotonic_ms();
                         let _ = win_shell::request_reinstall_keyboard_hook(now);
                         let st = h.state::<AppState>();
+                        let native_start_active = win_shell::is_foreground_native_start_menu()
+                            || win_shell::is_hwnd_native_start_menu_visible_uncloaked(
+                                start_menu_hwnd,
+                            );
                         if lock_unpoisoned(&st.coordinator).is_start_open() {
-                            refocus_start_if_open(&h, &st);
-                        } else if win_shell::is_foreground_native_start_menu()
-                            && now
-                                >= st
-                                    .suppress_native_start_auto_open_until_ms
-                                    .load(Ordering::Acquire)
-                        {
-                            // Native Start Menu actually took foreground (e.g. Windows dropped
-                            // WH_KEYBOARD_LL during a fullscreen transition or an elevated window
-                            // bypassed the hook): heal the hook and take over cleanly with PrismBar Start.
-                            dispatch_coordinator(&h, None, |coord| {
-                                coord.request_toggle_start(Some(true), now)
-                            });
-                            if win_shell::is_foreground_native_start_menu() {
+                            if native_start_active {
                                 let start_hwnd = h
                                     .get_webview_window("start")
                                     .and_then(|w| win_hwnd(&w))
                                     .unwrap_or(0);
                                 win_shell::dismiss_native_start_menu(start_menu_hwnd, start_hwnd);
-                                // Defer refocus past any fallback Escape injection so StartView
-                                // can never receive the injected Escape key.
-                                let h_refocus = h.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-                                    let h_inner = h_refocus.clone();
-                                    let _ = h_refocus.run_on_main_thread(move || {
-                                        refocus_start_if_open(&h_inner, &h_inner.state::<AppState>());
-                                    });
+                            }
+                            refocus_start_if_open(&h, &st);
+                        } else if native_start_active
+                            && now
+                                >= st
+                                    .suppress_native_start_auto_open_until_ms
+                                    .load(Ordering::Acquire)
+                        {
+                            let prev_takeover =
+                                LAST_NATIVE_START_TAKEOVER_MS.load(Ordering::Acquire);
+                            let within_debounce =
+                                prev_takeover != 0 && now.saturating_sub(prev_takeover) < 350;
+                            if !within_debounce {
+                                LAST_NATIVE_START_TAKEOVER_MS.store(now, Ordering::Release);
+                                // Native Start Menu actually uncloaked/took foreground (e.g. Windows
+                                // dropped WH_KEYBOARD_LL during a fullscreen/sleep transition or an
+                                // elevated window bypassed Medium-IL hook): heal hook and replace cleanly.
+                                dispatch_coordinator(&h, None, |coord| {
+                                    coord.request_toggle_start(Some(true), now)
                                 });
                             }
+                            let start_hwnd = h
+                                .get_webview_window("start")
+                                .and_then(|w| win_hwnd(&w))
+                                .unwrap_or(0);
+                            win_shell::dismiss_native_start_menu(start_menu_hwnd, start_hwnd);
+                            // Deferred guard catches StartMenuExperienceHost finishing its uncloak/
+                            // focus steal a few ms after EVENT_OBJECT_UNCLOAKED, without letting
+                            // our own Start window receive the fallback Escape tap.
+                            let h_refocus = h.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                                let h_inner = h_refocus.clone();
+                                let _ = h_refocus.run_on_main_thread(move || {
+                                    if win_shell::is_foreground_native_start_menu()
+                                        || win_shell::is_hwnd_native_start_menu_visible_uncloaked(
+                                            start_menu_hwnd,
+                                        )
+                                    {
+                                        let sh = h_inner
+                                            .get_webview_window("start")
+                                            .and_then(|w| win_hwnd(&w))
+                                            .unwrap_or(0);
+                                        win_shell::dismiss_native_start_menu(start_menu_hwnd, sh);
+                                    }
+                                    refocus_start_if_open(&h_inner, &h_inner.state::<AppState>());
+                                });
+                            });
                         } else {
                             let stored = st.last_external_fg.load(Ordering::Acquire);
                             let fallback = if stored == start_menu_hwnd { 0 } else { stored };
@@ -12213,11 +12544,16 @@ pub fn run(hide_native: bool) {
                     });
                 }
                 ShellHookEvent::GlobalMouseDown(x, y) => {
-                    if !hook_overlay_open.load(Ordering::Acquire) {
+                    if !hook_overlay_open.load(Ordering::Acquire)
+                        || system_widgets::is_native_tray_probe_in_progress()
+                    {
                         return;
                     }
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
+                        if system_widgets::is_native_tray_probe_in_progress() {
+                            return;
+                        }
                         if handle_alttab_global_mouse_down(&h, x, y) {
                             return;
                         }
@@ -12255,6 +12591,40 @@ pub fn run(hide_native: bool) {
                                     HotkeyEventSource::ElevatedHelperRelay,
                                     Some(event_id),
                                 );
+                            }
+                            HelperRelayAction::OpenWinXMenu => {
+                                let already_winx = lock_unpoisoned(&h.state::<AppState>().coordinator)
+                                    .active_flyout()
+                                    == Some(FlyoutKind::ContextStart);
+                                if already_winx {
+                                    dispatch_coordinator(&h, None, |coord| coord.request_close_flyout());
+                                } else {
+                                    let req = FlyoutRequest {
+                                        kind: FlyoutKind::ContextStart,
+                                        anchor_x_logical: 42.0,
+                                        anchor_in_taskbar: true,
+                                        width: 280,
+                                        height: 446,
+                                        no_activate: false,
+                                        monitor: Some("primary".to_string()),
+                                        payload: serde_json::json!({}),
+                                        gen: 0,
+                                        anchor_origin_x: None,
+                                    };
+                                    dispatch_coordinator(&h, Some(&req), |coord| {
+                                        coord.request_open_flyout_on_monitor(
+                                            FlyoutKind::ContextStart,
+                                            Some("primary"),
+                                            monotonic_ms(),
+                                        )
+                                    });
+                                }
+                            }
+                            HelperRelayAction::OpenExplorer => {
+                                let _ = show_shell_window_internal(&h, "explorer");
+                            }
+                            HelperRelayAction::ToggleClipboard => {
+                                handle_clipboard_toggle(&h);
                             }
                             HelperRelayAction::ToggleTaskManager => {
                                 handle_task_manager_hotkey_trigger(
@@ -12609,8 +12979,18 @@ pub fn run(hide_native: bool) {
             std::thread::spawn(move || {
                 let mut last_windows_fp: Option<WindowsFingerprint> = None;
                 let mut desktop_seq = win_shell::current_desktop_activity_seq();
+                let mut last_fg_was_lock_screen = false;
                 loop {
                     let _ = win_shell::refresh_foreground_elevated_state();
+                    // Detect lock-screen / Winlogon secure desktop unlock transition and self-heal
+                    // WH_KEYBOARD_LL without churning LIFO hook order ahead of elevated_helper on idle.
+                    let now_ms = monotonic_ms();
+                    let fg_is_lock = win_shell::is_foreground_lock_screen();
+                    let just_unlocked = last_fg_was_lock_screen && !fg_is_lock;
+                    last_fg_was_lock_screen = fg_is_lock;
+                    if just_unlocked {
+                        let _ = win_shell::request_reinstall_keyboard_hook_if_idle(now_ms);
+                    }
                     let (groups, win_sources) = {
                         let st = h_fast.state::<AppState>();
                         capture_external_foreground_hwnd(&st);
@@ -12638,7 +13018,10 @@ pub fn run(hide_native: bool) {
 
                     check_keyboard_layout_and_maybe_osd(&h_fast, false);
 
-                    if hide_native && !win_shell::is_restore_in_progress() {
+                    if hide_native
+                        && !win_shell::is_restore_in_progress()
+                        && !system_widgets::is_native_tray_temp_reveal_active()
+                    {
                         win_shell::ensure_native_taskbar_hidden_if_needed();
                         win_shell::ensure_appbar_registered_if_needed();
                     }
@@ -12795,7 +13178,10 @@ pub fn run(hide_native: bool) {
                         }
                     }
 
-                    if slow_plan.enforce_hide_native && !win_shell::is_restore_in_progress() {
+                    if slow_plan.enforce_hide_native
+                        && !win_shell::is_restore_in_progress()
+                        && !system_widgets::is_native_tray_temp_reveal_active()
+                    {
                         win_shell::hide_native_taskbar();
                     }
 
@@ -14285,6 +14671,7 @@ mod integration_tests {
             exe_path: r"C:\Program Files (x86)\Steam\steam.exe".into(),
             icon_key: Some("tray:abc".into()),
             icon_data: None,
+            initial_tooltip: Some("Steam".into()),
         }];
         let mut obj_payload = serde_json::json!({ "source": "taskbar" });
         embed_tray_apps_into_payload(&mut obj_payload, &sample_tray);

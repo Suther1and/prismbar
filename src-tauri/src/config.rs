@@ -2032,6 +2032,24 @@ pub fn remove_pinned_clipboard_image_by_id(cfg: &mut TestBarConfig, id: &str) ->
     cfg.pinned_clipboard_images.len() != before
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturedGameItem {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub launcher: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_rgb: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TestBarConfig {
@@ -2087,6 +2105,8 @@ pub struct TestBarConfig {
     pub game_launchers: Vec<PinItem>,
     #[serde(default)]
     pub game_combos: Vec<PinItem>,
+    #[serde(default)]
+    pub featured_games: Vec<FeaturedGameItem>,
     #[serde(default)]
     pub custom_spaces: Vec<CustomSpace>,
     #[serde(default)]
@@ -3730,8 +3750,90 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
         cfg.pinned_clipboard_images = cleaned_imgs;
         changed = true;
     }
+    if normalize_featured_games(&mut cfg.featured_games) {
+        changed = true;
+    }
 
     changed
+}
+
+fn normalize_featured_games(games: &mut Vec<FeaturedGameItem>) -> bool {
+    let mut cleaned: Vec<FeaturedGameItem> = Vec::with_capacity(games.len().min(MAX_FEATURED_GAMES));
+    let mut seen_ids = HashSet::new();
+    let mut seen_targets = HashSet::new();
+
+    for raw in games.iter() {
+        if cleaned.len() >= MAX_FEATURED_GAMES {
+            break;
+        }
+        let name = raw.name.trim().to_string();
+        let target = raw.target.trim().to_string();
+        if name.is_empty() || target.is_empty() {
+            continue;
+        }
+        let target_key = target.to_ascii_lowercase();
+        let id = {
+            let trimmed = raw.id.trim();
+            if trimmed.is_empty() {
+                format!("fgame-{}", cleaned.len() + 1)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let id_key = id.to_ascii_lowercase();
+        if !seen_ids.insert(id_key) || !seen_targets.insert(target_key) {
+            continue;
+        }
+        let args = raw
+            .args
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let launcher = {
+            let l = raw.launcher.trim();
+            if l.is_empty() {
+                "Игра".to_string()
+            } else {
+                l.to_string()
+            }
+        };
+        let cover_path = sanitize_featured_cover_path(raw.cover_path.clone());
+        let cover_data = if cover_path.is_some() {
+            None
+        } else {
+            sanitize_featured_cover_data(raw.cover_data.clone())
+                .ok()
+                .flatten()
+        };
+        let accent_rgb = raw.accent_rgb.as_deref().and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else if t.starts_with('#') {
+                Some(sanitize_accent_hex_rgb(Some(t), None).1)
+            } else {
+                Some(sanitize_accent_hex_rgb(None, Some(t)).1)
+            }
+        });
+        cleaned.push(FeaturedGameItem {
+            id,
+            name,
+            target,
+            args,
+            launcher,
+            cover_path,
+            cover_data,
+            accent_rgb,
+        });
+    }
+
+    if cleaned != *games {
+        *games = cleaned;
+        true
+    } else {
+        false
+    }
 }
 
 fn trim_frecency_map(map: &mut HashMap<String, FrecencyEntry>) -> bool {
@@ -4422,6 +4524,7 @@ impl Default for TestBarConfig {
             studio_tools: vec![],
             game_launchers: vec![],
             game_combos: vec![],
+            featured_games: vec![],
             custom_spaces: vec![],
             pinned_clipboard: vec![],
             pinned_clipboard_images: vec![],
@@ -5759,6 +5862,206 @@ pub fn update_game_combo(
 
 pub fn delete_game_combo(cfg: &mut TestBarConfig, id: &str) -> bool {
     remove_by_id(&mut cfg.game_combos, id)
+}
+
+const MAX_FEATURED_GAMES: usize = 24;
+/// Strictly bounded (`24 * 64 KB = 1.54 MB`) so all 24 inline data-URI covers PLUS 10+ custom
+/// pin icons (`128 KB` each) and full config always stay safely below `MAX_IMPORT_CONFIG_BYTES`
+/// (4 MiB). Full-res picked covers are persisted on disk via `cover_path`.
+const MAX_FEATURED_GAME_COVER_DATA_LEN: usize = 64_000;
+
+fn sanitize_featured_cover_data(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(s) = raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if !s.starts_with("data:image/") {
+        return Err("Обложка игры должна быть изображением".to_string());
+    }
+    if s.len() > MAX_FEATURED_GAME_COVER_DATA_LEN {
+        return Err("Встроенная обложка превышает лимит — используйте файл обложки".to_string());
+    }
+    Ok(Some(s))
+}
+
+fn sanitize_featured_cover_path(raw: Option<String>) -> Option<String> {
+    raw.map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.contains('\0') && !v.contains('\r') && !v.contains('\n'))
+}
+
+pub fn add_featured_game(
+    cfg: &mut TestBarConfig,
+    mut item: FeaturedGameItem,
+) -> Result<bool, String> {
+    item.name = item.name.trim().to_string();
+    item.target = item.target.trim().to_string();
+    if item.name.is_empty() {
+        return Err("Название игры не может быть пустым".to_string());
+    }
+    if item.target.is_empty() {
+        return Err("Путь или команда запуска игры не может быть пустой".to_string());
+    }
+    if cfg.featured_games.len() >= MAX_FEATURED_GAMES {
+        return Err(format!("Максимум {MAX_FEATURED_GAMES} закреплённых игр"));
+    }
+    if item.id.trim().is_empty() {
+        item.id = format!("fgame-{}", cfg.featured_games.len() + 1);
+    } else {
+        item.id = item.id.trim().to_string();
+    }
+    item.args = item
+        .args
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    item.launcher = {
+        let l = item.launcher.trim();
+        if l.is_empty() {
+            "Игра".to_string()
+        } else {
+            l.to_string()
+        }
+    };
+    item.cover_path = sanitize_featured_cover_path(item.cover_path);
+    item.cover_data = sanitize_featured_cover_data(item.cover_data)?;
+    item.accent_rgb = item.accent_rgb.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.starts_with('#') {
+            Some(sanitize_accent_hex_rgb(Some(trimmed), None).1)
+        } else {
+            Some(sanitize_accent_hex_rgb(None, Some(trimmed)).1)
+        }
+    });
+
+    let dup_target = item.target.to_ascii_lowercase();
+    if cfg
+        .featured_games
+        .iter()
+        .any(|g| g.id == item.id || g.target.to_ascii_lowercase() == dup_target)
+    {
+        return Ok(false);
+    }
+    cfg.featured_games.push(item);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_featured_game(
+    cfg: &mut TestBarConfig,
+    id: &str,
+    name: Option<String>,
+    target: Option<String>,
+    args: Option<String>,
+    launcher: Option<String>,
+    cover_path: Option<String>,
+    cover_data: Option<String>,
+    clear_cover: bool,
+    accent_rgb: Option<String>,
+) -> Result<bool, String> {
+    let Some(game) = cfg.featured_games.iter_mut().find(|g| g.id == id) else {
+        return Err(format!("Закреплённая игра '{id}' не найдена"));
+    };
+    let mut changed = false;
+
+    if let Some(raw) = name {
+        let clean = raw.trim().to_string();
+        if clean.is_empty() {
+            return Err("Название игры не может быть пустым".to_string());
+        }
+        if game.name != clean {
+            game.name = clean;
+            changed = true;
+        }
+    }
+    if let Some(raw) = target {
+        let clean = raw.trim().to_string();
+        if clean.is_empty() {
+            return Err("Путь или команда запуска игры не может быть пустой".to_string());
+        }
+        if game.target != clean {
+            game.target = clean;
+            changed = true;
+        }
+    }
+    if let Some(raw) = args {
+        let next = (!raw.trim().is_empty()).then(|| raw.trim().to_string());
+        if game.args != next {
+            game.args = next;
+            changed = true;
+        }
+    }
+    if let Some(raw) = launcher {
+        let clean = if raw.trim().is_empty() {
+            "Игра".to_string()
+        } else {
+            raw.trim().to_string()
+        };
+        if game.launcher != clean {
+            game.launcher = clean;
+            changed = true;
+        }
+    }
+    if clear_cover {
+        if game.cover_path.is_some() || game.cover_data.is_some() {
+            game.cover_path = None;
+            game.cover_data = None;
+            changed = true;
+        }
+    } else {
+        let has_new_cover_data = cover_data.is_some();
+        if let Some(cp) = cover_path {
+            let next = sanitize_featured_cover_path(Some(cp));
+            if game.cover_path != next {
+                game.cover_path = next;
+                changed = true;
+            }
+            if game.cover_path.is_some() && !has_new_cover_data && game.cover_data.is_some() {
+                game.cover_data = None;
+                changed = true;
+            }
+        }
+        if let Some(cd) = cover_data {
+            let next = sanitize_featured_cover_data(Some(cd))?;
+            if game.cover_data != next {
+                game.cover_data = next;
+                if game.cover_data.is_some() {
+                    game.cover_path = None;
+                }
+                changed = true;
+            }
+        }
+    }
+    if let Some(raw_acc) = accent_rgb {
+        let trimmed = raw_acc.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else if trimmed.starts_with('#') {
+            Some(sanitize_accent_hex_rgb(Some(trimmed), None).1)
+        } else {
+            Some(sanitize_accent_hex_rgb(None, Some(trimmed)).1)
+        };
+        if game.accent_rgb != next {
+            game.accent_rgb = next;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+pub fn remove_featured_game(cfg: &mut TestBarConfig, id: &str) -> bool {
+    let before = cfg.featured_games.len();
+    cfg.featured_games.retain(|g| g.id != id);
+    cfg.featured_games.len() != before
+}
+
+pub fn reorder_featured_games(cfg: &mut TestBarConfig, from_idx: usize, to_idx: usize) -> bool {
+    let len = cfg.featured_games.len();
+    if from_idx >= len || to_idx >= len || from_idx == to_idx {
+        return false;
+    }
+    let item = cfg.featured_games.remove(from_idx);
+    cfg.featured_games.insert(to_idx, item);
+    true
 }
 
 #[derive(Debug, Default, Clone)]
@@ -10218,5 +10521,248 @@ mod tests {
         assert_eq!(cfg.taskbar_pins[0].target, r"C:\Windows\explorer.exe");
         assert_eq!(cfg.taskbar_pins[0].match_exe.as_deref(), Some("explorer.exe"));
         assert_eq!(cfg.taskbar_pins[0].icon_key, "explorer");
+    }
+
+    #[test]
+    fn featured_games_crud_validates_deduplicates_updates_reorders_and_removes() {
+        let mut cfg = TestBarConfig::default();
+        assert!(cfg.featured_games.is_empty());
+
+        // Reject empty name/target and non-image coverData
+        assert!(add_featured_game(
+            &mut cfg,
+            FeaturedGameItem {
+                id: "g1".into(),
+                name: "   ".into(),
+                target: "steam://rungameid/570".into(),
+                args: None,
+                launcher: "Steam".into(),
+                cover_path: None,
+                cover_data: None,
+                accent_rgb: None,
+            }
+        )
+        .is_err());
+        assert!(add_featured_game(
+            &mut cfg,
+            FeaturedGameItem {
+                id: "g1".into(),
+                name: "Dota 2".into(),
+                target: "steam://rungameid/570".into(),
+                args: None,
+                launcher: "Steam".into(),
+                cover_path: None,
+                cover_data: Some("javascript:alert(1)".into()),
+                accent_rgb: None,
+            }
+        )
+        .is_err());
+
+        // Add two valid hero games + verify duplicate target is ignored
+        assert_eq!(
+            add_featured_game(
+                &mut cfg,
+                FeaturedGameItem {
+                    id: "g1".into(),
+                    name: "Hearthstone".into(),
+                    target: "battlenet://WTCG".into(),
+                    args: None,
+                    launcher: "Battle.net".into(),
+                    cover_path: None,
+                    cover_data: Some("data:image/png;base64,AAAA".into()),
+                    accent_rgb: Some("#E59A3C".into()),
+                }
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            add_featured_game(
+                &mut cfg,
+                FeaturedGameItem {
+                    id: "g1-dup".into(),
+                    name: "Hearthstone Dup".into(),
+                    target: "BATTLENET://wtcg".into(),
+                    args: None,
+                    launcher: "Battle.net".into(),
+                    cover_path: None,
+                    cover_data: None,
+                    accent_rgb: None,
+                }
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            add_featured_game(
+                &mut cfg,
+                FeaturedGameItem {
+                    id: "g2".into(),
+                    name: "League of Legends".into(),
+                    target: r"C:\Riot Games\League of Legends\LeagueClient.exe".into(),
+                    args: None,
+                    launcher: "Riot Games".into(),
+                    cover_path: None,
+                    cover_data: None,
+                    accent_rgb: None,
+                }
+            ),
+            Ok(true)
+        );
+        assert_eq!(cfg.featured_games.len(), 2);
+        assert_eq!(cfg.featured_games[0].accent_rgb.as_deref(), Some("229,154,60"));
+
+        // Reorder swaps positions cleanly
+        assert!(reorder_featured_games(&mut cfg, 0, 1));
+        assert_eq!(cfg.featured_games[0].id, "g2");
+        assert_eq!(cfg.featured_games[1].id, "g1");
+
+        // Replacing an inline cover_data with a file-based cover_path clears stale cover_data!
+        assert_eq!(
+            update_featured_game(
+                &mut cfg,
+                "g1",
+                None,
+                None,
+                None,
+                None,
+                Some(r"C:\Covers\hearthstone.png".into()),
+                None,
+                false,
+                None,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg.featured_games[1].cover_path.as_deref(),
+            Some(r"C:\Covers\hearthstone.png")
+        );
+        assert!(cfg.featured_games[1].cover_data.is_none());
+
+        // Update title & clear cover
+        assert_eq!(
+            update_featured_game(
+                &mut cfg,
+                "g1",
+                Some("Hearthstone Arena".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                None,
+            ),
+            Ok(true)
+        );
+        assert_eq!(cfg.featured_games[1].name, "Hearthstone Arena");
+        assert!(cfg.featured_games[1].cover_path.is_none());
+        assert!(cfg.featured_games[1].cover_data.is_none());
+
+        // Remove cleanly
+        assert!(remove_featured_game(&mut cfg, "g2"));
+        assert_eq!(cfg.featured_games.len(), 1);
+        assert_eq!(cfg.featured_games[0].id, "g1");
+
+        // All 24 featured games at max inline cover_data PLUS 10 max-size custom pin icons
+        // still roundtrip safely below MAX_IMPORT_CONFIG_BYTES (4 MiB).
+        let mut full_cfg = TestBarConfig::default();
+        let max_inline = format!("data:image/png;base64,{}", "A".repeat(MAX_FEATURED_GAME_COVER_DATA_LEN - 22));
+        for i in 0..MAX_FEATURED_GAMES {
+            assert_eq!(
+                add_featured_game(
+                    &mut full_cfg,
+                    FeaturedGameItem {
+                        id: format!("fg-{i}"),
+                        name: format!("Game {i}"),
+                        target: format!("C:\\Games\\g{i}.exe"),
+                        args: None,
+                        launcher: "Игра".into(),
+                        cover_path: None,
+                        cover_data: Some(max_inline.clone()),
+                        accent_rgb: None,
+                    }
+                ),
+                Ok(true)
+            );
+        }
+        let max_pin_icon = format!("data:image/png;base64,{}", "B".repeat(MAX_CUSTOM_ICON_DATA_BYTES - 22));
+        for i in 0..10 {
+            full_cfg.personal_pins.push(PinItem {
+                id: format!("custom-ic-{i}"),
+                kind: "app".into(),
+                title: format!("App {i}"),
+                subtitle: String::new(),
+                target: format!("C:\\Apps\\app{i}.exe"),
+                args: None,
+                alt_action: String::new(),
+                alt_label: None,
+                accent_rgb: "96,165,250".into(),
+                icon_key: "app".into(),
+                icon_data: Some(max_pin_icon.clone()),
+                tile_size: None,
+                section: None,
+                match_exe: None,
+                match_aumid: None,
+                run_as_admin: false,
+                combo_targets: None,
+                custom_icon: Some("custom_image".into()),
+                custom_color: None,
+            });
+        }
+        let exported = export_config_json(&full_cfg).expect("export must succeed");
+        let reimported = import_config_json(&exported)
+            .expect("24 max covers + 10 max custom pin icons must stay below 4 MiB import limit");
+        assert_eq!(reimported.featured_games.len(), MAX_FEATURED_GAMES);
+
+        // normalize_and_migrate / import_config_json sanitizes malformed/oversized/injected featured_games
+        let mut dirty = TestBarConfig::default();
+        dirty.featured_games.push(FeaturedGameItem {
+            id: "bad-empty".into(),
+            name: "   ".into(),
+            target: "C:\\Games\\x.exe".into(),
+            args: None,
+            launcher: "".into(),
+            cover_path: None,
+            cover_data: None,
+            accent_rgb: None,
+        });
+        dirty.featured_games.push(FeaturedGameItem {
+            id: "inj".into(),
+            name: "Injected Cover".into(),
+            target: "C:\\Games\\good.exe".into(),
+            args: None,
+            launcher: " ".into(),
+            cover_path: Some("bad\npath".into()),
+            cover_data: Some("javascript:alert(1)\");background:red".into()),
+            accent_rgb: None,
+        });
+        dirty.featured_games.push(FeaturedGameItem {
+            id: "dup".into(),
+            name: "Duplicate Target".into(),
+            target: "c:\\games\\good.exe".into(),
+            args: None,
+            launcher: "Steam".into(),
+            cover_path: None,
+            cover_data: None,
+            accent_rgb: None,
+        });
+        for i in 0..30 {
+            dirty.featured_games.push(FeaturedGameItem {
+                id: format!("extra-{i}"),
+                name: format!("Extra {i}"),
+                target: format!("C:\\Games\\extra-{i}.exe"),
+                args: None,
+                launcher: "Steam".into(),
+                cover_path: None,
+                cover_data: Some(format!("data:image/png;base64,{}", "Z".repeat(MAX_FEATURED_GAME_COVER_DATA_LEN + 50))),
+                accent_rgb: None,
+            });
+        }
+        assert!(normalize_and_migrate(&mut dirty));
+        assert_eq!(dirty.featured_games.len(), MAX_FEATURED_GAMES);
+        assert_eq!(dirty.featured_games[0].id, "inj");
+        assert_eq!(dirty.featured_games[0].launcher, "Игра");
+        assert!(dirty.featured_games[0].cover_path.is_none());
+        assert!(dirty.featured_games[0].cover_data.is_none());
+        assert!(dirty.featured_games[1].cover_data.is_none());
     }
 }

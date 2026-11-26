@@ -174,11 +174,13 @@ static MOUSE_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WINEVENT_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WINEVENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static WIN_KEY_HELD_ATOMIC: AtomicBool = AtomicBool::new(false);
+static WIN_KEY_HELD_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static WIN_COMBO_CLICK_FLAG: AtomicBool = AtomicBool::new(false);
 static OSD_MOUSE_DOWN_TAINT_FLAG: AtomicBool = AtomicBool::new(false);
 static LAST_KB_REHOOK_MS: AtomicU64 = AtomicU64::new(0);
 static FG_IS_ELEVATED: AtomicBool = AtomicBool::new(false);
 static LAST_ELEVATED_CHECK_HWND: AtomicIsize = AtomicIsize::new(0);
+static WIN_STATE_RESET_GEN: AtomicU64 = AtomicU64::new(0);
 
 static OVERLAY_ORIG_WNDPROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
 static DESKTOP_SUBCLASS_LABELS: OnceLock<Mutex<HashMap<isize, &'static str>>> = OnceLock::new();
@@ -322,8 +324,11 @@ pub fn is_foreground_elevated() -> bool {
 /// Immediately clears the cached elevated-foreground hint (called when PrismBar's own
 /// Start/Flyout takes foreground focus so a stale elevated flag can never pass a lone `Win` tap).
 pub fn clear_foreground_elevated_state() {
-    FG_IS_ELEVATED.store(false, Ordering::Release);
+    let was_elevated = FG_IS_ELEVATED.swap(false, Ordering::AcqRel);
     LAST_ELEVATED_CHECK_HWND.store(0, Ordering::Release);
+    if was_elevated {
+        WIN_STATE_RESET_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Checks whether the current foreground window belongs to a **verified** elevated (Admin)
@@ -381,16 +386,24 @@ pub fn refresh_foreground_elevated_state() -> bool {
     let fg = unsafe { GetForegroundWindow() };
     let fg_raw = fg.0 as isize;
     if fg_raw == 0 {
-        FG_IS_ELEVATED.store(false, Ordering::Release);
+        let was_elevated = FG_IS_ELEVATED.swap(false, Ordering::AcqRel);
         LAST_ELEVATED_CHECK_HWND.store(0, Ordering::Release);
+        if was_elevated {
+            WIN_STATE_RESET_GEN.fetch_add(1, Ordering::Release);
+        }
         return false;
     }
     if fg_raw == LAST_ELEVATED_CHECK_HWND.load(Ordering::Acquire) {
         return FG_IS_ELEVATED.load(Ordering::Acquire);
     }
     let elevated = query_hwnd_elevated_live(fg);
-    FG_IS_ELEVATED.store(elevated, Ordering::Release);
+    let was_elevated = FG_IS_ELEVATED.swap(elevated, Ordering::AcqRel);
     LAST_ELEVATED_CHECK_HWND.store(fg_raw, Ordering::Release);
+    if was_elevated && !elevated {
+        // Leaving an elevated foreground window where UIPI may have hidden physical Win UP:
+        // bump reset generation so any stale unforwarded Win hold in Medium-IL hook is cleared.
+        WIN_STATE_RESET_GEN.fetch_add(1, Ordering::Release);
+    }
     elevated
 }
 
@@ -2332,6 +2345,36 @@ pub fn is_foreground_native_start_menu() -> bool {
     !fg.0.is_null() && is_hwnd_native_start_menu(fg)
 }
 
+/// Returns `true` when `hwnd_raw` is a visible, DWM-uncloaked `StartMenuExperienceHost.exe`
+/// surface (catching the brief window where Start has already uncloaked before taking foreground).
+pub fn is_hwnd_native_start_menu_visible_uncloaked(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || !is_hwnd_native_start_menu(hwnd)
+        {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+        {
+            cloaked == 0
+        } else {
+            true
+        }
+    }
+}
+
 /// Positions and resizes a window in physical pixels without activating it and
 /// without changing its visibility (never passes `SWP_SHOWWINDOW`).
 pub fn position_window(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32) {
@@ -2762,7 +2805,9 @@ pub fn hide_native_taskbar() {
 /// Lightweight check for the 650ms poller: only re-hides native taskbars if Explorer
 /// snuck `Shell_TrayWnd` (or `Shell_SecondaryTrayWnd` when hidden) back visible while TestBar owns the shell.
 pub fn ensure_native_taskbar_hidden_if_needed() {
-    if RESTORE_IN_PROGRESS.load(Ordering::SeqCst) {
+    if RESTORE_IN_PROGRESS.load(Ordering::SeqCst)
+        || crate::system_widgets::is_native_tray_temp_reveal_active()
+    {
         return;
     }
     let keep_secondary = KEEP_NATIVE_SECONDARY_TASKBAR.load(Ordering::SeqCst);
@@ -4351,6 +4396,9 @@ pub fn is_native_start_menu_exe(exe_path_or_name: &str) -> bool {
 ///     `[win_vk DOWN, key DOWN]` and lets all subsequent chord keys & physical `Win UP` pass natively.
 /// - Modifier-first chords (e.g. `Shift+Win+S`) and elevated foreground windows pass straight through.
 const TRACKED_MOD_ASYNC_LAG_GRACE_MS: u64 = 250;
+/// Maximum Windows keyboard initial repeat delay is 1000ms; seeing a second `Win DOWN`
+/// after >1500ms while unforwarded means the prior `Win UP` was dropped (e.g. UAC / UIPI).
+const WIN_STALE_HOLD_MS: u64 = 1500;
 
 #[inline]
 fn monotonic_hook_tick_ms() -> u64 {
@@ -4361,6 +4409,7 @@ fn monotonic_hook_tick_ms() -> u64 {
 pub struct WinKeyStateMachine {
     lwin_down: bool,
     rwin_down: bool,
+    last_win_down_ms: u64,
     lctrl_down: bool,
     rctrl_down: bool,
     lshift_down: bool,
@@ -4386,6 +4435,7 @@ impl WinKeyStateMachine {
         Self {
             lwin_down: false,
             rwin_down: false,
+            last_win_down_ms: 0,
             lctrl_down: false,
             rctrl_down: false,
             lshift_down: false,
@@ -4404,6 +4454,19 @@ impl WinKeyStateMachine {
             swallowed_chord_vk: None,
             alttab_session_active: false,
             ctrl_shift_esc_held: false,
+        }
+    }
+
+    /// Clears stale unforwarded Win-key state after returning from an elevated window / UAC
+    /// where UIPI may have hidden physical `Win UP` from the Medium-IL hook.
+    pub fn reset_unforwarded_win_state(&mut self) {
+        if !self.win_forwarded && (self.lwin_down || self.rwin_down) {
+            self.lwin_down = false;
+            self.rwin_down = false;
+            self.last_win_down_ms = 0;
+            self.combo_used = false;
+            self.suppress_start_on_win_up = false;
+            self.swallowed_chord_vk = None;
         }
     }
 
@@ -4877,7 +4940,22 @@ impl WinKeyStateMachine {
                         return WinHookDecision::PASS;
                     }
 
-                    let was_this_down = self.is_win_key_down(vk);
+                    let mut was_this_down = self.is_win_key_down(vk);
+                    // Recover cleanly if a previous Win UP was dropped by UAC/Secure Desktop/UIPI
+                    // while Win was swallowed (not forwarded): a fresh press after >1.5s cannot be
+                    // an OS keyboard auto-repeat (Windows max repeat delay is 1000ms).
+                    if was_this_down
+                        && !self.win_forwarded
+                        && self.last_win_down_ms != 0
+                        && now_ms.saturating_sub(self.last_win_down_ms) > WIN_STALE_HOLD_MS
+                    {
+                        was_this_down = false;
+                        self.lwin_down = false;
+                        self.rwin_down = false;
+                        self.combo_used = false;
+                        self.suppress_start_on_win_up = false;
+                        self.swallowed_chord_vk = None;
+                    }
                     let other_down = if vk == VK_LWIN.0 {
                         self.rwin_down
                     } else {
@@ -4888,6 +4966,7 @@ impl WinKeyStateMachine {
                     } else {
                         self.rwin_down = true;
                     }
+                    self.last_win_down_ms = now_ms;
 
                     if was_this_down {
                         if alt_down {
@@ -4901,6 +4980,9 @@ impl WinKeyStateMachine {
 
                     if other_down {
                         self.combo_used = true;
+                        if self.win_forwarded {
+                            self.suppress_start_on_win_up = true;
+                        }
                         return WinHookDecision {
                             swallow: !self.win_forwarded,
                             ..WinHookDecision::PASS
@@ -4936,16 +5018,33 @@ impl WinKeyStateMachine {
 
                     if !was_this_down {
                         if !other_down {
+                            self.last_win_down_ms = 0;
                             self.combo_used = false;
                             self.win_forwarded = false;
                             self.suppress_start_on_win_up = false;
                             self.swallowed_chord_vk = None;
+                            // Orphan Win UP (e.g. Win DOWN happened over an elevated window or
+                            // during a brief focus/hook transition before focus returned): swallow
+                            // raw Win UP and emit atomic `[0xE8 DOWN, 0xE8 UP, vk UP]` so win32k
+                            // cleanly releases Win WITHOUT popping native Windows Start!
+                            if (router_mask & HOTKEY_MASK_START_WIN) != 0 && !any_non_win_mod {
+                                return WinHookDecision {
+                                    swallow: true,
+                                    masked_keyup_vk: Some(vk),
+                                    ..WinHookDecision::PASS
+                                };
+                            }
+                        } else if self.win_forwarded {
+                            self.suppress_start_on_win_up = true;
                         }
                         return WinHookDecision::PASS;
                     }
 
                     if other_down {
                         self.combo_used = true;
+                        if self.win_forwarded {
+                            self.suppress_start_on_win_up = true;
+                        }
                         return WinHookDecision {
                             swallow: !self.win_forwarded,
                             ..WinHookDecision::PASS
@@ -4955,15 +5054,16 @@ impl WinKeyStateMachine {
                     let was_forwarded = self.win_forwarded;
                     let was_combo = self.combo_used || alt_down;
                     let suppress_mask = self.suppress_start_on_win_up;
+                    self.last_win_down_ms = 0;
                     self.win_forwarded = false;
                     self.combo_used = false;
                     self.suppress_start_on_win_up = false;
                     self.swallowed_chord_vk = None;
 
                     if was_forwarded {
-                        // win32k saw Win DOWN for an earlier chord: if a chained consumed Win+E / Win+V
-                        // requires Start suppression, atomically inject [0xE8 DOWN, 0xE8 UP, vk UP] and
-                        // swallow physical Win UP so 0xE8 strictly precedes Win UP (AGENTS.md).
+                        // win32k saw Win DOWN for an earlier chord: if a chained consumed Win+E / Win+V /
+                        // Win+X or dual-Win release requires Start suppression, atomically inject
+                        // `[0xE8 DOWN, 0xE8 UP, vk UP]` and swallow physical Win UP (`AGENTS.md`).
                         if suppress_mask {
                             WinHookDecision {
                                 swallow: true,
@@ -5006,8 +5106,8 @@ impl WinKeyStateMachine {
                 return WinHookDecision::PASS;
             }
 
-            // Reconcile stale forwarded Win key BEFORE evaluating Win+E / Win+V so a UAC-dropped
-            // physical Win UP can never hijack normal 'e'/'v' typing!
+            // Reconcile stale forwarded Win key BEFORE evaluating Win+E / Win+V / Win+X so a
+            // UAC-dropped physical Win UP can never hijack normal typing!
             if self.win_forwarded {
                 self.reconcile_physical_win_keys(phys.lwin_down, phys.rwin_down);
                 if !self.is_any_win_down() {
@@ -5015,7 +5115,7 @@ impl WinKeyStateMachine {
                 }
             }
 
-            // Consumed PrismBar 2.0 Win+E (Obsidian Explorer) and Win+V (Clipboard HUD):
+            // Consumed PrismBar 2.0 Win+E (Obsidian Explorer), Win+V (Clipboard HUD), and Win+X:
             // intercept even if an earlier chord in the same Win hold forwarded Win DOWN, using
             // 0xE8 Start suppression so native Start never leaks on Win UP (`AD-11` §3).
             if !any_non_win_mod {
@@ -5057,6 +5157,25 @@ impl WinKeyStateMachine {
                         ..WinHookDecision::PASS
                     };
                 }
+                if vk == b'X' as u16 && (router_mask & HOTKEY_MASK_WIN_X) != 0 {
+                    let is_repeat = self.swallowed_chord_vk == Some(vk);
+                    self.combo_used = true;
+                    self.swallowed_chord_vk = Some(vk);
+                    let need_mask = self.win_forwarded;
+                    if need_mask {
+                        self.suppress_start_on_win_up = true;
+                    }
+                    return WinHookDecision {
+                        swallow: true,
+                        suppress_start_mask: need_mask,
+                        action: if is_repeat {
+                            WinKeyAction::None
+                        } else {
+                            WinKeyAction::OpenWinXMenu
+                        },
+                        ..WinHookDecision::PASS
+                    };
+                }
             }
 
             if self.win_forwarded {
@@ -5075,6 +5194,7 @@ impl WinKeyStateMachine {
             if vk == b'L' as u16 && !any_non_win_mod {
                 self.lwin_down = false;
                 self.rwin_down = false;
+                self.last_win_down_ms = 0;
                 self.win_forwarded = false;
                 self.combo_used = false;
                 self.suppress_start_on_win_up = false;
@@ -5086,18 +5206,7 @@ impl WinKeyStateMachine {
                 };
             }
 
-            // Pure Win+X (no Ctrl/Shift/Alt): swallow 'X' and open PrismBar's glass Win+X menu when enabled.
-            if vk == b'X' as u16 && !any_non_win_mod && (router_mask & HOTKEY_MASK_WIN_X) != 0 {
-                self.combo_used = true;
-                self.win_forwarded = false;
-                return WinHookDecision {
-                    swallow: true,
-                    action: WinKeyAction::OpenWinXMenu,
-                    ..WinHookDecision::PASS
-                };
-            }
-
-            // All other chords (Win+R, Win+D, Win+Shift+S, Win+Tab, Win+Arrows, or disabled Win+E/Win+V):
+            // All other chords (Win+R, Win+D, Win+Shift+S, Win+Tab, Win+Arrows, Win+Space, or disabled Win+E/V/X):
             // atomically inject [win_vk DOWN, key DOWN] and swallow physical key DOWN!
             self.win_forwarded = true;
             self.combo_used = true;
@@ -5390,6 +5499,7 @@ impl HookEventChannel {
 
 thread_local! {
     static HOOK_WIN_KEY_STATE: Cell<WinKeyStateMachine> = const { Cell::new(WinKeyStateMachine::new()) };
+    static HOOK_WIN_RESET_GEN: Cell<u64> = const { Cell::new(0) };
     static HOOK_OSD_KEY_STATE: Cell<OsdKeyObserverState> = const { Cell::new(OsdKeyObserverState::new()) };
     static HOOK_EVENT_SENDER: RefCell<Option<HookEventSender>> = const { RefCell::new(None) };
 }
@@ -5462,6 +5572,114 @@ pub(crate) fn request_reinstall_keyboard_hook(now_ms: u64) -> bool {
         return false;
     }
     unsafe { PostThreadMessageW(tid, WM_APP_REINSTALL_KB_HOOK, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+/// Returns `true` when the active input desktop is the Winlogon / lock / UAC secure desktop
+/// (queried via `OpenInputDesktop` + `UOI_NAME`, which fails with `ERROR_ACCESS_DENIED` or
+/// reports a non-`Default` desktop name on `Win+L`) or when `LockApp.exe` / `LogonUI.exe` is active.
+pub(crate) fn is_foreground_lock_screen() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_ACCESS_FLAGS,
+        DESKTOP_CONTROL_FLAGS, UOI_NAME,
+    };
+    const DESKTOP_READOBJECTS_ACCESS: u32 = 0x0001;
+    unsafe {
+        match OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS_ACCESS),
+        ) {
+            Err(_) => return true,
+            Ok(hdesk) => {
+                let mut name_buf = [0u16; 64];
+                let mut needed = 0u32;
+                let got_name = GetUserObjectInformationW(
+                    HANDLE(hdesk.0),
+                    UOI_NAME,
+                    Some(name_buf.as_mut_ptr() as *mut _),
+                    (name_buf.len() * std::mem::size_of::<u16>()) as u32,
+                    Some(&mut needed),
+                )
+                .is_ok();
+                let _ = CloseDesktop(hdesk);
+                if got_name {
+                    let nul = name_buf
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(name_buf.len());
+                    let desk_name = String::from_utf16_lossy(&name_buf[..nul]);
+                    if !desk_name.eq_ignore_ascii_case("Default") {
+                        return true;
+                    }
+                }
+            }
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Some(exe) = crate::windows_tracker::process_exe_path(pid) else {
+            return false;
+        };
+        let low = exe.to_ascii_lowercase();
+        low.ends_with("\\lockapp.exe") || low.ends_with("\\logonui.exe")
+    }
+}
+
+/// Returns `true` when Windows 11's `Win+Space` language/input switcher popup is currently visible
+/// so an orphan `Win UP` after an elevated `Win+Space` forward is never canceled by `0xE8` masking.
+fn is_input_switcher_visible() -> bool {
+    unsafe {
+        let cls = wide("Shell_InputSwitchTopLevelWindow");
+        FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .is_some_and(|h| IsWindowVisible(h).as_bool())
+    }
+}
+
+const STALE_WIN_HOLD_REHOOK_MS: u64 = 2_500;
+
+/// Pure guard deciding whether `WIN_KEY_HELD_ATOMIC` represents a live key hold or a stale flag
+/// left behind because Windows silently unhooked `WH_KEYBOARD_LL` between `Win DOWN` and `Win UP`.
+pub(crate) fn is_win_hold_genuinely_active(
+    win_held_atomic: bool,
+    held_since_ms: u64,
+    now_ms: u64,
+    phys_win_down: bool,
+) -> bool {
+    if !win_held_atomic {
+        return false;
+    }
+    if phys_win_down {
+        return true;
+    }
+    held_since_ms != 0 && now_ms.saturating_sub(held_since_ms) < STALE_WIN_HOLD_REHOOK_MS
+}
+
+/// Proactively reinstalls `WH_KEYBOARD_LL` on shell/display/fullscreen recovery transitions ONLY
+/// when no Win hold or Alt+Tab session is actively in progress (never drops active key holds,
+/// while automatically recovering if `WIN_KEY_HELD_ATOMIC` was orphaned by a dropped hook).
+pub(crate) fn request_reinstall_keyboard_hook_if_idle(now_ms: u64) -> bool {
+    if ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    if WIN_KEY_HELD_ATOMIC.load(Ordering::Acquire) {
+        let held_since = WIN_KEY_HELD_SINCE_MS.load(Ordering::Acquire);
+        let phys_down = is_vk_physically_down(VK_LWIN) || is_vk_physically_down(VK_RWIN);
+        if is_win_hold_genuinely_active(true, held_since, monotonic_hook_tick_ms(), phys_down) {
+            return false;
+        }
+        // Stale flag from a dropped Win UP: clear it so hook self-heal can proceed!
+        WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
+        WIN_KEY_HELD_SINCE_MS.store(0, Ordering::Release);
+    }
+    request_reinstall_keyboard_hook(now_ms)
 }
 
 /// Posts `WM_QUIT` to the low-level keyboard hook thread, mouse hook thread, and separate WinEvent
@@ -5965,10 +6183,13 @@ pub fn dismiss_native_start_menu(start_menu_hwnd: isize, fallback_focus_hwnd: is
         }
 
         let fg = GetForegroundWindow();
-        let still_native_start = !fg.0.is_null()
+        // Send Escape ONLY when Windows Start is STILL the actual foreground window.
+        // Never send Escape after foreground has moved to PrismBar Start or another app,
+        // even if StartMenuExperienceHost is still mid-cloak animation.
+        let start_still_foreground = !fg.0.is_null()
             && ((start_menu_hwnd != 0 && fg.0 as isize == start_menu_hwnd)
                 || is_hwnd_native_start_menu(fg));
-        if still_native_start {
+        if start_still_foreground {
             let esc = build_tagged_escape_inputs();
             let _ = SendInput(&esc, std::mem::size_of::<INPUT>() as i32);
         }
@@ -6035,6 +6256,7 @@ unsafe extern "system" fn win_event_start_guard_proc(
     notify_desktop_activity();
     if event == EVENT_SYSTEM_FOREGROUND {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = refresh_foreground_elevated_state();
             crate::windows_tracker::record_window_mru(hwnd.0 as isize);
         }));
     }
@@ -6234,6 +6456,7 @@ where
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
+            WIN_KEY_HELD_SINCE_MS.store(0, Ordering::Release);
             WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
             OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
             ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
@@ -6284,6 +6507,7 @@ where
                         let _ = UnhookWindowsHookEx(old_h);
                     }
                     WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
+                    WIN_KEY_HELD_SINCE_MS.store(0, Ordering::Release);
                     WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
                     OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
                     ALTTAB_SESSION_ACTIVE.store(false, Ordering::Release);
@@ -6323,6 +6547,7 @@ where
                 .ok()
                 .flatten();
             WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
+            WIN_KEY_HELD_SINCE_MS.store(0, Ordering::Release);
             WIN_COMBO_CLICK_FLAG.store(false, Ordering::Release);
             let _ = HOOK_WIN_KEY_STATE.try_with(|state| state.set(WinKeyStateMachine::new()));
             release_latched_modifiers();
@@ -6414,6 +6639,9 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                if ms.dwExtraInfo == TESTBAR_INJECTED_EXTRA_INFO {
+                    return;
+                }
                 dispatch_ll_mouse_event(
                     msg,
                     ms.pt.x,
@@ -6588,6 +6816,13 @@ where
     let (decision, osd_observed) = HOOK_WIN_KEY_STATE
         .try_with(|cell| {
             let mut state = cell.get();
+            let cur_reset_gen = WIN_STATE_RESET_GEN.load(Ordering::Acquire);
+            let _ = HOOK_WIN_RESET_GEN.try_with(|gen_cell| {
+                if gen_cell.get() != cur_reset_gen {
+                    gen_cell.set(cur_reset_gen);
+                    state.reset_unforwarded_win_state();
+                }
+            });
             // Honor external UI/coordinator dismissal and Elevated Helper session ownership immediately (AD-11).
             let helper_owns_alttab = ALTTAB_HELPER_OWNS_SESSION.load(Ordering::Acquire);
             if state.is_alttab_session_active()
@@ -6661,7 +6896,7 @@ where
                 })
                 .ok()
                 .flatten();
-            let dec = state.on_ll_key_event_routed(
+            let mut dec = state.on_ll_key_event_routed(
                 vk,
                 transition,
                 flags,
@@ -6671,6 +6906,12 @@ where
                 fg_elevated,
                 effective_router_mask,
             );
+            // If an orphan Win UP arrived while Windows' Win+Space input switcher is visible
+            // (e.g. Win+Space started over an elevated window), never mask Win UP with 0xE8 so
+            // Windows commits the selected keyboard layout cleanly (AC-1).
+            if !win_down_before && dec.masked_keyup_vk.is_some() && is_input_switcher_visible() {
+                dec = WinHookDecision::PASS;
+            }
             if dec.action == WinKeyAction::LockWorkstation
                 || dec.action == WinKeyAction::EmergencyRestore
             {
@@ -6680,7 +6921,13 @@ where
                     osd_cell.set(osd_st);
                 });
             }
-            WIN_KEY_HELD_ATOMIC.store(state.is_any_win_down(), Ordering::Release);
+            let now_win_down = state.is_any_win_down();
+            let prev_win_down = WIN_KEY_HELD_ATOMIC.swap(now_win_down, Ordering::AcqRel);
+            if now_win_down && !prev_win_down {
+                WIN_KEY_HELD_SINCE_MS.store(monotonic_hook_tick_ms(), Ordering::Release);
+            } else if !now_win_down {
+                WIN_KEY_HELD_SINCE_MS.store(0, Ordering::Release);
+            }
             ALTTAB_SESSION_ACTIVE.store(state.is_alttab_session_active(), Ordering::Release);
             if dec.action == WinKeyAction::EmergencyRestore {
                 // Preserve pre-clear latched modifiers + currently held Ctrl/Alt/Shift/Win so
@@ -8265,13 +8512,16 @@ mod tests {
         ));
         assert_eq!(rx.try_recv().unwrap(), ShellHookEvent::LockWorkstation);
         assert!(forwarded.borrow().is_empty());
-        // Stray key-ups after unlock pass harmlessly and next lone Win tap works immediately
+        // Stray L key-up passes harmlessly; orphan Win KEYUP after reset is swallowed and
+        // masked with [0xE8 down, 0xE8 up, LWin up] so Windows never pops native Start;
+        // next lone Win tap works immediately.
         assert!(!dispatch_ll_keyboard_event_ex(
             WM_KEYUP, key_l, 0x26, up, 0, false, idle_phys, ok_forward
         ));
-        assert!(!dispatch_ll_keyboard_event_ex(
+        assert!(dispatch_ll_keyboard_event_ex(
             WM_KEYUP, lwin, 0x5B, ext | up, 0, false, idle_phys, ok_forward
         ));
+        assert!(forwarded.borrow().is_empty());
         assert!(dispatch_ll_keyboard_event_ex(
             WM_KEYDOWN, lwin, 0x5B, ext, 0, false, idle_phys, ok_forward
         ));
@@ -9126,7 +9376,7 @@ mod tests {
         assert_eq!(d_x.action, WinKeyAction::OpenWinXMenu);
 
         let d_x_up = sm.on_ll_key_event(b'X' as u16, KeyTransition::Up, 0, 0, idle, false);
-        assert_eq!(d_x_up, WinHookDecision::PASS);
+        assert_eq!(d_x_up, WinHookDecision::SWALLOW);
 
         let d_win_up = sm.on_ll_key_event(
             VK_LWIN.0,
@@ -10477,5 +10727,356 @@ mod tests {
         let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
         let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
         OSD_MOUSE_DOWN_TAINT_FLAG.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn win_key_hardening_edge_cases_never_leak_native_start() {
+        let idle_phys = PhysicalKeySnapshot::default();
+        let no_mods = RouterModifiers::default();
+        let all_mask = HOTKEY_MASK_ALL;
+
+        // 1. Orphan Win UP (Win DOWN missed during elevated focus / UAC / hook reinstall):
+        // must swallow raw Win UP and inject atomic `[0xE8 DOWN, 0xE8 UP, VK_LWIN UP]`.
+        let mut sm = WinKeyStateMachine::new();
+        let orphan_up = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            100,
+        );
+        assert!(orphan_up.swallow);
+        assert_eq!(orphan_up.masked_keyup_vk, Some(VK_LWIN.0));
+        assert_eq!(orphan_up.action, WinKeyAction::None);
+
+        // 2. Orphan RWin UP also masked when Start interception is enabled
+        let orphan_rwin = sm.on_ll_key_event_routed_at(
+            VK_RWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            120,
+        );
+        assert!(orphan_rwin.swallow);
+        assert_eq!(orphan_rwin.masked_keyup_vk, Some(VK_RWIN.0));
+
+        // 3. Stale unforwarded Win DOWN after >1500ms (previous Win UP dropped by UAC/UIPI)
+        // recovers as a fresh lone press on the next tap instead of getting stuck.
+        let d1 = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            1_000,
+        );
+        assert!(d1.swallow);
+        // Simulate Win+Shift (sets combo_used=true) then dropped Win UP across UAC
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LSHIFT.0,
+            KeyTransition::Down,
+            0,
+            0,
+            idle_phys,
+            RouterModifiers { shift: true, ..no_mods },
+            false,
+            all_mask,
+            1_050,
+        );
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LSHIFT.0,
+            KeyTransition::Up,
+            0,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            1_090,
+        );
+        // 3 seconds later, fresh Win tap arrives without having seen prior Win UP:
+        let d2 = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            4_200,
+        );
+        assert!(d2.swallow);
+        let u2 = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            4_260,
+        );
+        assert!(u2.swallow);
+        assert_eq!(u2.action, WinKeyAction::ToggleStart);
+
+        // 4. Win+X repeat deduplication + chained Win+D -> Win+X masks Win UP with 0xE8
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            5_000,
+        );
+        let x1 = sm.on_ll_key_event_routed_at(
+            b'X' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            5_020,
+        );
+        assert!(x1.swallow);
+        assert_eq!(x1.action, WinKeyAction::OpenWinXMenu);
+        let x_rep = sm.on_ll_key_event_routed_at(
+            b'X' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            5_100,
+        );
+        assert!(x_rep.swallow);
+        assert_eq!(x_rep.action, WinKeyAction::None);
+        let x_up = sm.on_ll_key_event_routed_at(
+            b'X' as u16,
+            KeyTransition::Up,
+            0,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            5_120,
+        );
+        assert!(x_up.swallow);
+        let win_up_after_x = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            5_150,
+        );
+        assert!(win_up_after_x.swallow);
+        assert_eq!(win_up_after_x.action, WinKeyAction::None);
+
+        // Chained Win+D (forwards Win DOWN) -> Win+X while still holding Win -> Win UP must mask 0xE8
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            6_000,
+        );
+        let fwd_d = sm.on_ll_key_event_routed_at(
+            b'D' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            6_010,
+        );
+        assert_eq!(fwd_d.forward_win_chord_vk, Some(VK_LWIN.0));
+        let chained_x = sm.on_ll_key_event_routed_at(
+            b'X' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            PhysicalKeySnapshot {
+                lwin_down: true,
+                rwin_down: false,
+                modifier_down: false,
+            },
+            no_mods,
+            false,
+            all_mask,
+            6_040,
+        );
+        assert!(chained_x.swallow);
+        assert!(chained_x.suppress_start_mask);
+        assert_eq!(chained_x.action, WinKeyAction::OpenWinXMenu);
+        let chained_win_up = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            6_080,
+        );
+        assert!(chained_win_up.swallow);
+        assert_eq!(chained_win_up.masked_keyup_vk, Some(VK_LWIN.0));
+
+        // 5. Dual VK_LWIN + VK_RWIN while forwarded masks final Win UP with 0xE8
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            7_000,
+        );
+        let _ = sm.on_ll_key_event_routed_at(
+            b'D' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            7_010,
+        );
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_RWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            PhysicalKeySnapshot {
+                lwin_down: true,
+                rwin_down: true,
+                modifier_down: false,
+            },
+            no_mods,
+            false,
+            all_mask,
+            7_020,
+        );
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            7_040,
+        );
+        let rwin_final_up = sm.on_ll_key_event_routed_at(
+            VK_RWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            7_060,
+        );
+        assert!(rwin_final_up.swallow);
+        assert_eq!(rwin_final_up.masked_keyup_vk, Some(VK_RWIN.0));
+
+        // 6. Win+Space forwards cleanly WITHOUT 0xE8 mask on Win UP so Windows commits layout switch
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            8_000,
+        );
+        let win_space = sm.on_ll_key_event_routed_at(
+            VK_SPACE.0,
+            KeyTransition::Down,
+            0,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            8_020,
+        );
+        assert_eq!(win_space.forward_win_chord_vk, Some(VK_LWIN.0));
+        let win_space_up = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Up,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            8_080,
+        );
+        assert!(!win_space_up.swallow);
+        assert_eq!(win_space_up.masked_keyup_vk, None);
+
+        // 7. reset_unforwarded_win_state clears orphaned unforwarded hold on elevated focus exit
+        let _ = sm.on_ll_key_event_routed_at(
+            VK_LWIN.0,
+            KeyTransition::Down,
+            LLKHF_EXTENDED_FLAG,
+            0,
+            idle_phys,
+            no_mods,
+            false,
+            all_mask,
+            9_000,
+        );
+        assert!(sm.is_any_win_down());
+        sm.reset_unforwarded_win_state();
+        assert!(!sm.is_any_win_down());
+
+        // 8. Stale WIN_KEY_HELD_ATOMIC from a dropped hook unblocks proactive self-heal
+        assert!(!is_win_hold_genuinely_active(false, 0, 10_000, false));
+        // Fresh unforwarded hold (< 2.5s) stays protected even when GetAsyncKeyState is false
+        assert!(is_win_hold_genuinely_active(true, 10_000, 11_200, false));
+        // Long physical hold stays protected while Win is physically down
+        assert!(is_win_hold_genuinely_active(true, 10_000, 20_000, true));
+        // Orphaned hold (>= 2.5s with Win physically UP) is treated as stale so hook self-heals!
+        assert!(!is_win_hold_genuinely_active(true, 10_000, 13_000, false));
+        assert!(!is_win_hold_genuinely_active(true, 0, 13_000, false));
     }
 }

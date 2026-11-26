@@ -38,7 +38,7 @@ export const TRAY_GRID_GAP = 4;
 export const TRAY_HEADER_HEIGHT = 24;
 export const TRAY_GRID_MAX_HEIGHT = 224;
 export const TRAY_MIN_CARD_HEIGHT = 128;
-export const TRAY_CTX_OPEN_MIN_HEIGHT = 184;
+export const TRAY_CTX_OPEN_MIN_HEIGHT = 218;
 
 export const INITIAL_FLYOUT_ANIM_STATE: FlyoutAnimState = {
   phase: 'closed',

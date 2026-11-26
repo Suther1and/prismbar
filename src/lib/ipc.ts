@@ -723,6 +723,7 @@ export interface TestBarConfig {
   studioTools: PinItem[];
   gameLaunchers: PinItem[];
   gameCombos: PinItem[];
+  featuredGames?: FeaturedGameItem[];
   customSpaces: CustomSpace[];
   pinnedClipboard: string[];
   pinnedClipboardImages?: PinnedClipboardImageMeta[];
@@ -779,6 +780,18 @@ export interface SteamGame {
   coverData?: string | null;
   coverPath?: string | null;
   lastUpdated: number;
+  lastPlayed?: number;
+}
+
+export interface FeaturedGameItem {
+  id: string;
+  name: string;
+  target: string;
+  args?: string | null;
+  launcher: string;
+  coverPath?: string | null;
+  coverData?: string | null;
+  accentRgb?: string | null;
 }
 
 export interface AudioDeviceInfo {
@@ -1293,6 +1306,7 @@ export interface TrayAppItem {
   exePath: string;
   iconKey?: string | null;
   iconData?: string | null;
+  initialTooltip?: string | null;
 }
 
 export interface SessionAlert {
@@ -3109,6 +3123,65 @@ export function updateGameCombo(params: {
 
 export function deleteGameCombo(id: string): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('delete_game_combo', { id });
+}
+
+export function openTrayAppNativeMenu(params: {
+  name: string;
+  initialTooltip?: string | null;
+  exePath: string;
+  pid: number;
+}): Promise<boolean> {
+  return ipc<boolean>('open_tray_app_native_menu', {
+    name: params.name,
+    initialTooltip: params.initialTooltip ?? null,
+    exePath: params.exePath,
+    pid: params.pid,
+  });
+}
+
+export function addFeaturedGame(item: FeaturedGameItem): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('add_featured_game', { item });
+}
+
+export function updateFeaturedGame(params: {
+  id: string;
+  name?: string | null;
+  target?: string | null;
+  args?: string | null;
+  launcher?: string | null;
+  coverPath?: string | null;
+  coverData?: string | null;
+  clearCover?: boolean;
+  accentRgb?: string | null;
+}): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('update_featured_game', {
+    id: params.id,
+    name: params.name ?? null,
+    target: params.target ?? null,
+    args: params.args ?? null,
+    launcher: params.launcher ?? null,
+    coverPath: params.coverPath ?? null,
+    coverData: params.coverData ?? null,
+    clearCover: params.clearCover ?? false,
+    accentRgb: params.accentRgb ?? null,
+  });
+}
+
+export function removeFeaturedGame(id: string): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('remove_featured_game', { id });
+}
+
+export function reorderFeaturedGames(fromIdx: number, toIdx: number): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('reorder_featured_games', { fromIdx, toIdx });
+}
+
+export interface PickedGameCover {
+  coverPath: string;
+  previewData: string;
+}
+
+export function pickGameCoverImage(): Promise<PickedGameCover | null> {
+  return ipc<PickedGameCover | null>('pick_game_cover_image');
 }
 
 export function setAppearanceSettings(params: {

@@ -371,7 +371,7 @@ describe('Tray 6-column layout, Hide key, OSD, 4+ Audio Devices & Media interpol
     expect(formatTrayHeaderLabel('Telegram', 14)).toBe('Telegram');
 
     expect(TRAY_MIN_CARD_HEIGHT).toBe(128);
-    expect(TRAY_CTX_OPEN_MIN_HEIGHT).toBe(184);
+    expect(TRAY_CTX_OPEN_MIN_HEIGHT).toBe(218);
     expect(computeTrayFlyoutHeight(0)).toBe(TRAY_MIN_CARD_HEIGHT);
     expect(computeTrayFlyoutHeight(6)).toBe(TRAY_MIN_CARD_HEIGHT);
     expect(computeTrayFlyoutHeight(12)).toBe(TRAY_MIN_CARD_HEIGHT);
@@ -382,9 +382,10 @@ describe('Tray 6-column layout, Hide key, OSD, 4+ Audio Devices & Media interpol
     expect(computeTrayFlyoutHeight(80)).toBe(274);
 
     // Dynamic expansion ONLY while tray right-click menu is open
-    expect(computeTrayFlyoutHeight(6, true)).toBe(184);
-    expect(computeTrayFlyoutHeight(18, true)).toBe(184);
-    expect(computeTrayFlyoutHeight(24, true)).toBe(198);
+    expect(computeTrayFlyoutHeight(6, true)).toBe(218);
+    expect(computeTrayFlyoutHeight(18, true)).toBe(218);
+    expect(computeTrayFlyoutHeight(24, true)).toBe(218);
+    expect(computeTrayFlyoutHeight(30, true)).toBe(236);
 
     expect(
       resolveTrayHideKey({

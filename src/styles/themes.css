@@ -329,6 +329,9 @@
 .tray-ctx-overlay {
   background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
 }
+:root[data-glass-opaque="false"] .tray-ctx-overlay {
+  background: rgba(var(--theme-rgb-lo), 0.96);
+}
 
 .start-chassis > .fx-root {
   background: var(--bg-canvas, #0e0e11);
@@ -356,6 +359,7 @@
 }
 
 .ctx-card,
+.ucm-floating,
 .tile-ctx-menu,
 .flyout-card.ctx-card.tile-ctx-menu,
 .tile-edit-pop,
@@ -422,7 +426,7 @@
     255,
     255,
     255,
-    clamp(0.10, calc((1 - var(--glass-opacity, 0.56)) * 0.13 + 0.06), 0.175)
+    clamp(0.08, calc((1 - var(--glass-opacity, 0.56)) * 0.085 + 0.045), 0.125)
   );
   --surface-1: var(--surface-card-glass);
   --surface-2: var(--surface-card-glass);
@@ -574,9 +578,12 @@
   border-color: rgba(244, 244, 246, 0.16);
 }
 
+:root[data-glass-opaque="false"] .spot-card:hover {
+  border-color: rgba(244, 244, 246, 0.145);
+}
+
 :root[data-glass-opaque="false"] .exp-tab.is-active,
 :root[data-glass-opaque="false"] .ss-card:hover,
-:root[data-glass-opaque="false"] .spot-card:hover,
 :root[data-glass-opaque="false"] .app-tile:not(.hero):not(.has-custom-color):hover,
 :root[data-glass-opaque="false"] .folder-card:hover,
 :root[data-glass-opaque="false"] .qlink:not(.has-custom-color):hover,
@@ -696,6 +703,8 @@
 :root[data-motion="none"] .space-pop-anchor .space-create-pop[data-phase],
 :root[data-motion="none"] .space-pop-anchor .space-manage-pop[data-phase],
 :root[data-motion="none"] .flyout-card.ctx-card.tile-ctx-menu[data-phase],
+:root[data-motion="none"] .ucm-floating[data-phase],
+:root[data-motion="none"] .game-add-pop[data-phase],
 :root[data-motion="none"] .tray-ctx-overlay[data-phase],
 :root[data-motion="none"] .combo-builder-sheet[data-phase],
 :root[data-motion="none"] .qs-dev-dropdown[data-phase],
@@ -752,6 +761,8 @@
   .space-pop-anchor .space-create-pop[data-phase],
   .space-pop-anchor .space-manage-pop[data-phase],
   .flyout-card.ctx-card.tile-ctx-menu[data-phase],
+  .ucm-floating[data-phase],
+  .game-add-pop[data-phase],
   .tray-ctx-overlay[data-phase],
   .combo-builder-sheet[data-phase],
   .qs-dev-dropdown[data-phase],

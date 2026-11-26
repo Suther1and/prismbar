@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import '../../styles/spaces-v3.css';
 import { formatIpcError, getActiveDeviceIndex } from '../../lib/flyoutLogic';
 import {
+  addFeaturedGame,
   addGameCombo,
   copyClipboardItem,
   deleteClipboardEntry,
@@ -20,15 +21,21 @@ import {
   openTaskManager,
   pasteClipboardEntry,
   pasteClipboardItem,
+  pickGameCoverImage,
+  recordFrecency,
+  removeFeaturedGame,
+  reorderFeaturedGames,
   seekMedia,
   selectMediaSession,
   setClipboardPaused,
   setInputDevice,
   setSessionState,
   setSpaceWidgetLayout,
+  updateFeaturedGame,
   type AudioDeviceInfo,
   type AudioState,
   type ClipboardEntry,
+  type FeaturedGameItem,
   type HeaderWidgetSide,
   type IndexedApp,
   type MediaState,
@@ -96,6 +103,8 @@ import {
   selectDisplayedGames,
   setHeaderWidgetSide,
   setSpaceWidgetPlacement,
+  shouldEnableRightColumnScroll,
+  sortGamesByRecency,
   validateGameComboInput,
   type GameLibraryFilter,
   type MovePinInSpaceParams,
@@ -109,10 +118,13 @@ import {
   ArrowUpIcon,
   ChargingBoltIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CloseWindowIcon,
   CopyIcon,
   DiskIcon,
   DropletIcon,
+  EditIcon,
   ExternalArrowIcon,
   EyeOffIcon,
   FallbackAppIcon,
@@ -139,6 +151,11 @@ import {
   XIcon10,
 } from '../Icons';
 import { ObsidianSlider } from '../ObsidianSlider';
+import {
+  UNIFIED_CONTEXT_MENU_WIDTH,
+  UnifiedContextMenu,
+  type UnifiedContextEntry,
+} from '../UnifiedContextMenu';
 import {
   NetworkWidgetCard,
   NotesWidgetCard,
@@ -266,6 +283,14 @@ function isActivateKey(e: React.KeyboardEvent): boolean {
   return e.key === 'Enter' || e.key === ' ';
 }
 
+function toSafeCssImageUri(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('data:image/')) return null;
+  if (/["\\\r\n]/.test(trimmed)) return null;
+  return trimmed;
+}
+
 export interface StartSpacesProps {
   space: string;
   activeSpace: SpaceConfig;
@@ -283,11 +308,13 @@ export interface StartSpacesProps {
   quickToggles?: QuickTogglesState | null;
   editMode: boolean;
   shiftHeld: boolean;
+  searchOpen?: boolean;
   widgetBuilderOpen: boolean;
   isRunning: (item: PinItem) => boolean;
   resolveIconForPin: (item: PinItem) => string | null;
   onLaunchPin: (item: PinItem) => void;
   onOpenFolder: (path: string) => void;
+  onOpenFolderInStart?: (path: string) => void;
   onOpenFolderInExplorer: (path: string) => void;
   onOpenDrawer: () => void;
   onOpenTileContext: (e: React.MouseEvent, item: PinItem, spaceKey: string) => void;
@@ -2689,11 +2716,13 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
   quickToggles = null,
   editMode,
   shiftHeld,
+  searchOpen = false,
   widgetBuilderOpen,
   isRunning,
   resolveIconForPin,
   onLaunchPin,
   onOpenFolder,
+  onOpenFolderInStart,
   onOpenFolderInExplorer,
   onOpenDrawer,
   onOpenTileContext,
@@ -2736,6 +2765,44 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
   const reducedMotion = useReducedMotion();
 
   const [gameFilter, setGameFilter] = useState<GameLibraryFilter>('recent');
+  const [gameAddOpen, setGameAddOpen] = useState(false);
+  const [gameAddTab, setGameAddTab] = useState<'library' | 'apps' | 'custom'>('library');
+  const [gameAddQuery, setGameAddQuery] = useState('');
+  const [editingFeaturedId, setEditingFeaturedId] = useState<string | null>(null);
+  const [gameDraftTitle, setGameDraftTitle] = useState('');
+  const [gameDraftTarget, setGameDraftTarget] = useState('');
+  const [gameDraftLauncher, setGameDraftLauncher] = useState('Игра');
+  const [gameDraftCoverPath, setGameDraftCoverPath] = useState<string | null>(null);
+  const [gameDraftCoverData, setGameDraftCoverData] = useState<string | null>(null);
+  const [gameDraftError, setGameDraftError] = useState<string | null>(null);
+  const [gameSaving, setGameSaving] = useState(false);
+  const [gamePickingCover, setGamePickingCover] = useState(false);
+  const gameAddPopRef = useRef<HTMLDivElement>(null);
+  const gameAddPresence = useAnimatedPresence(gameAddOpen, 95);
+
+  type DisplayedGameEntry = {
+    id: string;
+    appId: string;
+    name: string;
+    launcher: string;
+    target: string;
+    args?: string | null;
+    coverPath: string | null;
+    coverData: string | null;
+    featured: boolean;
+    featuredIndex: number;
+    featuredItem?: FeaturedGameItem;
+  };
+
+  const [gameCtx, setGameCtx] = useState<{
+    x: number;
+    y: number;
+    entry: DisplayedGameEntry;
+  } | null>(null);
+  const lastGameCtxRef = useRef<{ x: number; y: number; entry: DisplayedGameEntry } | null>(null);
+  if (gameCtx) lastGameCtxRef.current = gameCtx;
+  const gameCtxPresence = useAnimatedPresence(Boolean(gameCtx), 95);
+
   const [activeDrag, setActiveDrag] = useState<ActivePointerDrag | null>(null);
   const pointerDragCleanupRef = useRef<(() => void) | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
@@ -2773,14 +2840,66 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
   const hasWidgets = spaceWidgets.length > 0;
   const isGamesLayout = !isMac && activeSpace.layoutKind === 'games';
 
-  // Reset active pointer drag on space switch or hide
+  // Reset active pointer drag & games popovers on space switch, hide, or Search activation
   useEffect(() => {
     if (pointerDragCleanupRef.current) {
       pointerDragCleanupRef.current();
       pointerDragCleanupRef.current = null;
     }
     setActiveDrag(null);
+    setGameCtx(null);
+    setGameAddOpen(false);
+    setEditingFeaturedId(null);
   }, [space, startVisible]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      setGameCtx(null);
+      setGameAddOpen(false);
+      setEditingFeaturedId(null);
+    }
+  }, [searchOpen]);
+
+  // Dismiss Games Add/Edit popover on outside click or Escape
+  useEffect(() => {
+    if (!gameAddOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        gameAddPopRef.current &&
+        target &&
+        !gameAddPopRef.current.contains(target) &&
+        !target.closest?.('.sec-act-add-game')
+      ) {
+        setGameAddOpen(false);
+        setEditingFeaturedId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setGameAddOpen(false);
+        setEditingFeaturedId(null);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [gameAddOpen]);
+
+  // Dismiss Game Card context menu on outside click
+  useEffect(() => {
+    if (!gameCtx) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if ((e.target as Element | null)?.closest('.game-ctx-menu')) return;
+      setGameCtx(null);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [gameCtx]);
 
   // Dismiss widget builder on outside click or Escape
   useEffect(() => {
@@ -2810,20 +2929,83 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
     };
   }, [widgetBuilderOpen, onToggleWidgetBuilder]);
 
-  const displayedGames = useMemo(
-    () => selectDisplayedGames(games, gameFilter),
-    [games, gameFilter],
+  const sortedGames = useMemo(
+    () => sortGamesByRecency(games, config?.frecency),
+    [games, config?.frecency],
   );
 
-  // Idle pre-warm top 6 recent Steam covers after boot
+  const featuredGames = useMemo(
+    () => config?.featuredGames ?? [],
+    [config?.featuredGames],
+  );
+
+  const featuredTargetSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const fg of featuredGames) {
+      const t = fg.target.trim().toLowerCase();
+      if (t) s.add(t);
+    }
+    return s;
+  }, [featuredGames]);
+
+  const unpinnedDiscoveredGames = useMemo(
+    () =>
+      sortedGames.filter((g) => {
+        const t = g.target.trim().toLowerCase();
+        return !(t && featuredTargetSet.has(t));
+      }),
+    [sortedGames, featuredTargetSet],
+  );
+
+  const recentGamesCount = featuredGames.length + Math.min(4, unpinnedDiscoveredGames.length);
+  const allGamesCount = featuredGames.length + unpinnedDiscoveredGames.length;
+
+  const displayedGames = useMemo<DisplayedGameEntry[]>(() => {
+    const pinnedEntries: DisplayedGameEntry[] = featuredGames.map((fg, idx) => ({
+      id: fg.id,
+      appId: fg.id,
+      name: fg.name,
+      launcher: fg.launcher || 'Игра',
+      target: fg.target,
+      args: fg.args ?? null,
+      coverPath: fg.coverPath ?? null,
+      coverData: fg.coverData ?? null,
+      featured: true,
+      featuredIndex: idx,
+      featuredItem: fg,
+    }));
+
+    const pickedDiscovered = selectDisplayedGames(unpinnedDiscoveredGames, gameFilter);
+    const discoveredEntries: DisplayedGameEntry[] = pickedDiscovered.map((g, idx) => ({
+      id: g.appId || `game-${g.name}-${idx}`,
+      appId: g.appId,
+      name: g.name,
+      launcher: g.launcher,
+      target: g.target,
+      args: null,
+      coverPath: g.coverPath ?? null,
+      coverData: g.coverData ?? null,
+      featured: false,
+      featuredIndex: -1,
+    }));
+
+    return [...pinnedEntries, ...discoveredEntries];
+  }, [featuredGames, unpinnedDiscoveredGames, gameFilter]);
+
+  // Idle pre-warm top 6 recent/pinned game covers after boot
   useEffect(() => {
-    if (games.length === 0) return;
+    if (sortedGames.length === 0 && featuredGames.length === 0) return;
     const timer = window.setTimeout(() => {
       if (!mountedRef.current) return;
-      const topRecent = selectDisplayedGames(games, 'recent').slice(0, 6);
-      for (const g of topRecent) {
-        if (g.coverData || !g.coverPath || requestedCoversRef.current.has(g.coverPath)) continue;
-        const path = g.coverPath;
+      const paths: string[] = [];
+      for (const fg of featuredGames) {
+        if (!fg.coverData && fg.coverPath) paths.push(fg.coverPath);
+      }
+      for (const g of selectDisplayedGames(sortedGames, 'recent').slice(0, 6)) {
+        if (!g.coverData && g.coverPath) paths.push(g.coverPath);
+      }
+      for (const path of paths) {
+        if (requestedCoversRef.current.has(path)) continue;
         requestedCoversRef.current.add(path);
         loadGameCover(path)
           .then((uri) => {
@@ -2839,9 +3021,9 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
       }
     }, 2200);
     return () => window.clearTimeout(timer);
-  }, [games]);
+  }, [sortedGames, featuredGames]);
 
-  // Lazy load remaining game covers AFTER the 190ms space slide finishes
+  // Lazy load remaining game covers AFTER the space slide finishes
   useEffect(() => {
     if (!startVisible || !isGamesLayout) return;
     const toLoad = displayedGames.filter(
@@ -2875,6 +3057,317 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
     return () => window.clearTimeout(deferTimer);
   }, [startVisible, isGamesLayout, displayedGames]);
 
+  const openAddGamePopover = useCallback(() => {
+    setGameCtx(null);
+    setEditingFeaturedId(null);
+    setGameAddTab(unpinnedDiscoveredGames.length > 0 ? 'library' : 'custom');
+    setGameAddQuery('');
+    setGameDraftTitle('');
+    setGameDraftTarget('');
+    setGameDraftLauncher('Игра');
+    setGameDraftCoverPath(null);
+    setGameDraftCoverData(null);
+    setGameDraftError(null);
+    setGameAddOpen(true);
+  }, [unpinnedDiscoveredGames.length]);
+
+  const openEditFeaturedGame = useCallback((fg: FeaturedGameItem) => {
+    setGameCtx(null);
+    setEditingFeaturedId(fg.id);
+    setGameAddTab('custom');
+    setGameDraftTitle(fg.name);
+    setGameDraftTarget(fg.target);
+    setGameDraftLauncher(fg.launcher || 'Игра');
+    setGameDraftCoverPath(fg.coverPath ?? null);
+    setGameDraftCoverData(fg.coverData ?? null);
+    setGameDraftError(null);
+    setGameAddOpen(true);
+  }, []);
+
+  const handlePinDiscoveredGame = useCallback(
+    async (g: SteamGame) => {
+      try {
+        const next = await addFeaturedGame({
+          id: `fg-${Date.now()}`,
+          name: g.name,
+          launcher: g.launcher || 'Игра',
+          target: g.target,
+          coverPath: g.coverPath ?? null,
+          coverData: g.coverData ?? null,
+        });
+        onSetConfig?.(next);
+        onShowToast(`Закреплено в «Играх»: ${g.name}`);
+      } catch (err) {
+        onShowToast(formatIpcError(err));
+      }
+    },
+    [onSetConfig, onShowToast],
+  );
+
+  const handlePinAppAsGame = useCallback(
+    async (app: IndexedApp) => {
+      try {
+        const next = await addFeaturedGame({
+          id: `fg-${Date.now()}`,
+          name: app.name,
+          launcher: 'Приложение',
+          target: app.target,
+          coverPath: null,
+          coverData: null,
+        });
+        onSetConfig?.(next);
+        setGameAddOpen(false);
+        onShowToast(`Добавлено в «Игры»: ${app.name}`);
+      } catch (err) {
+        onShowToast(formatIpcError(err));
+      }
+    },
+    [onSetConfig, onShowToast],
+  );
+
+  const handlePickGameCover = useCallback(async () => {
+    if (gamePickingCover) return;
+    setGamePickingCover(true);
+    setGameDraftError(null);
+    try {
+      const picked = await pickGameCoverImage();
+      if (picked) {
+        setGameDraftCoverPath(picked.coverPath);
+        setGameDraftCoverData(null);
+        setLoadedCovers((prev) =>
+          prev[picked.coverPath] === picked.previewData
+            ? prev
+            : { ...prev, [picked.coverPath]: picked.previewData },
+        );
+      }
+    } catch (err) {
+      setGameDraftError(formatIpcError(err));
+    } finally {
+      setGamePickingCover(false);
+    }
+  }, [gamePickingCover]);
+
+  const handleSaveCustomGame = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      const title = gameDraftTitle.trim();
+      const target = gameDraftTarget.trim();
+      const launcher = gameDraftLauncher.trim() || 'Игра';
+      if (!title || !target) {
+        setGameDraftError('Укажите название и путь или команду запуска');
+        return;
+      }
+      setGameSaving(true);
+      setGameDraftError(null);
+      try {
+        const next = editingFeaturedId
+          ? await updateFeaturedGame({
+              id: editingFeaturedId,
+              name: title,
+              launcher,
+              target,
+              coverPath: gameDraftCoverPath,
+              coverData: gameDraftCoverData,
+              clearCover: !gameDraftCoverPath && !gameDraftCoverData,
+            })
+          : await addFeaturedGame({
+              id: `fg-${Date.now()}`,
+              name: title,
+              launcher,
+              target,
+              coverPath: gameDraftCoverPath,
+              coverData: gameDraftCoverData,
+            });
+        onSetConfig?.(next);
+        setGameAddOpen(false);
+        setEditingFeaturedId(null);
+        onShowToast(editingFeaturedId ? `Обновлено: ${title}` : `Добавлено в «Игры»: ${title}`);
+      } catch (err) {
+        setGameDraftError(formatIpcError(err));
+      } finally {
+        setGameSaving(false);
+      }
+    },
+    [
+      editingFeaturedId,
+      gameDraftCoverData,
+      gameDraftCoverPath,
+      gameDraftLauncher,
+      gameDraftTarget,
+      gameDraftTitle,
+      onSetConfig,
+      onShowToast,
+    ],
+  );
+
+  const openGameCardContextMenu = useCallback(
+    (e: React.MouseEvent, entry: DisplayedGameEntry) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const menuW = UNIFIED_CONTEXT_MENU_WIDTH;
+      const menuH = entry.featured ? 260 : 150;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+      const x = Math.max(12, Math.min(e.clientX, vw - menuW - 12));
+      const y = Math.max(12, Math.min(e.clientY, vh - menuH - 12));
+      setGameAddOpen(false);
+      setGameCtx({ x, y, entry });
+    },
+    [],
+  );
+
+  const launchGameEntry = useCallback(
+    (entry: DisplayedGameEntry) => {
+      const targetKey = entry.target.trim().toLowerCase();
+      const frecKey =
+        !entry.featured && entry.appId.trim()
+          ? `game:${entry.appId.trim().toLowerCase()}`
+          : targetKey;
+      ipc('launch_item', {
+        target: entry.target,
+        args: entry.args ?? null,
+        asAdmin: false,
+        closeStart: true,
+      })
+        .then(() => {
+          if (frecKey) {
+            recordFrecency(frecKey)
+              .then((next) => onSetConfig?.(next))
+              .catch(() => {});
+          }
+        })
+        .catch(() => onShowToast(`Не удалось запустить ${entry.name}`));
+    },
+    [onSetConfig, onShowToast],
+  );
+
+  const activeGameCtxSource = gameCtx ?? lastGameCtxRef.current;
+  const gameCtxEntries = useMemo<UnifiedContextEntry[]>(() => {
+    if (!activeGameCtxSource) return [];
+    const { entry } = activeGameCtxSource;
+    const list: UnifiedContextEntry[] = [
+      {
+        kind: 'item',
+        id: 'play',
+        label: 'Играть',
+        icon: <PlaySmallIcon className="ic14" />,
+        onSelect: () => {
+          setGameCtx(null);
+          launchGameEntry(entry);
+        },
+      },
+    ];
+
+    if (entry.featured && entry.featuredItem) {
+      const fg = entry.featuredItem;
+      list.push({
+        kind: 'item',
+        id: 'edit-game',
+        label: 'Изменить / Обложка',
+        icon: <EditIcon className="ic14" />,
+        onSelect: () => openEditFeaturedGame(fg),
+      });
+      if (entry.featuredIndex > 0) {
+        list.push({
+          kind: 'item',
+          id: 'move-left',
+          label: 'Сдвинуть влево',
+          icon: <ChevronLeftIcon className="ic14" />,
+          onSelect: () => {
+            setGameCtx(null);
+            reorderFeaturedGames(entry.featuredIndex, entry.featuredIndex - 1)
+              .then((next) => onSetConfig?.(next))
+              .catch((err) => onShowToast(formatIpcError(err)));
+          },
+        });
+      }
+      if (entry.featuredIndex >= 0 && entry.featuredIndex < featuredGames.length - 1) {
+        list.push({
+          kind: 'item',
+          id: 'move-right',
+          label: 'Сдвинуть вправо',
+          icon: <ChevronRightIcon className="ic14" />,
+          onSelect: () => {
+            setGameCtx(null);
+            reorderFeaturedGames(entry.featuredIndex, entry.featuredIndex + 1)
+              .then((next) => onSetConfig?.(next))
+              .catch((err) => onShowToast(formatIpcError(err)));
+          },
+        });
+      }
+      list.push({
+        kind: 'item',
+        id: 'copy-target',
+        label: 'Скопировать цель',
+        icon: <CopyIcon className="ic14" />,
+        onSelect: () => {
+          setGameCtx(null);
+          ipc('copy_to_clipboard', { text: entry.target })
+            .then(() => onShowToast('Скопировано'))
+            .catch((err) => onShowToast(formatIpcError(err)));
+        },
+      });
+      list.push({ kind: 'separator', id: 'sep-remove' });
+      list.push({
+        kind: 'item',
+        id: 'remove-featured',
+        label: 'Убрать из «Игр»',
+        icon: <TrashIcon className="ic14" />,
+        danger: true,
+        onSelect: () => {
+          setGameCtx(null);
+          removeFeaturedGame(fg.id)
+            .then((next) => {
+              onSetConfig?.(next);
+              onShowToast(`Убрано: ${fg.name}`);
+            })
+            .catch((err) => onShowToast(formatIpcError(err)));
+        },
+      });
+    } else {
+      list.push({
+        kind: 'item',
+        id: 'pin-featured',
+        label: 'Закрепить вверху',
+        icon: <PinIcon className="ic14" />,
+        onSelect: () => {
+          setGameCtx(null);
+          void handlePinDiscoveredGame({
+            appId: entry.appId,
+            name: entry.name,
+            launcher: entry.launcher,
+            target: entry.target,
+            coverPath: entry.coverPath,
+            coverData: entry.coverData,
+            lastUpdated: 0,
+            lastPlayed: 0,
+          });
+        },
+      });
+      list.push({
+        kind: 'item',
+        id: 'copy-target',
+        label: 'Скопировать цель',
+        icon: <CopyIcon className="ic14" />,
+        onSelect: () => {
+          setGameCtx(null);
+          ipc('copy_to_clipboard', { text: entry.target })
+            .then(() => onShowToast('Скопировано'))
+            .catch((err) => onShowToast(formatIpcError(err)));
+        },
+      });
+    }
+    return list;
+  }, [
+    activeGameCtxSource,
+    featuredGames.length,
+    handlePinDiscoveredGame,
+    launchGameEntry,
+    onSetConfig,
+    onShowToast,
+    openEditFeaturedGame,
+  ]);
+
   const isMacFinderTile = useCallback(
     (item: PinItem) =>
       isMac &&
@@ -2890,7 +3383,7 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
       if (editMode) return;
       if (item.kind === 'folder') {
         if (eventShift || shiftHeld) {
-          onOpenFolderInExplorer(item.target);
+          (onOpenFolderInStart ?? onOpenFolderInExplorer)(item.target);
         } else {
           onOpenFolder(item.target);
         }
@@ -2906,7 +3399,15 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
       }
       onLaunchPin(item);
     },
-    [editMode, isMacFinderTile, shiftHeld, onOpenFolder, onOpenFolderInExplorer, onLaunchPin],
+    [
+      editMode,
+      isMacFinderTile,
+      shiftHeld,
+      onOpenFolder,
+      onOpenFolderInStart,
+      onOpenFolderInExplorer,
+      onLaunchPin,
+    ],
   );
 
   // Always-on pointer-based pin reordering (6px threshold, Main <-> Bottom & Hero <-> Compact <-> Small, immune to Tauri v2 dragDropEnabled)
@@ -3521,42 +4022,71 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
               className={`mini-tab ${gameFilter === 'recent' ? 'active' : ''}`}
               onClick={() => setGameFilter('recent')}
             >
-              Недавние ({Math.min(4, games.length)})
+              Недавние ({recentGamesCount})
             </button>
             <button
               type="button"
               className={`mini-tab ${gameFilter === 'all' ? 'active' : ''}`}
               onClick={() => setGameFilter('all')}
             >
-              Все игры ({games.length})
+              Все игры ({allGamesCount})
             </button>
           </div>
         </div>
-        {renderSpaceActionButtons()}
+        <div className="sec-actions">
+          <button
+            type="button"
+            className={`sec-act sec-act-add-game ${gameAddOpen ? 'active' : ''}`}
+            aria-expanded={gameAddOpen}
+            onClick={openAddGamePopover}
+          >
+            <PlusIcon className="ic12" />
+            <span>Игра</span>
+          </button>
+          <button
+            type="button"
+            className={`sec-act sec-act-widgets ${widgetBuilderOpen ? 'active' : ''}`}
+            aria-expanded={widgetBuilderOpen}
+            onClick={() => onToggleWidgetBuilder(!widgetBuilderOpen)}
+          >
+            <SlidersIcon className="ic12" />
+            <span>Виджеты</span>
+          </button>
+          <button type="button" className="sec-act sec-act-ic" onClick={onOpenDrawer}>
+            <PlusIcon className="ic12" />
+            <span>Добавить</span>
+          </button>
+        </div>
       </div>
 
       <div className="games-scroll">
         {displayedGames.length === 0 ? (
-          <div className="games-empty">Библиотека игр сканируется или игры не найдены</div>
+          <div className="games-empty">
+            <div>Игры пока не найдены — закрепите любую игру вручную</div>
+            <button
+              type="button"
+              className="pin-any-btn primary"
+              style={{ marginTop: 10 }}
+              onClick={openAddGamePopover}
+            >
+              <PlusIcon className="ic12" />
+              <span>Добавить игру</span>
+            </button>
+          </div>
         ) : (
           <div className="games-grid">
             {displayedGames.map((g, idx) => {
-              const coverSrc =
-                g.coverData || (g.coverPath ? loadedCovers[g.coverPath] : null) || null;
-              const launchGame = () => {
-                ipc('launch_item', {
-                  target: g.target,
-                  asAdmin: false,
-                  closeStart: true,
-                }).catch(() => onShowToast(`Не удалось запустить ${g.name}`));
-              };
+              const coverSrc = toSafeCssImageUri(
+                (g.coverPath ? loadedCovers[g.coverPath] : null) || g.coverData || null,
+              );
+              const launchGame = () => launchGameEntry(g);
 
               return (
                 <div
-                  key={g.appId || `game-${g.name}-${idx}`}
+                  key={`${g.featured ? 'fg' : 'auto'}-${g.id}-${idx}`}
                   role="button"
                   tabIndex={0}
-                  className="game-card"
+                  className={`game-card${g.featured ? ' is-featured' : ''}`}
                   onPointerEnter={(e) => {
                     if (!reducedMotion) e.currentTarget.classList.add('tilting');
                   }}
@@ -3575,6 +4105,7 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
                     e.currentTarget.style.setProperty('--ry', '0deg');
                   }}
                   onClick={launchGame}
+                  onContextMenu={(e) => openGameCardContextMenu(e, g)}
                   onKeyDown={(e) => {
                     if (e.target === e.currentTarget && isActivateKey(e)) {
                       e.preventDefault();
@@ -3592,6 +4123,21 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
                   />
                   <div className="game-grad" />
                   <div className="game-sheen" />
+                  {g.featured && (
+                    <span className="game-card-pinned-badge" title="Закреплённая игра">
+                      <PinIcon size={11} />
+                      <span>Закреплено</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="game-card-more-btn"
+                    aria-label={`Действия для ${g.name}`}
+                    title="Меню игры"
+                    onClick={(e) => openGameCardContextMenu(e, g)}
+                  >
+                    <EditIcon className="ic12" />
+                  </button>
                   <span className="game-play">
                     <PlayTriangleIcon size={10} />
                     <span>Играть</span>
@@ -3718,11 +4264,255 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
         <div className="bento-col">{leftColumnCard}</div>
 
         {hasWidgets && (
-          <div className={`bento-col widgets-col${spaceWidgets.length >= 4 ? ' widgets-scrollable' : ''}`}>
+          <div
+            className={`bento-col widgets-col${shouldEnableRightColumnScroll(spaceWidgets.length) ? ' widgets-scrollable' : ''}`}
+          >
             {spaceWidgets.map((widgetId, idx) => renderWidgetById(widgetId, idx + 1, 'card'))}
           </div>
         )}
       </div>
+
+      {gameAddPresence.mounted && (
+        <div
+          ref={gameAddPopRef}
+          className="game-add-pop"
+          data-phase={gameAddPresence.phase}
+          role="dialog"
+          aria-label={editingFeaturedId ? 'Настроить игру' : 'Добавить игру'}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="space-create-head">
+            <span>{editingFeaturedId ? 'Настроить игру' : 'Добавить в «Игры»'}</span>
+            <button
+              type="button"
+              className="tray-ctx-close"
+              aria-label="Закрыть окно игры"
+              onClick={() => {
+                setGameAddOpen(false);
+                setEditingFeaturedId(null);
+              }}
+            >
+              <CloseWindowIcon className="ic12" />
+            </button>
+          </div>
+
+          {!editingFeaturedId && (
+            <div className="mini-tabs" style={{ marginBottom: 10 }}>
+              <button
+                type="button"
+                className={`mini-tab ${gameAddTab === 'library' ? 'active' : ''}`}
+                onClick={() => setGameAddTab('library')}
+              >
+                Библиотека ({unpinnedDiscoveredGames.length})
+              </button>
+              <button
+                type="button"
+                className={`mini-tab ${gameAddTab === 'apps' ? 'active' : ''}`}
+                onClick={() => setGameAddTab('apps')}
+              >
+                Программы
+              </button>
+              <button
+                type="button"
+                className={`mini-tab ${gameAddTab === 'custom' ? 'active' : ''}`}
+                onClick={() => setGameAddTab('custom')}
+              >
+                Своя игра
+              </button>
+            </div>
+          )}
+
+          {!editingFeaturedId && gameAddTab === 'library' && (
+            <>
+              <input
+                type="text"
+                className="space-create-input"
+                placeholder="Поиск среди найденных игр..."
+                value={gameAddQuery}
+                onChange={(e) => setGameAddQuery(e.target.value)}
+              />
+              <div className="game-add-list">
+                {unpinnedDiscoveredGames
+                  .filter(
+                    (g) =>
+                      !gameAddQuery.trim() ||
+                      g.name.toLowerCase().includes(gameAddQuery.trim().toLowerCase()) ||
+                      g.launcher.toLowerCase().includes(gameAddQuery.trim().toLowerCase()),
+                  )
+                  .slice(0, 40)
+                  .map((g) => (
+                    <button
+                      key={`pick-lib-${g.appId || g.target}`}
+                      type="button"
+                      className="game-add-row"
+                      onClick={() => {
+                        void handlePinDiscoveredGame(g);
+                      }}
+                    >
+                      <span className="game-add-row-title">{g.name}</span>
+                      <span className="game-add-row-meta">{g.launcher}</span>
+                    </button>
+                  ))}
+                {unpinnedDiscoveredGames.length === 0 && (
+                  <div className="games-empty" style={{ padding: '16px 8px' }}>
+                    Все найденные игры уже закреплены
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {!editingFeaturedId && gameAddTab === 'apps' && (
+            <>
+              <input
+                type="text"
+                className="space-create-input"
+                placeholder="Поиск среди установленных программ..."
+                value={gameAddQuery}
+                onChange={(e) => setGameAddQuery(e.target.value)}
+              />
+              <div className="game-add-list">
+                {apps
+                  .filter(
+                    (a) =>
+                      !featuredTargetSet.has(a.target.trim().toLowerCase()) &&
+                      (!gameAddQuery.trim() ||
+                        a.name.toLowerCase().includes(gameAddQuery.trim().toLowerCase())),
+                  )
+                  .slice(0, 40)
+                  .map((a) => (
+                    <button
+                      key={`pick-app-${a.target}`}
+                      type="button"
+                      className="game-add-row"
+                      onClick={() => {
+                        void handlePinAppAsGame(a);
+                      }}
+                    >
+                      <span className="game-add-row-title">{a.name}</span>
+                      <span className="game-add-row-meta">Программа</span>
+                    </button>
+                  ))}
+              </div>
+            </>
+          )}
+
+          {(editingFeaturedId || gameAddTab === 'custom') && (
+            <form className="game-custom-form" onSubmit={handleSaveCustomGame}>
+              <input
+                type="text"
+                className="space-create-input"
+                placeholder="Название игры"
+                maxLength={64}
+                value={gameDraftTitle}
+                onChange={(e) => setGameDraftTitle(e.target.value)}
+              />
+              <input
+                type="text"
+                className="space-create-input"
+                placeholder="Путь к .exe или URI (steam://, battlenet://...)"
+                value={gameDraftTarget}
+                onChange={(e) => setGameDraftTarget(e.target.value)}
+              />
+              <input
+                type="text"
+                className="space-create-input"
+                placeholder="Лаунчер / подпись (например, Battle.net, Steam)"
+                maxLength={32}
+                value={gameDraftLauncher}
+                onChange={(e) => setGameDraftLauncher(e.target.value)}
+              />
+
+              <div className="game-cover-row">
+                <div
+                  className="game-cover-preview"
+                  style={{
+                    backgroundImage: (() => {
+                      const previewUri = toSafeCssImageUri(
+                        (gameDraftCoverPath ? loadedCovers[gameDraftCoverPath] : null) ||
+                          gameDraftCoverData,
+                      );
+                      return previewUri
+                        ? `url("${previewUri}")`
+                        : 'linear-gradient(135deg, #1E2434, #0F121A)';
+                    })(),
+                  }}
+                />
+                <div className="game-cover-actions">
+                  <button
+                    type="button"
+                    className="sec-act"
+                    disabled={gamePickingCover}
+                    onClick={() => void handlePickGameCover()}
+                  >
+                    {gamePickingCover ? 'Выбор...' : 'Выбрать обложку'}
+                  </button>
+                  {(gameDraftCoverData || gameDraftCoverPath) && (
+                    <button
+                      type="button"
+                      className="sec-act"
+                      onClick={() => {
+                        setGameDraftCoverData(null);
+                        setGameDraftCoverPath(null);
+                      }}
+                    >
+                      Сбросить
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {gameDraftError && (
+                <div className="ctx-err" role="alert">
+                  {gameDraftError}
+                </div>
+              )}
+
+              <div className="space-create-actions">
+                <button
+                  type="button"
+                  className="sec-act"
+                  onClick={() => {
+                    setGameAddOpen(false);
+                    setEditingFeaturedId(null);
+                  }}
+                >
+                  Отмена
+                </button>
+                <button
+                  type="submit"
+                  className="pin-any-btn primary"
+                  disabled={gameSaving || !gameDraftTitle.trim() || !gameDraftTarget.trim()}
+                >
+                  {gameSaving ? 'Сохранение...' : editingFeaturedId ? 'Сохранить' : 'Добавить'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {gameCtxPresence.mounted && activeGameCtxSource && typeof document !== 'undefined'
+        ? createPortal(
+            <UnifiedContextMenu
+              mode="floating"
+              resetKey={`${activeGameCtxSource.entry.featured ? 'fg' : 'auto'}:${activeGameCtxSource.entry.id}`}
+              className="game-ctx-menu"
+              phase={gameCtxPresence.phase}
+              header={activeGameCtxSource.entry.name}
+              entries={gameCtxEntries}
+              style={{
+                left: activeGameCtxSource.x,
+                top: activeGameCtxSource.y,
+                zIndex: 96,
+              }}
+              keyboardEnabled={Boolean(gameCtx)}
+              onClose={() => setGameCtx(null)}
+              onClick={(e) => e.stopPropagation()}
+            />,
+            document.body,
+          )
+        : null}
 
       {widgetPopPresence.mounted && (
         <div

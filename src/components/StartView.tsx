@@ -40,6 +40,7 @@ import {
   normalizeStartStatePayload,
   onEvent,
   openAccessibilitySettings,
+  openLocation,
   openScreenSnip,
   openTaskManager,
   pasteClipboardEntry,
@@ -124,6 +125,7 @@ import {
   reduceStartState,
   resolveConfiguredSpaces,
   resolveCustomColorRgb,
+  resolveEffectiveTileSize,
   resolvePinAction,
   resolveSpaceHeaderWidgets,
   settleStartOpen,
@@ -173,6 +175,11 @@ import { StartPinDrawer } from './start/StartPinDrawer';
 import { StartSettingsOverlay } from './start/StartSettingsOverlay';
 import { StyleStudio } from './studio/StyleStudio';
 import { renderStandaloneWidgetCard, StartSpaces } from './start/StartSpaces';
+import {
+  UNIFIED_CONTEXT_MENU_WIDTH,
+  UnifiedContextMenu,
+  type UnifiedContextEntry,
+} from './UnifiedContextMenu';
 
 const EMPTY_RANKED_SEARCH: RankedSearchResult = {
   items: [],
@@ -212,14 +219,6 @@ interface TileEditState {
 interface EmptyCtxState {
   x: number;
   y: number;
-}
-
-interface TileCtxAction {
-  id: string;
-  label: string;
-  danger?: boolean;
-  icon: React.ReactNode;
-  run: () => void;
 }
 
 function clampPopoverPos(x: number, y: number, width: number, estHeight: number): { x: number; y: number } {
@@ -337,16 +336,14 @@ export const StartView: React.FC = () => {
   if (toastMsg) lastToastRef.current = toastMsg;
   const toastPresence = useAnimatedPresence(Boolean(toastMsg), 110);
 
-  // Tile Context Menu (rendered outside .start-chassis!) & Keyboard focus
+  // Tile Context Menu (rendered outside .start-chassis!)
   const [tileCtx, setTileCtx] = useState<TileCtxState | null>(null);
-  const [tileCtxIdx, setTileCtxIdx] = useState<number>(0);
   const lastTileCtxRef = useRef<TileCtxState | null>(null);
   if (tileCtx) lastTileCtxRef.current = tileCtx;
   const tileCtxPresence = useAnimatedPresence(Boolean(tileCtx), 95);
 
   // Empty-Space Context Menu (rendered outside .start-chassis!)
   const [emptyCtx, setEmptyCtx] = useState<EmptyCtxState | null>(null);
-  const [emptyCtxIdx, setEmptyCtxIdx] = useState<number>(0);
   const lastEmptyCtxRef = useRef<EmptyCtxState | null>(null);
   if (emptyCtx) lastEmptyCtxRef.current = emptyCtx;
   const emptyCtxPresence = useAnimatedPresence(Boolean(emptyCtx), 95);
@@ -387,7 +384,6 @@ export const StartView: React.FC = () => {
     y: number;
     item: SearchCorpusItem;
   } | null>(null);
-  const [searchCtxIdx, setSearchCtxIdx] = useState<number>(0);
   const lastSearchCtxRef = useRef<{ x: number; y: number; item: SearchCorpusItem } | null>(null);
   if (searchCtx) lastSearchCtxRef.current = searchCtx;
   const searchCtxPresence = useAnimatedPresence(Boolean(searchCtx), 95);
@@ -1613,8 +1609,11 @@ export const StartView: React.FC = () => {
       const now = Date.now();
       const prevIdx = allSpaceIds.indexOf(spaceRef.current);
       const nextIdx = allSpaceIds.indexOf(nextId);
-      const dir = prevIdx >= 0 && nextIdx >= 0 ? Math.sign(nextIdx - prevIdx) : 0;
-      const isRapid = now - lastSpaceSwitchTsRef.current < 200;
+      const dir =
+        prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx
+          ? Math.sign(nextIdx - prevIdx)
+          : 1;
+      const isRapid = now - lastSpaceSwitchTsRef.current < 120;
       lastSpaceSwitchTsRef.current = now;
 
       setSpaceDir(dir);
@@ -1833,12 +1832,20 @@ export const StartView: React.FC = () => {
             .catch((err) => showToast(formatIpcError(err)));
           break;
         case 'launch_item':
-          if (isMac && item.kind === 'folder' && !ctrlKey && item.target.trim().startsWith('/')) {
-            setWidgetBuilderOpen(false);
-            explorerSessionRef.current = null;
-            setActiveExplorerPath(item.target);
-            trackFrecency();
-            break;
+          if (item.kind === 'folder' && !ctrlKey) {
+            if (isMac && item.target.trim().startsWith('/')) {
+              setWidgetBuilderOpen(false);
+              explorerSessionRef.current = null;
+              setActiveExplorerPath(item.target);
+              trackFrecency();
+              break;
+            }
+            if (!isMac && item.target.trim()) {
+              openLocation(item.target)
+                .then(trackFrecency)
+                .catch((err) => showToast(formatIpcError(err)));
+              break;
+            }
           }
           ipc('launch_item', payload.args)
             .then(trackFrecency)
@@ -1965,40 +1972,131 @@ export const StartView: React.FC = () => {
     }
   };
 
-  // Build dynamic Tile Context Menu actions (all 6+ items with 14px SVG icons!)
+  const handleOpenFolderDefault = useCallback(
+    (path: string) => {
+      if (isMac) {
+        setWidgetBuilderOpen(false);
+        explorerSessionRef.current = null;
+        setActiveExplorerPath(path);
+        return;
+      }
+      openLocation(path).catch((err) => showToast(formatIpcError(err)));
+    },
+    [isMac, showToast],
+  );
+
+  const handleOpenFolderInStart = useCallback(
+    (path: string) => {
+      if (isMac) {
+        fsOpenInExplorer(path).catch((err) => showToast(formatIpcError(err)));
+        return;
+      }
+      setWidgetBuilderOpen(false);
+      explorerSessionRef.current = null;
+      setActiveExplorerPath(path);
+    },
+    [isMac, showToast],
+  );
+
+  const handleSetAddingSpace = useCallback((open: boolean) => {
+    setAddingSpace(open);
+    if (open) {
+      setManagingSpaceId(null);
+      setPeriphOpen(false);
+      setWeatherOpen(false);
+      setActiveHeaderWidgetId(null);
+      setTileCtx(null);
+      setEmptyCtx(null);
+      setTileEdit(null);
+    }
+  }, []);
+
+  const handleSetManagingSpaceId = useCallback((id: string | null) => {
+    setManagingSpaceId(id);
+    if (id) {
+      setAddingSpace(false);
+      setPeriphOpen(false);
+      setWeatherOpen(false);
+      setActiveHeaderWidgetId(null);
+      setTileCtx(null);
+      setEmptyCtx(null);
+      setTileEdit(null);
+    }
+  }, []);
+
+  // Build dynamic Tile Context Menu entries (UnifiedContextMenu)
   const activeCtxSource = tileCtx ?? lastTileCtxRef.current;
-  const tileCtxActions = useMemo<TileCtxAction[]>(() => {
+  const tileCtxEntries = useMemo<UnifiedContextEntry[]>(() => {
     if (!activeCtxSource) return [];
     const { item, spaceKey } = activeCtxSource;
-    const actions: TileCtxAction[] = [];
+    const entries: UnifiedContextEntry[] = [];
 
     if (item.kind === 'folder') {
-      actions.push({
-        id: 'open',
-        label: 'Открыть в PrismBar',
-        icon: <FolderSvg className="ic14" />,
-        run: () => {
-          setWidgetBuilderOpen(false);
-          explorerSessionRef.current = null;
-          setActiveExplorerPath(item.target);
-          setTileCtx(null);
-        },
-      });
-      actions.push({
-        id: 'open-explorer',
-        label: isMac ? 'Открыть в Finder' : 'Открыть в Проводнике Windows',
-        icon: <ExternalWindowIcon className="ic14" />,
-        run: () => {
-          fsOpenInExplorer(item.target).catch((err) => showToast(formatIpcError(err)));
-          setTileCtx(null);
-        },
-      });
+      if (isMac) {
+        entries.push({
+          kind: 'item',
+          id: 'open',
+          label: 'Открыть в PrismBar',
+          icon: <FolderSvg className="ic14" />,
+          onSelect: () => {
+            setWidgetBuilderOpen(false);
+            explorerSessionRef.current = null;
+            setActiveExplorerPath(item.target);
+            setTileCtx(null);
+          },
+        });
+        entries.push({
+          kind: 'item',
+          id: 'open-explorer',
+          label: 'Открыть в Finder',
+          icon: <ExternalWindowIcon className="ic14" />,
+          onSelect: () => {
+            fsOpenInExplorer(item.target).catch((err) => showToast(formatIpcError(err)));
+            setTileCtx(null);
+          },
+        });
+      } else {
+        entries.push({
+          kind: 'item',
+          id: 'open-obsidian-explorer',
+          label: 'Открыть в Explorer',
+          icon: <FolderSvg className="ic14" />,
+          onSelect: () => {
+            setTileCtx(null);
+            openLocation(item.target).catch((err) => showToast(formatIpcError(err)));
+          },
+        });
+        entries.push({
+          kind: 'item',
+          id: 'open-in-start',
+          label: 'Открыть внутри Пуска',
+          hint: 'Shift+Клик',
+          icon: <LayersIcon className="ic14" />,
+          onSelect: () => {
+            setWidgetBuilderOpen(false);
+            explorerSessionRef.current = null;
+            setActiveExplorerPath(item.target);
+            setTileCtx(null);
+          },
+        });
+        entries.push({
+          kind: 'item',
+          id: 'open-explorer',
+          label: 'Открыть в Проводнике Windows',
+          icon: <ExternalWindowIcon className="ic14" />,
+          onSelect: () => {
+            fsOpenInExplorer(item.target).catch((err) => showToast(formatIpcError(err)));
+            setTileCtx(null);
+          },
+        });
+      }
     } else {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'open',
         label: 'Открыть',
         icon: <ExternalWindowIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           launchPin(item);
           setTileCtx(null);
         },
@@ -2006,11 +2104,12 @@ export const StartView: React.FC = () => {
     }
 
     if (item.kind === 'app' && canRunAsAdmin(item.target, platform)) {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'admin',
         label: 'От имени администратора',
         icon: <ShieldIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           ipc('launch_item', {
             target: item.target,
             args: item.args ?? null,
@@ -2023,11 +2122,12 @@ export const StartView: React.FC = () => {
     }
 
     if (item.kind === 'folder') {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'terminal',
         label: 'Открыть в терминале',
         icon: <TerminalIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           ipc('open_terminal_at', { path: item.target }).catch((err) =>
             showToast(formatIpcError(err)),
           );
@@ -2037,11 +2137,12 @@ export const StartView: React.FC = () => {
     }
 
     if (item.kind !== 'folder' && canOpenFileLocation(item.target)) {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'location',
         label: isMac ? 'Показать в Finder' : 'Расположение файла',
         icon: <FolderSvg className="ic14" />,
-        run: () => {
+        onSelect: () => {
           ipc('open_location', { path: item.target }).catch((err) =>
             showToast(formatIpcError(err)),
           );
@@ -2051,11 +2152,12 @@ export const StartView: React.FC = () => {
     }
 
     if (item.target) {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'copy',
         label: 'Скопировать путь',
         icon: <CopyIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           ipc('copy_to_clipboard', { text: item.target })
             .then(() => showToast('Путь скопирован'))
             .catch((err) => showToast(formatIpcError(err)));
@@ -2065,71 +2167,74 @@ export const StartView: React.FC = () => {
     }
 
     if (item.kind !== 'combo') {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'edit',
         label: 'Настроить вид / изменить',
         icon: <EditIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           openTileEditPopover(item, spaceKey);
         },
       });
     }
 
-    if (spaceKey !== 'game_combos' && item.kind !== 'combo') {
-      const curSize =
-        item.tileSize === 'hero'
-          ? 'hero'
-          : item.tileSize === 'small'
-            ? 'small'
-            : 'compact';
-      const sizeOptions = [
-        {
-          size: 'small' as const,
-          label: 'Сделать маленькой',
-          toast: 'Маленькая плитка',
-          icon: <AppsGridIcon className="ic14" />,
-        },
-        {
-          size: 'compact' as const,
-          label: 'Сделать средней',
-          toast: 'Средняя плитка',
-          icon: <RestoreIcon className="ic14" />,
-        },
-        {
-          size: 'hero' as const,
-          label: 'Сделать большой',
-          toast: 'Большая плитка',
-          icon: <MaximizeIcon className="ic14" />,
-        },
-      ];
-      for (const opt of sizeOptions) {
-        if (opt.size === curSize) continue;
-        actions.push({
-          id: `size-${opt.size}`,
-          label: opt.label,
-          icon: opt.icon,
-          run: () => {
-            updatePin({
-              space: spaceKey,
-              pinId: item.id,
-              tileSize: opt.size,
-            })
-              .then((next) => {
-                handleApplyConfig(next);
-                showToast(opt.toast);
-              })
-              .catch((err) => showToast(formatIpcError(err)));
-            setTileCtx(null);
+    const ctxSpace = resolvedSpaces.find((s) => s.id === spaceKey);
+    const isGamesDockOnly =
+      !isMac && (ctxSpace?.layoutKind === 'games' || spaceKey === 'game_launchers');
+    if (spaceKey !== 'game_combos' && item.kind !== 'combo' && !isGamesDockOnly) {
+      const isBottomTile = item.section === 'bottom';
+      if (!isBottomTile) {
+        const curSize = resolveEffectiveTileSize(item, config?.defaultTileSize);
+        const sizeOptions = [
+          {
+            size: 'small' as const,
+            label: 'Сделать маленькой',
+            toast: 'Маленькая плитка',
+            icon: <AppsGridIcon className="ic14" />,
           },
-        });
+          {
+            size: 'compact' as const,
+            label: 'Сделать средней',
+            toast: 'Средняя плитка',
+            icon: <RestoreIcon className="ic14" />,
+          },
+          {
+            size: 'hero' as const,
+            label: 'Сделать большой',
+            toast: 'Большая плитка',
+            icon: <MaximizeIcon className="ic14" />,
+          },
+        ];
+        for (const opt of sizeOptions) {
+          if (opt.size === curSize) continue;
+          entries.push({
+            kind: 'item',
+            id: `size-${opt.size}`,
+            label: opt.label,
+            icon: opt.icon,
+            onSelect: () => {
+              updatePin({
+                space: spaceKey,
+                pinId: item.id,
+                tileSize: opt.size,
+              })
+                .then((next) => {
+                  handleApplyConfig(next);
+                  showToast(opt.toast);
+                })
+                .catch((err) => showToast(formatIpcError(err)));
+              setTileCtx(null);
+            },
+          });
+        }
       }
 
-      const isBottomTile = item.section === 'bottom';
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'toggle-section',
         label: isBottomTile ? 'Перенести в верхний блок' : 'Перенести в нижний блок',
         icon: isBottomTile ? <ArrowUpIcon size={14} /> : <ArrowDownIcon size={14} />,
-        run: () => {
+        onSelect: () => {
           updatePin({
             space: spaceKey,
             pinId: item.id,
@@ -2150,11 +2255,12 @@ export const StartView: React.FC = () => {
     if (!isMac && item.kind === 'app') {
       const existingTbPin = findExistingTaskbarPin(item, config?.taskbarPins ?? []);
       if (existingTbPin) {
-        actions.push({
+        entries.push({
+          kind: 'item',
           id: 'unpin-tb',
           label: 'Открепить с панели задач',
           icon: <UnpinIcon className="ic14" />,
-          run: () => {
+          onSelect: () => {
             ipc<TestBarConfig>('remove_pin', { space: 'taskbar', itemId: existingTbPin.id })
               .then((next) => {
                 handleApplyConfig(next);
@@ -2165,11 +2271,12 @@ export const StartView: React.FC = () => {
           },
         });
       } else {
-        actions.push({
+        entries.push({
+          kind: 'item',
           id: 'pin-tb',
           label: 'Закрепить на панели задач',
           icon: <PinIcon className="ic14" />,
-          run: () => {
+          onSelect: () => {
             ipc<TestBarConfig>('add_pin', {
               space: 'taskbar',
               item: { ...item, id: `tb-${Date.now()}`, iconData: null },
@@ -2185,12 +2292,14 @@ export const StartView: React.FC = () => {
       }
     }
 
-    actions.push({
+    entries.push({ kind: 'separator', id: 'sep-unpin' });
+    entries.push({
+      kind: 'item',
       id: 'unpin',
       label: 'Открепить',
       danger: true,
       icon: <KillIcon className="ic14" />,
-      run: () => {
+      onSelect: () => {
         ipc<TestBarConfig>('remove_pin', { space: spaceKey, itemId: item.id })
           .then((next) => {
             handleApplyConfig(next);
@@ -2201,9 +2310,10 @@ export const StartView: React.FC = () => {
       },
     });
 
-    return actions;
+    return entries;
   }, [
     activeCtxSource,
+    config?.defaultTileSize,
     config?.taskbarPins,
     handleApplyConfig,
     isMac,
@@ -2213,61 +2323,68 @@ export const StartView: React.FC = () => {
     showToast,
   ]);
 
-  const emptyCtxActions = useMemo<TileCtxAction[]>(() => {
+  const emptyCtxEntries = useMemo<UnifiedContextEntry[]>(() => {
     const currentSpaceName = activeSpace?.name ?? 'Пространство';
     return [
       {
+        kind: 'item',
         id: 'add-pin',
         label: 'Добавить программу или папку',
         icon: <PlusIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setEmptyCtx(null);
           setDrawerOpen(true);
         },
       },
       {
+        kind: 'item',
         id: 'toggle-edit',
         label: editMode ? 'Выключить режим редактирования' : 'Режим редактирования',
         icon: <EditIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setEmptyCtx(null);
           setEditMode((v) => !v);
         },
       },
       {
+        kind: 'item',
         id: 'widgets',
         label: 'Настроить виджеты',
         icon: <SlidersIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setEmptyCtx(null);
           setWidgetBuilderOpen((v) => !v);
         },
       },
       {
+        kind: 'item',
         id: 'manage-space',
         label: `Настроить пространство «${currentSpaceName}»`,
         icon: <LayersIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setEmptyCtx(null);
           setAddingSpace(false);
           setManagingSpaceId(space);
         },
       },
       {
+        kind: 'item',
         id: 'create-space',
         label: 'Создать пространство',
         icon: <PlusIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setEmptyCtx(null);
           setManagingSpaceId(null);
           setAddingSpace(true);
         },
       },
+      { kind: 'separator', id: 'sep-settings' },
       {
+        kind: 'item',
         id: 'settings',
         label: 'Настройки PrismBar',
         icon: <SettingsGearIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           setEmptyCtx(null);
           setSettingsOpen(true);
         },
@@ -2286,12 +2403,12 @@ export const StartView: React.FC = () => {
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [searchCtx]);
 
-  // Search Result Context Menu actions
+  // Search Result Context Menu entries (UnifiedContextMenu)
   const activeSearchCtxSource = searchCtx ?? lastSearchCtxRef.current;
-  const searchCtxActions = useMemo<TileCtxAction[]>(() => {
+  const searchCtxEntries = useMemo<UnifiedContextEntry[]>(() => {
     if (!activeSearchCtxSource) return [];
     const { item } = activeSearchCtxSource;
-    const actions: TileCtxAction[] = [];
+    const entries: UnifiedContextEntry[] = [];
 
     const primaryLabel =
       item.source === 'window'
@@ -2302,13 +2419,16 @@ export const StartView: React.FC = () => {
             ? 'Переключить'
             : item.source === 'command'
               ? 'Выполнить'
-              : 'Открыть';
+              : item.kind === 'folder' && !isMac
+                ? 'Открыть в Explorer'
+                : 'Открыть';
 
-    actions.push({
+    entries.push({
+      kind: 'item',
       id: 'open',
       label: primaryLabel,
       icon: item.kind === 'folder' ? <FolderSvg className="ic14" /> : <ExternalWindowIcon className="ic14" />,
-      run: () => {
+      onSelect: () => {
         dispatchSearchLaunch(item, false, false);
       },
     });
@@ -2318,11 +2438,12 @@ export const StartView: React.FC = () => {
       if (!isMac) {
         const existingTbPin = findMatchingPinInList(pinCandidate, config?.taskbarPins ?? []);
         if (existingTbPin) {
-          actions.push({
+          entries.push({
+            kind: 'item',
             id: 'unpin-tb',
             label: 'Открепить с панели задач',
             icon: <UnpinIcon className="ic14" />,
-            run: () => {
+            onSelect: () => {
               ipc<TestBarConfig>('remove_pin', { space: 'taskbar', itemId: existingTbPin.id })
                 .then((next) => {
                   handleApplyConfig(next);
@@ -2333,11 +2454,12 @@ export const StartView: React.FC = () => {
             },
           });
         } else {
-          actions.push({
+          entries.push({
+            kind: 'item',
             id: 'pin-tb',
             label: 'Закрепить на панели задач',
             icon: <PinIcon className="ic14" />,
-            run: () => {
+            onSelect: () => {
               ipc<TestBarConfig>('add_pin', {
                 space: 'taskbar',
                 item: { ...pinCandidate, id: `tb-${Date.now()}`, iconData: null },
@@ -2354,11 +2476,12 @@ export const StartView: React.FC = () => {
       }
 
       if (activeSpace && !findMatchingPinInList(pinCandidate, activeSpace.items)) {
-        actions.push({
+        entries.push({
+          kind: 'item',
           id: 'pin-space',
           label: `Закрепить в пространстве «${activeSpace.name}»`,
           icon: <PinIcon className="ic14" />,
-          run: () => {
+          onSelect: () => {
             ipc<TestBarConfig>('add_pin', {
               space: activeSpace.id,
               item: {
@@ -2390,11 +2513,12 @@ export const StartView: React.FC = () => {
       !isNonLaunchableUwpHostExe(item.target) &&
       canRunAsAdmin(item.target, platform)
     ) {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'admin',
         label: 'Запустить от администратора',
         icon: <ShieldIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           ipc('launch_item', {
             target: item.target,
             args: item.args ?? null,
@@ -2409,11 +2533,12 @@ export const StartView: React.FC = () => {
     }
 
     if (item.kind === 'folder') {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'open-testbar',
-        label: 'Открыть в PrismBar',
-        icon: <FolderSvg className="ic14" />,
-        run: () => {
+        label: isMac ? 'Открыть в PrismBar' : 'Открыть внутри Пуска',
+        icon: <LayersIcon className="ic14" />,
+        onSelect: () => {
           setSearchCtx(null);
           setSearchOpen(false);
           setQuery('');
@@ -2423,22 +2548,24 @@ export const StartView: React.FC = () => {
       });
 
       if (canOpenFileLocation(item.target)) {
-        actions.push({
+        entries.push({
+          kind: 'item',
           id: 'open-explorer',
           label: isMac ? 'Открыть в Finder' : 'Открыть в Проводнике Windows',
           icon: <ExternalWindowIcon className="ic14" />,
-          run: () => {
+          onSelect: () => {
             fsOpenInExplorer(item.target).catch((err) => showToast(formatIpcError(err)));
             setSearchCtx(null);
             setSearchOpen(false);
             setQuery('');
           },
         });
-        actions.push({
+        entries.push({
+          kind: 'item',
           id: 'terminal',
           label: 'Открыть в терминале',
           icon: <TerminalIcon className="ic14" />,
-          run: () => {
+          onSelect: () => {
             ipc('open_terminal_at', { path: item.target }).catch((err) =>
               showToast(formatIpcError(err)),
             );
@@ -2456,11 +2583,12 @@ export const StartView: React.FC = () => {
       item.source !== 'web' &&
       canOpenFileLocation(item.target)
     ) {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'location',
         label: isMac ? 'Показать в Finder' : 'Расположение файла',
         icon: <FolderSvg className="ic14" />,
-        run: () => {
+        onSelect: () => {
           ipc('open_location', { path: item.target }).catch((err) =>
             showToast(formatIpcError(err)),
           );
@@ -2477,11 +2605,12 @@ export const StartView: React.FC = () => {
       item.target.trim() &&
       !item.target.trim().toLowerCase().startsWith('cmd:')
     ) {
-      actions.push({
+      entries.push({
+        kind: 'item',
         id: 'copy',
         label: 'Скопировать путь',
         icon: <CopyIcon className="ic14" />,
-        run: () => {
+        onSelect: () => {
           ipc('copy_to_clipboard', { text: item.target })
             .then(() => showToast('Путь скопирован'))
             .catch((err) => showToast(formatIpcError(err)));
@@ -2490,10 +2619,11 @@ export const StartView: React.FC = () => {
       });
     }
 
-    return actions;
+    return entries;
   }, [
     activeSearchCtxSource,
     activeSpace,
+    config?.defaultTileSize,
     config?.taskbarPins,
     dispatchSearchLaunch,
     handleApplyConfig,
@@ -2540,94 +2670,12 @@ export const StartView: React.FC = () => {
         return;
       }
 
-      // Search Result Context Menu keyboard navigation
-      if (searchCtx) {
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          setSearchCtxIdx((i) =>
-            searchCtxActions.length > 0 ? (i + 1) % searchCtxActions.length : 0,
-          );
-          return;
-        }
-        if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          setSearchCtxIdx((i) =>
-            searchCtxActions.length > 0
-              ? (i - 1 + searchCtxActions.length) % searchCtxActions.length
-              : 0,
-          );
-          return;
-        }
-        if (e.key === 'Enter' && searchCtxActions[searchCtxIdx]) {
-          e.preventDefault();
-          searchCtxActions[searchCtxIdx].run();
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          setSearchCtx(null);
-          return;
-        }
-      }
-
-      // Tile Context Menu keyboard navigation
-      if (tileCtx) {
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          setTileCtxIdx((i) => (tileCtxActions.length > 0 ? (i + 1) % tileCtxActions.length : 0));
-          return;
-        }
-        if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          setTileCtxIdx((i) =>
-            tileCtxActions.length > 0 ? (i - 1 + tileCtxActions.length) % tileCtxActions.length : 0,
-          );
-          return;
-        }
-        if (e.key === 'Enter' && tileCtxActions[tileCtxIdx]) {
-          e.preventDefault();
-          tileCtxActions[tileCtxIdx].run();
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          setTileCtx(null);
-          return;
-        }
-      }
-
-      // Empty-Space Context Menu keyboard navigation
-      if (emptyCtx) {
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          setEmptyCtxIdx((i) => (emptyCtxActions.length > 0 ? (i + 1) % emptyCtxActions.length : 0));
-          return;
-        }
-        if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          setEmptyCtxIdx((i) =>
-            emptyCtxActions.length > 0
-              ? (i - 1 + emptyCtxActions.length) % emptyCtxActions.length
-              : 0,
-          );
-          return;
-        }
-        if (e.key === 'Enter' && emptyCtxActions[emptyCtxIdx]) {
-          e.preventDefault();
-          emptyCtxActions[emptyCtxIdx].run();
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          setEmptyCtx(null);
-          return;
-        }
-      }
-
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
         if (tileEdit) {
           setTileEdit(null);
+        } else if (tileCtx) {
+          setTileCtx(null);
         } else if (emptyCtx) {
           setEmptyCtx(null);
         } else if (searchCtx) {
@@ -2695,7 +2743,7 @@ export const StartView: React.FC = () => {
         return;
       }
 
-      if (searchOpen) {
+      if (searchOpen && !searchCtx) {
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           setCmdIdx((i) => Math.min(Math.max(0, searchResults.items.length - 1), i + 1));
@@ -2769,14 +2817,8 @@ export const StartView: React.FC = () => {
     periphOpen,
     weatherOpen,
     searchCtx,
-    searchCtxIdx,
-    searchCtxActions,
     tileCtx,
-    tileCtxIdx,
-    tileCtxActions,
     emptyCtx,
-    emptyCtxIdx,
-    emptyCtxActions,
     tileEdit,
     powerOpen,
     space,
@@ -3032,10 +3074,9 @@ export const StartView: React.FC = () => {
     (e: React.MouseEvent, item: PinItem, spaceKey: string) => {
       e.preventDefault();
       e.stopPropagation();
-      const pos = clampPopoverPos(e.clientX, e.clientY, 252, 380);
+      const pos = clampPopoverPos(e.clientX, e.clientY, UNIFIED_CONTEXT_MENU_WIDTH + 4, 380);
       setTileEdit(null);
       setEmptyCtx(null);
-      setTileCtxIdx(0);
       setTileCtx({
         x: pos.x,
         y: pos.y,
@@ -3050,11 +3091,10 @@ export const StartView: React.FC = () => {
     (e: React.MouseEvent, item: SearchCorpusItem) => {
       e.preventDefault();
       e.stopPropagation();
-      const pos = clampPopoverPos(e.clientX, e.clientY, 244, 320);
+      const pos = clampPopoverPos(e.clientX, e.clientY, UNIFIED_CONTEXT_MENU_WIDTH + 4, 320);
       setTileCtx(null);
       setEmptyCtx(null);
       setTileEdit(null);
-      setSearchCtxIdx(0);
       setSearchCtx({
         x: pos.x,
         y: pos.y,
@@ -3117,12 +3157,12 @@ export const StartView: React.FC = () => {
         e.preventDefault();
         if (
           target?.closest(
-            '.app-tile, .qlink, .game-card, .combo-row, .space-tab, .v3-explorer-slot, .search-backdrop, .settings-backdrop, .tile-edit-backdrop, .ctx-card, .tile-ctx-menu, .periph-pop, .weather-hdr-pop, .power-pop, .space-pop, .hdr-widget-pop, .hdr-overflow-pop, .hdr-widget-pill, .drawer-sheet, .widget-builder-sheet, .combo-builder-sheet',
+            '.app-tile, .qlink, .game-card, .combo-row, .space-tab, .v3-explorer-slot, .search-backdrop, .settings-backdrop, .tile-edit-backdrop, .ctx-card, .tile-ctx-menu, .ucm-root, .game-add-pop, .periph-pop, .weather-hdr-pop, .power-pop, .space-pop, .hdr-widget-pop, .hdr-overflow-pop, .hdr-widget-pill, .drawer-sheet, .widget-builder-sheet, .combo-builder-sheet',
           )
         ) {
           return;
         }
-        const pos = clampPopoverPos(e.clientX, e.clientY, 248, 250);
+        const pos = clampPopoverPos(e.clientX, e.clientY, UNIFIED_CONTEXT_MENU_WIDTH + 4, 250);
         setTileCtx(null);
         setSearchCtx(null);
         setPeriphOpen(false);
@@ -3130,7 +3170,6 @@ export const StartView: React.FC = () => {
         setPowerOpen(false);
         setArmedPower(null);
         setActiveHeaderWidgetId(null);
-        setEmptyCtxIdx(0);
         setEmptyCtx({ x: pos.x, y: pos.y });
       }}
     >
@@ -3321,30 +3360,8 @@ export const StartView: React.FC = () => {
             setArmedPower(null);
           }}
           onPowerAction={handlePowerClick}
-          onSetAddingSpace={(open) => {
-            setAddingSpace(open);
-            if (open) {
-              setManagingSpaceId(null);
-              setPeriphOpen(false);
-              setWeatherOpen(false);
-              setActiveHeaderWidgetId(null);
-              setTileCtx(null);
-              setEmptyCtx(null);
-              setTileEdit(null);
-            }
-          }}
-          onSetManagingSpaceId={(id) => {
-            setManagingSpaceId(id);
-            if (id) {
-              setAddingSpace(false);
-              setPeriphOpen(false);
-              setWeatherOpen(false);
-              setActiveHeaderWidgetId(null);
-              setTileCtx(null);
-              setEmptyCtx(null);
-              setTileEdit(null);
-            }
-          }}
+          onSetAddingSpace={handleSetAddingSpace}
+          onSetManagingSpaceId={handleSetManagingSpaceId}
           onCreateSpace={handleCreateSpace}
           onUpdateSpace={handleUpdateSpace}
           onReorderSpaces={handleReorderSpaces}
@@ -3504,15 +3521,13 @@ export const StartView: React.FC = () => {
               quickToggles={quickToggles}
               editMode={editMode}
               shiftHeld={shiftHeld}
+              searchOpen={searchOpen}
               widgetBuilderOpen={widgetBuilderOpen}
               isRunning={isRunning}
               resolveIconForPin={resolveIconForPin}
               onLaunchPin={launchPin}
-              onOpenFolder={(path) => {
-                setWidgetBuilderOpen(false);
-                explorerSessionRef.current = null;
-                setActiveExplorerPath(path);
-              }}
+              onOpenFolder={handleOpenFolderDefault}
+              onOpenFolderInStart={handleOpenFolderInStart}
               onOpenFolderInExplorer={(path) => {
                 fsOpenInExplorer(path).catch((err) => showToast(formatIpcError(err)));
               }}
@@ -4109,98 +4124,56 @@ export const StartView: React.FC = () => {
 
       {/* TILE CONTEXT MENU — Rendered OUTSIDE .start-chassis overflow: hidden! */}
       {tileCtxPresence.mounted && activeCtxSource && (
-        <div
-          className="flyout-card ctx-card tile-ctx-menu"
-          data-phase={tileCtxPresence.phase}
-          role="menu"
-          aria-label={activeCtxSource.item.title}
+        <UnifiedContextMenu
+          mode="floating"
+          resetKey={`${activeCtxSource.spaceKey}:${activeCtxSource.item.id}`}
+          className="tile-ctx-menu"
+          phase={tileCtxPresence.phase}
+          header={activeCtxSource.item.title}
+          ariaLabel={activeCtxSource.item.title}
+          entries={tileCtxEntries}
           style={{ left: activeCtxSource.x, top: activeCtxSource.y }}
+          keyboardEnabled={Boolean(tileCtx)}
+          onClose={() => setTileCtx(null)}
           onClick={(e) => e.stopPropagation()}
-        >
-          <div className="ctx-sec">{activeCtxSource.item.title}</div>
-          <div className="ctx-scroll">
-            {tileCtxActions.map((act, idx) => (
-              <React.Fragment key={act.id}>
-                {act.danger && <div className="ctx-sep" />}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`ctx-item ${act.danger ? 'danger' : ''} ${idx === tileCtxIdx ? 'focused' : ''}`}
-                  onMouseEnter={() => setTileCtxIdx(idx)}
-                  onClick={act.run}
-                >
-                  {act.icon}
-                  <span className="ctx-item-label">{act.label}</span>
-                </button>
-              </React.Fragment>
-            ))}
-          </div>
-        </div>
+        />
       )}
 
       {/* EMPTY-SPACE CONTEXT MENU — Rendered OUTSIDE .start-chassis overflow: hidden! */}
       {emptyCtxPresence.mounted && (emptyCtx ?? lastEmptyCtxRef.current) && (
-        <div
-          className="flyout-card ctx-card tile-ctx-menu empty-ctx-menu"
-          data-phase={emptyCtxPresence.phase}
-          role="menu"
-          aria-label={activeSpace?.name ?? 'Start'}
+        <UnifiedContextMenu
+          mode="floating"
+          resetKey={activeSpace?.id ?? 'space'}
+          className="tile-ctx-menu empty-ctx-menu"
+          phase={emptyCtxPresence.phase}
+          header={activeSpace?.name ?? 'Пространство'}
+          ariaLabel={activeSpace?.name ?? 'Start'}
+          entries={emptyCtxEntries}
           style={{
             left: (emptyCtx ?? lastEmptyCtxRef.current)!.x,
             top: (emptyCtx ?? lastEmptyCtxRef.current)!.y,
           }}
+          keyboardEnabled={Boolean(emptyCtx)}
+          onClose={() => setEmptyCtx(null)}
           onClick={(e) => e.stopPropagation()}
-        >
-          <div className="ctx-sec">{activeSpace?.name ?? 'Пространство'}</div>
-          <div className="ctx-scroll">
-            {emptyCtxActions.map((act, idx) => (
-              <React.Fragment key={act.id}>
-                {act.id === 'settings' && <div className="ctx-sep" />}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`ctx-item ${idx === emptyCtxIdx ? 'focused' : ''}`}
-                  onMouseEnter={() => setEmptyCtxIdx(idx)}
-                  onClick={act.run}
-                >
-                  {act.icon}
-                  <span className="ctx-item-label">{act.label}</span>
-                </button>
-              </React.Fragment>
-            ))}
-          </div>
-        </div>
+        />
       )}
 
       {/* SEARCH CONTEXT MENU — Rendered OUTSIDE .start-chassis overflow: hidden above .search-backdrop */}
       {searchCtxPresence.mounted && activeSearchCtxSource && (
-        <div
-          className="flyout-card ctx-card tile-ctx-menu search-ctx-menu"
-          data-phase={searchCtxPresence.phase}
-          role="menu"
-          aria-label={activeSearchCtxSource.item.name}
+        <UnifiedContextMenu
+          mode="floating"
+          resetKey={activeSearchCtxSource.item.id}
+          className="tile-ctx-menu search-ctx-menu"
+          phase={searchCtxPresence.phase}
+          header={activeSearchCtxSource.item.name}
+          ariaLabel={activeSearchCtxSource.item.name}
+          entries={searchCtxEntries}
           style={{ left: activeSearchCtxSource.x, top: activeSearchCtxSource.y, zIndex: 95 }}
+          keyboardEnabled={Boolean(searchCtx)}
+          onClose={() => setSearchCtx(null)}
           onClick={(e) => e.stopPropagation()}
-        >
-          <div className="ctx-sec">{activeSearchCtxSource.item.name}</div>
-          <div className="ctx-scroll">
-            {searchCtxActions.map((act, idx) => (
-              <React.Fragment key={act.id}>
-                {act.danger && <div className="ctx-sep" />}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={`ctx-item ${act.danger ? 'danger' : ''} ${idx === searchCtxIdx ? 'focused' : ''}`}
-                  onMouseEnter={() => setSearchCtxIdx(idx)}
-                  onClick={act.run}
-                >
-                  {act.icon}
-                  <span className="ctx-item-label">{act.label}</span>
-                </button>
-              </React.Fragment>
-            ))}
-          </div>
-        </div>
+        />
       )}
     </div>
   );

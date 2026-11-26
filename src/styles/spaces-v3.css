@@ -169,19 +169,19 @@
 .hdr-widget-pop[data-phase="entering"],
 .hdr-widget-pop[data-phase="hidden"] {
   opacity: 0;
-  transform: translate3d(0, -6px, 0) scale(0.96);
+  transform: translate3d(0, -6px, 0);
   transition: none;
 }
 .hdr-overflow-pop[data-phase="open"],
 .hdr-widget-pop[data-phase="open"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
-  transition: opacity 165ms var(--spring), transform 165ms var(--spring);
+  transform: translate3d(0, 0, 0);
+  transition: opacity 160ms var(--k-ease-out), transform 160ms var(--k-ease-out);
 }
 .hdr-overflow-pop[data-phase="closing"],
 .hdr-widget-pop[data-phase="closing"] {
   opacity: 0;
-  transform: translate3d(0, -4px, 0) scale(0.97);
+  transform: translate3d(0, -4px, 0);
   pointer-events: none;
   transition: opacity 105ms var(--ease-exit), transform 105ms var(--ease-exit);
 }
@@ -606,8 +606,6 @@
 .widgets-col {
   min-height: 0;
   min-width: 0;
-}
-.widgets-col.widgets-scrollable {
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 4px;
@@ -625,12 +623,179 @@
   max-height: 256px;
 }
 
-.sec-act-widgets {
+/* --- Manual Hero Game Cards & Add/Edit Game Manager --- */
+.game-card-pinned-badge {
+  position: absolute;
+  top: 9px;
+  left: 9px;
+  z-index: 3;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: rgba(14, 14, 17, 0.86);
+  border: 1px solid rgba(var(--accent-rgb), 0.45);
+  color: var(--t1);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  pointer-events: none;
 }
-.sec-act-widgets.active {
+.game-card-pinned-badge svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.game-card-more-btn {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  z-index: 4;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid rgba(244, 244, 246, 0.16);
+  background: rgba(14, 14, 17, 0.84);
+  color: var(--t2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 130ms ease, background-color 120ms ease, color 120ms ease;
+}
+.game-card:hover .game-card-more-btn,
+.game-card:focus-within .game-card-more-btn {
+  opacity: 1;
+}
+.game-card-more-btn:hover {
+  background: var(--bg-surface-2);
+  color: var(--t1);
+}
+.game-add-pop {
+  position: absolute;
+  top: 48px;
+  left: 16px;
+  width: 344px;
+  max-width: calc(100% - 32px);
+  max-height: calc(100% - 62px);
+  z-index: 58;
+  padding: 13px;
+  border-radius: 16px;
+  background: var(--surface-pop);
+  border: 1px solid var(--stroke-hi);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  color-scheme: dark;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.game-add-pop[data-phase="entering"],
+.game-add-pop[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, -6px, 0);
+  transition: none;
+}
+.game-add-pop[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition: opacity 150ms var(--k-ease-out), transform 150ms var(--k-ease-out);
+}
+.game-add-pop[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0);
+  pointer-events: none;
+  transition: opacity 95ms var(--ease-exit), transform 95ms var(--ease-exit);
+}
+.game-add-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 184px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface-well);
+  border: 1px solid var(--stroke-subtle);
+}
+.game-add-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t1);
+  font-family: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.game-add-row:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: var(--stroke-subtle);
+}
+.game-add-row-name,
+.game-add-row-title {
+  font-weight: 600;
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.game-add-row-meta {
+  font-size: 11px;
+  color: var(--t3);
+  flex-shrink: 0;
+}
+.game-custom-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.game-cover-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.game-cover-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.game-cover-preview {
+  width: 100%;
+  height: 76px;
+  border-radius: 10px;
+  border: 1px solid var(--stroke-subtle);
+  background: var(--surface-well);
+  background-size: cover;
+  background-position: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--t3);
+  font-size: 11px;
+  overflow: hidden;
+}
+
+.sec-act-widgets,
+.sec-act-add-game {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.sec-act-widgets.active,
+.sec-act-add-game.active {
   color: #fff;
   background: rgba(var(--accent-rgb), 0.22);
   border-color: rgba(var(--accent-rgb), 0.44);
@@ -771,10 +936,14 @@
   height: 28px;
   border-radius: 8px;
 }
-.app-tile.small .native-ic,
-.app-tile.small .custom-tile-img {
+.app-tile.small .native-ic {
   width: 20px;
   height: 20px;
+}
+.app-tile.small .custom-tile-img {
+  width: 100%;
+  height: 100%;
+  padding: 3px;
 }
 .app-tile.small .tile-meta {
   width: 100%;
@@ -829,11 +998,15 @@
   text-align: center;
 }
 .custom-tile-img {
-  object-fit: cover;
+  width: 100%;
+  height: 100%;
+  padding: 4px;
+  box-sizing: border-box;
+  object-fit: contain;
   border-radius: 6px;
 }
 
-/* --- Widget Configurator Popover --- */
+/* --- Widget Configurator Popover (jitter-free translate+opacity) --- */
 .widget-config-pop {
   position: absolute;
   top: 48px;
@@ -850,22 +1023,21 @@
   display: flex;
   flex-direction: column;
   gap: 9px;
-  transform-origin: top right;
 }
 .widget-config-pop[data-phase="entering"],
 .widget-config-pop[data-phase="hidden"] {
   opacity: 0;
-  transform: translate3d(0, -6px, 0) scale(0.96);
+  transform: translate3d(0, -6px, 0);
   transition: none;
 }
 .widget-config-pop[data-phase="open"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
-  transition: opacity 155ms var(--spring), transform 155ms var(--spring);
+  transform: translate3d(0, 0, 0);
+  transition: opacity 155ms var(--k-ease-out), transform 155ms var(--k-ease-out);
 }
 .widget-config-pop[data-phase="closing"] {
   opacity: 0;
-  transform: translate3d(0, -4px, 0) scale(0.97);
+  transform: translate3d(0, -4px, 0);
   pointer-events: none;
   transition: opacity 95ms var(--ease-exit), transform 95ms var(--ease-exit);
 }
@@ -1423,10 +1595,17 @@
   color: #52B8F2;
 }
 .tile-edit-preview-ic img {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   object-fit: contain;
   border-radius: 5px;
+}
+.tile-edit-preview-ic img.custom-tile-img {
+  width: 100%;
+  height: 100%;
+  padding: 4px;
+  box-sizing: border-box;
+  object-fit: contain;
 }
 .tile-edit-preview.has-custom-color .tile-edit-preview-ic,
 .tile-edit-preview.has-custom-color .tile-edit-preview-ic.is-folder-ic,
@@ -1681,17 +1860,17 @@
 .weather-hdr-pop[data-phase="entering"],
 .weather-hdr-pop[data-phase="hidden"] {
   opacity: 0;
-  transform: translate3d(0, -6px, 0) scale(0.96);
+  transform: translate3d(0, -6px, 0);
   transition: none;
 }
 .weather-hdr-pop[data-phase="open"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
-  transition: opacity 165ms var(--spring), transform 165ms var(--spring);
+  transform: translate3d(0, 0, 0);
+  transition: opacity 160ms var(--k-ease-out), transform 160ms var(--k-ease-out);
 }
 .weather-hdr-pop[data-phase="closing"] {
   opacity: 0;
-  transform: translate3d(0, -4px, 0) scale(0.97);
+  transform: translate3d(0, -4px, 0);
   pointer-events: none;
   transition: opacity 105ms var(--ease-exit), transform 105ms var(--ease-exit);
 }
@@ -1955,14 +2134,15 @@
 .whp-hourly-strip {
   display: flex;
   align-items: stretch;
-  gap: 5px;
+  gap: 6px;
   overflow-x: auto;
   overflow-y: hidden;
-  padding-bottom: 4px;
+  padding: 0 2px 6px 0;
+  scroll-padding-right: 4px;
   color-scheme: dark;
 }
 .whp-hour-cell {
-  flex: 0 0 46px;
+  flex: 0 0 49px;
   padding: 6px 4px;
   border-radius: 9px;
   background: var(--surface-well);
@@ -2001,9 +2181,9 @@
 }
 .whp-day-row {
   display: grid;
-  grid-template-columns: 44px 18px 30px 28px minmax(0, 1fr) 28px;
+  grid-template-columns: 58px 18px 28px 26px minmax(0, 1fr) 26px;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 5px 8px;
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.025);

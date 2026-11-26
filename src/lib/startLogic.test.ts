@@ -91,7 +91,11 @@ import {
   setHeaderWidgetSide,
   setSpaceWidgetPlacement,
   settleStartOpen,
+  shouldEnableRightColumnScroll,
   shouldResetExplorerOnReopen,
+  sortGamesByRecency,
+  resolveGameRecencyScore,
+  resolveEffectiveTileSize,
   SPACE_TEMPLATES,
   SPACE_WIDGET_CATALOG,
   START_DRAG_THRESHOLD_PX,
@@ -1411,9 +1415,69 @@ describe('startLogic animations, unlimited grids, Shift layer, Power & custom sp
       accentRgb: '242,180,75',
       iconKey: 'folder',
     };
-    expect(getFolderShiftLabel('windows')).toBe('Проводник Windows');
+    expect(getFolderShiftLabel('windows')).toBe('Внутри Пуска');
     expect(getFolderShiftLabel('macos')).toBe('Finder');
     expect(getHonestShiftBadge(folderPin, 'macos')).toBe('Finder');
+
+    expect(shouldEnableRightColumnScroll(2)).toBe(false);
+    expect(shouldEnableRightColumnScroll(3)).toBe(true);
+    expect(shouldEnableRightColumnScroll(4)).toBe(true);
+
+    // Effective tile size falls back to defaultTileSize cleanly
+    expect(resolveEffectiveTileSize(makePin({ id: 'p-def', title: 'X', target: 'x.exe' }), 'hero')).toBe('hero');
+    expect(resolveEffectiveTileSize(makePin({ id: 'p-sm', title: 'X', target: 'x.exe', tileSize: 'small' }), 'hero')).toBe('small');
+
+    // Game recency prefers real lastPlayed / PrismBar frecency over Steam auto-update timestamps
+    const gUpdatedOnly = {
+      appId: '100',
+      name: 'Auto-Patched Game',
+      launcher: 'Steam',
+      target: 'steam://rungameid/100',
+      lastUpdated: 1_900_000_000,
+      lastPlayed: 0,
+    };
+    const gPlayedSteam = {
+      appId: '200',
+      name: 'Actually Played',
+      launcher: 'Steam',
+      target: 'steam://rungameid/200',
+      lastUpdated: 1_700_000_000,
+      lastPlayed: 1_750_000_000,
+    };
+    const gLaunchedViaPrism = {
+      appId: 'bnet-wow',
+      name: 'World of Warcraft',
+      launcher: 'Battle.net',
+      target: 'battlenet://WoW',
+      lastUpdated: 1_600_000_000,
+      lastPlayed: 0,
+    };
+    const frecency = {
+      'game:bnet-wow': { count: 3, lastUsedMs: 1_800_000_000_000 },
+    };
+    const sPrism = resolveGameRecencyScore(gLaunchedViaPrism, frecency);
+    const sSteam = resolveGameRecencyScore(gPlayedSteam, frecency);
+    const sUpdatedOnly = resolveGameRecencyScore(gUpdatedOnly, frecency);
+    expect(sPrism.played).toBe(true);
+    expect(sSteam.played).toBe(true);
+    expect(sUpdatedOnly.played).toBe(false);
+    expect(sPrism.playedTs).toBeGreaterThan(sSteam.playedTs);
+    expect(
+      sortGamesByRecency([gUpdatedOnly, gPlayedSteam, gLaunchedViaPrism], frecency).map(
+        (g) => g.appId,
+      ),
+    ).toEqual(['bnet-wow', '200', '100']);
+
+    // Regular Start tile launches store `target:` with backslashes (e.g. `target:steam:\\rungameid\100`)
+    const tileFrecency = {
+      'target:steam:\\\\rungameid\\100': { count: 1, lastUsedMs: 1_850_000_000_000 },
+    };
+    const sFromTile = resolveGameRecencyScore(gUpdatedOnly, tileFrecency);
+    expect(sFromTile.played).toBe(true);
+    expect(sFromTile.playedTs).toBe(1_850_000_000);
+    expect(
+      sortGamesByRecency([gPlayedSteam, gUpdatedOnly], tileFrecency).map((g) => g.appId),
+    ).toEqual(['100', '200']);
 
     const macTemplates = getSpaceTemplates('macos');
     expect(macTemplates.some((t) => t.id === 'games')).toBe(false);

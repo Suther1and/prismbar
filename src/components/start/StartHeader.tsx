@@ -501,9 +501,17 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
     };
   }, []);
 
-  // Create Space popover lifecycle & outside click
+  const hydratedAddOpenRef = useRef(false);
+  const hydratedManageIdRef = useRef<string | null>(null);
+  const onSetAddingSpaceRef = useRef(onSetAddingSpace);
+  onSetAddingSpaceRef.current = onSetAddingSpace;
+  const onSetManagingSpaceIdRef = useRef(onSetManagingSpaceId);
+  onSetManagingSpaceIdRef.current = onSetManagingSpaceId;
+
+  // Create Space popover lifecycle & outside click (never resets user draft on parent re-render!)
   useEffect(() => {
     if (!addingSpace) {
+      hydratedAddOpenRef.current = false;
       setNewSpaceTemplate('blank');
       setNewSpaceName('');
       setSelectedAccent(MODULAR_SPACE_ACCENTS[4]);
@@ -512,7 +520,10 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
       setCreating(false);
       return;
     }
-    requestAnimationFrame(() => createInputRef.current?.focus());
+    if (!hydratedAddOpenRef.current) {
+      hydratedAddOpenRef.current = true;
+      requestAnimationFrame(() => createInputRef.current?.focus());
+    }
 
     const onOutsideMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
@@ -522,16 +533,18 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
         !spacePopRef.current.contains(target) &&
         !(target as HTMLElement).closest?.('.space-add-btn')
       ) {
-        onSetAddingSpace(false);
+        onSetAddingSpaceRef.current(false);
       }
     };
     window.addEventListener('mousedown', onOutsideMouseDown);
     return () => window.removeEventListener('mousedown', onOutsideMouseDown);
-  }, [addingSpace, onSetAddingSpace]);
+  }, [addingSpace]);
 
-  // Manage Space popover lifecycle & outside click
+  // Manage Space popover lifecycle & outside click (hydrates ONLY when opening/switching target space!)
+  const managingSpaceIdKey = managingSpace?.id ?? null;
   useEffect(() => {
-    if (!managingSpace) {
+    if (!managingSpaceIdKey || !managingSpace) {
+      hydratedManageIdRef.current = null;
       setManageError(null);
       setSavingSpace(false);
       setReorderingSpaces(false);
@@ -543,15 +556,18 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
       }
       return;
     }
-    setEditSpaceName(managingSpace.name);
-    setEditSpaceAccent(findMatchingAccent(managingSpace.accentHex));
-    setEditLayoutKind(managingSpace.layoutKind === 'games' ? 'games' : 'grid');
-    setEditShowHeroRow(Boolean(managingSpace.showHeroRow));
-    setEditBottomTitle(managingSpace.bottomSectionTitle ?? '');
-    setManageError(null);
-    setDeleteArmed(false);
-    setDeletingSpace(false);
-    requestAnimationFrame(() => manageInputRef.current?.focus());
+    if (hydratedManageIdRef.current !== managingSpaceIdKey) {
+      hydratedManageIdRef.current = managingSpaceIdKey;
+      setEditSpaceName(managingSpace.name);
+      setEditSpaceAccent(findMatchingAccent(managingSpace.accentHex));
+      setEditLayoutKind(managingSpace.layoutKind === 'games' ? 'games' : 'grid');
+      setEditShowHeroRow(Boolean(managingSpace.showHeroRow));
+      setEditBottomTitle(managingSpace.bottomSectionTitle ?? '');
+      setManageError(null);
+      setDeleteArmed(false);
+      setDeletingSpace(false);
+      requestAnimationFrame(() => manageInputRef.current?.focus());
+    }
 
     const onOutsideMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
@@ -561,12 +577,13 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
         !spacePopRef.current.contains(target) &&
         !(target as HTMLElement).closest?.('.space-tab')
       ) {
-        onSetManagingSpaceId(null);
+        onSetManagingSpaceIdRef.current(null);
       }
     };
     window.addEventListener('mousedown', onOutsideMouseDown);
     return () => window.removeEventListener('mousedown', onOutsideMouseDown);
-  }, [managingSpace?.id, onSetManagingSpaceId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [managingSpaceIdKey]);
 
   // Close periph popover on outside click
   useEffect(() => {

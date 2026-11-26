@@ -529,11 +529,11 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
   box-shadow: var(--shadow-pop); z-index: 95; transform-origin: top left;
 }
 .periph-pop[data-phase="entering"],
-.periph-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -6px, 0) scale(0.96); transition: none; }
-.periph-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity 165ms var(--spring), transform 165ms var(--spring); }
-.periph-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.97); pointer-events: none; transition: opacity 105ms var(--ease-exit), transform 105ms var(--ease-exit); }
-.periph-pop:not([data-phase]) { animation: popDownIn 165ms var(--ease-expo) both; }
-@keyframes popDownIn { from { opacity: 0; transform: translate3d(0, -6px, 0) scale(0.96); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }
+.periph-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -6px, 0); transition: none; }
+.periph-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0); transition: opacity 160ms var(--k-ease-out), transform 160ms var(--k-ease-out); }
+.periph-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0); pointer-events: none; transition: opacity 105ms var(--ease-exit), transform 105ms var(--ease-exit); }
+.periph-pop:not([data-phase]) { animation: popDownIn 160ms var(--k-ease-out) both; }
+@keyframes popDownIn { from { opacity: 0; transform: translate3d(0, -6px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 
 .periph-pop-title, .pp-sec { font-size: 11px; font-weight: 600; color: var(--t3); letter-spacing: 0.05em; text-transform: uppercase; }
 .periph-pop-title { margin-bottom: 6px; }
@@ -610,13 +610,13 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
 .space-pop-anchor .space-create-pop[data-phase="entering"],
 .space-pop-anchor .space-create-pop[data-phase="hidden"],
 .space-pop-anchor .space-manage-pop[data-phase="entering"],
-.space-pop-anchor .space-manage-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -6px, 0) scale(0.96); transition: none; }
+.space-pop-anchor .space-manage-pop[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -6px, 0); transition: none; }
 .space-pop-anchor .space-create-pop[data-phase="open"],
-.space-pop-anchor .space-manage-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity 165ms var(--spring), transform 165ms var(--spring); }
+.space-pop-anchor .space-manage-pop[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0); transition: opacity 160ms var(--k-ease-out), transform 160ms var(--k-ease-out); }
 .space-pop-anchor .space-create-pop[data-phase="closing"],
-.space-pop-anchor .space-manage-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.97); pointer-events: none; transition: opacity 105ms var(--ease-exit), transform 105ms var(--ease-exit); }
-.start-chassis > .space-create-pop:not([data-phase]) { animation: popDrop 165ms var(--ease-expo) both; }
-@keyframes popDrop { from { opacity: 0; transform: translate3d(-50%, -6px, 0) scale(0.96); } to { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); } }
+.space-pop-anchor .space-manage-pop[data-phase="closing"] { opacity: 0; transform: translate3d(0, -4px, 0); pointer-events: none; transition: opacity 105ms var(--ease-exit), transform 105ms var(--ease-exit); }
+.start-chassis > .space-create-pop:not([data-phase]) { animation: popDrop 160ms var(--k-ease-out) both; }
+@keyframes popDrop { from { opacity: 0; transform: translate3d(-50%, -6px, 0); } to { opacity: 1; transform: translate3d(-50%, 0, 0); } }
 
 .space-create-head { font-size: 12px; font-weight: 600; color: var(--t1); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .space-create-input {
@@ -731,16 +731,16 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
 .space-panel {
   width: 100%; height: 100%; min-height: 0;
   display: grid; grid-template-columns: 1.44fr 1fr; gap: 12px;
-  animation: spaceSlideIn 190ms var(--ease-expo) both;
+  animation: spaceSlideIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   contain: layout style;
 }
 .start-chassis:not([data-phase="hidden"]) .space-panel {
   will-change: transform, opacity;
 }
-.space-panel.rapid { animation: spaceFadeIn 90ms ease-out both; }
+.space-panel.rapid { animation: spaceFadeIn 110ms ease-out both; }
 .space-panel-single { grid-template-columns: 1fr; }
 
-@keyframes spaceSlideIn { from { opacity: 0; transform: translate3d(calc(var(--space-dir, 0) * 14px), 0, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
+@keyframes spaceSlideIn { from { opacity: 0; transform: translate3d(calc(var(--space-dir, 1) * 22px), 0, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 @keyframes spaceFadeIn  { from { opacity: 0; } to { opacity: 1; } }
 @keyframes panelIn      { from { opacity: 0; transform: translate3d(0, 6px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 
@@ -1658,12 +1658,12 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
   transform-origin: center bottom;
 }
 
-/* Single-step WAAPI-owned enter & exit (zero 2-step resize jump!) */
+/* Single-step WAAPI-owned enter & exit (zero 2-step resize jump, zero SVG scale jitter!) */
 .flyout-card[data-phase="hidden"],
 .flyout-card[data-phase="entering"],
 .flyout-card[data-enter-ready="false"] {
   opacity: 0;
-  transform: translate3d(0, 10px, 0) scale(0.97);
+  transform: translate3d(0, 8px, 0);
   pointer-events: none;
   will-change: transform, opacity;
 }
@@ -1678,20 +1678,91 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
   will-change: transform, opacity;
 }
 
-/* Start Tile Context Menu — Elevated Architectural Obsidian */
-.tile-ctx-menu, .flyout-card.ctx-card.tile-ctx-menu {
-  position: fixed; width: 244px; max-height: calc(100vh - 32px); z-index: 120;
+/* Unified Context Menu (Start, Taskbar, Tray, Flyout) — Jitter-Free Translate+Opacity */
+.ucm-root {
+  display: flex;
+  flex-direction: column;
+  color-scheme: dark;
+  min-width: 224px;
+}
+.ucm-floating,
+.tile-ctx-menu,
+.flyout-card.ctx-card.tile-ctx-menu {
+  position: fixed; width: 268px; max-height: calc(100vh - 32px); z-index: 120;
   display: flex; flex-direction: column; color-scheme: dark;
+  padding: 6px;
   border-radius: var(--radius-lg, 12px);
   background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-pop);
-  transform-origin: top left; animation: none;
+  animation: none;
 }
+.ucm-floating[data-phase="entering"],
+.ucm-floating[data-phase="hidden"],
 .flyout-card.ctx-card.tile-ctx-menu[data-phase="entering"],
-.flyout-card.ctx-card.tile-ctx-menu[data-phase="hidden"] { opacity: 0; transform: translate3d(0, -4px, 0) scale(0.96); transition: none; }
-.flyout-card.ctx-card.tile-ctx-menu[data-phase="open"] { opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity 140ms var(--spring), transform 140ms var(--spring); }
-.flyout-card.ctx-card.tile-ctx-menu[data-phase="closing"] { opacity: 0; transform: translate3d(0, -3px, 0) scale(0.97); pointer-events: none; transition: opacity 95ms var(--ease-exit), transform 95ms var(--ease-exit); }
+.flyout-card.ctx-card.tile-ctx-menu[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0);
+  transition: none;
+}
+.ucm-floating[data-phase="open"],
+.flyout-card.ctx-card.tile-ctx-menu[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition: opacity 145ms var(--k-ease-out), transform 145ms var(--k-ease-out);
+}
+.ucm-floating[data-phase="closing"],
+.flyout-card.ctx-card.tile-ctx-menu[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, -3px, 0);
+  pointer-events: none;
+  transition: opacity 95ms var(--ease-exit), transform 95ms var(--ease-exit);
+}
+.ucm-embedded {
+  width: 100%;
+  max-height: 100%;
+  min-width: 0;
+}
+.ucm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 2px 4px;
+  flex-shrink: 0;
+}
+.ucm-head-title {
+  flex: 1;
+  min-width: 0;
+  padding: 2.5px 7px 2px;
+}
+.ucm-item-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.ucm-item-hint {
+  margin-left: auto;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--t3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ucm-item.active {
+  background: var(--accent-soft);
+  color: var(--t1);
+}
+.ucm-item.active svg {
+  color: var(--accent);
+}
+.ucm-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
 /* --- Compact 6-Column Tray Overflow (^) — 244px, Flush Right-Click Sheet --- */
 .tray-card { width: 244px; min-height: 124px; border-radius: var(--radius-lg, 12px); padding: 10px 8px; }
@@ -1720,21 +1791,21 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
 .tray-cell:active { transform: scale(0.90); }
 .tray-empty { grid-column: 1 / -1; padding: 28px 8px; text-align: center; font-size: 11.5px; color: var(--t3); }
 
-/* Flush Centered Tray Right-Click Sheet (consistently anchored center inside .tray-card) */
+/* Flush Centered Tray Right-Click Sheet (unified jitter-free translate+opacity) */
 .tray-ctx-overlay {
-  position: absolute; inset: 0; z-index: 12; background: var(--bg-elevated, rgba(24, 24, 30, 0.97)); border-radius: inherit;
-  padding: 6px; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  transform-origin: center center; will-change: transform, opacity;
+  position: absolute; inset: 0; z-index: 12; background: rgba(var(--theme-rgb-lo, 14, 14, 17), 0.96); border-radius: inherit;
+  padding: 6px; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;
+  will-change: transform, opacity;
 }
 .tray-ctx-overlay[data-phase="entering"], .tray-ctx-overlay[data-phase="hidden"] {
-  opacity: 0; transform: scale(0.95); transition: none;
+  opacity: 0; transform: translate3d(0, 6px, 0); transition: none;
 }
 .tray-ctx-overlay[data-phase="open"] {
-  opacity: 1; transform: scale(1);
-  transition: opacity 150ms var(--spring), transform 150ms var(--spring);
+  opacity: 1; transform: translate3d(0, 0, 0);
+  transition: opacity 145ms var(--k-ease-out), transform 145ms var(--k-ease-out);
 }
 .tray-ctx-overlay[data-phase="closing"] {
-  opacity: 0; transform: scale(0.96); pointer-events: none;
+  opacity: 0; transform: translate3d(0, 4px, 0); pointer-events: none;
   transition: opacity 95ms var(--ease-exit), transform 95ms var(--ease-exit);
 }
 .tray-ctx-sheet {

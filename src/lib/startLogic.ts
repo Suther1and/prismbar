@@ -990,7 +990,57 @@ export function resolvePinAction(
 }
 
 export function getFolderShiftLabel(platform: AppPlatform = detectPlatform()): string {
-  return platform === 'macos' ? 'Finder' : 'Проводник Windows';
+  return platform === 'macos' ? 'Finder' : 'Внутри Пуска';
+}
+
+export function shouldEnableRightColumnScroll(widgetCount: number): boolean {
+  return widgetCount >= 3;
+}
+
+export function normalizeGameFrecencyTarget(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  const withoutPrefix = trimmed.startsWith('target:') ? trimmed.slice('target:'.length) : trimmed;
+  return withoutPrefix.replace(/\\/g, '/');
+}
+
+export function resolveGameRecencyScore(
+  game: { appId: string; target: string; lastPlayed?: number; lastUpdated: number },
+  frecency?: Record<string, { lastUsedMs: number }> | null,
+): { played: boolean; playedTs: number; updatedTs: number } {
+  const keyId = `game:${game.appId.trim().toLowerCase()}`;
+  const keyTarget = game.target.trim().toLowerCase();
+  const normTarget = normalizeGameFrecencyTarget(game.target);
+  let frecMs = Math.max(
+    frecency?.[keyId]?.lastUsedMs ?? 0,
+    frecency?.[keyTarget]?.lastUsedMs ?? 0,
+  );
+  if (frecency) {
+    for (const [k, v] of Object.entries(frecency)) {
+      const kl = k.trim().toLowerCase();
+      if (kl === keyId || kl === keyTarget || (normTarget && normalizeGameFrecencyTarget(kl) === normTarget)) {
+        frecMs = Math.max(frecMs, v?.lastUsedMs ?? 0);
+      }
+    }
+  }
+  const playedTs = Math.max(game.lastPlayed ?? 0, Math.floor(frecMs / 1000));
+  return {
+    played: playedTs > 0,
+    playedTs,
+    updatedTs: game.lastUpdated ?? 0,
+  };
+}
+
+export function sortGamesByRecency<
+  T extends { appId: string; name: string; target: string; lastPlayed?: number; lastUpdated: number },
+>(games: readonly T[], frecency?: Record<string, { lastUsedMs: number }> | null): T[] {
+  return [...games].sort((a, b) => {
+    const sa = resolveGameRecencyScore(a, frecency);
+    const sb = resolveGameRecencyScore(b, frecency);
+    if (sa.played !== sb.played) return sb.played ? 1 : -1;
+    if (sb.playedTs !== sa.playedTs) return sb.playedTs - sa.playedTs;
+    if (sb.updatedTs !== sa.updatedTs) return sb.updatedTs - sa.updatedTs;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
 }
 
 /**
@@ -2035,4 +2085,19 @@ export function planHeaderWidgetSlots(
   }
 
   return runPass(badgeSide);
+}
+
+/**
+ * Resolves the effective rendered tile size for a Start pin, falling back to `config.defaultTileSize`
+ * before defaulting to `'compact'`.
+ */
+export function resolveEffectiveTileSize(
+  item: Pick<PinItem, 'tileSize'>,
+  defaultTileSize?: PinItem['tileSize'],
+): NonNullable<PinItem['tileSize']> {
+  const raw = item.tileSize ?? defaultTileSize;
+  if (raw === 'hero' || raw === 'small' || raw === 'compact') {
+    return raw;
+  }
+  return 'compact';
 }
