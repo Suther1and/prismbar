@@ -10,11 +10,13 @@ import {
 import { isVirtualLocation, normalizeLocationKey } from '../../lib/explorerSessionLogic';
 import type { FolderSizeUpdate, ItemInspectorDetails, Sha256Result } from '../../lib/ipc';
 import { isMarkdownFile, MarkdownPreview } from '../../lib/markdownPreview';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { CloseWindowIcon, CopyIcon, FileSvg, FolderSvg } from '../Icons';
 import { renderFileCategoryIcon } from './explorerIcons';
 
 export interface FileInspectorProps {
   variant?: 'sidebar' | 'miller';
+  phase?: PresencePhase;
   selectedEntries: FileEntry[];
   currentFolderPath: string;
   details: ItemInspectorDetails | null;
@@ -45,6 +47,7 @@ export interface FileInspectorProps {
 
 export const FileInspector: React.FC<FileInspectorProps> = ({
   variant = 'sidebar',
+  phase,
   selectedEntries,
   currentFolderPath,
   details,
@@ -94,6 +97,7 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
     return (
       <aside
         className={rootClass}
+        data-phase={!isMiller ? phase : undefined}
         aria-label="Инспектор файлов"
         data-inspector-state="multi"
       >
@@ -149,6 +153,7 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
     return (
       <aside
         className={rootClass}
+        data-phase={!isMiller ? phase : undefined}
         aria-label="Инспектор файлов"
         data-inspector-state="empty"
       >
@@ -218,6 +223,7 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
   return (
     <aside
       className={rootClass}
+      data-phase={!isMiller ? phase : undefined}
       aria-label="Инспектор файлов"
       data-inspector-state={effectiveIsDir ? 'folder' : 'file'}
       data-inspected-path={effectivePath}

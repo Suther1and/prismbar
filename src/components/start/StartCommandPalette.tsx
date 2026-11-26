@@ -218,7 +218,7 @@ export const StartCommandPalette: React.FC<StartCommandPaletteProps> = ({
     canRunAsAdmin(selectedItem.target);
 
   return (
-    <div className="search-backdrop" data-phase={phase} onClick={onClose}>
+    <div className="search-backdrop" data-phase={phase} data-trigger={trigger} onClick={onClose}>
       <div
         className="cmd-palette"
         data-trigger={trigger}

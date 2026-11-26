@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMotionMode } from './useReducedMotion';
+import { getMotionDurationScale, useMotionMode } from './useReducedMotion';
 
 export type PresencePhase = 'hidden' | 'entering' | 'open' | 'closing';
 
@@ -9,11 +9,25 @@ export interface AnimatedPresenceState {
 }
 
 /**
+ * Retains the last non-nullish value while `mounted` stays true so exit transitions
+ * (`phase === 'closing'`) continue rendering the closing menu/modal/toast cleanly.
+ */
+export function useRetainedValue<T>(value: T | null | undefined, mounted: boolean): T | null {
+  const retainedRef = useRef<T | null>(value ?? null);
+  if (value !== null && value !== undefined) {
+    retainedRef.current = value;
+  } else if (!mounted) {
+    retainedRef.current = null;
+  }
+  return value ?? (mounted ? retainedRef.current : null);
+}
+
+/**
  * Drives interruptible enter/exit lifecycle transitions (`data-phase`) for overlays, drawers,
  * popovers, and context menus so surfaces animate smoothly both in AND out before unmounting.
  *
  * - Opening from unmounted: mounts in `'entering'`, then promotes to `'open'` on the next rAF.
- * - Closing: transitions to `'closing'` for `exitMs`, then unmounts to `'hidden'`.
+ * - Closing: transitions to `'closing'` for `exitMs * --motion-duration-scale`, then unmounts to `'hidden'`.
  * - Reopening mid-exit: cancels the pending unmount and smoothly retargets directly to `'open'`
  *   from the live interpolated CSS frame with zero blink or jump.
  */
@@ -49,6 +63,9 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
 
     cancelPending();
 
+    const durationScale = getMotionDurationScale();
+    const instant = motionMode === 'none' || durationScale === 0;
+
     if (open) {
       if (mountedRef.current && phaseRef.current === 'closing') {
         // Interrupt exit in flight: retarget directly to settled open state.
@@ -58,12 +75,12 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
 
       if (!mountedRef.current) {
         setMounted(true);
-        setPhase(motionMode === 'none' ? 'open' : 'entering');
+        setPhase(instant ? 'open' : 'entering');
       } else if (phaseRef.current === 'hidden') {
-        setPhase(motionMode === 'none' ? 'open' : 'entering');
+        setPhase(instant ? 'open' : 'entering');
       }
 
-      if (motionMode === 'none') {
+      if (instant) {
         setPhase('open');
       } else if (typeof requestAnimationFrame === 'function') {
         raf1Ref.current = requestAnimationFrame(() => {
@@ -77,14 +94,21 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
         setPhase('open');
       }
     } else if (mountedRef.current) {
-      if (motionMode === 'none') {
+      if (instant) {
+        setMounted(false);
+        setPhase('hidden');
+        return cancelPending;
+      }
+      const effectiveExitMs =
+        motionMode === 'reduced'
+          ? Math.min(Math.max(0, exitMs), 80)
+          : Math.max(0, Math.round(exitMs * durationScale));
+      if (effectiveExitMs <= 0) {
         setMounted(false);
         setPhase('hidden');
         return cancelPending;
       }
       setPhase('closing');
-      const effectiveExitMs =
-        motionMode === 'reduced' ? Math.min(exitMs, 80) : Math.max(0, exitMs);
       exitTimerRef.current = window.setTimeout(() => {
         exitTimerRef.current = null;
         setMounted(false);

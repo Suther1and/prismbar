@@ -1,13 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  clampContextMenuPosition,
-  computeSlidingTrackOffset,
-  firstEnabledMenuIndex,
-  lastEnabledMenuIndex,
-  stepMenuHighlightIndex,
-  type ContextMenuActionItem,
-  type ContextMenuItem,
-} from '../../lib/explorerContextMenuLogic';
+import { createPortal } from 'react-dom';
 import type { StartupEntry, StartupListSnapshot, StartupScope } from '../../lib/ipc';
 import {
   computeStartupFilterCounts,
@@ -18,8 +10,14 @@ import {
   STARTUP_FILTER_OPTIONS,
   type StartupFilterTab,
 } from '../../lib/taskManagerLogic';
+import {
+  useAnimatedPresence,
+  useRetainedValue,
+  type PresencePhase,
+} from '../../lib/useAnimatedPresence';
 import { CloseWindowIcon } from '../Icons';
 import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
+import { UnifiedContextMenu, type UnifiedContextEntry } from '../UnifiedContextMenu';
 import { CopyGlyph, FolderGlyph, PowerGlyph, RefreshGlyph } from './taskManagerIcons';
 
 export type StartupContextActionId =
@@ -139,6 +137,8 @@ interface StartupContextMenuProps {
   anchorX: number;
   anchorY: number;
   entry: StartupEntry;
+  phase?: PresencePhase;
+  keyboardEnabled?: boolean;
   onAction: (action: StartupContextActionId) => void;
   onClose: () => void;
 }
@@ -147,18 +147,11 @@ const StartupContextMenu: React.FC<StartupContextMenuProps> = ({
   anchorX,
   anchorY,
   entry,
+  phase = 'open',
+  keyboardEnabled = true,
   onAction,
   onClose,
 }) => {
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const rowRefs = useRef<Map<number, HTMLButtonElement | null>>(new Map());
-  const [highlightIndex, setHighlightIndex] = useState<number>(-1);
-  const [trackMetrics, setTrackMetrics] = useState<{
-    y: number;
-    height: number;
-    visible: boolean;
-  }>({ y: 0, height: 32, visible: false });
-
   const openSourceLabel =
     entry.sourceKind === 'folder'
       ? 'Открыть источник (Папка)'
@@ -166,261 +159,117 @@ const StartupContextMenu: React.FC<StartupContextMenuProps> = ({
         ? 'Открыть источник (Реестр)'
         : 'Открыть источник (Планировщик)';
 
-  const items = useMemo<ContextMenuItem[]>(() => {
+  const entries = useMemo<UnifiedContextEntry[]>(() => {
+    const run = (id: StartupContextActionId) => () => {
+      onAction(id);
+      onClose();
+    };
     return [
       {
-        kind: 'action',
+        kind: 'item',
         id: 'toggle',
         label: entry.enabled ? 'Отключить в автозагрузке' : 'Включить в автозагрузке',
+        icon: renderContextActionIcon('toggle', entry.sourceKind),
+        dataAction: 'toggle',
+        onSelect: run('toggle'),
       },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'open-location',
         label: 'Открыть расположение файла',
+        icon: renderContextActionIcon('open-location', entry.sourceKind),
         disabled: !entry.canOpenLocation,
+        dataAction: 'open-location',
+        onSelect: run('open-location'),
       },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'open-source',
         label: openSourceLabel,
+        icon: renderContextActionIcon('open-source', entry.sourceKind),
+        dataAction: 'open-source',
+        onSelect: run('open-source'),
       },
       { kind: 'separator', id: 'sep-edit' },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'edit-args',
         label: 'Изменить аргументы…',
+        icon: renderContextActionIcon('edit-args', entry.sourceKind),
         disabled: !entry.canEditArgs,
+        dataAction: 'edit-args',
+        onSelect: run('edit-args'),
       },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'copy-path',
         label: 'Копировать путь',
+        icon: renderContextActionIcon('copy-path', entry.sourceKind),
         disabled: !entry.rawCommand && !entry.targetPath,
+        dataAction: 'copy-path',
+        onSelect: run('copy-path'),
       },
       { kind: 'separator', id: 'sep-danger' },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'delete',
         label: entry.isBroken ? 'Очистить битую запись' : 'Удалить запись',
-        tone: 'danger',
+        icon: renderContextActionIcon('delete', entry.sourceKind),
+        danger: true,
+        dataAction: 'delete',
+        onSelect: run('delete'),
       },
     ];
-  }, [entry, openSourceLabel]);
-
-  const [pos, setPos] = useState<{ x: number; y: number }>(() => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-    const clamped = clampContextMenuPosition({
-      anchorX,
-      anchorY,
-      menuWidth: 274,
-      menuHeight: 286,
-      viewportWidth: vw,
-      viewportHeight: vh,
-      margin: 8,
-    });
-    return { x: clamped.x, y: clamped.y };
-  });
-
-  useEffect(() => {
-    menuRef.current?.focus({ preventScroll: true });
-    setHighlightIndex(-1);
-  }, [anchorX, anchorY, entry.id]);
-
-  useLayoutEffect(() => {
-    const el = menuRef.current;
-    if (!el || typeof window === 'undefined') return;
-    const rect = el.getBoundingClientRect();
-    const mw = Math.max(248, Math.ceil(rect.width || el.offsetWidth || 274));
-    const mh = Math.max(120, Math.ceil(rect.height || el.offsetHeight || 280));
-    const clamped = clampContextMenuPosition({
-      anchorX,
-      anchorY,
-      menuWidth: mw,
-      menuHeight: mh,
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
-      margin: 8,
-    });
-    setPos((prev) =>
-      prev.x === clamped.x && prev.y === clamped.y ? prev : { x: clamped.x, y: clamped.y },
-    );
-  }, [anchorX, anchorY, items.length]);
-
-  useLayoutEffect(() => {
-    if (highlightIndex < 0 || highlightIndex >= items.length) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const item = items[highlightIndex];
-    if (!item || item.kind !== 'action' || item.disabled) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const rowEl = rowRefs.current.get(highlightIndex);
-    if (!rowEl) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const nextY = computeSlidingTrackOffset(rowEl.offsetTop);
-    const nextH = Math.max(28, Math.round(rowEl.offsetHeight));
-    setTrackMetrics({ y: nextY, height: nextH, visible: true });
-  }, [highlightIndex, items]);
-
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    const onBlur = () => onClose();
-    window.addEventListener('mousedown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('blur', onBlur);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('blur', onBlur);
-    };
-  }, [onClose]);
-
-  const highlightedAction =
-    highlightIndex >= 0 && items[highlightIndex]?.kind === 'action'
-      ? (items[highlightIndex] as ContextMenuActionItem)
-      : null;
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-      return;
-    }
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setHighlightIndex((cur) => stepMenuHighlightIndex(items, cur, 1));
-      return;
-    }
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setHighlightIndex((cur) => stepMenuHighlightIndex(items, cur, -1));
-      return;
-    }
-    if (e.key === 'Home') {
-      e.preventDefault();
-      setHighlightIndex(firstEnabledMenuIndex(items));
-      return;
-    }
-    if (e.key === 'End') {
-      e.preventDefault();
-      setHighlightIndex(lastEnabledMenuIndex(items));
-      return;
-    }
-    if (e.key === 'Enter' && highlightedAction && !highlightedAction.disabled) {
-      e.preventDefault();
-      onAction(highlightedAction.id as StartupContextActionId);
-      onClose();
-    }
-  };
+  }, [entry, openSourceLabel, onAction, onClose]);
 
   return (
-    <div
-      ref={menuRef}
+    <UnifiedContextMenu
+      mode="floating"
+      phase={phase}
+      keyboardEnabled={keyboardEnabled}
+      slidingTrack
+      closeOnOutsideClick
+      anchorX={anchorX}
+      anchorY={anchorY}
+      menuWidth={274}
       className="tm-ctx-menu"
-      role="menu"
-      tabIndex={-1}
-      aria-label={`Действия для ${entry.name}`}
-      data-startup-context-menu="true"
-      style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
-      onKeyDown={handleKeyDown}
+      header={entry.name}
+      headerBadge={formatStartupSourceBadgeRu(entry)}
+      ariaLabel={`Действия для ${entry.name}`}
+      rootDataAttrs={{ 'data-startup-context-menu': 'true' }}
+      entries={entries}
+      resetKey={`${anchorX}:${anchorY}:${entry.id}`}
+      onClose={onClose}
       onContextMenu={(e) => e.preventDefault()}
-    >
-      <div className="tm-ctx-header">
-        <span className="tm-ctx-title">{entry.name}</span>
-        <span className="tm-ctx-pid">{formatStartupSourceBadgeRu(entry)}</span>
-      </div>
-
-      <div className="tm-ctx-inner" onMouseLeave={() => setHighlightIndex(-1)}>
-        <div
-          className={`tm-ctx-track${highlightedAction?.tone === 'danger' ? ' is-danger' : ''}`}
-          aria-hidden="true"
-          style={{
-            height: `${trackMetrics.height}px`,
-            opacity: trackMetrics.visible ? 1 : 0,
-            transform: `translate3d(0, ${trackMetrics.y}px, 0)`,
-          }}
-        />
-
-        {items.map((item, idx) => {
-          if (item.kind === 'separator') {
-            return <div key={item.id} className="tm-ctx-sep" role="separator" />;
-          }
-          if (item.kind !== 'action') {
-            return null;
-          }
-          const isDanger = item.tone === 'danger';
-          const isHighlighted = highlightIndex === idx;
-          return (
-            <button
-              key={item.id}
-              ref={(el) => {
-                if (el) rowRefs.current.set(idx, el);
-                else rowRefs.current.delete(idx);
-              }}
-              type="button"
-              role="menuitem"
-              className={`tm-ctx-item${isDanger ? ' is-danger' : ''}${
-                isHighlighted ? ' is-highlighted' : ''
-              }`}
-              disabled={item.disabled}
-              onMouseEnter={() => {
-                if (!item.disabled) setHighlightIndex(idx);
-              }}
-              onClick={() => {
-                if (item.disabled) return;
-                onAction(item.id as StartupContextActionId);
-                onClose();
-              }}
-            >
-              <span className="tm-ctx-item-left">
-                {renderContextActionIcon(item.id as StartupContextActionId, entry.sourceKind)}
-                <span>{item.label}</span>
-              </span>
-            </button>
-          );
-        })}
-      </div>
-    </div>
+    />
   );
 };
 
 interface EditArgsModalProps {
   entry: StartupEntry;
   busy: boolean;
+  phase?: PresencePhase;
   onCancel: () => void;
   onSave: (nextArgs: string) => void;
 }
 
-const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, onSave }) => {
+const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, phase = 'open', onCancel, onSave }) => {
   const [argsDraft, setArgsDraft] = useState(entry.args);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const isClosing = phase === 'closing' || phase === 'hidden';
+  const actionsDisabled = busy || isClosing;
 
   useEffect(() => {
     setArgsDraft(entry.args);
+    if (isClosing) return;
     requestAnimationFrame(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
     });
-  }, [entry]);
+  }, [entry, isClosing]);
 
   useEffect(() => {
+    if (isClosing) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -430,7 +279,7 @@ const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, on
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [busy, onCancel]);
+  }, [busy, isClosing, onCancel]);
 
   const previewCmd = useMemo(() => {
     const base = entry.targetPath.includes(' ')
@@ -440,16 +289,18 @@ const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, on
     return trimmed ? `${base} ${trimmed}` : base;
   }, [argsDraft, entry.targetPath]);
 
-  return (
+  const modalNode = (
     <div
       className="tm-modal-backdrop"
+      data-phase={phase}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onCancel();
+        if (e.target === e.currentTarget && !actionsDisabled) onCancel();
       }}
     >
       <div
         className="tm-modal file-dialog-modal tm-startup-modal"
+        data-phase={phase}
         role="dialog"
         aria-modal="true"
         aria-labelledby="tmStartupEditTitle"
@@ -468,8 +319,10 @@ const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, on
             type="button"
             className="tm-drawer-close"
             aria-label="Закрыть диалог"
-            disabled={busy}
-            onClick={onCancel}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onCancel();
+            }}
           >
             <CloseWindowIcon className="ic12" />
           </button>
@@ -478,7 +331,7 @@ const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, on
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (!busy) onSave(argsDraft.trim());
+            if (!actionsDisabled) onSave(argsDraft.trim());
           }}
         >
           <div className="tm-modal-body">
@@ -496,7 +349,7 @@ const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, on
                 type="text"
                 className="tm-input"
                 value={argsDraft}
-                disabled={busy}
+                disabled={actionsDisabled}
                 onChange={(e) => setArgsDraft(e.target.value)}
                 placeholder="Например: --minimized --tray"
               />
@@ -514,15 +367,17 @@ const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, on
             <button
               type="button"
               className="tm-btn"
-              disabled={busy}
-              onClick={onCancel}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onCancel();
+              }}
             >
               Отмена
             </button>
             <button
               type="submit"
               className="tm-btn tm-btn-primary"
-              disabled={busy}
+              disabled={actionsDisabled}
             >
               {busy ? 'Сохранение…' : 'Сохранить'}
             </button>
@@ -531,11 +386,14 @@ const EditArgsModal: React.FC<EditArgsModalProps> = ({ entry, busy, onCancel, on
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };
 
 interface DeleteConfirmModalProps {
   entry: StartupEntry;
   busy: boolean;
+  phase?: PresencePhase;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -543,16 +401,22 @@ interface DeleteConfirmModalProps {
 const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   entry,
   busy,
+  phase = 'open',
   onCancel,
   onConfirm,
 }) => {
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const isClosing = phase === 'closing' || phase === 'hidden';
+  const actionsDisabled = busy || isClosing;
 
   useEffect(() => {
-    cancelBtnRef.current?.focus();
-  }, [entry]);
+    if (!isClosing) {
+      cancelBtnRef.current?.focus();
+    }
+  }, [entry, isClosing]);
 
   useEffect(() => {
+    if (isClosing) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -562,18 +426,20 @@ const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [busy, onCancel]);
+  }, [busy, isClosing, onCancel]);
 
-  return (
+  const modalNode = (
     <div
       className="tm-modal-backdrop"
+      data-phase={phase}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onCancel();
+        if (e.target === e.currentTarget && !actionsDisabled) onCancel();
       }}
     >
       <div
         className="tm-modal file-dialog-modal tm-startup-modal"
+        data-phase={phase}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="tmStartupDeleteTitle"
@@ -593,8 +459,10 @@ const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
             type="button"
             className="tm-drawer-close"
             aria-label="Закрыть диалог"
-            disabled={busy}
-            onClick={onCancel}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onCancel();
+            }}
           >
             <CloseWindowIcon className="ic12" />
           </button>
@@ -616,16 +484,20 @@ const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
             ref={cancelBtnRef}
             type="button"
             className="tm-btn"
-            disabled={busy}
-            onClick={onCancel}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onCancel();
+            }}
           >
             Отмена
           </button>
           <button
             type="button"
             className="tm-btn tm-btn-danger"
-            disabled={busy}
-            onClick={onConfirm}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onConfirm();
+            }}
           >
             {busy ? 'Удаление…' : 'Удалить'}
           </button>
@@ -633,6 +505,8 @@ const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };
 
 export const StartupWorkspace: React.FC<StartupWorkspaceProps> = ({
@@ -747,32 +621,10 @@ export const StartupWorkspace: React.FC<StartupWorkspaceProps> = ({
     const splitEl = folderSplitRef.current;
     if (!splitEl || typeof window === 'undefined') return null;
     const rect = splitEl.getBoundingClientRect();
-    const popEl = folderPopoverRef.current;
-    const menuWidth = Math.max(
-      268,
-      Math.ceil(popEl?.getBoundingClientRect().width || popEl?.offsetWidth || 280),
-    );
-    const menuHeight = Math.max(
-      96,
-      Math.ceil(popEl?.getBoundingClientRect().height || popEl?.offsetHeight || 112),
-    );
-    const toolbarLeft =
-      splitEl.closest('.tm-startup-toolbar')?.getBoundingClientRect().left ?? 8;
-    const rightAlignedX = Math.round(rect.right - menuWidth);
-    const preferredAnchorX =
-      rightAlignedX >= Math.max(8, Math.round(toolbarLeft))
-        ? rightAlignedX
-        : Math.round(rect.left);
-    const clamped = clampContextMenuPosition({
-      anchorX: preferredAnchorX,
-      anchorY: Math.round(rect.bottom + 5),
-      menuWidth,
-      menuHeight,
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
-      margin: 8,
-    });
-    return { x: clamped.x, y: clamped.y };
+    return {
+      x: Math.round(rect.right),
+      y: Math.round(rect.bottom + 5),
+    };
   }, []);
 
   useLayoutEffect(() => {
@@ -894,6 +746,46 @@ export const StartupWorkspace: React.FC<StartupWorkspaceProps> = ({
 
   const hasActiveFilter = filterTab !== 'all' || searchQuery.trim().length > 0;
 
+  const folderMenuPresence = useAnimatedPresence(folderMenuOpen, 115);
+  const retainedFolderPos = useRetainedValue(folderPopoverPos, folderMenuPresence.mounted);
+
+  const ctxPresence = useAnimatedPresence(ctxState !== null, 115);
+  const retainedCtx = useRetainedValue(ctxState, ctxPresence.mounted);
+
+  const editModalPresence = useAnimatedPresence(editEntry !== null, 120);
+  const retainedEditEntry = useRetainedValue(editEntry, editModalPresence.mounted);
+
+  const deleteModalPresence = useAnimatedPresence(deleteEntry !== null, 120);
+  const retainedDeleteEntry = useRetainedValue(deleteEntry, deleteModalPresence.mounted);
+
+  const folderMenuEntries = useMemo<UnifiedContextEntry[]>(
+    () => [
+      {
+        kind: 'item',
+        id: 'startup-folder-user',
+        label: 'Папка · Пользователь',
+        subtitle: snapshot?.userStartupFolder ?? 'Startup',
+        icon: <FolderGlyph />,
+        onSelect: () => {
+          setFolderMenuOpen(false);
+          onOpenStartupFolder('user');
+        },
+      },
+      {
+        kind: 'item',
+        id: 'startup-folder-system',
+        label: 'Общая папка · Система',
+        subtitle: snapshot?.commonStartupFolder ?? 'ProgramData\\...\\StartUp',
+        icon: <FolderGlyph />,
+        onSelect: () => {
+          setFolderMenuOpen(false);
+          onOpenStartupFolder('system');
+        },
+      },
+    ],
+    [snapshot?.userStartupFolder, snapshot?.commonStartupFolder, onOpenStartupFolder],
+  );
+
   return (
     <div
       className={`tm-scroll tm-startup-scroll${dragOverActive ? ' is-drag-over' : ''}`}
@@ -954,47 +846,27 @@ export const StartupWorkspace: React.FC<StartupWorkspaceProps> = ({
                 <ChevronDownGlyph />
               </button>
 
-              {folderMenuOpen && (
-                <div
-                  ref={folderPopoverRef}
-                  className="tm-startup-folder-popover"
-                  role="menu"
-                  style={
-                    folderPopoverPos
-                      ? { left: `${folderPopoverPos.x}px`, top: `${folderPopoverPos.y}px` }
-                      : { left: '8px', top: '8px', visibility: 'hidden' }
-                  }
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="tm-startup-folder-opt"
-                    onClick={() => {
-                      setFolderMenuOpen(false);
-                      onOpenStartupFolder('user');
-                    }}
-                  >
-                    <span className="tm-startup-folder-opt-title">Папка · Пользователь</span>
-                    <span className="tm-startup-folder-opt-sub tm-mono">
-                      {snapshot?.userStartupFolder ?? 'Startup'}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="tm-startup-folder-opt"
-                    onClick={() => {
-                      setFolderMenuOpen(false);
-                      onOpenStartupFolder('system');
-                    }}
-                  >
-                    <span className="tm-startup-folder-opt-title">Общая папка · Система</span>
-                    <span className="tm-startup-folder-opt-sub tm-mono">
-                      {snapshot?.commonStartupFolder ?? 'ProgramData\\...\\StartUp'}
-                    </span>
-                  </button>
-                </div>
-              )}
+              {folderMenuPresence.mounted && retainedFolderPos && (() => {
+                const menuNode = (
+                  <UnifiedContextMenu
+                    mode="floating"
+                    phase={folderMenuPresence.phase}
+                    slidingTrack
+                    menuRef={folderPopoverRef}
+                    anchorX={retainedFolderPos.x}
+                    anchorY={retainedFolderPos.y}
+                    menuWidth={280}
+                    className="tm-startup-folder-popover"
+                    ariaLabel="Выбрать папку автозагрузки"
+                    entries={folderMenuEntries}
+                    keyboardEnabled={folderMenuOpen}
+                    onClose={() => setFolderMenuOpen(false)}
+                  />
+                );
+                return typeof document !== 'undefined'
+                  ? createPortal(menuNode, document.body)
+                  : menuNode;
+              })()}
             </div>
 
             <button
@@ -1203,7 +1075,7 @@ export const StartupWorkspace: React.FC<StartupWorkspaceProps> = ({
                             e.stopPropagation();
                             const rect = e.currentTarget.getBoundingClientRect();
                             setCtxState({
-                              x: Math.round(rect.right - 240),
+                              x: Math.round(rect.right),
                               y: Math.round(rect.bottom + 4),
                               entry,
                             });
@@ -1222,27 +1094,38 @@ export const StartupWorkspace: React.FC<StartupWorkspaceProps> = ({
       </div>
 
       {/* SLIDING-TRACK 1-LEVEL CONTEXT MENU */}
-      {ctxState && (
-        <StartupContextMenu
-          anchorX={ctxState.x}
-          anchorY={ctxState.y}
-          entry={ctxState.entry}
-          onAction={(action) => handleContextAction(ctxState.entry, action)}
-          onClose={() => setCtxState(null)}
-        />
-      )}
+      {ctxPresence.mounted && retainedCtx && (() => {
+        const ctxNode = (
+          <StartupContextMenu
+            anchorX={retainedCtx.x}
+            anchorY={retainedCtx.y}
+            entry={retainedCtx.entry}
+            phase={ctxPresence.phase}
+            keyboardEnabled={ctxState !== null}
+            onAction={(action) => {
+              if (!ctxState) return;
+              handleContextAction(retainedCtx.entry, action);
+            }}
+            onClose={() => setCtxState(null)}
+          />
+        );
+        return typeof document !== 'undefined' ? createPortal(ctxNode, document.body) : ctxNode;
+      })()}
 
       {/* SINGLE-LAYER EDIT ARGUMENTS MODAL */}
-      {editEntry && (
+      {editModalPresence.mounted && retainedEditEntry && (
         <EditArgsModal
-          entry={editEntry}
+          entry={retainedEditEntry}
           busy={modalBusy}
+          phase={editModalPresence.phase}
           onCancel={() => {
             if (!modalBusy) setEditEntry(null);
           }}
           onSave={(nextArgs) => {
+            if (!editEntry || editModalPresence.phase === 'closing' || modalBusy) return;
+            const targetEntry = editEntry;
             setModalBusy(true);
-            void onEditEntryArgs(editEntry, nextArgs).finally(() => {
+            void onEditEntryArgs(targetEntry, nextArgs).finally(() => {
               setModalBusy(false);
               setEditEntry(null);
             });
@@ -1251,16 +1134,19 @@ export const StartupWorkspace: React.FC<StartupWorkspaceProps> = ({
       )}
 
       {/* SINGLE-LAYER DELETE CONFIRMATION MODAL (HEALTHY ENTRIES) */}
-      {deleteEntry && (
+      {deleteModalPresence.mounted && retainedDeleteEntry && (
         <DeleteConfirmModal
-          entry={deleteEntry}
+          entry={retainedDeleteEntry}
           busy={modalBusy}
+          phase={deleteModalPresence.phase}
           onCancel={() => {
             if (!modalBusy) setDeleteEntry(null);
           }}
           onConfirm={() => {
+            if (!deleteEntry || deleteModalPresence.phase === 'closing' || modalBusy) return;
+            const targetEntry = deleteEntry;
             setModalBusy(true);
-            void onDeleteEntry(deleteEntry).finally(() => {
+            void onDeleteEntry(targetEntry).finally(() => {
               setModalBusy(false);
               setDeleteEntry(null);
             });

@@ -9,12 +9,14 @@ import {
   type ExplorerTypeFilter,
 } from '../../lib/explorerSearchLogic';
 import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 
 export interface SearchFilterPopoverProps {
   anchorLeft: number;
   anchorTop: number;
   filter: ExplorerFilterState;
   isVirtualRoot: boolean;
+  phase?: PresencePhase;
   onChange: (next: ExplorerFilterState) => void;
   onReset: () => void;
 }
@@ -57,6 +59,7 @@ export const SearchFilterPopover: React.FC<SearchFilterPopoverProps> = ({
   anchorTop,
   filter,
   isVirtualRoot,
+  phase = 'open',
   onChange,
   onReset,
 }) => {
@@ -78,6 +81,7 @@ export const SearchFilterPopover: React.FC<SearchFilterPopoverProps> = ({
   return (
     <div
       className="exp-popover exp-filter-popover"
+      data-phase={phase}
       role="dialog"
       aria-label="Фильтры поиска"
       style={{ left: `${anchorLeft}px`, top: `${anchorTop}px` }}

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type {
   GpuAdapterMetrics,
   ProcessEntry,
@@ -28,6 +29,7 @@ import {
 } from '../../lib/taskManagerLogic';
 import { CloseWindowIcon } from '../Icons';
 import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
+import { useAnimatedPresence } from '../../lib/useAnimatedPresence';
 import { PerformanceChartCard } from './PerformanceChartCard';
 
 const SUBSYSTEM_SEG_OPTIONS: readonly SegmentedOption<TaskManagerSubsystem>[] =
@@ -80,12 +82,15 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
   onConfirmInstall,
 }) => {
   const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const presence = useAnimatedPresence(open, 120);
+  const isClosing = !open || presence.phase === 'closing' || presence.phase === 'hidden';
+  const actionsDisabled = busy || isClosing;
 
   useEffect(() => {
-    if (open) {
+    if (open && presence.mounted) {
       cancelRef.current?.focus();
     }
-  }, [open]);
+  }, [open, presence.mounted]);
 
   useEffect(() => {
     if (!open) return;
@@ -100,20 +105,22 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [busy, onCancel, open]);
 
-  if (!open) return null;
+  if (!presence.mounted) return null;
 
-  return (
+  const modalNode = (
     <div
       className="tm-modal-backdrop"
+      data-phase={presence.phase}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) {
+        if (e.target === e.currentTarget && !actionsDisabled) {
           onCancel();
         }
       }}
     >
       <div
         className="tm-modal file-dialog-modal tm-tier3-modal"
+        data-phase={presence.phase}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="tmTier3ModalTitle"
@@ -133,8 +140,10 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
             type="button"
             className="tm-drawer-close"
             aria-label="Закрыть диалог"
-            disabled={busy}
-            onClick={onCancel}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onCancel();
+            }}
           >
             <CloseWindowIcon className="ic12" />
           </button>
@@ -176,16 +185,20 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
               ref={cancelRef}
               type="button"
               className="tm-btn"
-              disabled={busy}
-              onClick={onCancel}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onCancel();
+              }}
             >
               Отмена
             </button>
             <button
               type="button"
               className="tm-btn tm-btn-primary"
-              disabled={busy}
-              onClick={() => onConfirmInstall()}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onConfirmInstall();
+              }}
             >
               {busy ? 'Проверка и установка…' : 'Установить PawnIO'}
             </button>
@@ -196,8 +209,10 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
               type="button"
               className="tm-btn tm-btn-primary"
               style={{ width: '100%' }}
-              disabled={busy}
-              onClick={() => onConfirmInstall('register')}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onConfirmInstall('register');
+              }}
             >
               {busy ? 'Выполнение…' : 'Включить помощник (один раз) и установить PawnIO'}
             </button>
@@ -205,8 +220,10 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
               type="button"
               className="tm-btn"
               style={{ width: '100%' }}
-              disabled={busy}
-              onClick={() => onConfirmInstall('once')}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onConfirmInstall('once');
+              }}
             >
               Разовый режим администратора и установка PawnIO
             </button>
@@ -215,8 +232,10 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
               type="button"
               className="tm-btn tm-btn-subtle"
               style={{ width: '100%' }}
-              disabled={busy}
-              onClick={onCancel}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onCancel();
+              }}
             >
               Отмена
             </button>
@@ -225,6 +244,8 @@ export const Tier3OptInModal: React.FC<Tier3OptInModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };
 
 export interface PerformanceWorkspaceProps {

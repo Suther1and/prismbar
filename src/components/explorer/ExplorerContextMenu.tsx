@@ -1,14 +1,9 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildExplorerContextMenuItems,
-  clampContextMenuPosition,
-  computeSlidingTrackOffset,
-  firstEnabledMenuIndex,
   getContextMenuPanelTitle,
-  isFocusableMenuItem,
-  lastEnabledMenuIndex,
-  stepMenuHighlightIndex,
   type ContextMenuActionItem,
+  type ContextMenuItem,
   type ContextMenuIconId,
   type ContextMenuPanelId,
   type ContextMenuTargetKind,
@@ -20,11 +15,10 @@ import type {
   FileEntry,
 } from '../../lib/fileExplorerLogic';
 import type { ContextMenuExtras, ExplorerTagDef } from '../../lib/ipc';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import {
   AppsGridIcon,
   CheckIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   CopyIcon,
   ExternalWindowIcon,
   EyeIcon,
@@ -44,6 +38,7 @@ import {
   TrashIcon,
   UnpinIcon,
 } from '../Icons';
+import { UnifiedContextMenu, type UnifiedContextEntry } from '../UnifiedContextMenu';
 
 export interface ExplorerContextMenuProps {
   anchorX: number;
@@ -62,6 +57,8 @@ export interface ExplorerContextMenuProps {
   extrasLoading: boolean;
   onAction: (item: ContextMenuActionItem) => void;
   onClose: () => void;
+  phase?: PresencePhase;
+  keyboardEnabled?: boolean;
   /** Optional Story 2.5 extension slot — strictly omitted from menu when undefined. */
   onQuickLook?: (entry: FileEntry) => void;
   /** Optional Story 3.4 extension slot — strictly omitted from menu when undefined. */
@@ -196,9 +193,6 @@ const FileNewGlyph: React.FC = () => (
 );
 
 function renderContextIcon(item: ContextMenuActionItem): React.ReactNode {
-  if (item.iconData) {
-    return <img src={item.iconData} alt="" className="exp-ctx-app-icon" draggable={false} />;
-  }
   if (item.checked) {
     return <CheckIcon className="ic14 exp-ctx-check" />;
   }
@@ -265,8 +259,22 @@ function renderContextIcon(item: ContextMenuActionItem): React.ReactNode {
     case 'check':
       return <CheckIcon className="ic14" />;
     default:
-      return <FileSvg className="ic14" />;
+      return item.checked === false ? null : <FileSvg className="ic14" />;
   }
+}
+
+export function resolveExplorerMenuInitialFocusId(
+  panel: ContextMenuPanelId,
+  items: readonly ContextMenuItem[],
+  rootInitialFocusId: string | null,
+): string | null {
+  if (panel !== 'root') {
+    const firstEnabled = items.find(
+      (it): it is ContextMenuActionItem => it.kind === 'action' && !it.disabled,
+    );
+    return firstEnabled?.id ?? null;
+  }
+  return rootInitialFocusId;
 }
 
 export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
@@ -286,6 +294,8 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
   extrasLoading,
   onAction,
   onClose,
+  phase = 'open',
+  keyboardEnabled = true,
   onQuickLook,
   onInspectLock,
   tagDefs,
@@ -293,32 +303,9 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
   mixedTagIds,
   onToggleTag,
 }) => {
-  const menuRef = useRef<HTMLDivElement>(null);
-  const rowRefs = useRef<Map<number, HTMLButtonElement | null>>(new Map());
   const returnFocusIdRef = useRef<string | null>(null);
-
   const [panel, setPanel] = useState<ContextMenuPanelId>('root');
-  const [highlightIndex, setHighlightIndex] = useState<number>(-1);
-  const [trackMetrics, setTrackMetrics] = useState<{
-    y: number;
-    height: number;
-    visible: boolean;
-  }>({ y: 0, height: 32, visible: false });
-
-  const [pos, setPos] = useState<{ x: number; y: number }>(() => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? Math.max(200, window.innerHeight - 36) : 764;
-    const clamped = clampContextMenuPosition({
-      anchorX,
-      anchorY,
-      menuWidth: 276,
-      menuHeight: 360,
-      viewportWidth: vw,
-      viewportHeight: vh,
-      margin: 8,
-    });
-    return { x: clamped.x, y: clamped.y };
-  });
+  const [initialFocusId, setInitialFocusId] = useState<string | null>(null);
 
   const supportsTags = Boolean(tagDefs && tagDefs.length > 0 && onToggleTag);
 
@@ -362,164 +349,33 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
     ],
   );
 
-  // Reset sub-panel if anchor target changes
+  // Reset sub-panel whenever the anchor target changes
   useEffect(() => {
     setPanel('root');
-    setHighlightIndex(-1);
+    setInitialFocusId(null);
     returnFocusIdRef.current = null;
   }, [anchorX, anchorY, targetKind, dirPath]);
 
-  // Focus menu container on open and sub-panel transitions so keys never drop to document.body
-  useEffect(() => {
-    menuRef.current?.focus({ preventScroll: true });
-  }, [panel, anchorX, anchorY]);
-
-  // Re-clamp menu cleanly whenever size changes (initial open, async Shell verb hydration, sub-panel switch)
-  useLayoutEffect(() => {
-    const el = menuRef.current;
-    if (!el || typeof window === 'undefined') return;
-    const rect = el.getBoundingClientRect();
-    const mw = Math.max(220, Math.ceil(rect.width || el.offsetWidth || 276));
-    const mh = Math.max(64, Math.ceil(rect.height || el.offsetHeight || 280));
-    const clamped = clampContextMenuPosition({
-      anchorX,
-      anchorY,
-      menuWidth: mw,
-      menuHeight: mh,
-      viewportWidth: window.innerWidth,
-      viewportHeight: Math.max(200, window.innerHeight - 36),
-      margin: 8,
-    });
-    setPos((prev) => (prev.x === clamped.x && prev.y === clamped.y ? prev : { x: clamped.x, y: clamped.y }));
-  }, [anchorX, anchorY, panel, items.length, extrasLoading]);
-
-  // Synchronize single sliding highlight track geometry with hovered/keyboard-selected row
-  useLayoutEffect(() => {
-    if (highlightIndex < 0 || highlightIndex >= items.length) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const item = items[highlightIndex];
-    if (!isFocusableMenuItem(item)) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const rowEl = rowRefs.current.get(highlightIndex);
-    if (!rowEl) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const nextY = computeSlidingTrackOffset(rowEl.offsetTop);
-    const nextH = Math.max(28, Math.round(rowEl.offsetHeight));
-    setTrackMetrics((prev) =>
-      prev.visible && prev.y === nextY && prev.height === nextH
-        ? prev
-        : { y: nextY, height: nextH, visible: true },
-    );
-  }, [highlightIndex, items, panel]);
-
   const enterSubPanel = useCallback(
-    (sub: Exclude<ContextMenuPanelId, 'root'>, triggerId: string, keyboardMode: boolean) => {
+    (sub: Exclude<ContextMenuPanelId, 'root'>, triggerId: string) => {
       returnFocusIdRef.current = triggerId;
+      setInitialFocusId(null);
       setPanel(sub);
-      if (keyboardMode) {
-        const subItems = buildExplorerContextMenuItems({
-          targetKind,
-          dirPath,
-          entries,
-          hasClipboardFiles,
-          dualPane,
-          isPinnedFolder,
-          showHidden,
-          sortBy,
-          sortDir,
-          viewMode,
-          extras,
-          extrasLoading,
-          panel: sub,
-          supportsQuickLook: Boolean(onQuickLook),
-          supportsLockInspector: Boolean(onInspectLock),
-          supportsTags,
-        });
-        setHighlightIndex(firstEnabledMenuIndex(subItems));
-      } else {
-        setHighlightIndex(-1);
-      }
     },
-    [
-      targetKind,
-      dirPath,
-      entries,
-      hasClipboardFiles,
-      dualPane,
-      isPinnedFolder,
-      showHidden,
-      sortBy,
-      sortDir,
-      viewMode,
-      extras,
-      extrasLoading,
-      onQuickLook,
-      onInspectLock,
-      supportsTags,
-    ],
+    [],
   );
 
-  const returnToRoot = useCallback(
-    (restoreKeyboardFocus: boolean) => {
-      setPanel('root');
-      if (restoreKeyboardFocus && returnFocusIdRef.current) {
-        const triggerId = returnFocusIdRef.current;
-        requestAnimationFrame(() => {
-          const rootItems = buildExplorerContextMenuItems({
-            targetKind,
-            dirPath,
-            entries,
-            hasClipboardFiles,
-            dualPane,
-            isPinnedFolder,
-            showHidden,
-            sortBy,
-            sortDir,
-            viewMode,
-            extras,
-            extrasLoading,
-            panel: 'root',
-            supportsQuickLook: Boolean(onQuickLook),
-            supportsLockInspector: Boolean(onInspectLock),
-            supportsTags,
-          });
-          const idx = rootItems.findIndex((it) => it.id === triggerId);
-          setHighlightIndex(idx >= 0 ? idx : firstEnabledMenuIndex(rootItems));
-        });
-      } else {
-        setHighlightIndex(-1);
-      }
-    },
-    [
-      targetKind,
-      dirPath,
-      entries,
-      hasClipboardFiles,
-      dualPane,
-      isPinnedFolder,
-      showHidden,
-      sortBy,
-      sortDir,
-      viewMode,
-      extras,
-      extrasLoading,
-      onQuickLook,
-      onInspectLock,
-      supportsTags,
-    ],
-  );
+  const returnToRoot = useCallback(() => {
+    const focusTarget = returnFocusIdRef.current;
+    setPanel('root');
+    setInitialFocusId(focusTarget);
+  }, []);
 
   const triggerItem = useCallback(
-    (item: ContextMenuActionItem, viaKeyboard: boolean) => {
+    (item: ContextMenuActionItem) => {
       if (item.disabled) return;
       if (item.submenu) {
-        enterSubPanel(item.submenu, item.id, viaKeyboard);
+        enterSubPanel(item.submenu, item.id);
         return;
       }
       if (item.id === 'quick-look' && onQuickLook && entries.length === 1) {
@@ -537,104 +393,110 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
     [enterSubPanel, onQuickLook, onInspectLock, entries, onAction, onClose],
   );
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.nativeEvent.stopImmediatePropagation();
-        if (panel !== 'root') {
-          returnToRoot(true);
-        } else {
-          onClose();
-        }
-        return;
+  const unifiedEntries = useMemo<UnifiedContextEntry[]>(() => {
+    return items.map((item): UnifiedContextEntry => {
+      if (item.kind === 'separator') {
+        return { kind: 'separator', id: item.id };
+      }
+      if (item.kind === 'tags') {
+        return {
+          kind: 'custom',
+          id: item.id,
+          render: () => (
+            <div
+              className="exp-ctx-tags-row"
+              role="group"
+              aria-label="Теги"
+              data-ctx-action={item.id}
+            >
+              <span className="exp-ctx-tags-label">Теги</span>
+              <div className="exp-ctx-tags-dots">
+                {(tagDefs ?? []).map((tag) => {
+                  const isApplied = Boolean(selectedTagIds?.has(tag.id));
+                  const isMixed = !isApplied && Boolean(mixedTagIds?.has(tag.id));
+                  return (
+                    <button
+                      key={tag.id}
+                      type="button"
+                      className={`exp-ctx-tag-btn${isApplied ? ' is-applied' : ''}${isMixed ? ' is-mixed' : ''}`}
+                      data-ctx-tag-id={tag.id}
+                      title={
+                        isApplied
+                          ? `Снять тег «${tag.label}»`
+                          : `Назначить тег «${tag.label}»`
+                      }
+                      aria-label={tag.label}
+                      aria-pressed={isApplied}
+                      onClick={() => onToggleTag?.(tag.id)}
+                    >
+                      <span
+                        className="exp-ctx-tag-dot"
+                        style={{ backgroundColor: tag.color }}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ),
+        };
       }
 
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        e.stopPropagation();
-        const nextIdx = stepMenuHighlightIndex(items, highlightIndex, 1);
-        setHighlightIndex(nextIdx);
-        rowRefs.current.get(nextIdx)?.scrollIntoView?.({ block: 'nearest' });
-        return;
-      }
+      return {
+        kind: 'item',
+        id: item.id,
+        label: item.label,
+        icon: item.iconData ? undefined : renderContextIcon(item),
+        iconData: item.iconData,
+        badge: item.badge,
+        hint: item.shortcut,
+        tone: item.tone,
+        danger: item.tone === 'danger',
+        disabled: item.disabled,
+        checked: item.checked,
+        hasSubmenu: Boolean(item.submenu),
+        dataAction: item.id,
+        onSelect: () => triggerItem(item),
+      };
+    });
+  }, [items, tagDefs, selectedTagIds, mixedTagIds, onToggleTag, triggerItem]);
 
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        e.stopPropagation();
-        const nextIdx = stepMenuHighlightIndex(items, highlightIndex, -1);
-        setHighlightIndex(nextIdx);
-        rowRefs.current.get(nextIdx)?.scrollIntoView?.({ block: 'nearest' });
-        return;
-      }
-
-      if (e.key === 'Home') {
-        e.preventDefault();
-        e.stopPropagation();
-        const nextIdx = firstEnabledMenuIndex(items);
-        setHighlightIndex(nextIdx);
-        rowRefs.current.get(nextIdx)?.scrollIntoView?.({ block: 'nearest' });
-        return;
-      }
-
-      if (e.key === 'End') {
-        e.preventDefault();
-        e.stopPropagation();
-        const nextIdx = lastEnabledMenuIndex(items);
-        setHighlightIndex(nextIdx);
-        rowRefs.current.get(nextIdx)?.scrollIntoView?.({ block: 'nearest' });
-        return;
-      }
-
-      if (e.key === 'ArrowRight') {
-        const cur = items[highlightIndex];
-        if (isFocusableMenuItem(cur) && cur.submenu) {
-          e.preventDefault();
-          e.stopPropagation();
-          enterSubPanel(cur.submenu, cur.id, true);
-        }
-        return;
-      }
-
-      if (e.key === 'ArrowLeft' || e.key === 'Backspace') {
-        if (panel !== 'root') {
-          e.preventDefault();
-          e.stopPropagation();
-          returnToRoot(true);
-        }
-        return;
-      }
-
-      if (e.key === 'Enter' || e.key === ' ') {
-        const cur = items[highlightIndex];
-        if (isFocusableMenuItem(cur)) {
-          e.preventDefault();
-          e.stopPropagation();
-          triggerItem(cur, true);
-        }
-      }
-    },
-    [panel, items, highlightIndex, returnToRoot, onClose, enterSubPanel, triggerItem],
+  const effectiveInitialFocusId = useMemo(
+    () => resolveExplorerMenuInitialFocusId(panel, items, initialFocusId),
+    [panel, items, initialFocusId],
   );
 
-  const highlightedItem =
-    highlightIndex >= 0 && highlightIndex < items.length ? items[highlightIndex] : null;
-  const trackIsDanger =
-    highlightedItem?.kind === 'action' && highlightedItem.tone === 'danger';
-
   return (
-    <div
-      ref={menuRef}
-      role="menu"
-      tabIndex={-1}
-      aria-label="Контекстное меню Проводника"
-      data-explorer-context-menu="true"
-      data-ctx-panel={panel}
-      data-ctx-target={targetKind}
+    <UnifiedContextMenu
+      mode="floating"
+      phase={phase}
+      keyboardEnabled={keyboardEnabled}
+      slidingTrack
+      anchorX={anchorX}
+      anchorY={anchorY}
+      viewportBottomInset={36}
+      menuWidth={276}
       className="exp-ctx-menu"
-      style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
-      onKeyDown={handleKeyDown}
+      ariaLabel="Контекстное меню Проводника"
+      subheadTitle={panel !== 'root' ? getContextMenuPanelTitle(panel) : undefined}
+      onSubheadBack={panel !== 'root' ? returnToRoot : undefined}
+      entries={unifiedEntries}
+      initialFocusId={effectiveInitialFocusId}
+      resetKey={`${anchorX}:${anchorY}:${targetKind}:${dirPath}:${panel}`}
+      rootDataAttrs={{
+        'data-explorer-context-menu': 'true',
+        'data-ctx-panel': panel,
+        'data-ctx-target': targetKind,
+      }}
+      footer={
+        extrasLoading && panel === 'root' && targetKind === 'item' ? (
+          <div className="exp-ctx-hydrating" aria-live="polite">
+            Загрузка расширений…
+          </div>
+        ) : undefined
+      }
+      onClose={onClose}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -645,140 +507,6 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
       onPointerDown={(e) => {
         e.stopPropagation();
       }}
-    >
-      {panel !== 'root' && (
-        <>
-          <button
-            type="button"
-            className="exp-ctx-subhead"
-            data-ctx-back="true"
-            onClick={() => returnToRoot(false)}
-          >
-            <span className="exp-ctx-subhead-back">
-              <ChevronLeftIcon className="ic14" />
-              <span>Назад</span>
-            </span>
-            <span className="exp-ctx-subhead-title">{getContextMenuPanelTitle(panel)}</span>
-          </button>
-          <div className="exp-ctx-sep" role="separator" />
-        </>
-      )}
-
-      <div
-        className="exp-ctx-inner"
-        onMouseLeave={() => {
-          setHighlightIndex(-1);
-        }}
-      >
-        <div
-          className={`exp-ctx-track${trackIsDanger ? ' is-danger' : ''}`}
-          data-ctx-track="true"
-          data-track-y={trackMetrics.y}
-          aria-hidden="true"
-          style={{
-            height: `${trackMetrics.height}px`,
-            transform: `translate3d(0, ${trackMetrics.y}px, 0)`,
-            opacity: trackMetrics.visible ? 1 : 0,
-          }}
-        />
-
-        {items.map((item, idx) => {
-          if (item.kind === 'separator') {
-            return <div key={item.id} className="exp-ctx-sep" role="separator" />;
-          }
-
-          if (item.kind === 'tags') {
-            return (
-              <div
-                key={item.id}
-                className="exp-ctx-tags-row"
-                role="group"
-                aria-label="Теги"
-                data-ctx-action={item.id}
-                onMouseEnter={() => setHighlightIndex(-1)}
-              >
-                <span className="exp-ctx-tags-label">Теги</span>
-                <div className="exp-ctx-tags-dots">
-                  {(tagDefs ?? []).map((tag) => {
-                    const isApplied = Boolean(selectedTagIds?.has(tag.id));
-                    const isMixed = !isApplied && Boolean(mixedTagIds?.has(tag.id));
-                    return (
-                      <button
-                        key={tag.id}
-                        type="button"
-                        className={`exp-ctx-tag-btn${isApplied ? ' is-applied' : ''}${isMixed ? ' is-mixed' : ''}`}
-                        data-ctx-tag-id={tag.id}
-                        title={
-                          isApplied
-                            ? `Снять тег «${tag.label}»`
-                            : `Назначить тег «${tag.label}»`
-                        }
-                        aria-label={tag.label}
-                        aria-pressed={isApplied}
-                        onClick={() => onToggleTag?.(tag.id)}
-                      >
-                        <span
-                          className="exp-ctx-tag-dot"
-                          style={{ backgroundColor: tag.color }}
-                          aria-hidden="true"
-                        />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            );
-          }
-
-          const isHighlighted = idx === highlightIndex && !item.disabled;
-          const toneClass =
-            item.tone === 'danger'
-              ? ' is-danger'
-              : item.tone === 'muted'
-                ? ' is-muted'
-                : '';
-
-          return (
-            <button
-              key={item.id}
-              ref={(el) => {
-                if (el) rowRefs.current.set(idx, el);
-                else rowRefs.current.delete(idx);
-              }}
-              type="button"
-              role={item.checked !== undefined ? 'menuitemcheckbox' : 'menuitem'}
-              aria-checked={item.checked !== undefined ? item.checked : undefined}
-              aria-haspopup={item.submenu ? 'menu' : undefined}
-              data-ctx-action={item.id}
-              className={`exp-ctx-item${toneClass}${isHighlighted ? ' is-highlighted' : ''}${item.checked ? ' is-checked' : ''}`}
-              disabled={item.disabled}
-              onMouseEnter={() => {
-                if (!item.disabled) setHighlightIndex(idx);
-              }}
-              onClick={() => triggerItem(item, false)}
-            >
-              <span className="exp-ctx-item-left">
-                <span className="exp-ctx-icon" aria-hidden="true">
-                  {renderContextIcon(item)}
-                </span>
-                <span className="exp-ctx-label">{item.label}</span>
-              </span>
-
-              <span className="exp-ctx-item-right">
-                {item.badge && <span className="exp-ctx-shell-tag">{item.badge}</span>}
-                {item.shortcut && <span className="exp-ctx-key">{item.shortcut}</span>}
-                {item.submenu && <ChevronRightIcon className="ic12 exp-ctx-chev" />}
-              </span>
-            </button>
-          );
-        })}
-
-        {extrasLoading && panel === 'root' && targetKind === 'item' && (
-          <div className="exp-ctx-hydrating" aria-live="polite">
-            Загрузка расширений…
-          </div>
-        )}
-      </div>
-    </div>
+    />
   );
 };

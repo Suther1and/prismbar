@@ -2,6 +2,9 @@
 import { describe, expect, it } from 'vitest';
 import mainTsxSrc from '../main.tsx?raw';
 import styleStudioTsxSrc from '../components/studio/StyleStudio.tsx?raw';
+import explorerCtxSrc from '../components/explorer/ExplorerContextMenu.tsx?raw';
+import processCtxSrc from '../components/taskmanager/ProcessContextMenu.tsx?raw';
+import startupWsSrc from '../components/taskmanager/StartupWorkspace.tsx?raw';
 import { applyExplorerFilters, DEFAULT_EXPLORER_FILTER } from './explorerSearchLogic';
 import { computeVirtualListRange, type FileEntry } from './fileExplorerLogic';
 import { computeClientResolvedTokens, wcagContrastRatioHex } from './studioLogic';
@@ -131,10 +134,49 @@ describe('Story 4.5 — PrismBar 2.0 end-to-end release verification & cross-mod
     expect(themesCss).toContain(':root[data-scrim-active="true"] .net-info-list');
     expect(themesCss).toContain(':root[data-scrim-active="true"] .qs-dev-list-inflow');
 
-    // 7. Zero layout-transition `transition: width` or overshoot `cubic-bezier` across all 14 stylesheets
+    // 7. Zero layout-transition `transition: width`, zero `transition: all`, zero ease-in curves,
+    //    and zero overshoot `cubic-bezier` across all stylesheets
+    const tokensCss = byName.get('tokens.css')!;
+    for (const token of [
+      '--ease-out:',
+      '--ease-spring:',
+      '--ease-drawer:',
+      '--ease-in-out:',
+      '--ease-exit:',
+      '--dur-press:',
+      '--dur-micro:',
+      '--dur-panel:',
+      '--dur-sheet:',
+      '--dur-exit:',
+      '--press-scale-btn:',
+      '--press-scale-card:',
+      '--press-scale-icon:',
+    ]) {
+      expect(tokensCss, `tokens.css missing motion token ${token}`).toContain(token);
+    }
+
+    // Tactile press kill-switch and reduced/none motion overrides in themes.css
+    expect(themesCss).toMatch(/\[data-tactile-press="off"\][\s\S]*?--press-scale-btn:\s*1/);
+    expect(themesCss).toMatch(/\[data-motion="none"\][\s\S]*?--press-scale-btn:\s*1/);
+    expect(themesCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*?--press-scale-btn:\s*1/);
+
+    // 100% context menu unification across Explorer & Task Manager
+    expect(explorerCtxSrc).toContain('UnifiedContextMenu');
+    expect(processCtxSrc).toContain('UnifiedContextMenu');
+    expect(startupWsSrc).toContain('UnifiedContextMenu');
+
     for (const [file, content] of byName.entries()) {
       expect(content, `${file} contains transition on width`).not.toMatch(
         /transition\s*:[^;{}]*\bwidth\b/i,
+      );
+      expect(content, `${file} contains transition: all`).not.toMatch(
+        /transition\s*:[^;{}]*\ball\b/i,
+      );
+      expect(content, `${file} contains cubic-bezier(0.4, 0, 1, 1) ease-in`).not.toMatch(
+        /cubic-bezier\(\s*0?\.4\s*,\s*0\s*,\s*1\s*,\s*1\s*\)/i,
+      );
+      expect(content, `${file} contains standalone ease-in curve`).not.toMatch(
+        /(?:transition|animation)[^;{}]*\bease-in\b(?!-out)/i,
       );
       for (const match of content.matchAll(
         /cubic-bezier\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\)/gi,
@@ -145,6 +187,18 @@ describe('Story 4.5 — PrismBar 2.0 end-to-end release verification & cross-mod
           y1 <= 1 && y2 <= 1,
           `${file} contains overshoot cubic-bezier: ${match[0]}`,
         ).toBe(true);
+      }
+      // Every :active press scale() rule MUST flow through var(--press-scale-*) so [data-tactile-press="off"] works globally
+      for (const ruleMatch of content.matchAll(/([^{}]*:active[^{}]*)\{([^}]*)\}/gi)) {
+        const selector = ruleMatch[1].trim();
+        const body = ruleMatch[2];
+        for (const scaleMatch of body.matchAll(/\bscale\(\s*([^)]+)\)/gi)) {
+          const arg = scaleMatch[1].trim();
+          expect(
+            arg.startsWith('var(--press-scale-'),
+            `${file} selector "${selector}" uses hardcoded :active scale(${arg}) bypassing var(--press-scale-*)`,
+          ).toBe(true);
+        }
       }
     }
   });

@@ -176,7 +176,6 @@ import { StartSettingsOverlay } from './start/StartSettingsOverlay';
 import { StyleStudio } from './studio/StyleStudio';
 import { renderStandaloneWidgetCard, StartSpaces } from './start/StartSpaces';
 import {
-  UNIFIED_CONTEXT_MENU_WIDTH,
   UnifiedContextMenu,
   type UnifiedContextEntry,
 } from './UnifiedContextMenu';
@@ -219,15 +218,6 @@ interface TileEditState {
 interface EmptyCtxState {
   x: number;
   y: number;
-}
-
-function clampPopoverPos(x: number, y: number, width: number, estHeight: number): { x: number; y: number } {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1172;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 712;
-  return {
-    x: Math.max(16, Math.min(x, vw - width - 16)),
-    y: Math.max(16, Math.min(y, vh - estHeight - 16)),
-  };
 }
 
 function extractTargetAumid(target: string | null | undefined): string {
@@ -1185,7 +1175,7 @@ export const StartView: React.FC = () => {
                     ],
                     {
                       duration: exitDuration,
-                      easing: 'cubic-bezier(0.4, 0, 1, 1)',
+                      easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
                       fill: 'forwards',
                     },
                   );
@@ -1606,19 +1596,22 @@ export const StartView: React.FC = () => {
   // Directional Space switching (also closes Command Palette & popovers!)
   const selectSpace = useCallback(
     (nextId: string) => {
-      const now = Date.now();
-      const prevIdx = allSpaceIds.indexOf(spaceRef.current);
-      const nextIdx = allSpaceIds.indexOf(nextId);
-      const dir =
-        prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx
-          ? Math.sign(nextIdx - prevIdx)
-          : 1;
-      const isRapid = now - lastSpaceSwitchTsRef.current < 120;
-      lastSpaceSwitchTsRef.current = now;
+      const isSameSpace = nextId === spaceRef.current;
+      if (!isSameSpace) {
+        const now = Date.now();
+        const prevIdx = allSpaceIds.indexOf(spaceRef.current);
+        const nextIdx = allSpaceIds.indexOf(nextId);
+        const dir =
+          prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx
+            ? Math.sign(nextIdx - prevIdx)
+            : 1;
+        const isRapid = now - lastSpaceSwitchTsRef.current < 90;
+        lastSpaceSwitchTsRef.current = now;
 
-      setSpaceDir(dir);
-      setRapidSwitch(isRapid);
-      setSpace(nextId);
+        setSpaceDir(dir);
+        setRapidSwitch(isRapid);
+        setSpace(nextId);
+      }
       setSearchOpen(false);
       setQuery('');
       setSearchCtx(null);
@@ -3074,12 +3067,11 @@ export const StartView: React.FC = () => {
     (e: React.MouseEvent, item: PinItem, spaceKey: string) => {
       e.preventDefault();
       e.stopPropagation();
-      const pos = clampPopoverPos(e.clientX, e.clientY, UNIFIED_CONTEXT_MENU_WIDTH + 4, 380);
       setTileEdit(null);
       setEmptyCtx(null);
       setTileCtx({
-        x: pos.x,
-        y: pos.y,
+        x: e.clientX,
+        y: e.clientY,
         item,
         spaceKey,
       });
@@ -3091,13 +3083,12 @@ export const StartView: React.FC = () => {
     (e: React.MouseEvent, item: SearchCorpusItem) => {
       e.preventDefault();
       e.stopPropagation();
-      const pos = clampPopoverPos(e.clientX, e.clientY, UNIFIED_CONTEXT_MENU_WIDTH + 4, 320);
       setTileCtx(null);
       setEmptyCtx(null);
       setTileEdit(null);
       setSearchCtx({
-        x: pos.x,
-        y: pos.y,
+        x: e.clientX,
+        y: e.clientY,
         item,
       });
     },
@@ -3162,7 +3153,6 @@ export const StartView: React.FC = () => {
         ) {
           return;
         }
-        const pos = clampPopoverPos(e.clientX, e.clientY, UNIFIED_CONTEXT_MENU_WIDTH + 4, 250);
         setTileCtx(null);
         setSearchCtx(null);
         setPeriphOpen(false);
@@ -3170,7 +3160,7 @@ export const StartView: React.FC = () => {
         setPowerOpen(false);
         setArmedPower(null);
         setActiveHeaderWidgetId(null);
-        setEmptyCtx({ x: pos.x, y: pos.y });
+        setEmptyCtx({ x: e.clientX, y: e.clientY });
       }}
     >
       {/* NON-REMOUNTING START CHASSIS — WAAPI-driven spring synced with DComp underlay */}
@@ -3691,6 +3681,7 @@ export const StartView: React.FC = () => {
             <div
               ref={styleStudioModalRef}
               className="ss-standalone-modal"
+              data-phase={styleStudioPresence.phase}
               role="dialog"
               aria-modal="true"
               aria-label="Студия стиля PrismBar"
@@ -4132,7 +4123,9 @@ export const StartView: React.FC = () => {
           header={activeCtxSource.item.title}
           ariaLabel={activeCtxSource.item.title}
           entries={tileCtxEntries}
-          style={{ left: activeCtxSource.x, top: activeCtxSource.y }}
+          anchorX={activeCtxSource.x}
+          anchorY={activeCtxSource.y}
+          viewportMargin={16}
           keyboardEnabled={Boolean(tileCtx)}
           onClose={() => setTileCtx(null)}
           onClick={(e) => e.stopPropagation()}
@@ -4149,10 +4142,9 @@ export const StartView: React.FC = () => {
           header={activeSpace?.name ?? 'Пространство'}
           ariaLabel={activeSpace?.name ?? 'Start'}
           entries={emptyCtxEntries}
-          style={{
-            left: (emptyCtx ?? lastEmptyCtxRef.current)!.x,
-            top: (emptyCtx ?? lastEmptyCtxRef.current)!.y,
-          }}
+          anchorX={(emptyCtx ?? lastEmptyCtxRef.current)!.x}
+          anchorY={(emptyCtx ?? lastEmptyCtxRef.current)!.y}
+          viewportMargin={16}
           keyboardEnabled={Boolean(emptyCtx)}
           onClose={() => setEmptyCtx(null)}
           onClick={(e) => e.stopPropagation()}
@@ -4169,7 +4161,10 @@ export const StartView: React.FC = () => {
           header={activeSearchCtxSource.item.name}
           ariaLabel={activeSearchCtxSource.item.name}
           entries={searchCtxEntries}
-          style={{ left: activeSearchCtxSource.x, top: activeSearchCtxSource.y, zIndex: 95 }}
+          anchorX={activeSearchCtxSource.x}
+          anchorY={activeSearchCtxSource.y}
+          viewportMargin={16}
+          style={{ zIndex: 95 }}
           keyboardEnabled={Boolean(searchCtx)}
           onClose={() => setSearchCtx(null)}
           onClick={(e) => e.stopPropagation()}

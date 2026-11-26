@@ -39,7 +39,9 @@ import {
   type FileEntry,
 } from '../../lib/ipc';
 import '../../styles/explorer.css';
+import { useAnimatedPresence, useRetainedValue } from '../../lib/useAnimatedPresence';
 import {
+  computeUnifiedMenuOrigin,
   UNIFIED_CONTEXT_MENU_WIDTH,
   UnifiedContextMenu,
   type UnifiedContextEntry,
@@ -115,6 +117,10 @@ const SORT_OPTIONS: ReadonlyArray<{ value: ExplorerSortBy; label: string }> = [
 interface ExplorerCtxMenuState {
   x: number;
   y: number;
+  rawX: number;
+  rawY: number;
+  flippedX: boolean;
+  flippedY: boolean;
   entry: FileEntry;
 }
 
@@ -260,6 +266,8 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
 
   // Context menu
   const [ctxMenu, setCtxMenu] = useState<ExplorerCtxMenuState | null>(null);
+  const ctxMenuPresence = useAnimatedPresence(Boolean(ctxMenu), 115);
+  const retainedCtxMenu = useRetainedValue(ctxMenu, ctxMenuPresence.mounted);
 
   // Pinning guard
   const [pinningFolder, setPinningFolder] = useState(false);
@@ -1014,14 +1022,26 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
     const rect = rootRef.current?.getBoundingClientRect();
     const menuW = UNIFIED_CONTEXT_MENU_WIDTH;
     const estH = entry.isDir ? 264 : 228;
-    const relX = rect ? e.clientX - rect.left : e.clientX;
-    const relY = rect ? e.clientY - rect.top : e.clientY;
+    const rawX = rect ? e.clientX - rect.left : e.clientX;
+    const rawY = rect ? e.clientY - rect.top : e.clientY;
     const maxW = rect ? rect.width : window.innerWidth;
     const maxH = rect ? rect.height : window.innerHeight;
+    const flippedX = rawX + menuW > maxW - 8;
+    const flippedY = rawY + estH > maxH - 8;
+    const x = flippedX
+      ? Math.max(8, Math.min(rawX - menuW, maxW - menuW - 8))
+      : Math.max(8, Math.min(rawX, maxW - menuW - 8));
+    const y = flippedY
+      ? Math.max(8, Math.min(rawY - estH, maxH - estH - 8))
+      : Math.max(8, Math.min(rawY, maxH - estH - 8));
 
     setCtxMenu({
-      x: Math.max(8, Math.min(relX, maxW - menuW - 8)),
-      y: Math.max(8, Math.min(relY, maxH - estH - 8)),
+      x,
+      y,
+      rawX,
+      rawY,
+      flippedX,
+      flippedY,
       entry,
     });
   }, []);
@@ -1032,12 +1052,27 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
     const rootRect = rootRef.current.getBoundingClientRect();
     const menuW = ctxMenuRef.current.offsetWidth || UNIFIED_CONTEXT_MENU_WIDTH;
     const menuH = ctxMenuRef.current.offsetHeight || 240;
-    const clampedX = Math.max(8, Math.min(ctxMenu.x, rootRect.width - menuW - 8));
-    const clampedY = Math.max(8, Math.min(ctxMenu.y, rootRect.height - menuH - 8));
-    if (clampedX !== ctxMenu.x || clampedY !== ctxMenu.y) {
-      setCtxMenu((prev) => (prev ? { ...prev, x: clampedX, y: clampedY } : prev));
+    const flippedX = ctxMenu.rawX + menuW > rootRect.width - 8;
+    const flippedY = ctxMenu.rawY + menuH > rootRect.height - 8;
+    const clampedX = flippedX
+      ? Math.max(8, Math.min(ctxMenu.rawX - menuW, rootRect.width - menuW - 8))
+      : Math.max(8, Math.min(ctxMenu.rawX, rootRect.width - menuW - 8));
+    const clampedY = flippedY
+      ? Math.max(8, Math.min(ctxMenu.rawY - menuH, rootRect.height - menuH - 8))
+      : Math.max(8, Math.min(ctxMenu.rawY, rootRect.height - menuH - 8));
+    if (
+      clampedX !== ctxMenu.x ||
+      clampedY !== ctxMenu.y ||
+      flippedX !== ctxMenu.flippedX ||
+      flippedY !== ctxMenu.flippedY
+    ) {
+      setCtxMenu((prev) =>
+        prev
+          ? { ...prev, x: clampedX, y: clampedY, flippedX, flippedY }
+          : prev,
+      );
     }
-  }, [ctxMenu]);
+  }, [ctxMenu, ctxMenuPresence.mounted]);
 
   // Close context menu on outside mousedown
   useEffect(() => {
@@ -1052,8 +1087,9 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
   }, [ctxMenu]);
 
   const ctxEntries = useMemo<UnifiedContextEntry[]>(() => {
-    if (!ctxMenu) return [];
-    const target = ctxMenu.entry;
+    const activeCtx = ctxMenu ?? retainedCtxMenu;
+    if (!activeCtx) return [];
+    const target = activeCtx.entry;
     const items: UnifiedContextEntry[] = [
       {
         kind: 'item',
@@ -1131,7 +1167,7 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
     });
 
     return items;
-  }, [ctxMenu, isMac, openEntry, startRenameEntry, copyEntryFile, copyEntryPath, trashEntry, onShowToast]);
+  }, [ctxMenu, retainedCtxMenu, isMac, openEntry, startRenameEntry, copyEntryFile, copyEntryPath, trashEntry, onShowToast]);
 
   // Unified Escape handler obeying strict priority chain
   const handleEscapePriority = useCallback(() => {
@@ -2129,17 +2165,31 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
       </div>
 
       {/* RIGHT-CLICK CONTEXT MENU (clamped inside Explorer bounds via UnifiedContextMenu) */}
-      {ctxMenu && (
+      {ctxMenuPresence.mounted && retainedCtxMenu && (
         <UnifiedContextMenu
           mode="floating"
-          phase="open"
-          resetKey={ctxMenu.entry.path}
+          phase={ctxMenuPresence.phase}
+          keyboardEnabled={Boolean(ctxMenu)}
+          slidingTrack
+          resetKey={retainedCtxMenu.entry.path}
           className="fx-ctx-menu"
-          header={ctxMenu.entry.name}
-          ariaLabel={ctxMenu.entry.name}
+          header={retainedCtxMenu.entry.name}
+          ariaLabel={retainedCtxMenu.entry.name}
           entries={ctxEntries}
           menuRef={ctxMenuRef}
-          style={{ position: 'absolute', left: ctxMenu.x, top: ctxMenu.y }}
+          rootDataAttrs={{
+            ...(retainedCtxMenu.flippedX ? { 'data-flipped-x': 'true' } : {}),
+            ...(retainedCtxMenu.flippedY ? { 'data-flipped-y': 'true' } : {}),
+          }}
+          style={{
+            position: 'absolute',
+            left: retainedCtxMenu.x,
+            top: retainedCtxMenu.y,
+            transformOrigin: computeUnifiedMenuOrigin(
+              retainedCtxMenu.flippedX,
+              retainedCtxMenu.flippedY,
+            ),
+          }}
           onClose={() => {
             setCtxMenu(null);
             focusRoot();

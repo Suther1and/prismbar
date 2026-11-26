@@ -219,7 +219,7 @@
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 75ms ease;
+  transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), transform var(--dur-press) var(--ease-out);
 }
 .tb-media-play-btn:hover {
   background: rgba(var(--accent-rgb), 0.22);
@@ -227,7 +227,7 @@
   color: #fff;
 }
 .tb-media-play-btn:active {
-  transform: scale(0.92);
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .tb-timer-pill {
@@ -304,7 +304,7 @@
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 75ms ease;
+  transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), transform var(--dur-press) var(--ease-out);
 }
 .wf-icon-btn:hover {
   background: var(--surface-2-hov);
@@ -312,7 +312,7 @@
   color: #fff;
 }
 .wf-icon-btn:active {
-  transform: scale(0.92);
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 .wf-icon-btn.active {
   background: rgba(var(--accent-rgb), 0.20);
@@ -359,6 +359,10 @@
   padding: 12px 14px;
   gap: 9px;
 }
+.weather-card svg {
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
 
 .weather-city-drawer {
   padding: 8px;
@@ -369,7 +373,26 @@
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
-  animation: panelIn 140ms var(--ease-expo) both;
+  transform-origin: top center;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+.weather-city-drawer[data-phase="entering"],
+.weather-city-drawer[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, -5px, 0) scale(0.985);
+  transition: none;
+}
+.weather-city-drawer[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition: opacity var(--dur-panel) var(--ease-out), transform var(--dur-panel) var(--ease-out);
+}
+.weather-city-drawer[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.985);
+  pointer-events: none;
+  transition: opacity var(--dur-exit) var(--ease-exit), transform var(--dur-exit) var(--ease-exit);
 }
 .weather-city-search-row {
   display: flex;
@@ -832,7 +855,7 @@
   color: #fff;
 }
 .bat-hide-btn:active {
-  transform: scale(0.92);
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .bat-bar-track {
@@ -1189,7 +1212,7 @@
   color: #fff;
 }
 .net-act-btn:active:not(:disabled) {
-  transform: scale(0.95);
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 .net-act-btn:disabled {
   opacity: 0.5;

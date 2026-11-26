@@ -195,13 +195,21 @@
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .shell-win-btn:hover {
   background: var(--bg-surface-2, #1f1f26);
   border-color: var(--border-hairline, rgba(244, 244, 246, 0.075));
   color: var(--ink-primary, #f4f4f6);
+}
+
+.shell-win-btn:active {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .shell-win-btn:focus-visible {

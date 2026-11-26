@@ -1,11 +1,13 @@
 import React, { useEffect, useRef } from 'react';
 import type { FileEntry } from '../../lib/fileExplorerLogic';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { CloseWindowIcon, TrashIcon } from '../Icons';
 
 export interface PermanentDeleteModalProps {
   entries: FileEntry[];
   submitting: boolean;
   error: string | null;
+  phase?: PresencePhase;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -16,15 +18,20 @@ export const PermanentDeleteModal: React.FC<PermanentDeleteModalProps> = ({
   entries,
   submitting,
   error,
+  phase = 'open',
   onConfirm,
   onCancel,
 }) => {
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const isClosing = phase === 'closing' || phase === 'hidden';
+  const actionsDisabled = submitting || isClosing;
 
   // Strict safety invariant: default focus MUST land on Отмена so accidental Enter never deletes permanently
   useEffect(() => {
-    cancelBtnRef.current?.focus();
-  }, []);
+    if (!isClosing) {
+      cancelBtnRef.current?.focus();
+    }
+  }, [isClosing]);
 
   const previewItems = entries.slice(0, MAX_PREVIEW_NAMES);
   const extraCount = Math.max(0, entries.length - previewItems.length);
@@ -32,13 +39,15 @@ export const PermanentDeleteModal: React.FC<PermanentDeleteModalProps> = ({
   return (
     <div
       className="exp-modal-backdrop"
+      data-phase={phase}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting) onCancel();
+        if (e.target === e.currentTarget && !actionsDisabled) onCancel();
       }}
     >
       <div
         className="exp-modal exp-modal-confirm"
+        data-phase={phase}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="exp-perm-del-title"
@@ -62,8 +71,10 @@ export const PermanentDeleteModal: React.FC<PermanentDeleteModalProps> = ({
             type="button"
             className="exp-mini-icon-btn"
             aria-label="Отменить удаление"
-            disabled={submitting}
-            onClick={onCancel}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onCancel();
+            }}
           >
             <CloseWindowIcon className="ic12" />
           </button>
@@ -97,16 +108,20 @@ export const PermanentDeleteModal: React.FC<PermanentDeleteModalProps> = ({
             ref={cancelBtnRef}
             type="button"
             className="exp-btn-subtle"
-            disabled={submitting}
-            onClick={onCancel}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onCancel();
+            }}
           >
             Отмена
           </button>
           <button
             type="button"
             className="exp-btn-danger"
-            disabled={submitting}
-            onClick={onConfirm}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onConfirm();
+            }}
           >
             {submitting ? 'Удаление…' : 'Удалить навсегда'}
           </button>

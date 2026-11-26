@@ -38,7 +38,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: clipHudEnter calc(170ms * var(--motion-duration-scale, 1))
+  animation: clipHudEnter var(--dur-panel)
     var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1)) both;
 }
 
@@ -126,13 +126,18 @@
   justify-content: center;
   flex-shrink: 0;
   transition:
-    color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    background-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+    color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .clip-hud-icon-btn:hover {
   color: var(--ink-primary, #f4f4f6);
   background: var(--bg-surface-2, #1f1f26);
+}
+
+.clip-hud-icon-btn:active {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .clip-hud-top-btn {
@@ -148,15 +153,20 @@
   justify-content: center;
   flex-shrink: 0;
   transition:
-    color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    background-color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    border-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+    color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .clip-hud-top-btn:hover {
   color: var(--ink-primary, #f4f4f6);
   background: var(--bg-surface-2, #1f1f26);
   border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.clip-hud-top-btn:active {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .clip-hud-top-btn.is-paused {
@@ -200,10 +210,13 @@
   gap: 6px;
   flex-shrink: 0;
   transition:
-    background-color calc(120ms * var(--motion-duration-scale, 1))
-      var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    border-color calc(120ms * var(--motion-duration-scale, 1))
-      var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.clip-hud-card:active:not(:has(button:active)) {
+  transform: scale(var(--press-scale-card, 0.985));
 }
 
 .clip-hud-card:hover {
@@ -282,9 +295,10 @@
   justify-content: center;
   padding: 0;
   transition:
-    color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    background-color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    opacity calc(120ms * var(--motion-duration-scale, 1)) ease;
+    color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .clip-hud-pin-btn svg {
@@ -302,7 +316,7 @@
 }
 
 .clip-hud-pin-btn:active svg {
-  transform: scale(0.84);
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .clip-hud-pin-btn.is-popping svg {
@@ -335,6 +349,10 @@
 .clip-hud-del-btn:hover {
   color: var(--danger-ink, #fca5a5);
   background: rgba(217, 85, 85, 0.18);
+}
+
+.clip-hud-del-btn:active {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 /* Rich Card Bodies */
@@ -542,13 +560,18 @@
   font-weight: 500;
   cursor: pointer;
   transition:
-    background-color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    border-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .clip-hud-empty-btn:hover {
   border-color: var(--accent, #d95826);
   background: var(--bg-surface-3, #282831);
+}
+
+.clip-hud-empty-btn:active {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 /* Footer */
@@ -585,14 +608,19 @@
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    border-color calc(120ms * var(--motion-duration-scale, 1)) ease,
-    background-color calc(120ms * var(--motion-duration-scale, 1)) ease;
+    color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .clip-hud-clear-btn:hover:not(:disabled) {
   color: var(--ink-primary, #f4f4f6);
   border-color: var(--accent, #d95826);
+}
+
+.clip-hud-clear-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .clip-hud-clear-btn:disabled {

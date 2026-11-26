@@ -133,6 +133,7 @@ import {
   type TaskManagerNavState,
 } from '../../lib/taskManagerLogic';
 import { CloseWindowIcon, PaletteIcon, SearchIcon } from '../Icons';
+import { useAnimatedPresence, useRetainedValue } from '../../lib/useAnimatedPresence';
 import { LockInspectorWorkspace } from './LockInspectorWorkspace';
 import { PerformanceWorkspace } from './PerformanceWorkspace';
 import {
@@ -672,6 +673,13 @@ export const TaskManagerView: React.FC = () => {
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const helperPanelPresence = useAnimatedPresence(helperPanelOpen, 140);
+  const toastPresence = useAnimatedPresence(toast !== null, 140);
+  const retainedToast = useRetainedValue(toast, toastPresence.mounted);
+  const contextMenuPresence = useAnimatedPresence(contextMenu !== null, 140);
+  const retainedContextMenu = useRetainedValue(contextMenu, contextMenuPresence.mounted);
+  const modalPresence = useAnimatedPresence(modalState !== null, 140);
+  const retainedModalState = useRetainedValue(modalState, modalPresence.mounted);
   const liveProcessesRef = useRef<ProcessEntry[]>([]);
   const mountedRef = useRef(true);
   const modalOpenRef = useRef(modalState !== null || tier3ModalOpen);
@@ -4129,6 +4137,8 @@ export const TaskManagerView: React.FC = () => {
               })}
             </div>
 
+            {/* ACTIVE SECTION STAGE WITH SUBTLE GPU TRANSITION */}
+            <div key={nav.section} className="tm-section-stage">
             {/* VIEW 1: FULL PROCESSES WORKSPACE */}
             {nav.section === 'processes' && (
               <>
@@ -4492,6 +4502,7 @@ export const TaskManagerView: React.FC = () => {
                 onCopyText={handleCopyText}
               />
             )}
+            </div>
 
             {/* 0PX-REFLOW FLOATING DETAILS DRAWER (`340px`, `0.97` opacity, `translate3d`) */}
             <ProcessDetailsDrawer
@@ -4609,9 +4620,16 @@ export const TaskManagerView: React.FC = () => {
             />
 
             {/* ELEVATED HELPER CONTROL POPOVER */}
-            {helperPanelOpen && (
+            {helperPanelPresence.mounted && (() => {
+              const helperPopoverClosing =
+                !helperPanelOpen ||
+                helperPanelPresence.phase === 'closing' ||
+                helperPanelPresence.phase === 'hidden';
+              return (
               <section
                 className="tm-helper-popover"
+                data-phase={helperPanelPresence.phase}
+                inert={helperPopoverClosing || undefined}
                 role="dialog"
                 aria-label="Привилегированный помощник"
               >
@@ -4621,7 +4639,9 @@ export const TaskManagerView: React.FC = () => {
                     type="button"
                     className="tm-btn tm-btn-subtle"
                     style={{ height: 24, padding: '0 8px' }}
+                    disabled={helperPopoverClosing}
                     onClick={() => {
+                      if (!helperPanelOpen) return;
                       setHelperPanelOpen(false);
                       focusProcessList();
                     }}
@@ -4666,13 +4686,14 @@ export const TaskManagerView: React.FC = () => {
                     <button
                       type="button"
                       className="tm-btn tm-btn-primary"
-                      disabled={helperBusy}
-                      onClick={() =>
+                      disabled={helperBusy || helperPopoverClosing}
+                      onClick={() => {
+                        if (!helperPanelOpen) return;
                         void runHelperAction(
                           'register',
                           'Задача помощника обновлена и подключена',
-                        )
-                      }
+                        );
+                      }}
                     >
                       Обновить задачу помощника (UAC)
                     </button>
@@ -4682,13 +4703,14 @@ export const TaskManagerView: React.FC = () => {
                     <button
                       type="button"
                       className="tm-btn tm-btn-primary"
-                      disabled={helperBusy}
-                      onClick={() =>
+                      disabled={helperBusy || helperPopoverClosing}
+                      onClick={() => {
+                        if (!helperPanelOpen) return;
                         void runHelperAction(
                           'register',
                           'Режим администратора включён без повторных окон UAC',
-                        )
-                      }
+                        );
+                      }}
                     >
                       Включить режим администратора (один раз)
                     </button>
@@ -4698,10 +4720,11 @@ export const TaskManagerView: React.FC = () => {
                     <button
                       type="button"
                       className="tm-btn"
-                      disabled={helperBusy}
-                      onClick={() =>
-                        void runHelperAction('once', 'Разовый сеанс администратора запущен')
-                      }
+                      disabled={helperBusy || helperPopoverClosing}
+                      onClick={() => {
+                        if (!helperPanelOpen) return;
+                        void runHelperAction('once', 'Разовый сеанс администратора запущен');
+                      }}
                     >
                       Запустить один раз (UAC)
                     </button>
@@ -4711,13 +4734,14 @@ export const TaskManagerView: React.FC = () => {
                     <button
                       type="button"
                       className="tm-btn tm-btn-primary"
-                      disabled={helperBusy}
-                      onClick={() =>
+                      disabled={helperBusy || helperPopoverClosing}
+                      onClick={() => {
+                        if (!helperPanelOpen) return;
                         void runHelperAction(
                           'reconnect',
                           'Привилегированный помощник подключён',
-                        )
-                      }
+                        );
+                      }}
                     >
                       Переподключить
                     </button>
@@ -4727,10 +4751,11 @@ export const TaskManagerView: React.FC = () => {
                     <button
                       type="button"
                       className="tm-btn tm-btn-danger"
-                      disabled={helperBusy}
-                      onClick={() =>
-                        void runHelperAction('unregister', 'Привилегированный помощник отключён')
-                      }
+                      disabled={helperBusy || helperPopoverClosing}
+                      onClick={() => {
+                        if (!helperPanelOpen) return;
+                        void runHelperAction('unregister', 'Привилегированный помощник отключён');
+                      }}
                     >
                       Отключить помощника
                     </button>
@@ -4743,20 +4768,28 @@ export const TaskManagerView: React.FC = () => {
                     type="button"
                     role="switch"
                     aria-checked={tmSettings.repeatPressHides}
+                    disabled={helperPopoverClosing}
                     className={`tm-switch${tmSettings.repeatPressHides ? ' is-on' : ''}`}
-                    onClick={() =>
-                      void updateTmSettings({ repeatPressHides: !tmSettings.repeatPressHides })
-                    }
+                    onClick={() => {
+                      if (!helperPanelOpen) return;
+                      void updateTmSettings({ repeatPressHides: !tmSettings.repeatPressHides });
+                    }}
                   >
                     <span className="tm-switch-knob" />
                   </button>
                 </div>
               </section>
-            )}
+              );
+            })()}
 
-            {toast && (
-              <div className="tm-toast" role="status" aria-live="polite">
-                {toast}
+            {toastPresence.mounted && retainedToast && (
+              <div
+                className="tm-toast"
+                data-phase={toastPresence.phase}
+                role="status"
+                aria-live="polite"
+              >
+                {retainedToast}
               </div>
             )}
           </main>
@@ -4764,11 +4797,12 @@ export const TaskManagerView: React.FC = () => {
       </div>
 
       {/* 1-LEVEL SLIDING-TRACK CONTEXT MENU */}
-      {contextMenu && (
+      {contextMenuPresence.mounted && retainedContextMenu && (
         <ProcessContextMenu
-          anchorX={contextMenu.x}
-          anchorY={contextMenu.y}
-          target={contextMenu.target}
+          anchorX={retainedContextMenu.x}
+          anchorY={retainedContextMenu.y}
+          target={retainedContextMenu.target}
+          phase={contextMenuPresence.phase}
           onAction={handleContextAction}
           onSetPriority={handleContextPriority}
           onClose={() => {
@@ -4782,9 +4816,10 @@ export const TaskManagerView: React.FC = () => {
       )}
 
       {/* CRITICAL OS PROCESS GUARD & FR-13 ELEVATION MODAL (`file-dialog-modal`) */}
-      {modalState && (
+      {modalPresence.mounted && retainedModalState && (
         <ProcessConfirmModal
-          modal={modalState}
+          modal={retainedModalState}
+          phase={modalPresence.phase}
           busy={helperBusy}
           onCancel={() => {
             if (helperBusy) return;
@@ -4797,6 +4832,7 @@ export const TaskManagerView: React.FC = () => {
             }
           }}
           onConfirmCritical={() => {
+            if (!modalState || modalPresence.phase === 'closing') return;
             const pending = pendingOpRef.current;
             pendingOpRef.current = null;
             modalOpenRef.current = false;
@@ -4809,6 +4845,7 @@ export const TaskManagerView: React.FC = () => {
             }
           }}
           onEnableAdminPermanent={() => {
+            if (!modalState || modalPresence.phase === 'closing') return;
             const pending = pendingOpRef.current;
             const pendingStartup = pendingStartupOpRef.current;
             void runHelperAction(
@@ -4830,6 +4867,7 @@ export const TaskManagerView: React.FC = () => {
             });
           }}
           onRunAdminOnce={() => {
+            if (!modalState || modalPresence.phase === 'closing') return;
             const pending = pendingOpRef.current;
             const pendingStartup = pendingStartupOpRef.current;
             void runHelperAction('once', 'Разовый сеанс администратора запущен').then((ok) => {

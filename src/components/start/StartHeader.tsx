@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/spaces-v3.css';
+import { UnifiedContextMenu, type UnifiedContextEntry } from '../UnifiedContextMenu';
 import {
   computeWeatherTempBarRange,
   formatCityOptionSubtitle,
@@ -321,6 +322,7 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
   const weatherPopRef = useRef<HTMLDivElement>(null);
   const widgetPopRef = useRef<HTMLDivElement>(null);
   const overflowPopRef = useRef<HTMLDivElement>(null);
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const powerCapsuleRef = useRef<HTMLDivElement>(null);
   const deleteArmTimerRef = useRef<number | null>(null);
   const weatherSearchSeqRef = useRef(0);
@@ -713,7 +715,7 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
     };
   }, [openStandaloneWidgetId, onToggleHeaderWidget]);
 
-  // Close overflow dropdown on outside click or Escape
+  // Close overflow dropdown on outside click (Escape/arrows/Enter handled by UnifiedContextMenu)
   useEffect(() => {
     if (!overflowOpen) return;
     const onOutsideMouseDown = (e: MouseEvent) => {
@@ -727,17 +729,9 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
         setOverflowOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setOverflowOpen(false);
-      }
-    };
     window.addEventListener('mousedown', onOutsideMouseDown);
-    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', onOutsideMouseDown);
-      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [overflowOpen]);
 
@@ -1257,6 +1251,7 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
     if (slotPlan.overflow.length === 0 || slotPlan.overflowSide !== side) return null;
     return (
       <button
+        ref={overflowTriggerRef}
         type="button"
         className={`hdr-widget-pill hdr-overflow-btn ${overflowOpen ? 'open' : ''}`}
         title={`Ещё виджеты (${slotPlan.overflow.length})`}
@@ -2238,37 +2233,32 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
         </div>
       )}
 
-      {/* HEADER WIDGET OVERFLOW DROPDOWN */}
+      {/* HEADER WIDGET OVERFLOW DROPDOWN (UnifiedContextMenu) */}
       {overflowPresence.mounted && slotPlan.overflow.length > 0 && (
-        <div
-          ref={overflowPopRef}
+        <UnifiedContextMenu
+          mode="floating"
+          menuRef={overflowPopRef}
           className={`hdr-overflow-pop ${overflowAnchorSide === 'right' ? 'from-right' : 'from-left'}`}
-          data-phase={overflowPresence.phase}
-          role="menu"
-          aria-label="Дополнительные виджеты шапки"
+          phase={overflowPresence.phase}
+          header="Виджеты шапки"
+          ariaLabel="Дополнительные виджеты шапки"
+          slidingTrack
+          keyboardEnabled={overflowOpen}
           style={{ left: `${overflowPopLeft}px` }}
+          onClose={() => setOverflowOpen(false)}
           onClick={(e) => e.stopPropagation()}
-        >
-          <div className="periph-pop-title">Виджеты шапки</div>
-          {slotPlan.overflow.map((entry) => {
+          entries={slotPlan.overflow.map<UnifiedContextEntry>((entry) => {
             const meta = getWidgetMeta(entry.id);
-            return (
-              <button
-                key={entry.id}
-                type="button"
-                role="menuitem"
-                className="pp-row"
-                onClick={(e) => handleSelectHeaderWidget(entry.id, e.currentTarget)}
-              >
-                <span className="pp-ic">{renderWidgetIcon(entry.id)}</span>
-                <div className="pp-meta">
-                  <div className="pp-name">{meta?.label ?? entry.id}</div>
-                  <div className="pp-sub">{renderWidgetSummaryValue(entry.id)}</div>
-                </div>
-              </button>
-            );
+            return {
+              kind: 'item',
+              id: `hdr-ovf-${entry.id}`,
+              label: meta?.label ?? entry.id,
+              subtitle: renderWidgetSummaryValue(entry.id),
+              icon: renderWidgetIcon(entry.id),
+              onSelect: () => handleSelectHeaderWidget(entry.id, overflowTriggerRef.current),
+            };
           })}
-        </div>
+        />
       )}
 
       {/* UNIFIED STANDALONE HEADER WIDGET POPOVER */}

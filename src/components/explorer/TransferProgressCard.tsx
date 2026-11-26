@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { formatFileDate, formatFileSize } from '../../lib/fileExplorerLogic';
 import { formatTransferEta, formatTransferSpeed } from '../../lib/explorerFileOpsLogic';
 import type { TransferConflictAction, TransferProgressEvent } from '../../lib/ipc';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { CloseWindowIcon, PauseIcon, PlaySmallIcon } from '../Icons';
 
 export interface TransferProgressCardProps {
   transfer: TransferProgressEvent;
+  phase?: PresencePhase;
   onTogglePause: (jobId: string, paused: boolean) => void;
   onCancel: (jobId: string) => void;
   onResolveConflict: (
@@ -18,6 +20,7 @@ export interface TransferProgressCardProps {
 
 export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
   transfer,
+  phase = 'open',
   onTogglePause,
   onCancel,
   onResolveConflict,
@@ -43,6 +46,7 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
     transfer.status === 'completed' ||
     transfer.status === 'canceled' ||
     transfer.status === 'error';
+  const isClosing = phase === 'closing' || phase === 'hidden';
 
   const title = (() => {
     if (isConflict) return 'Конфликт имён';
@@ -70,6 +74,8 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
   return (
     <section
       className={`exp-progress-card${isConflict ? ' has-conflict' : ''}${transfer.status === 'error' ? ' is-error' : ''}`}
+      data-phase={phase}
+      inert={isClosing || undefined}
       role="status"
       aria-live="polite"
       aria-label="Ход переноса файлов"
@@ -91,7 +97,10 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
               className="exp-mini-icon-btn"
               title={isPaused ? 'Продолжить перенос' : 'Приостановить перенос'}
               aria-label={isPaused ? 'Продолжить' : 'Пауза'}
-              onClick={() => onTogglePause(transfer.jobId, !isPaused)}
+              disabled={isClosing}
+              onClick={() => {
+                if (!isClosing) onTogglePause(transfer.jobId, !isPaused);
+              }}
             >
               {isPaused ? <PlaySmallIcon size={12} /> : <PauseIcon size={12} />}
             </button>
@@ -102,7 +111,10 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
               className="exp-mini-icon-btn is-danger"
               title="Отменить перенос"
               aria-label="Отменить перенос"
-              onClick={() => onCancel(transfer.jobId)}
+              disabled={isClosing}
+              onClick={() => {
+                if (!isClosing) onCancel(transfer.jobId);
+              }}
             >
               <CloseWindowIcon className="ic12" />
             </button>
@@ -112,7 +124,10 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
               className="exp-mini-icon-btn"
               title="Закрыть"
               aria-label="Закрыть карточку переноса"
-              onClick={onDismiss}
+              disabled={isClosing}
+              onClick={() => {
+                if (!isClosing) onDismiss();
+              }}
             >
               <CloseWindowIcon className="ic12" />
             </button>
@@ -190,7 +205,10 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
               <input
                 type="checkbox"
                 checked={applyToAll}
-                onChange={(e) => setApplyToAll(e.target.checked)}
+                disabled={isClosing}
+                onChange={(e) => {
+                  if (!isClosing) setApplyToAll(e.target.checked);
+                }}
               />
               <span>Применить для всех ({transfer.conflict.remainingItems})</span>
             </label>
@@ -200,21 +218,30 @@ export const TransferProgressCard: React.FC<TransferProgressCardProps> = ({
             <button
               type="button"
               className="exp-btn-primary"
-              onClick={() => onResolveConflict(transfer.jobId, 'replace', applyToAll)}
+              disabled={isClosing}
+              onClick={() => {
+                if (!isClosing) onResolveConflict(transfer.jobId, 'replace', applyToAll);
+              }}
             >
               Заменить
             </button>
             <button
               type="button"
               className="exp-btn-subtle"
-              onClick={() => onResolveConflict(transfer.jobId, 'skip', applyToAll)}
+              disabled={isClosing}
+              onClick={() => {
+                if (!isClosing) onResolveConflict(transfer.jobId, 'skip', applyToAll);
+              }}
             >
               Пропустить
             </button>
             <button
               type="button"
               className="exp-btn-subtle"
-              onClick={() => onResolveConflict(transfer.jobId, 'keep_both', applyToAll)}
+              disabled={isClosing}
+              onClick={() => {
+                if (!isClosing) onResolveConflict(transfer.jobId, 'keep_both', applyToAll);
+              }}
             >
               Сохранить оба
             </button>

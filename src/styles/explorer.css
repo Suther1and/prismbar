@@ -8,11 +8,6 @@
   to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
-@keyframes fxCtxIn {
-  from { opacity: 0; transform: translate3d(0, -4px, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-
 .fx-root {
   position: relative;
   width: 100%;
@@ -37,7 +32,7 @@
   padding: 12px 20px 14px 20px;
   background: var(--bg-canvas, #0e0e11);
   border-top: 1px solid var(--border-hairline);
-  animation: fxPanelIn 170ms var(--ease-expo) both;
+  animation: fxPanelIn calc(170ms * var(--motion-duration-scale, 1)) var(--ease-expo) both;
 }
 
 /* When mounted inside .space-stage (which already provides 12px 20px 14px 20px padding) */
@@ -49,7 +44,7 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
-  animation: fxPanelIn 170ms var(--ease-expo) both;
+  animation: fxPanelIn calc(170ms * var(--motion-duration-scale, 1)) var(--ease-expo) both;
 }
 
 .fx-shell {
@@ -108,7 +103,10 @@
   cursor: pointer;
   flex-shrink: 0;
   white-space: nowrap;
-  transition: background-color 130ms ease, border-color 130ms ease, transform 75ms ease;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .fx-back-pill:hover {
@@ -117,7 +115,7 @@
 }
 
 .fx-back-pill:active {
-  transform: scale(0.96);
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .fx-nav-group {
@@ -143,7 +141,11 @@
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 75ms ease;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .fx-ic-btn:hover:not(:disabled) {
@@ -153,7 +155,7 @@
 }
 
 .fx-ic-btn:active:not(:disabled) {
-  transform: scale(0.93);
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .fx-ic-btn:disabled {
@@ -288,7 +290,11 @@
   cursor: pointer;
   flex-shrink: 0;
   white-space: nowrap;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 75ms ease;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .fx-pill-btn:hover:not(:disabled) {
@@ -298,7 +304,7 @@
 }
 
 .fx-pill-btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .fx-pill-btn:disabled {
@@ -1133,7 +1139,6 @@
   box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
-  animation: fxCtxIn 125ms var(--k-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
 
 /* Category Icon Accents */

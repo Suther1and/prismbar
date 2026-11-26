@@ -27,13 +27,13 @@
 
 .ss-standalone-backdrop[data-phase="open"] {
   opacity: 1;
-  transition: opacity 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: opacity var(--dur-panel) var(--ease-out);
 }
 
 .ss-standalone-backdrop[data-phase="closing"] {
   opacity: 0;
   pointer-events: none;
-  transition: opacity 110ms ease-out;
+  transition: opacity var(--dur-exit) var(--ease-out);
 }
 
 .ss-standalone-modal {
@@ -48,6 +48,32 @@
   flex-direction: column;
   color-scheme: dark;
   outline: none;
+  transform-origin: center center;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.ss-standalone-modal[data-phase="entering"],
+.ss-standalone-modal[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.975);
+  transition: none;
+}
+
+.ss-standalone-modal[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--ease-out),
+    transform var(--dur-sheet) var(--ease-spring);
+}
+
+.ss-standalone-modal[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.985);
+  transition:
+    opacity var(--dur-exit) var(--ease-out),
+    transform var(--dur-exit) var(--ease-out);
 }
 
 /* --- Core 2-Column Style Studio Root --- */
@@ -159,14 +185,20 @@
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 135ms cubic-bezier(0.23, 1, 0.32, 1),
-    border-color 135ms cubic-bezier(0.23, 1, 0.32, 1),
-    color 135ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-btn:hover:not(:disabled) {
   background: var(--surface-card-hover-glass, var(--bg-surface-2, #1f1f26));
   border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.ss-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .ss-btn:disabled {
@@ -321,11 +353,18 @@
   border-radius: var(--radius-sm, 8px);
   background: var(--surface-card-hover-glass, var(--bg-surface-2, #1f1f26));
   border: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
-  transition: border-color 135ms ease, background-color 135ms ease;
+  transition:
+    border-color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-preset-chip-wrap:hover {
   border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.ss-preset-chip-wrap:active:not(:has(.ss-preset-tool-btn:active)) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .ss-preset-chip-wrap.active {
@@ -374,12 +413,21 @@
   border: 1px dashed var(--border-strong, rgba(244, 244, 246, 0.155));
   background: transparent;
   color: var(--ink-secondary, #a6a6b2);
+  transition:
+    color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-preset-chip.add-btn:hover {
   color: var(--ink-primary, #f4f4f6);
   border-color: var(--accent-border, rgba(217, 88, 38, 0.36));
   background: var(--surface-card-hover-glass, var(--bg-surface-2, #1f1f26));
+}
+
+.ss-preset-chip.add-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .ss-preset-dot {
@@ -409,12 +457,19 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-preset-tool-btn:hover {
   background: rgba(244, 244, 246, 0.08);
   color: var(--ink-primary, #f4f4f6);
+}
+
+.ss-preset-tool-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .ss-preset-tool-btn.danger:hover {
@@ -482,12 +537,20 @@
   align-items: center;
   gap: 6px;
   cursor: pointer;
-  transition: border-color 135ms ease, background-color 135ms ease, color 135ms ease;
+  transition:
+    border-color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-base-tile:hover {
   color: var(--ink-primary, #f4f4f6);
   border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.ss-base-tile:active {
+  transform: scale(var(--press-scale-card, 0.985));
 }
 
 .ss-base-tile.active {
@@ -528,7 +591,11 @@
   justify-content: space-between;
   gap: 8px;
   cursor: pointer;
-  transition: color 135ms ease, border-color 135ms ease, background-color 135ms ease;
+  transition:
+    color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    background-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-accordion-toggle:hover {
@@ -536,9 +603,13 @@
   border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
 }
 
+.ss-accordion-toggle:active {
+  transform: scale(var(--press-scale-card, 0.985));
+}
+
 .ss-accordion-toggle svg {
   flex-shrink: 0;
-  transition: transform 170ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: transform var(--dur-panel) var(--ease-out);
 }
 
 .ss-accordion-toggle[aria-expanded="true"] svg {
@@ -551,6 +622,41 @@
   padding: 11px 14px;
   font-weight: 600;
   color: var(--ink-primary, #f4f4f6);
+}
+
+.ss-accordion-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.ss-accordion-collapse[data-phase="entering"],
+.ss-accordion-collapse[data-phase="hidden"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: none;
+}
+
+.ss-accordion-collapse[data-phase="open"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--dur-sheet) var(--ease-drawer),
+    opacity var(--dur-panel) var(--ease-out);
+}
+
+.ss-accordion-collapse[data-phase="closing"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows var(--dur-exit) var(--ease-out),
+    opacity var(--dur-exit) var(--ease-out);
+}
+
+.ss-accordion-inner {
+  min-height: 0;
+  overflow: hidden;
 }
 
 .ss-accordion-body {
@@ -661,11 +767,18 @@
   align-items: center;
   justify-content: center;
   color: #0e0e11;
-  transition: border-color 135ms ease, opacity 135ms ease;
+  transition:
+    border-color var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-swatch-btn:hover {
   border-color: rgba(244, 244, 246, 0.58);
+}
+
+.ss-swatch-btn:active {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .ss-swatch-btn.active {
@@ -771,7 +884,14 @@
   padding: 0;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 140ms ease, border-color 140ms ease;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.ss-switch:active {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .ss-switch.on {
@@ -787,7 +907,7 @@
   height: 14px;
   border-radius: 9999px;
   background: var(--ink-primary, #f4f4f6);
-  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: transform var(--dur-panel) var(--ease-out);
 }
 
 .ss-switch.on .ss-switch-thumb {
@@ -1202,6 +1322,23 @@
   padding: 18px;
 }
 
+.ss-modal-backdrop[data-phase="entering"],
+.ss-modal-backdrop[data-phase="hidden"] {
+  opacity: 0;
+  transition: none;
+}
+
+.ss-modal-backdrop[data-phase="open"] {
+  opacity: 1;
+  transition: opacity var(--dur-panel) var(--ease-out);
+}
+
+.ss-modal-backdrop[data-phase="closing"] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-exit) var(--ease-out);
+}
+
 .ss-modal-box {
   width: min(500px, 100%);
   max-height: 100%;
@@ -1213,6 +1350,32 @@
   flex-direction: column;
   gap: 12px;
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.7);
+  transform-origin: center center;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.ss-modal-box[data-phase="entering"],
+.ss-modal-box[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.965);
+  transition: none;
+}
+
+.ss-modal-box[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--ease-out),
+    transform var(--dur-panel) var(--ease-spring);
+}
+
+.ss-modal-box[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 5px, 0) scale(0.975);
+  transition:
+    opacity var(--dur-exit) var(--ease-out),
+    transform var(--dur-exit) var(--ease-out);
 }
 
 .ss-json-area {
@@ -1267,6 +1430,33 @@
   display: flex;
   align-items: center;
   gap: 9px;
+  transform-origin: bottom right;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.ss-toast[data-phase="entering"],
+.ss-toast[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.975);
+  transition: none;
+}
+
+.ss-toast[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--ease-out),
+    transform var(--dur-panel) var(--ease-spring);
+}
+
+.ss-toast[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 5px, 0) scale(0.985);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--ease-out),
+    transform var(--dur-exit) var(--ease-out);
 }
 
 .ss-toast-undo {
@@ -1280,11 +1470,29 @@
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
 }
 
 .ss-toast-undo:hover {
   background: var(--accent-btn, #bd461a);
   border-color: var(--accent-btn, #bd461a);
+}
+
+.ss-toast-undo:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
+}
+
+:root[data-motion="none"] .ss-accordion-collapse[data-phase] {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ss-accordion-collapse[data-phase] {
+    transition: opacity 80ms ease !important;
+  }
 }
 
 @container (max-width: 880px) {

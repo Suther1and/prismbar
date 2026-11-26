@@ -32,6 +32,7 @@ import {
   type QuickLookPosition,
 } from '../../lib/quickLookLogic';
 import { isMarkdownFile, MarkdownPreview } from '../../lib/markdownPreview';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { ObsidianSlider } from '../ObsidianSlider';
 import {
   CheckIcon,
@@ -62,6 +63,7 @@ export interface QuickLookModalProps {
   sha256Error: string | null;
   folderSize: FolderSizeUpdate | null;
   folderSizeComputing: boolean;
+  phase?: PresencePhase;
   /** Optional tag color tint when previewing a tagged folder. */
   folderTagColor?: string;
   onPrev: () => void;
@@ -919,6 +921,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   sha256Error,
   folderSize,
   folderSizeComputing,
+  phase = 'open',
   folderTagColor,
   onPrev,
   onNext,
@@ -1068,6 +1071,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
 
   // Keyboard navigation & controls while QuickLook is open
   useEffect(() => {
+    if (phase === 'closing' || phase === 'hidden') return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target instanceof Element ? e.target : null;
       const onSlider = Boolean(target?.closest('[role="slider"]'));
@@ -1189,6 +1193,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     onOpenEntry,
     handleToggleMediaPlay,
     handleToggleMediaMute,
+    phase,
   ]);
 
   const codeLines = useMemo(() => {
@@ -1236,13 +1241,17 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
     metaParts.push(formatItemCountRu(matchedSession.directChildCount));
   }
 
+  const isClosing = phase === 'closing' || phase === 'hidden';
+
   return (
     <div
       className="exp-ql-backdrop"
+      data-phase={phase}
+      inert={isClosing || undefined}
       data-quicklook-open="true"
       data-quicklook-kind={effectiveKind}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
+        if (!isClosing && e.target === e.currentTarget) {
           onClose();
         }
       }}
@@ -1253,8 +1262,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           className="exp-ql-nav-btn is-prev"
           aria-label="Предыдущий объект"
           title="Предыдущий объект (←)"
-          disabled={!position.canStep}
-          onClick={onPrev}
+          disabled={!position.canStep || isClosing}
+          onClick={() => {
+            if (!isClosing) onPrev();
+          }}
         >
           <ChevronLeftIcon className="ic18" />
         </button>
@@ -1266,6 +1277,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           aria-label={`Быстрый просмотр: ${effectiveName}`}
           tabIndex={-1}
           className="exp-ql-card"
+          data-phase={phase}
         >
           {/* Compact Card Header */}
           <header className="exp-ql-head">
@@ -1295,7 +1307,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
               <button
                 type="button"
                 className="exp-btn-subtle exp-ql-open-btn"
-                onClick={() => onOpenEntry(entry)}
+                disabled={isClosing}
+                onClick={() => {
+                  if (!isClosing) onOpenEntry(entry);
+                }}
               >
                 <ExternalWindowIcon className="ic12" />
                 <span>Открыть</span>
@@ -1305,7 +1320,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 className="exp-icon-btn"
                 title="Закрыть (Пробел / Esc)"
                 aria-label="Закрыть быстрый просмотр"
-                onClick={onClose}
+                disabled={isClosing}
+                onClick={() => {
+                  if (!isClosing) onClose();
+                }}
               >
                 <CloseWindowIcon className="ic14" />
               </button>
@@ -1324,7 +1342,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 <button
                   type="button"
                   className="exp-btn-subtle is-active"
-                  onClick={() => onOpenEntry(entry)}
+                  disabled={isClosing}
+                  onClick={() => {
+                    if (!isClosing) onOpenEntry(entry);
+                  }}
                 >
                   <ExternalWindowIcon className="ic14" />
                   <span>Открыть</span>
@@ -1410,7 +1431,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                       <button
                         type="button"
                         className="exp-btn-subtle is-active"
-                        onClick={() => onOpenEntry(entry)}
+                        disabled={isClosing}
+                        onClick={() => {
+                          if (!isClosing) onOpenEntry(entry);
+                        }}
                       >
                         <ExternalWindowIcon className="ic14" />
                         <span>Открыть</span>
@@ -1449,7 +1473,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                       className="exp-ql-pill-btn"
                       title="Уменьшить (-)"
                       aria-label="Уменьшить масштаб"
-                      disabled={imgZoom <= QUICKLOOK_ZOOM_MIN}
+                      disabled={isClosing || imgZoom <= QUICKLOOK_ZOOM_MIN}
                       onClick={() =>
                         setImgZoom((z) => {
                           const next = stepQuickLookZoom(z, -1);
@@ -1465,6 +1489,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                       className="exp-ql-pill-btn exp-mono"
                       title="100% (0)"
                       data-ql-zoom-readout="true"
+                      disabled={isClosing}
                       onClick={() => {
                         setImgZoom(1);
                         setImgPan({ x: 0, y: 0 });
@@ -1477,7 +1502,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                       className="exp-ql-pill-btn"
                       title="Увеличить (+)"
                       aria-label="Увеличить масштаб"
-                      disabled={imgZoom >= QUICKLOOK_ZOOM_MAX}
+                      disabled={isClosing || imgZoom >= QUICKLOOK_ZOOM_MAX}
                       onClick={() => setImgZoom((z) => stepQuickLookZoom(z, 1))}
                     >
                       +
@@ -1593,7 +1618,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                                 <button
                                   type="button"
                                   className="exp-inline-link"
-                                  onClick={onCancelFolderSize}
+                                  disabled={isClosing}
+                                  onClick={() => {
+                                    if (!isClosing) onCancelFolderSize();
+                                  }}
                                 >
                                   Отмена
                                 </button>
@@ -1604,7 +1632,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                               <button
                                 type="button"
                                 className="exp-inline-link"
-                                onClick={() => onComputeFolderSize(entry.path)}
+                                disabled={isClosing}
+                                onClick={() => {
+                                  if (!isClosing) onComputeFolderSize(entry.path);
+                                }}
                               >
                                 Подсчитать
                               </button>
@@ -1647,7 +1678,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                         className="exp-mini-icon-btn"
                         title="Копировать путь"
                         aria-label="Копировать путь"
-                        onClick={() => onCopyText(entry.path, 'путь')}
+                        disabled={isClosing}
+                        onClick={() => {
+                          if (!isClosing) onCopyText(entry.path, 'путь');
+                        }}
                       >
                         <CopyIcon className="ic12" />
                       </button>
@@ -1673,7 +1707,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                           <button
                             type="button"
                             className="exp-inline-link"
-                            onClick={onCancelSha256}
+                            disabled={isClosing}
+                            onClick={() => {
+                              if (!isClosing) onCancelSha256();
+                            }}
                           >
                             Отмена
                           </button>
@@ -1681,7 +1718,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                           <button
                             type="button"
                             className="exp-inline-link"
-                            onClick={() => onCopyText(resolvedSha.hash, 'SHA-256')}
+                            disabled={isClosing}
+                            onClick={() => {
+                              if (!isClosing) onCopyText(resolvedSha.hash, 'SHA-256');
+                            }}
                           >
                             Копировать
                           </button>
@@ -1689,7 +1729,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                           <button
                             type="button"
                             className="exp-inline-link is-accent"
-                            onClick={() => onComputeSha256(entry.path)}
+                            disabled={isClosing}
+                            onClick={() => {
+                              if (!isClosing) onComputeSha256(entry.path);
+                            }}
                           >
                             Вычислить
                           </button>
@@ -1720,8 +1763,10 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           className="exp-ql-nav-btn is-next"
           aria-label="Следующий объект"
           title="Следующий объект (→)"
-          disabled={!position.canStep}
-          onClick={onNext}
+          disabled={!position.canStep || isClosing}
+          onClick={() => {
+            if (!isClosing) onNext();
+          }}
         >
           <ChevronRightIcon className="ic18" />
         </button>

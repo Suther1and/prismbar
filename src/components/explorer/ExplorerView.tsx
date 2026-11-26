@@ -247,7 +247,9 @@ import {
   type WindowVisibilityEvent,
 } from '../../lib/ipc';
 import { RESIZE_HANDLES, shouldApplyWindowVisibility } from '../../lib/shellHostLogic';
+import { useAnimatedPresence, useRetainedValue } from '../../lib/useAnimatedPresence';
 import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
+import { UnifiedContextMenu, type UnifiedContextEntry } from '../UnifiedContextMenu';
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -4196,7 +4198,7 @@ export const ExplorerView: React.FC = () => {
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
-          '.exp-popover, .exp-crumb-chevron, [data-more-trigger="true"], [data-filter-trigger="true"], [data-create-trigger="true"], [data-fav-plus-trigger="true"]',
+          '.exp-popover, .ucm-root:not(.exp-ctx-menu), .exp-crumb-chevron, [data-more-trigger="true"], [data-filter-trigger="true"], [data-create-trigger="true"], [data-fav-plus-trigger="true"]',
         )
       ) {
         if (contextMenuRef.current) {
@@ -4221,7 +4223,7 @@ export const ExplorerView: React.FC = () => {
     const onScrollCapture = (e: Event) => {
       if (!contextMenuRef.current) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest?.('.exp-ctx-menu')) return;
+      if (target?.closest?.('.exp-ctx-menu, .ucm-root')) return;
       closeContextMenu();
     };
     window.addEventListener('pointerdown', onPointerDown);
@@ -4805,6 +4807,7 @@ export const ExplorerView: React.FC = () => {
         return;
       }
       const rect = buttonEl.getBoundingClientRect();
+      setContextMenu(null);
       setFavCtxMenu(null);
       setFavStylePopover(null);
       setCreateMenuPos(null);
@@ -4812,8 +4815,8 @@ export const ExplorerView: React.FC = () => {
       setCrumbDropdown(null);
       setFilterPopoverPos(null);
       setFavPlusMenuPos({
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - 252)),
-        top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 120)),
+        left: Math.round(rect.left),
+        top: Math.round(rect.bottom + 6),
       });
     },
     [favPlusMenuPos],
@@ -4882,13 +4885,17 @@ export const ExplorerView: React.FC = () => {
         return;
       }
       const rect = buttonEl.getBoundingClientRect();
-      const clampedLeft = Math.max(8, Math.min(rect.left, window.innerWidth - 260));
-      const clampedTop = Math.min(rect.bottom + 4, window.innerHeight - 160);
       setMoreMenuPos(null);
+      setCreateMenuPos(null);
+      setFilterPopoverPos(null);
+      setFavPlusMenuPos(null);
+      setFavCtxMenu(null);
+      setFavStylePopover(null);
+      setContextMenu(null);
       setCrumbDropdown({
         segmentPath,
-        anchorLeft: clampedLeft,
-        anchorTop: clampedTop,
+        anchorLeft: Math.round(rect.left),
+        anchorTop: Math.round(rect.bottom + 4),
         loading: true,
         items: [],
       });
@@ -6584,6 +6591,9 @@ export const ExplorerView: React.FC = () => {
       setMoreMenuPos(null);
       setCrumbDropdown(null);
       setFilterPopoverPos(null);
+      setFavPlusMenuPos(null);
+      setFavCtxMenu(null);
+      setFavStylePopover(null);
       setPathEditing(false);
 
       const realPaths = params.entries.filter((it) => isRealFsPath(it.path)).map((it) => it.path);
@@ -7257,15 +7267,49 @@ export const ExplorerView: React.FC = () => {
     [updateWorkspace, showToast, refreshDirectoriesAfterMutation],
   );
 
+  // Interruptible enter/exit presence states for all Explorer menus, popovers, drawers, modals & toast
+  const inspectorPresence = useAnimatedPresence(workspace.inspectorOpen, 175);
+  const createMenuPresence = useAnimatedPresence(Boolean(createMenuPos), 115);
+  const retainedCreateMenu = useRetainedValue(createMenuPos, createMenuPresence.mounted);
+  const filterPopoverPresence = useAnimatedPresence(Boolean(filterPopoverPos), 115);
+  const retainedFilterPopover = useRetainedValue(filterPopoverPos, filterPopoverPresence.mounted);
+  const crumbPresence = useAnimatedPresence(Boolean(crumbDropdown), 115);
+  const retainedCrumb = useRetainedValue(crumbDropdown, crumbPresence.mounted);
+  const morePresence = useAnimatedPresence(Boolean(moreMenuPos), 115);
+  const retainedMore = useRetainedValue(moreMenuPos, morePresence.mounted);
+  const contextMenuPresence = useAnimatedPresence(Boolean(contextMenu), 115);
+  const retainedContextMenu = useRetainedValue(contextMenu, contextMenuPresence.mounted);
+  const favPlusPresence = useAnimatedPresence(Boolean(favPlusMenuPos), 115);
+  const retainedFavPlus = useRetainedValue(favPlusMenuPos, favPlusPresence.mounted);
+  const favCtxPresence = useAnimatedPresence(Boolean(favCtxMenu), 115);
+  const retainedFavCtx = useRetainedValue(favCtxMenu, favCtxPresence.mounted);
+  const favStylePresence = useAnimatedPresence(Boolean(favStylePopover), 115);
+  const retainedFavStyle = useRetainedValue(favStylePopover, favStylePresence.mounted);
+  const batchRenamePresence = useAnimatedPresence(Boolean(batchRenameEntries), 120);
+  const retainedBatchRename = useRetainedValue(batchRenameEntries, batchRenamePresence.mounted);
+  const propertiesPresence = useAnimatedPresence(Boolean(propertiesPaths), 120);
+  const retainedPropertiesPaths = useRetainedValue(propertiesPaths, propertiesPresence.mounted);
+  const retainedPropertiesDetails = useRetainedValue(propertiesDetails, propertiesPresence.mounted);
+  const permDelPresence = useAnimatedPresence(Boolean(permanentDeleteEntries), 120);
+  const retainedPermDel = useRetainedValue(permanentDeleteEntries, permDelPresence.mounted);
+  const quickLookPresence = useAnimatedPresence(Boolean(quickLookEntry), 140);
+  const retainedQuickLookEntry = useRetainedValue(quickLookEntry, quickLookPresence.mounted);
+  const retainedQuickLookSession = useRetainedValue(quickLookSession, quickLookPresence.mounted);
+  const transferPresence = useAnimatedPresence(Boolean(activeTransfer), 130);
+  const retainedTransfer = useRetainedValue(activeTransfer, transferPresence.mounted);
+  const toastPresence = useAnimatedPresence(Boolean(toastMsg), 130);
+  const retainedToast = useRetainedValue(toastMsg, toastPresence.mounted);
+
   const contextMenuTagState = useMemo(() => {
-    if (!contextMenu || contextMenu.targetKind !== 'item') {
+    const activeMenu = contextMenu ?? retainedContextMenu;
+    if (!activeMenu || activeMenu.targetKind !== 'item') {
       return {
         supportsTags: false,
         selectedTagIds: new Set<string>(),
         mixedTagIds: new Set<string>(),
       };
     }
-    const realPaths = contextMenu.entries
+    const realPaths = activeMenu.entries
       .map((e) => e.path)
       .filter((p) => !isVirtualLocation(p));
     if (realPaths.length === 0) {
@@ -7295,7 +7339,7 @@ export const ExplorerView: React.FC = () => {
       selectedTagIds,
       mixedTagIds,
     };
-  }, [contextMenu, workspace.tagDefs, workspace.fileTags]);
+  }, [contextMenu, retainedContextMenu, workspace.tagDefs, workspace.fileTags]);
 
   // Three-Path Drag-and-Drop (AD-9 §4): shared DOM hit-tester for Pointer Events & OS Inbound Drops
   const hitTestDropTargetAt = useCallback(
@@ -8064,6 +8108,7 @@ export const ExplorerView: React.FC = () => {
 
   const handleQuickLookOpenEntry = useCallback(
     (entry: FileEntry) => {
+      if (!quickLookEntryRef.current) return;
       closeQuickLook();
       handleOpenInspectedEntry(entry);
     },
@@ -8075,6 +8120,7 @@ export const ExplorerView: React.FC = () => {
         thumbMap[makeThumbKey(quickLookEntry, 32)] ??
         null)
     : null;
+  const retainedQuickLookThumbUri = useRetainedValue(quickLookThumbUri, quickLookPresence.mounted);
   const quickLookFolderSize = quickLookEntry?.isDir
     ? (folderSizeMap[normalizeLocationKey(quickLookEntry.path)] ?? null)
     : null;
@@ -8966,6 +9012,10 @@ export const ExplorerView: React.FC = () => {
                           e.preventDefault();
                           e.stopPropagation();
                           closeContextMenu();
+                          setCrumbDropdown(null);
+                          setMoreMenuPos(null);
+                          setFilterPopoverPos(null);
+                          setCreateMenuPos(null);
                           setFavPlusMenuPos(null);
                           setFavStylePopover(null);
                           setFavCtxMenu({ fav, anchorX: e.clientX, anchorY: e.clientY });
@@ -9316,13 +9366,19 @@ export const ExplorerView: React.FC = () => {
                 aria-expanded={Boolean(moreMenuPos)}
                 onClick={() => {
                   setCrumbDropdown(null);
+                  setFilterPopoverPos(null);
+                  setCreateMenuPos(null);
+                  setFavPlusMenuPos(null);
+                  setFavCtxMenu(null);
+                  setFavStylePopover(null);
+                  setContextMenu(null);
                   if (moreMenuPos) {
                     setMoreMenuPos(null);
                     return;
                   }
                   const rect = moreBtnRef.current?.getBoundingClientRect();
                   setMoreMenuPos({
-                    left: Math.max(8, (rect?.right ?? window.innerWidth - 16) - 268),
+                    left: rect?.right ?? window.innerWidth - 16,
                     top: (rect?.bottom ?? 40) + 6,
                   });
                 }}
@@ -9544,6 +9600,11 @@ export const ExplorerView: React.FC = () => {
                     onClick={() => {
                       setCrumbDropdown(null);
                       setMoreMenuPos(null);
+                      setCreateMenuPos(null);
+                      setFavPlusMenuPos(null);
+                      setFavCtxMenu(null);
+                      setFavStylePopover(null);
+                      setContextMenu(null);
                       if (filterPopoverPos) {
                         setFilterPopoverPos(null);
                         return;
@@ -9593,17 +9654,18 @@ export const ExplorerView: React.FC = () => {
                   setCrumbDropdown(null);
                   setMoreMenuPos(null);
                   setFilterPopoverPos(null);
+                  setFavPlusMenuPos(null);
+                  setFavCtxMenu(null);
+                  setFavStylePopover(null);
+                  setContextMenu(null);
                   if (createMenuPos) {
                     setCreateMenuPos(null);
                     return;
                   }
                   const rect = createBtnRef.current?.getBoundingClientRect();
                   setCreateMenuPos({
-                    left: Math.max(
-                      8,
-                      Math.min((rect?.left ?? window.innerWidth - 260), window.innerWidth - 252),
-                    ),
-                    top: (rect?.bottom ?? 86) + 6,
+                    left: Math.round(rect?.left ?? window.innerWidth - 260),
+                    top: Math.round((rect?.bottom ?? 86) + 6),
                   });
                 }}
               >
@@ -9888,9 +9950,10 @@ export const ExplorerView: React.FC = () => {
                   )}
                 </div>
 
-                {workspace.inspectorOpen && (
+                {inspectorPresence.mounted && (
                   <FileInspector
                     variant="sidebar"
+                    phase={inspectorPresence.phase}
                     selectedEntries={inspectorSelectedEntries}
                     currentFolderPath={activeTab.path}
                     details={inspectorDetails}
@@ -9950,258 +10013,238 @@ export const ExplorerView: React.FC = () => {
         </div>
       </div>
 
-      {/* + Создать Popover Menu */}
-      {createMenuPos && (
-        <div
-          className="exp-popover"
-          role="menu"
-          data-create-menu="true"
-          aria-label="Создать объект"
-          style={{ left: `${createMenuPos.left}px`, top: `${createMenuPos.top}px`, width: '244px' }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={() => handleCreateItem('folder')}
-          >
-            <span className="exp-popover-item-left">
-              <FolderPlusIcon className="ic14" />
-              <span className="exp-popover-item-label">Новая папка</span>
-            </span>
-            <span className="exp-kbd-chip">Ctrl+Shift+N</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={() => handleCreateItem('txt')}
-          >
-            <span className="exp-popover-item-left">
-              <FileDocIcon className="ic14" />
-              <span className="exp-popover-item-label">Текстовый файл (.txt)</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={() => handleCreateItem('md')}
-          >
-            <span className="exp-popover-item-left">
-              <FileCodeIcon className="ic14" />
-              <span className="exp-popover-item-label">Markdown-документ (.md)</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={() => handleCreateItem('custom')}
-          >
-            <span className="exp-popover-item-left">
-              <FileSvg className="ic14" />
-              <span className="exp-popover-item-label">Новый файл…</span>
-            </span>
-          </button>
-        </div>
+      {/* + Создать Popover Menu (UnifiedContextMenu) */}
+      {createMenuPresence.mounted && retainedCreateMenu && (
+        <UnifiedContextMenu
+          mode="floating"
+          phase={createMenuPresence.phase}
+          keyboardEnabled={Boolean(createMenuPos)}
+          slidingTrack
+          anchorX={retainedCreateMenu.left}
+          anchorY={retainedCreateMenu.top}
+          viewportBottomInset={36}
+          menuWidth={244}
+          className="exp-ucm-popover"
+          ariaLabel="Создать объект"
+          rootDataAttrs={{ 'data-create-menu': 'true' }}
+          resetKey={`create:${retainedCreateMenu.left}:${retainedCreateMenu.top}`}
+          onClose={() => setCreateMenuPos(null)}
+          entries={[
+            {
+              kind: 'item',
+              id: 'create-folder',
+              label: 'Новая папка',
+              icon: <FolderPlusIcon className="ic14" />,
+              hint: 'Ctrl+Shift+N',
+              onSelect: () => handleCreateItem('folder'),
+            },
+            {
+              kind: 'item',
+              id: 'create-txt',
+              label: 'Текстовый файл (.txt)',
+              icon: <FileDocIcon className="ic14" />,
+              onSelect: () => handleCreateItem('txt'),
+            },
+            {
+              kind: 'item',
+              id: 'create-md',
+              label: 'Markdown-документ (.md)',
+              icon: <FileCodeIcon className="ic14" />,
+              onSelect: () => handleCreateItem('md'),
+            },
+            {
+              kind: 'item',
+              id: 'create-custom',
+              label: 'Новый файл…',
+              icon: <FileSvg className="ic14" />,
+              onSelect: () => handleCreateItem('custom'),
+            },
+          ]}
+        />
       )}
 
       {/* Search Filter Funnel Popover */}
-      {filterPopoverPos && (
+      {filterPopoverPresence.mounted && retainedFilterPopover && (
         <SearchFilterPopover
-          anchorLeft={filterPopoverPos.left}
-          anchorTop={filterPopoverPos.top}
+          anchorLeft={retainedFilterPopover.left}
+          anchorTop={retainedFilterPopover.top}
           filter={filter}
           isVirtualRoot={isVirtualLocation(activeSubSearchRootPath)}
+          phase={filterPopoverPresence.phase}
           onChange={setFilter}
           onReset={handleResetSearch}
         />
       )}
 
-      {/* Breadcrumb Per-Segment Subfolder Dropdown Popover */}
-      {crumbDropdown && (
-        <div
-          className="exp-popover"
-          role="menu"
-          aria-label="Подпапки сегмента пути"
-          style={{ left: `${crumbDropdown.anchorLeft}px`, top: `${crumbDropdown.anchorTop}px` }}
-        >
-          {crumbDropdown.loading ? (
-            <div className="exp-popover-empty">Загрузка папок…</div>
-          ) : crumbDropdown.items.length === 0 ? (
-            <div className="exp-popover-empty">Вложенных папок нет</div>
-          ) : (
-            crumbDropdown.items.map((sub) => (
-              <button
-                key={sub.path}
-                type="button"
-                role="menuitem"
-                className="exp-popover-item"
-                title={sub.path}
-                onClick={() => navigateActiveTo(sub.path)}
-              >
-                <span className="exp-popover-item-left">
-                  <FolderSvg className="ic14" />
-                  <span className="exp-popover-item-label">{sub.name}</span>
-                </span>
-              </button>
-            ))
-          )}
-        </div>
+      {/* Breadcrumb Per-Segment Subfolder Dropdown Popover (UnifiedContextMenu) */}
+      {crumbPresence.mounted && retainedCrumb && (
+        <UnifiedContextMenu
+          mode="floating"
+          phase={crumbPresence.phase}
+          keyboardEnabled={Boolean(crumbDropdown)}
+          slidingTrack
+          anchorX={retainedCrumb.anchorLeft}
+          anchorY={retainedCrumb.anchorTop}
+          viewportBottomInset={36}
+          menuWidth={256}
+          className="exp-ucm-popover"
+          ariaLabel="Подпапки сегмента пути"
+          resetKey={`crumb:${retainedCrumb.segmentPath}`}
+          onClose={() => setCrumbDropdown(null)}
+          entries={
+            retainedCrumb.loading
+              ? [
+                  {
+                    kind: 'custom',
+                    id: 'crumb-loading',
+                    render: () => <div className="exp-popover-empty">Загрузка папок…</div>,
+                  },
+                ]
+              : retainedCrumb.items.length === 0
+                ? [
+                    {
+                      kind: 'custom',
+                      id: 'crumb-empty',
+                      render: () => <div className="exp-popover-empty">Вложенных папок нет</div>,
+                    },
+                  ]
+                : retainedCrumb.items.map<UnifiedContextEntry>((sub) => ({
+                    kind: 'item',
+                    id: sub.path,
+                    label: sub.name,
+                    title: sub.path,
+                    icon: <FolderSvg className="ic14" />,
+                    onSelect: () => navigateActiveTo(sub.path),
+                  }))
+          }
+        />
       )}
 
-      {/* ⋯ Overflow Popover Menu */}
-      {moreMenuPos && (
-        <div
-          className="exp-popover"
-          role="menu"
-          aria-label="Дополнительные параметры Проводника"
-          style={{ left: `${moreMenuPos.left}px`, top: `${moreMenuPos.top}px`, width: '268px' }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            disabled={!undoStatus.canUndo}
-            onClick={handleUndoLast}
-          >
-            <span className="exp-popover-item-left">
-              <RestoreWindowsIcon className="ic14" />
-              <span className="exp-popover-item-label">
-                {undoStatus.label ? `Отменить: ${undoStatus.label}` : 'Отменить действие'}
-              </span>
-            </span>
-            <span className="exp-kbd-chip">Ctrl+Z</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={openPropertiesForCurrent}
-          >
-            <span className="exp-popover-item-left">
-              <PropertiesInfoGlyph />
-              <span className="exp-popover-item-label">Свойства</span>
-            </span>
-            <span className="exp-kbd-chip">Alt+Enter</span>
-          </button>
-
-          {inspectorSelectedEntries.length >= 2 && (
-            <button
-              type="button"
-              role="menuitem"
-              className="exp-popover-item"
-              onClick={handleTriggerRename}
-            >
-              <span className="exp-popover-item-left">
-                <RenameIcon className="ic14" />
-                <span className="exp-popover-item-label">Пакетное переименование</span>
-              </span>
-              <span className="exp-kbd-chip">F2</span>
-            </button>
-          )}
-
-          <div className="exp-popover-sep" role="separator" />
-
-          <button
-            type="button"
-            role="menuitemcheckbox"
-            aria-checked={workspace.showHidden}
-            className="exp-popover-item"
-            onClick={handleToggleHidden}
-          >
-            <span className="exp-popover-item-left">
-              {workspace.showHidden ? <CheckIcon className="ic14" /> : <EyeIcon className="ic14" />}
-              <span className="exp-popover-item-label">Показывать скрытые файлы</span>
-            </span>
-            <span className="exp-kbd-chip">Ctrl+H</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitemcheckbox"
-            aria-checked={workspace.showFolderSizes}
-            className="exp-popover-item"
-            onClick={handleToggleFolderSizes}
-          >
-            <span className="exp-popover-item-left">
-              {workspace.showFolderSizes ? <CheckIcon className="ic14" /> : <FolderSizeGlyph />}
-              <span className="exp-popover-item-label">Показывать размер папок</span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={handleOpenStyleStudio}
-          >
-            <span className="exp-popover-item-left">
-              <PaletteIcon className="ic14" />
-              <span className="exp-popover-item-label">Студия стиля</span>
-            </span>
-          </button>
-
-          <div className="exp-popover-sep" role="separator" />
-
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={handleOpenInNativeExplorer}
-          >
-            <span className="exp-popover-item-left">
-              <ExternalWindowIcon className="ic14" />
-              <span className="exp-popover-item-label">
-                Открыть в штатном Проводнике Windows
-              </span>
-            </span>
-          </button>
-        </div>
+      {/* ⋯ Overflow Popover Menu (UnifiedContextMenu) */}
+      {morePresence.mounted && retainedMore && (
+        <UnifiedContextMenu
+          mode="floating"
+          phase={morePresence.phase}
+          keyboardEnabled={Boolean(moreMenuPos)}
+          slidingTrack
+          anchorX={retainedMore.left}
+          anchorY={retainedMore.top}
+          viewportBottomInset={36}
+          menuWidth={268}
+          className="exp-ucm-popover"
+          ariaLabel="Дополнительные параметры Проводника"
+          resetKey={`more:${retainedMore.left}:${retainedMore.top}`}
+          onClose={() => setMoreMenuPos(null)}
+          entries={[
+            {
+              kind: 'item',
+              id: 'more-undo',
+              label: undoStatus.label ? `Отменить: ${undoStatus.label}` : 'Отменить действие',
+              icon: <RestoreWindowsIcon className="ic14" />,
+              hint: 'Ctrl+Z',
+              disabled: !undoStatus.canUndo,
+              onSelect: handleUndoLast,
+            },
+            {
+              kind: 'item',
+              id: 'more-properties',
+              label: 'Свойства',
+              icon: <PropertiesInfoGlyph />,
+              hint: 'Alt+Enter',
+              onSelect: openPropertiesForCurrent,
+            },
+            ...(inspectorSelectedEntries.length >= 2
+              ? [
+                  {
+                    kind: 'item' as const,
+                    id: 'more-batch-rename',
+                    label: 'Пакетное переименование',
+                    icon: <RenameIcon className="ic14" />,
+                    hint: 'F2',
+                    onSelect: handleTriggerRename,
+                  },
+                ]
+              : []),
+            { kind: 'separator', id: 'more-sep-1' },
+            {
+              kind: 'item',
+              id: 'more-hidden',
+              label: 'Показывать скрытые файлы',
+              icon: workspace.showHidden ? <CheckIcon className="ic14" /> : <EyeIcon className="ic14" />,
+              hint: 'Ctrl+H',
+              checked: workspace.showHidden,
+              onSelect: handleToggleHidden,
+            },
+            {
+              kind: 'item',
+              id: 'more-folder-sizes',
+              label: 'Показывать размер папок',
+              icon: workspace.showFolderSizes ? (
+                <CheckIcon className="ic14" />
+              ) : (
+                <FolderSizeGlyph />
+              ),
+              checked: workspace.showFolderSizes,
+              onSelect: handleToggleFolderSizes,
+            },
+            {
+              kind: 'item',
+              id: 'more-style-studio',
+              label: 'Студия стиля',
+              icon: <PaletteIcon className="ic14" />,
+              onSelect: handleOpenStyleStudio,
+            },
+            { kind: 'separator', id: 'more-sep-2' },
+            {
+              kind: 'item',
+              id: 'more-native-explorer',
+              label: 'Открыть в штатном Проводнике Windows',
+              icon: <ExternalWindowIcon className="ic14" />,
+              onSelect: handleOpenInNativeExplorer,
+            },
+          ]}
+        />
       )}
 
-      {/* 1-Level Sliding-Track Context Menu (Story 2.4) */}
-      {contextMenu && (
+      {/* 1-Level Sliding-Track Context Menu (Story 2.4 -> UnifiedContextMenu) */}
+      {contextMenuPresence.mounted && retainedContextMenu && (
         <ExplorerContextMenu
-          anchorX={contextMenu.anchorX}
-          anchorY={contextMenu.anchorY}
-          targetKind={contextMenu.targetKind}
-          dirPath={contextMenu.dirPath}
-          entries={contextMenu.entries}
-          hasClipboardFiles={contextMenu.hasClipboardFiles}
+          anchorX={retainedContextMenu.anchorX}
+          anchorY={retainedContextMenu.anchorY}
+          targetKind={retainedContextMenu.targetKind}
+          dirPath={retainedContextMenu.dirPath}
+          entries={retainedContextMenu.entries}
+          hasClipboardFiles={retainedContextMenu.hasClipboardFiles}
           dualPane={workspace.dualPane}
           isPinnedFolder={workspace.favorites.some(
             (f) =>
               normalizeLocationKey(f.path) ===
               normalizeLocationKey(
-                contextMenu.targetKind === 'item' && contextMenu.entries.length === 1
-                  ? contextMenu.entries[0].path
-                  : contextMenu.dirPath,
+                retainedContextMenu.targetKind === 'item' && retainedContextMenu.entries.length === 1
+                  ? retainedContextMenu.entries[0].path
+                  : retainedContextMenu.dirPath,
               ),
           )}
           showHidden={workspace.showHidden}
           sortBy={
-            (getPaneState(workspace, contextMenu.pane).tabs.find((t) => t.id === contextMenu.tabId) ??
+            (getPaneState(workspace, retainedContextMenu.pane).tabs.find((t) => t.id === retainedContextMenu.tabId) ??
               activeTab).sortBy
           }
           sortDir={
-            (getPaneState(workspace, contextMenu.pane).tabs.find((t) => t.id === contextMenu.tabId) ??
+            (getPaneState(workspace, retainedContextMenu.pane).tabs.find((t) => t.id === retainedContextMenu.tabId) ??
               activeTab).sortDir
           }
           viewMode={
-            (getPaneState(workspace, contextMenu.pane).tabs.find((t) => t.id === contextMenu.tabId) ??
+            (getPaneState(workspace, retainedContextMenu.pane).tabs.find((t) => t.id === retainedContextMenu.tabId) ??
               activeTab).viewMode
           }
-          extras={contextMenu.extras}
-          extrasLoading={contextMenu.extrasLoading}
+          extras={retainedContextMenu.extras}
+          extrasLoading={retainedContextMenu.extrasLoading}
+          phase={contextMenuPresence.phase}
+          keyboardEnabled={Boolean(contextMenu)}
           onAction={handleContextMenuAction}
           onQuickLook={openQuickLookForEntry}
-          onInspectLock={isVirtualLocation(contextMenu.dirPath) ? undefined : handleInspectLock}
+          onInspectLock={isVirtualLocation(retainedContextMenu.dirPath) ? undefined : handleInspectLock}
           tagDefs={contextMenuTagState.supportsTags ? workspace.tagDefs : undefined}
           selectedTagIds={contextMenuTagState.selectedTagIds}
           mixedTagIds={contextMenuTagState.mixedTagIds}
@@ -10210,156 +10253,155 @@ export const ExplorerView: React.FC = () => {
         />
       )}
 
-      {/* Favorites Header + Actions Popover */}
-      {favPlusMenuPos && (
-        <div
-          className="exp-popover"
-          role="menu"
-          aria-label="Управление избранным"
-          style={{ left: `${favPlusMenuPos.left}px`, top: `${favPlusMenuPos.top}px` }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            disabled={isVirtualLocation(getEffectiveCurrentPath())}
-            onClick={() => {
-              setFavPlusMenuPos(null);
-              handlePinCurrentFolder();
-            }}
-          >
-            <span className="exp-popover-item-left">
-              <PlusIcon className="ic14" />
-              <span className="exp-popover-item-label">Закрепить текущую папку</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={handleRestoreDefaultFavorites}
-          >
-            <span className="exp-popover-item-left">
-              <RefreshIcon className="ic14" />
-              <span className="exp-popover-item-label">Восстановить стандартные разделы</span>
-            </span>
-          </button>
-        </div>
+      {/* Favorites Header + Actions Popover (UnifiedContextMenu) */}
+      {favPlusPresence.mounted && retainedFavPlus && (
+        <UnifiedContextMenu
+          mode="floating"
+          phase={favPlusPresence.phase}
+          keyboardEnabled={Boolean(favPlusMenuPos)}
+          slidingTrack
+          anchorX={retainedFavPlus.left}
+          anchorY={retainedFavPlus.top}
+          viewportBottomInset={36}
+          menuWidth={256}
+          className="exp-ucm-popover"
+          ariaLabel="Управление избранным"
+          resetKey={`favplus:${retainedFavPlus.left}:${retainedFavPlus.top}`}
+          onClose={() => setFavPlusMenuPos(null)}
+          entries={[
+            {
+              kind: 'item',
+              id: 'fav-pin-current',
+              label: 'Закрепить текущую папку',
+              icon: <PlusIcon className="ic14" />,
+              disabled: isVirtualLocation(getEffectiveCurrentPath()),
+              onSelect: () => {
+                setFavPlusMenuPos(null);
+                handlePinCurrentFolder();
+              },
+            },
+            {
+              kind: 'item',
+              id: 'fav-restore-defaults',
+              label: 'Восстановить стандартные разделы',
+              icon: <RefreshIcon className="ic14" />,
+              onSelect: handleRestoreDefaultFavorites,
+            },
+          ]}
+        />
       )}
 
-      {/* Favorites Sidebar Item Right-Click Menu */}
-      {favCtxMenu && (
-        <div
-          className="exp-popover"
-          role="menu"
-          aria-label={`Действия для «${favCtxMenu.fav.label}»`}
-          style={{
-            left: `${Math.max(8, Math.min(favCtxMenu.anchorX, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 248))}px`,
-            top: `${Math.max(8, Math.min(favCtxMenu.anchorY, (typeof window !== 'undefined' ? window.innerHeight : 800) - 160))}px`,
-          }}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item"
-            onClick={() => {
-              const targetFav = favCtxMenu.fav;
-              const anchorX = favCtxMenu.anchorX;
-              const anchorY = favCtxMenu.anchorY;
-              setFavCtxMenu(null);
-              setFavStylePopover({
-                favId: targetFav.id,
-                left: Math.max(8, Math.min(anchorX + 6, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 276)),
-                top: Math.max(8, Math.min(anchorY, (typeof window !== 'undefined' ? window.innerHeight : 800) - 310)),
-              });
-            }}
-          >
-            <span className="exp-popover-item-left">
-              <PaletteIcon className="ic14" />
-              <span className="exp-popover-item-label">Настроить иконку и цвет…</span>
-            </span>
-          </button>
-          {favCtxMenu.fav.isFile ? (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                className="exp-popover-item"
-                onClick={() => {
-                  const targetFav = favCtxMenu.fav;
-                  setFavCtxMenu(null);
-                  if (tauriEnv) {
-                    void fsOpenItem(targetFav.path).catch((err) => showToast(formatIpcError(err)));
-                  } else {
-                    showToast(`Открытие файла: ${targetFav.label}`);
-                  }
-                }}
-              >
-                <span className="exp-popover-item-left">
-                  <ExternalWindowIcon className="ic14" />
-                  <span className="exp-popover-item-label">Открыть файл</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="exp-popover-item"
-                onClick={() => {
-                  const parent = extractParentPathLocal(favCtxMenu.fav.path);
-                  setFavCtxMenu(null);
-                  if (parent) {
-                    navigateActiveTo(parent);
-                  }
-                }}
-              >
-                <span className="exp-popover-item-left">
-                  <FolderSvg className="ic14" />
-                  <span className="exp-popover-item-label">Показать в папке</span>
-                </span>
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              role="menuitem"
-              className="exp-popover-item"
-              onClick={() => {
-                const targetPath = favCtxMenu.fav.path;
+      {/* Favorites Sidebar Item Right-Click Menu (UnifiedContextMenu) */}
+      {favCtxPresence.mounted && retainedFavCtx && (
+        <UnifiedContextMenu
+          mode="floating"
+          phase={favCtxPresence.phase}
+          keyboardEnabled={Boolean(favCtxMenu)}
+          slidingTrack
+          anchorX={retainedFavCtx.anchorX}
+          anchorY={retainedFavCtx.anchorY}
+          viewportBottomInset={36}
+          menuWidth={248}
+          className="exp-ucm-popover"
+          ariaLabel={`Действия для «${retainedFavCtx.fav.label}»`}
+          resetKey={`favctx:${retainedFavCtx.fav.id}:${retainedFavCtx.anchorX}:${retainedFavCtx.anchorY}`}
+          onClose={() => setFavCtxMenu(null)}
+          entries={[
+            {
+              kind: 'item',
+              id: 'fav-style',
+              label: 'Настроить иконку и цвет…',
+              icon: <PaletteIcon className="ic14" />,
+              onSelect: () => {
+                if (!favCtxMenu) return;
+                const targetFav = retainedFavCtx.fav;
+                const anchorX = retainedFavCtx.anchorX;
+                const anchorY = retainedFavCtx.anchorY;
                 setFavCtxMenu(null);
-                handleNewTabAction(activePaneId, targetPath);
-              }}
-            >
-              <span className="exp-popover-item-left">
-                <ExternalWindowIcon className="ic14" />
-                <span className="exp-popover-item-label">Открыть в новой вкладке</span>
-              </span>
-            </button>
-          )}
-          <div className="exp-popover-sep" role="separator" />
-          <button
-            type="button"
-            role="menuitem"
-            className="exp-popover-item is-danger"
-            onClick={() => {
-              const targetId = favCtxMenu.fav.id;
-              setFavCtxMenu(null);
-              updateWorkspace((prev) => ({
-                ...prev,
-                favorites: unpinFavorite(prev.favorites, targetId),
-              }));
-            }}
-          >
-            <span className="exp-popover-item-left">
-              <CloseWindowIcon className="ic14" />
-              <span className="exp-popover-item-label">Удалить из избранного</span>
-            </span>
-          </button>
-        </div>
+                setFavStylePopover({
+                  favId: targetFav.id,
+                  left: Math.max(
+                    8,
+                    Math.min(anchorX + 6, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 276),
+                  ),
+                  top: Math.max(
+                    8,
+                    Math.min(anchorY, (typeof window !== 'undefined' ? window.innerHeight : 800) - 310),
+                  ),
+                });
+              },
+            },
+            ...(retainedFavCtx.fav.isFile
+              ? [
+                  {
+                    kind: 'item' as const,
+                    id: 'fav-open-file',
+                    label: 'Открыть файл',
+                    icon: <ExternalWindowIcon className="ic14" />,
+                    onSelect: () => {
+                      if (!favCtxMenu) return;
+                      const targetFav = retainedFavCtx.fav;
+                      setFavCtxMenu(null);
+                      if (tauriEnv) {
+                        void fsOpenItem(targetFav.path).catch((err) => showToast(formatIpcError(err)));
+                      } else {
+                        showToast(`Открытие файла: ${targetFav.label}`);
+                      }
+                    },
+                  },
+                  {
+                    kind: 'item' as const,
+                    id: 'fav-reveal-parent',
+                    label: 'Показать в папке',
+                    icon: <FolderSvg className="ic14" />,
+                    onSelect: () => {
+                      if (!favCtxMenu) return;
+                      const parent = extractParentPathLocal(retainedFavCtx.fav.path);
+                      setFavCtxMenu(null);
+                      if (parent) {
+                        navigateActiveTo(parent);
+                      }
+                    },
+                  },
+                ]
+              : [
+                  {
+                    kind: 'item' as const,
+                    id: 'fav-open-new-tab',
+                    label: 'Открыть в новой вкладке',
+                    icon: <ExternalWindowIcon className="ic14" />,
+                    onSelect: () => {
+                      if (!favCtxMenu) return;
+                      const targetPath = retainedFavCtx.fav.path;
+                      setFavCtxMenu(null);
+                      handleNewTabAction(activePaneId, targetPath);
+                    },
+                  },
+                ]),
+            { kind: 'separator', id: 'fav-sep-danger' },
+            {
+              kind: 'item',
+              id: 'fav-unpin',
+              label: 'Удалить из избранного',
+              icon: <CloseWindowIcon className="ic14" />,
+              danger: true,
+              onSelect: () => {
+                if (!favCtxMenu) return;
+                const targetId = retainedFavCtx.fav.id;
+                setFavCtxMenu(null);
+                updateWorkspace((prev) => ({
+                  ...prev,
+                  favorites: unpinFavorite(prev.favorites, targetId),
+                }));
+              },
+            },
+          ]}
+        />
       )}
 
       {/* Favorites Icon & Color Customizer Popover */}
-      {favStylePopover && (() => {
-        const editingFav = workspace.favorites.find((f) => f.id === favStylePopover.favId);
+      {favStylePresence.mounted && retainedFavStyle && (() => {
+        const editingFav = workspace.favorites.find((f) => f.id === retainedFavStyle.favId);
         if (!editingFav) return null;
         const favKey = normalizeLocationKey(editingFav.path);
         const matchingRoot = sidebarMeta.quickRoots.find(
@@ -10373,12 +10415,18 @@ export const ExplorerView: React.FC = () => {
               : defaultFavoriteIconForKind(matchingRoot?.kind);
         const activeIconId = editingFav.icon || fallbackIcon;
         const activeColor = editingFav.color ?? null;
+        const isFavStyleClosing =
+          !favStylePopover ||
+          favStylePresence.phase === 'closing' ||
+          favStylePresence.phase === 'hidden';
         return (
           <div
             className="exp-popover exp-fav-style-popover"
+            data-phase={favStylePresence.phase}
+            inert={isFavStyleClosing || undefined}
             role="dialog"
             aria-label={`Оформление «${editingFav.label}»`}
-            style={{ left: `${favStylePopover.left}px`, top: `${favStylePopover.top}px` }}
+            style={{ left: `${retainedFavStyle.left}px`, top: `${retainedFavStyle.top}px` }}
           >
             <div className="exp-fav-style-head">
               <span className="exp-fav-style-title">{editingFav.label}</span>
@@ -10386,7 +10434,11 @@ export const ExplorerView: React.FC = () => {
                 type="button"
                 className="exp-mini-icon-btn"
                 aria-label="Закрыть настройку"
-                onClick={() => setFavStylePopover(null)}
+                disabled={isFavStyleClosing}
+                onClick={() => {
+                  if (!favStylePopover) return;
+                  setFavStylePopover(null);
+                }}
               >
                 <CloseWindowIcon className="ic12" />
               </button>
@@ -10400,14 +10452,16 @@ export const ExplorerView: React.FC = () => {
                   className={`exp-fav-color-reset${activeColor === null ? ' is-active' : ''}`}
                   title="По умолчанию"
                   aria-label="По умолчанию"
-                  onClick={() =>
+                  disabled={isFavStyleClosing}
+                  onClick={() => {
+                    if (!favStylePopover) return;
                     updateWorkspace((prev) => ({
                       ...prev,
                       favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
                         color: null,
                       }),
-                    }))
-                  }
+                    }));
+                  }}
                 >
                   Авто
                 </button>
@@ -10420,14 +10474,16 @@ export const ExplorerView: React.FC = () => {
                     title={swatch.label}
                     aria-label={swatch.label}
                     aria-pressed={activeColor === swatch.color}
-                    onClick={() =>
+                    disabled={isFavStyleClosing}
+                    onClick={() => {
+                      if (!favStylePopover) return;
                       updateWorkspace((prev) => ({
                         ...prev,
                         favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
                           color: swatch.color,
                         }),
-                      }))
-                    }
+                      }));
+                    }}
                   />
                 ))}
               </div>
@@ -10444,14 +10500,16 @@ export const ExplorerView: React.FC = () => {
                     title={opt.label}
                     aria-label={opt.label}
                     aria-pressed={activeIconId === opt.id}
-                    onClick={() =>
+                    disabled={isFavStyleClosing}
+                    onClick={() => {
+                      if (!favStylePopover) return;
                       updateWorkspace((prev) => ({
                         ...prev,
                         favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
                           icon: opt.id,
                         }),
-                      }))
-                    }
+                      }));
+                    }}
                   >
                     {renderFavoriteIcon(opt.id, 'ic14', activeColor)}
                   </button>
@@ -10463,7 +10521,9 @@ export const ExplorerView: React.FC = () => {
               <button
                 type="button"
                 className="exp-btn-subtle"
+                disabled={isFavStyleClosing}
                 onClick={() => {
+                  if (!favStylePopover) return;
                   updateWorkspace((prev) => ({
                     ...prev,
                     favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
@@ -10481,24 +10541,29 @@ export const ExplorerView: React.FC = () => {
       })()}
 
       {/* Compact Bottom-Right Non-Blocking Transfer Progress & Conflict Card */}
-      {activeTransfer && (
+      {transferPresence.mounted && retainedTransfer && (
         <TransferProgressCard
-          transfer={activeTransfer}
+          transfer={retainedTransfer}
+          phase={transferPresence.phase}
           onTogglePause={handleTogglePauseTransfer}
           onCancel={handleCancelTransfer}
           onResolveConflict={handleResolveTransferConflict}
-          onDismiss={() => handleDismissTransfer(activeTransfer.jobId)}
+          onDismiss={() => handleDismissTransfer(retainedTransfer.jobId)}
         />
       )}
 
       {/* Multi-File Batch Rename Modal (F2 with 2+ selected) */}
-      {batchRenameEntries && (
+      {batchRenamePresence.mounted && retainedBatchRename && (
         <BatchRenameModal
-          entries={batchRenameEntries}
+          entries={retainedBatchRename}
           existingSiblingNames={batchRenameExistingNames}
           submitting={batchRenameSubmitting}
           submitError={batchRenameError}
-          onSubmit={handleSubmitBatchRename}
+          phase={batchRenamePresence.phase}
+          onSubmit={(pairs) => {
+            if (!batchRenameEntries || batchRenamePresence.phase === 'closing') return;
+            handleSubmitBatchRename(pairs);
+          }}
           onClose={() => {
             if (!batchRenameSubmitting) setBatchRenameEntries(null);
           }}
@@ -10506,36 +10571,62 @@ export const ExplorerView: React.FC = () => {
       )}
 
       {/* Properties & Attributes Modal (Alt+Enter) */}
-      {propertiesPaths && (
+      {propertiesPresence.mounted && retainedPropertiesPaths && (
         <PropertiesModal
-          details={propertiesDetails}
-          loading={propertiesLoading}
-          error={propertiesError}
+          details={propertiesPaths === null ? retainedPropertiesDetails : propertiesDetails}
+          loading={propertiesPaths !== null && propertiesLoading}
+          error={propertiesPaths !== null ? propertiesError : null}
           attrSaving={propertiesAttrSaving}
           sha256={propertiesSha256}
           sha256Computing={propertiesShaComputing}
           sha256Error={propertiesShaError}
           folderSize={propertiesModalFolderSize}
           folderSizeComputing={propertiesFolderSizeComputing}
-          onToggleHidden={(next) => handleTogglePropertiesAttr('hidden', next)}
-          onToggleReadonly={(next) => handleTogglePropertiesAttr('readonly', next)}
-          onComputeSha256={handleComputePropertiesSha256}
-          onCancelSha256={cancelPropertiesSha256}
-          onComputeFolderSize={handleComputePropertiesFolderSize}
-          onCancelFolderSize={cancelPropertiesFolderSize}
+          phase={propertiesPresence.phase}
+          onToggleHidden={(next) => {
+            if (!propertiesPaths) return;
+            handleTogglePropertiesAttr('hidden', next);
+          }}
+          onToggleReadonly={(next) => {
+            if (!propertiesPaths) return;
+            handleTogglePropertiesAttr('readonly', next);
+          }}
+          onComputeSha256={(path) => {
+            if (!propertiesPaths) return;
+            handleComputePropertiesSha256(path);
+          }}
+          onCancelSha256={() => {
+            if (!propertiesPaths) return;
+            cancelPropertiesSha256();
+          }}
+          onComputeFolderSize={(path) => {
+            if (!propertiesPaths) return;
+            handleComputePropertiesFolderSize(path);
+          }}
+          onCancelFolderSize={() => {
+            if (!propertiesPaths) return;
+            cancelPropertiesFolderSize();
+          }}
           onCopyText={handleCopyText}
-          onOpenNativeProperties={handleOpenNativeProperties}
+          onOpenNativeProperties={(paths) => {
+            if (!propertiesPaths) return;
+            handleOpenNativeProperties(paths);
+          }}
           onClose={closePropertiesModal}
         />
       )}
 
       {/* Permanent Delete Confirmation Modal (Shift+Del, default focus on Отмена) */}
-      {permanentDeleteEntries && (
+      {permDelPresence.mounted && retainedPermDel && (
         <PermanentDeleteModal
-          entries={permanentDeleteEntries}
+          entries={retainedPermDel}
           submitting={permanentDeleteSubmitting}
           error={permanentDeleteError}
-          onConfirm={handleConfirmPermanentDelete}
+          phase={permDelPresence.phase}
+          onConfirm={() => {
+            if (!permanentDeleteEntries || permDelPresence.phase === 'closing') return;
+            handleConfirmPermanentDelete();
+          }}
           onCancel={() => {
             if (!permanentDeleteSubmitting) setPermanentDeleteEntries(null);
           }}
@@ -10543,23 +10634,24 @@ export const ExplorerView: React.FC = () => {
       )}
 
       {/* Instant 3D Spring QuickLook Viewer (Space / Header / Inspector / Context Menu) */}
-      {quickLookEntry && (
+      {quickLookPresence.mounted && retainedQuickLookEntry && (
         <QuickLookModal
-          entry={quickLookEntry}
-          session={quickLookSession}
-          loading={quickLookLoading}
-          error={quickLookError}
+          entry={retainedQuickLookEntry}
+          session={quickLookEntry === null ? retainedQuickLookSession : quickLookSession}
+          loading={quickLookEntry !== null && quickLookLoading}
+          error={quickLookEntry !== null ? quickLookError : null}
           position={quickLookPosition}
-          previewThumbUri={quickLookThumbUri}
+          previewThumbUri={quickLookEntry === null ? retainedQuickLookThumbUri : quickLookThumbUri}
           sha256={sha256Result}
           sha256Computing={sha256Computing}
           sha256Error={sha256Error}
           folderSize={quickLookFolderSize}
           folderSizeComputing={inspectorFolderSizeComputing}
+          phase={quickLookPresence.phase}
           folderTagColor={
-            quickLookEntry.isDir
+            retainedQuickLookEntry.isDir
               ? resolveFolderTagColor(
-                  workspace.fileTags[normalizeLocationKey(quickLookEntry.path)],
+                  workspace.fileTags[normalizeLocationKey(retainedQuickLookEntry.path)],
                   tagDefsMap,
                 )
               : undefined
@@ -10606,9 +10698,9 @@ export const ExplorerView: React.FC = () => {
         </div>
       )}
 
-      {toastMsg && (
-        <div className="exp-toast" role="status" aria-live="polite">
-          {toastMsg}
+      {toastPresence.mounted && retainedToast && (
+        <div className="exp-toast" data-phase={toastPresence.phase} role="status" aria-live="polite">
+          {retainedToast}
         </div>
       )}
     </div>

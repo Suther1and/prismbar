@@ -48,6 +48,7 @@ import {
 } from '../../lib/ipc';
 import { formatIpcError } from '../../lib/flyoutLogic';
 import { detectPlatform, type AppPlatform } from '../../lib/platform';
+import { useAnimatedPresence, useRetainedValue } from '../../lib/useAnimatedPresence';
 import { ObsidianSlider } from '../ObsidianSlider';
 import { SegmentedControl } from '../SegmentedControl';
 import {
@@ -191,6 +192,11 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
   const [toast, setToast] = useState<StudioToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
+  const baseFinePresence = useAnimatedPresence(baseFineOpen, 220);
+  const fineTuningPresence = useAnimatedPresence(fineTuningOpen, 220);
+  const jsonModalPresence = useAnimatedPresence(jsonModalOpen, 140);
+  const toastPresence = useAnimatedPresence(toast !== null, 140);
+  const retainedToast = useRetainedValue(toast, toastPresence.mounted);
 
   // Coalesced IPC sync + mid-drag echo suppression + monotonic in-flight gating
   const draggingRef = useRef(false);
@@ -579,6 +585,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
   };
 
   const handleApplyJsonText = async () => {
+    if (!jsonModalOpen) return;
     setJsonError(null);
     cancelPendingDebouncedPatch();
     setBusyAction('importJson');
@@ -605,6 +612,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
   };
 
   const handleExportToFile = async () => {
+    if (!jsonModalOpen) return;
     setJsonError(null);
     setBusyAction('exportFile');
     try {
@@ -633,6 +641,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
   };
 
   const handleImportFromFile = async () => {
+    if (!jsonModalOpen) return;
     setJsonError(null);
     if (!isTauri()) {
       fileInputRef.current?.click();
@@ -678,6 +687,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
   };
 
   const handleCopyJson = async () => {
+    if (!jsonModalOpen) return;
     try {
       await navigator.clipboard?.writeText(jsonText);
       showStudioToast('JSON профиля темы скопирован');
@@ -1147,8 +1157,10 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
               <ChevronDownIcon className="ic14" />
             </button>
 
-            {baseFineOpen && (
-              <div className="ss-accordion-body">
+            {baseFinePresence.mounted && (
+              <div className="ss-accordion-collapse" data-phase={baseFinePresence.phase}>
+                <div className="ss-accordion-inner">
+                  <div className="ss-accordion-body">
                 <div className="ss-slider-field">
                   <div className="ss-slider-label-row">
                     <span>Тон базы</span>
@@ -1224,6 +1236,8 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
                       applyLivePatch({ palette: { baseFineTune: { lightness: v / 100 } } }, true)
                     }
                   />
+                </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -1521,8 +1535,10 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
             <ChevronDownIcon className="ic14" />
           </button>
 
-          {fineTuningOpen && (
-            <div className="ss-fine-panel">
+          {fineTuningPresence.mounted && (
+            <div className="ss-accordion-collapse" data-phase={fineTuningPresence.phase}>
+              <div className="ss-accordion-inner">
+                <div className="ss-fine-panel">
               <div className="ss-slider-field">
                 <div className="ss-slider-label-row">
                   <span>Контраст поверхностей</span>
@@ -1749,6 +1765,8 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
                   <span className="ss-switch-thumb" />
                 </button>
               </div>
+                </div>
+              </div>
             </div>
           )}
         </section>
@@ -1877,21 +1895,36 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
       </div>
 
       {/* Single-Layer JSON Export / Import `file-dialog-modal` */}
-      {jsonModalOpen && (
+      {jsonModalPresence.mounted && (() => {
+        const jsonModalClosing =
+          !jsonModalOpen ||
+          jsonModalPresence.phase === 'closing' ||
+          jsonModalPresence.phase === 'hidden';
+        return (
         <div
           className="ss-modal-backdrop"
+          data-phase={jsonModalPresence.phase}
           role="dialog"
           aria-modal="true"
           aria-label="Экспорт и импорт профиля темы"
-          onClick={() => setJsonModalOpen(false)}
+          onClick={() => {
+            if (!jsonModalClosing) setJsonModalOpen(false);
+          }}
         >
-          <div className="ss-modal-box" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="ss-modal-box"
+            data-phase={jsonModalPresence.phase}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="ss-card-head">
               <h3 className="ss-card-title">Профиль темы экосистемы (theme.json)</h3>
               <button
                 type="button"
                 className="ss-btn ss-btn-ghost ss-btn-sm"
-                onClick={() => setJsonModalOpen(false)}
+                disabled={jsonModalClosing}
+                onClick={() => {
+                  if (!jsonModalClosing) setJsonModalOpen(false);
+                }}
               >
                 Закрыть
               </button>
@@ -1900,6 +1933,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
             <textarea
               className="ss-json-area"
               value={jsonText}
+              disabled={jsonModalClosing}
               onChange={(e) => {
                 setJsonText(e.target.value);
                 if (jsonError) setJsonError(null);
@@ -1927,7 +1961,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
                 <button
                   type="button"
                   className="ss-btn ss-btn-sm"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || jsonModalClosing}
                   onClick={() => void handleImportFromFile()}
                 >
                   <UploadIcon className="ic12" />
@@ -1936,7 +1970,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
                 <button
                   type="button"
                   className="ss-btn ss-btn-sm"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || jsonModalClosing}
                   onClick={() => void handleExportToFile()}
                 >
                   <DownloadIcon className="ic12" />
@@ -1945,6 +1979,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
                 <button
                   type="button"
                   className="ss-btn ss-btn-sm"
+                  disabled={jsonModalClosing}
                   onClick={() => void handleCopyJson()}
                 >
                   <CopyIcon className="ic12" />
@@ -1955,7 +1990,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
               <button
                 type="button"
                 className="ss-btn ss-btn-primary ss-btn-sm"
-                disabled={busyAction !== null}
+                disabled={busyAction !== null || jsonModalClosing}
                 onClick={() => void handleApplyJsonText()}
               >
                 Применить JSON
@@ -1963,18 +1998,24 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Undoable Reset & Status Toast */}
-      {toast && (
-        <div className="ss-toast" role="status" aria-live="polite">
+      {toastPresence.mounted && retainedToast && (
+        <div
+          className="ss-toast"
+          data-phase={toastPresence.phase}
+          role="status"
+          aria-live="polite"
+        >
           <span className="ss-status-dot" aria-hidden="true" />
-          <span>{toast.message}</span>
-          {toast.undoSnapshot && (
+          <span>{retainedToast.message}</span>
+          {retainedToast.undoSnapshot && (
             <button
               type="button"
               className="ss-toast-undo"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || toast === null}
               onClick={() => void handleUndoReset()}
             >
               Отменить

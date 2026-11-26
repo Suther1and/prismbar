@@ -1,15 +1,8 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  clampContextMenuPosition,
-  computeSlidingTrackOffset,
-  firstEnabledMenuIndex,
-  lastEnabledMenuIndex,
-  stepMenuHighlightIndex,
-  type ContextMenuActionItem,
-  type ContextMenuItem,
-} from '../../lib/explorerContextMenuLogic';
+import React, { useMemo } from 'react';
 import type { ProcessPriorityLevel } from '../../lib/ipc';
 import { SAFE_PROCESS_PRIORITIES } from '../../lib/taskManagerLogic';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
+import { UnifiedContextMenu, type UnifiedContextEntry } from '../UnifiedContextMenu';
 import { CopyGlyph, FolderGlyph } from './taskManagerIcons';
 
 export interface ProcessContextMenuTarget {
@@ -41,6 +34,7 @@ export interface ProcessContextMenuProps {
   anchorX: number;
   anchorY: number;
   target: ProcessContextMenuTarget;
+  phase?: PresencePhase;
   onAction: (action: ProcessContextActionId) => void;
   onSetPriority: (priority: ProcessPriorityLevel) => void;
   onClose: () => void;
@@ -90,318 +84,155 @@ const TreeKillGlyph: React.FC = () => (
   </svg>
 );
 
-function renderIconForAction(id: ProcessContextActionId, suspended: boolean): React.ReactNode {
-  switch (id) {
-    case 'details':
-      return <InfoGlyph />;
-    case 'open-location':
-      return <FolderGlyph className="ic14" />;
-    case 'suspend-resume':
-      return <PausePlayGlyph suspended={suspended} />;
-    case 'restart':
-      return <RestartGlyph />;
-    case 'copy-pid':
-    case 'copy-path':
-      return <CopyGlyph className="ic14" />;
-    case 'soft-kill':
-      return <StopGlyph />;
-    case 'kill-tree':
-      return <TreeKillGlyph />;
-  }
-}
-
 export const ProcessContextMenu: React.FC<ProcessContextMenuProps> = ({
   anchorX,
   anchorY,
   target,
+  phase = 'open',
   onAction,
   onSetPriority,
   onClose,
 }) => {
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const rowRefs = useRef<Map<number, HTMLButtonElement | null>>(new Map());
-  const [highlightIndex, setHighlightIndex] = useState<number>(-1);
-  const [trackMetrics, setTrackMetrics] = useState<{
-    y: number;
-    height: number;
-    visible: boolean;
-  }>({ y: 0, height: 32, visible: false });
+  const priorityDisabled = target.exited || target.isSelfProtected;
 
-  const items = useMemo<ContextMenuItem[]>(() => {
+  const entries = useMemo<UnifiedContextEntry[]>(() => {
     const disabledLifecycle = target.exited || target.isSelfProtected;
+    const run = (id: ProcessContextActionId) => () => {
+      onAction(id);
+      onClose();
+    };
+
     return [
       {
-        kind: 'action',
-        id: 'details',
-        label: 'Панель деталей',
-        shortcut: 'Enter',
+        kind: 'custom',
+        id: 'priority-strip',
+        render: () => (
+          <div className="tm-ctx-prio-block" role="group" aria-label="Приоритет процесса">
+            <span className="tm-ctx-prio-label">Приоритет</span>
+            <div className="tm-ctx-prio-row">
+              {SAFE_PROCESS_PRIORITIES.map((p) => {
+                const active = target.currentPriority === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`tm-ctx-prio-btn${active ? ' is-active' : ''}`}
+                    title={p.label}
+                    disabled={priorityDisabled}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSetPriority(p.id);
+                      onClose();
+                    }}
+                  >
+                    {p.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ),
       },
       {
-        kind: 'action',
+        kind: 'item',
+        id: 'details',
+        label: 'Панель деталей',
+        icon: <InfoGlyph />,
+        hint: 'Enter',
+        dataAction: 'details',
+        onSelect: run('details'),
+      },
+      {
+        kind: 'item',
         id: 'open-location',
         label: 'Открыть расположение файла',
+        icon: <FolderGlyph className="ic14" />,
         disabled: !target.exePath,
+        dataAction: 'open-location',
+        onSelect: run('open-location'),
       },
       { kind: 'separator', id: 'sep-lifecycle' },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'suspend-resume',
         label: target.isSuspended ? 'Возобновить процесс' : 'Приостановить процесс',
+        icon: <PausePlayGlyph suspended={target.isSuspended} />,
         disabled: disabledLifecycle,
+        dataAction: 'suspend-resume',
+        onSelect: run('suspend-resume'),
       },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'restart',
         label: 'Перезапустить процесс',
+        icon: <RestartGlyph />,
         disabled: disabledLifecycle || target.isCritical || !target.exePath,
+        dataAction: 'restart',
+        onSelect: run('restart'),
       },
       { kind: 'separator', id: 'sep-copy' },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'copy-pid',
         label: `Копировать PID (${target.pid})`,
+        icon: <CopyGlyph className="ic14" />,
+        dataAction: 'copy-pid',
+        onSelect: run('copy-pid'),
       },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'copy-path',
         label: 'Копировать путь файла',
+        icon: <CopyGlyph className="ic14" />,
         disabled: !target.exePath,
+        dataAction: 'copy-path',
+        onSelect: run('copy-path'),
       },
       { kind: 'separator', id: 'sep-danger' },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'soft-kill',
         label: 'Снять задачу',
-        shortcut: 'Del',
-        tone: 'danger',
+        icon: <StopGlyph />,
+        hint: 'Del',
+        danger: true,
         disabled: disabledLifecycle,
+        dataAction: 'soft-kill',
+        onSelect: run('soft-kill'),
       },
       {
-        kind: 'action',
+        kind: 'item',
         id: 'kill-tree',
         label: target.isGroup
           ? `Снять всю группу (${target.pids.length})`
           : 'Снять дерево процессов',
-        shortcut: 'Shift+Del',
-        tone: 'danger',
+        icon: <TreeKillGlyph />,
+        hint: 'Shift+Del',
+        danger: true,
         disabled: disabledLifecycle,
+        dataAction: 'kill-tree',
+        onSelect: run('kill-tree'),
       },
     ];
-  }, [target]);
-
-  const [pos, setPos] = useState<{ x: number; y: number }>(() => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-    const clamped = clampContextMenuPosition({
-      anchorX,
-      anchorY,
-      menuWidth: 276,
-      menuHeight: 380,
-      viewportWidth: vw,
-      viewportHeight: vh,
-      margin: 8,
-    });
-    return { x: clamped.x, y: clamped.y };
-  });
-
-  useEffect(() => {
-    menuRef.current?.focus({ preventScroll: true });
-    setHighlightIndex(-1);
-  }, [anchorX, anchorY, target.pid]);
-
-  useLayoutEffect(() => {
-    const el = menuRef.current;
-    if (!el || typeof window === 'undefined') return;
-    const rect = el.getBoundingClientRect();
-    const mw = Math.max(240, Math.ceil(rect.width || el.offsetWidth || 276));
-    const mh = Math.max(120, Math.ceil(rect.height || el.offsetHeight || 360));
-    const clamped = clampContextMenuPosition({
-      anchorX,
-      anchorY,
-      menuWidth: mw,
-      menuHeight: mh,
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
-      margin: 8,
-    });
-    setPos((prev) =>
-      prev.x === clamped.x && prev.y === clamped.y ? prev : { x: clamped.x, y: clamped.y },
-    );
-  }, [anchorX, anchorY, items.length]);
-
-  useLayoutEffect(() => {
-    if (highlightIndex < 0 || highlightIndex >= items.length) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const item = items[highlightIndex];
-    if (!item || item.kind !== 'action' || item.disabled) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const rowEl = rowRefs.current.get(highlightIndex);
-    if (!rowEl) {
-      setTrackMetrics((prev) => (prev.visible ? { ...prev, visible: false } : prev));
-      return;
-    }
-    const nextY = computeSlidingTrackOffset(rowEl.offsetTop);
-    const nextH = Math.max(28, Math.round(rowEl.offsetHeight));
-    setTrackMetrics({ y: nextY, height: nextH, visible: true });
-  }, [highlightIndex, items]);
-
-  useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    const onBlur = () => onClose();
-    window.addEventListener('mousedown', onPointerDown, true);
-    window.addEventListener('blur', onBlur);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown, true);
-      window.removeEventListener('blur', onBlur);
-    };
-  }, [onClose]);
-
-  const highlightedAction =
-    highlightIndex >= 0 && items[highlightIndex]?.kind === 'action'
-      ? (items[highlightIndex] as ContextMenuActionItem)
-      : null;
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-      return;
-    }
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setHighlightIndex((cur) => stepMenuHighlightIndex(items, cur, 1));
-      return;
-    }
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setHighlightIndex((cur) => stepMenuHighlightIndex(items, cur, -1));
-      return;
-    }
-    if (e.key === 'Home') {
-      e.preventDefault();
-      setHighlightIndex(firstEnabledMenuIndex(items));
-      return;
-    }
-    if (e.key === 'End') {
-      e.preventDefault();
-      setHighlightIndex(lastEnabledMenuIndex(items));
-      return;
-    }
-    if (e.key === 'Enter' && highlightedAction && !highlightedAction.disabled) {
-      e.preventDefault();
-      onAction(highlightedAction.id as ProcessContextActionId);
-      onClose();
-    }
-  };
-
-  const priorityDisabled = target.exited || target.isSelfProtected;
+  }, [target, priorityDisabled, onAction, onSetPriority, onClose]);
 
   return (
-    <div
-      ref={menuRef}
+    <UnifiedContextMenu
+      mode="floating"
+      phase={phase}
+      slidingTrack
+      closeOnOutsideClick
+      anchorX={anchorX}
+      anchorY={anchorY}
+      menuWidth={276}
       className="tm-ctx-menu"
-      role="menu"
-      tabIndex={-1}
-      aria-label={`Действия для ${target.name}`}
-      style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
-      onKeyDown={handleKeyDown}
+      header={target.name}
+      headerBadge={`PID ${target.pid}`}
+      ariaLabel={`Действия для ${target.name}`}
+      entries={entries}
+      resetKey={`${anchorX}:${anchorY}:${target.pid}`}
+      onClose={onClose}
       onContextMenu={(e) => e.preventDefault()}
-    >
-      <div className="tm-ctx-header">
-        <span className="tm-ctx-title">{target.name}</span>
-        <span className="tm-mono tm-ctx-pid">PID {target.pid}</span>
-      </div>
-
-      {/* Inline 1-level 5-safe-level priority strip (no Realtime, no nested cascading menu) */}
-      <div className="tm-ctx-prio-block" role="group" aria-label="Приоритет процесса">
-        <span className="tm-ctx-prio-label">Приоритет</span>
-        <div className="tm-ctx-prio-row">
-          {SAFE_PROCESS_PRIORITIES.map((p) => {
-            const active = target.currentPriority === p.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                className={`tm-ctx-prio-btn${active ? ' is-active' : ''}`}
-                title={p.label}
-                disabled={priorityDisabled}
-                onClick={() => {
-                  onSetPriority(p.id);
-                  onClose();
-                }}
-              >
-                {p.shortLabel}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div
-        className="tm-ctx-inner"
-        onMouseLeave={() => setHighlightIndex(-1)}
-      >
-        <div
-          className={`tm-ctx-track${highlightedAction?.tone === 'danger' ? ' is-danger' : ''}`}
-          aria-hidden="true"
-          style={{
-            height: `${trackMetrics.height}px`,
-            opacity: trackMetrics.visible ? 1 : 0,
-            transform: `translate3d(0, ${trackMetrics.y}px, 0)`,
-          }}
-        />
-
-        {items.map((item, idx) => {
-          if (item.kind === 'separator') {
-            return <div key={item.id} className="tm-ctx-sep" role="separator" />;
-          }
-          if (item.kind !== 'action') {
-            return null;
-          }
-          const isDanger = item.tone === 'danger';
-          const isHighlighted = highlightIndex === idx;
-          return (
-            <button
-              key={item.id}
-              ref={(el) => {
-                if (el) rowRefs.current.set(idx, el);
-                else rowRefs.current.delete(idx);
-              }}
-              type="button"
-              role="menuitem"
-              className={`tm-ctx-item${isDanger ? ' is-danger' : ''}${
-                isHighlighted ? ' is-highlighted' : ''
-              }`}
-              disabled={item.disabled}
-              onMouseEnter={() => {
-                if (!item.disabled) setHighlightIndex(idx);
-              }}
-              onClick={() => {
-                if (item.disabled) return;
-                onAction(item.id as ProcessContextActionId);
-                onClose();
-              }}
-            >
-              <span className="tm-ctx-item-left">
-                <span className="tm-ctx-icon" aria-hidden="true">
-                  {renderIconForAction(item.id as ProcessContextActionId, target.isSuspended)}
-                </span>
-                <span>{item.label}</span>
-              </span>
-              {item.shortcut && <span className="tm-ctx-shortcut">{item.shortcut}</span>}
-            </button>
-          );
-        })}
-      </div>
-    </div>
+    />
   );
 };

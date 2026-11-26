@@ -150,7 +150,14 @@
   gap: 8px;
   cursor: pointer;
   text-align: left;
-  transition: background-color 135ms var(--k-ease-out), color 135ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out),
+    color var(--dur-micro) var(--k-ease-out),
+    transform var(--dur-press) var(--k-ease-out);
+}
+
+.tm-nav-btn:active {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .tm-sidebar.is-collapsed .tm-nav-btn {
@@ -430,7 +437,14 @@
   gap: 5px;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 130ms var(--k-ease-out), border-color 130ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out),
+    border-color var(--dur-micro) var(--k-ease-out),
+    transform var(--dur-press) var(--k-ease-out);
+}
+
+.tm-role-pill:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .tm-role-pill.is-user,
@@ -527,7 +541,14 @@
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  transition: background-color 130ms var(--k-ease-out), border-color 130ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out),
+    border-color var(--dur-micro) var(--k-ease-out),
+    transform var(--dur-press) var(--k-ease-out);
+}
+
+.tm-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .tm-btn-text {
@@ -733,7 +754,15 @@
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 125ms var(--k-ease-out), color 125ms var(--k-ease-out), border-color 125ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out),
+    color var(--dur-micro) var(--k-ease-out),
+    border-color var(--dur-micro) var(--k-ease-out),
+    transform var(--dur-press) var(--k-ease-out);
+}
+
+.tm-chip:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .tm-chip:hover {
@@ -2031,6 +2060,27 @@
   color: var(--ink-secondary, #a6a6b2);
 }
 
+/* ==================== WORKSPACE SECTION TRANSITION ==================== */
+@keyframes tmSectionIn {
+  from {
+    opacity: 0.25;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.tm-section-stage {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  animation: tmSectionIn var(--dur-panel) var(--ease-out) backwards;
+}
+
 /* ==================== HELPER CONTROL POPOVER ==================== */
 .tm-helper-popover {
   position: absolute;
@@ -2047,6 +2097,33 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  transform-origin: bottom left;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.tm-helper-popover[data-phase="entering"],
+.tm-helper-popover[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.965);
+  transition: none;
+}
+
+.tm-helper-popover[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out),
+    transform var(--dur-panel) var(--k-ease-out);
+}
+
+.tm-helper-popover[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 5px, 0) scale(0.975);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out),
+    transform var(--dur-exit) var(--k-ease-out);
 }
 
 .tm-kv {
@@ -2104,7 +2181,14 @@
   position: relative;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 140ms var(--k-ease-out), border-color 140ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out),
+    border-color var(--dur-micro) var(--k-ease-out),
+    transform var(--dur-press) var(--k-ease-out);
+}
+
+.tm-switch:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .tm-switch.is-on {
@@ -2120,7 +2204,7 @@
   height: 14px;
   border-radius: 9999px;
   background: #f4f4f6;
-  transition: transform 140ms var(--k-ease-out);
+  transition: transform var(--dur-micro) var(--k-ease-out);
 }
 
 .tm-switch.is-on .tm-switch-knob {
@@ -2142,6 +2226,31 @@
   color: var(--ink-primary, #f4f4f6);
   z-index: 60;
   pointer-events: none;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.tm-toast[data-phase="entering"],
+.tm-toast[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(-50%, 8px, 0) scale(0.97);
+  transition: none;
+}
+
+.tm-toast[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out),
+    transform var(--dur-panel) var(--k-ease-out);
+}
+
+.tm-toast[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(-50%, 6px, 0) scale(0.98);
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out),
+    transform var(--dur-exit) var(--k-ease-out);
 }
 
 /* ==================== 0PX-REFLOW FLOATING DETAILS DRAWER (340px, SOLID BACKING + BLUR) ==================== */
@@ -2163,9 +2272,11 @@
   transform: translate3d(100%, 0, 0);
   pointer-events: none;
   visibility: hidden;
+  backface-visibility: hidden;
+  will-change: transform;
   transition:
-    transform 220ms var(--k-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
-    visibility 0ms linear 220ms;
+    transform var(--dur-sheet) var(--k-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    visibility 0ms linear var(--dur-sheet);
   z-index: 35;
 }
 
@@ -2174,7 +2285,7 @@
   pointer-events: auto;
   visibility: visible;
   transition:
-    transform 220ms var(--k-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    transform var(--dur-sheet) var(--k-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
     visibility 0ms linear 0ms;
 }
 
@@ -2442,6 +2553,7 @@
 .tm-ctx-menu {
   position: fixed;
   z-index: 98;
+  width: auto;
   min-width: 268px;
   max-width: 320px;
   max-height: calc(100vh - 16px);
@@ -2452,8 +2564,8 @@
   box-shadow: 0 22px 56px rgba(0, 0, 0, 0.74);
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  overflow-y: auto;
+  gap: 4px;
+  overflow: hidden;
   outline: none;
 }
 
@@ -2513,6 +2625,15 @@
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out),
+    border-color var(--dur-micro) var(--k-ease-out),
+    color var(--dur-micro) var(--k-ease-out),
+    transform var(--dur-press) var(--k-ease-out);
+}
+
+.tm-ctx-prio-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .tm-ctx-prio-btn:hover:not(:disabled) {
@@ -3186,6 +3307,7 @@
 
 .tm-startup-folder-popover {
   position: fixed;
+  width: auto;
   min-width: 268px;
   max-width: min(340px, calc(100vw - 16px));
   padding: 5px;
@@ -3501,6 +3623,23 @@
   padding: 18px;
 }
 
+.tm-modal-backdrop[data-phase="entering"],
+.tm-modal-backdrop[data-phase="hidden"] {
+  opacity: 0;
+  transition: none;
+}
+
+.tm-modal-backdrop[data-phase="open"] {
+  opacity: 1;
+  transition: opacity var(--dur-panel) var(--k-ease-out);
+}
+
+.tm-modal-backdrop[data-phase="closing"] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-exit) var(--k-ease-out);
+}
+
 .tm-modal {
   width: 100%;
   max-width: 440px;
@@ -3512,6 +3651,32 @@
   flex-direction: column;
   overflow: hidden;
   color: var(--ink-primary, #f4f4f6);
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.tm-modal[data-phase="entering"],
+.tm-modal[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.97);
+  transition: none;
+}
+
+.tm-modal[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out),
+    transform var(--dur-sheet) var(--ease-spring);
+}
+
+.tm-modal[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.98);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out),
+    transform var(--dur-exit) var(--k-ease-out);
 }
 
 .tm-modal-head {

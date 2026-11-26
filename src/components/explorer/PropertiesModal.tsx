@@ -6,6 +6,7 @@ import {
   getEntryTypeLabel,
 } from '../../lib/fileExplorerLogic';
 import type { FolderSizeUpdate, ItemPropertiesDetails, Sha256Result } from '../../lib/ipc';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { CloseWindowIcon, CopyIcon, ExternalWindowIcon, FileSvg, FolderSvg } from '../Icons';
 
 export interface PropertiesModalProps {
@@ -18,6 +19,7 @@ export interface PropertiesModalProps {
   sha256Error: string | null;
   folderSize: FolderSizeUpdate | null;
   folderSizeComputing: boolean;
+  phase?: PresencePhase;
   onToggleHidden: (nextHidden: boolean) => void;
   onToggleReadonly: (nextReadonly: boolean) => void;
   onComputeSha256: (path: string) => void;
@@ -39,6 +41,7 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
   sha256Error,
   folderSize,
   folderSizeComputing,
+  phase = 'open',
   onToggleHidden,
   onToggleReadonly,
   onComputeSha256,
@@ -52,10 +55,13 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
   const hiddenCbRef = useRef<HTMLInputElement>(null);
   const readonlyCbRef = useRef<HTMLInputElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const isClosing = phase === 'closing' || phase === 'hidden';
 
   useEffect(() => {
-    closeBtnRef.current?.focus();
-  }, []);
+    if (!isClosing) {
+      closeBtnRef.current?.focus();
+    }
+  }, [isClosing]);
 
   useEffect(() => {
     if (hiddenCbRef.current) {
@@ -87,13 +93,16 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
   return (
     <div
       className="exp-modal-backdrop"
+      data-phase={phase}
+      inert={isClosing || undefined}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (!isClosing && e.target === e.currentTarget) onClose();
       }}
     >
       <div
         className="exp-modal exp-modal-props"
+        data-phase={phase}
         role="dialog"
         aria-modal="true"
         aria-labelledby="exp-props-title"
@@ -118,7 +127,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
             type="button"
             className="exp-mini-icon-btn"
             aria-label="Закрыть свойства"
-            onClick={onClose}
+            disabled={isClosing}
+            onClick={() => {
+              if (!isClosing) onClose();
+            }}
           >
             <CloseWindowIcon className="ic12" />
           </button>
@@ -146,7 +158,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                         className="exp-mini-icon-btn"
                         title="Копировать путь"
                         aria-label="Копировать путь"
-                        onClick={() => onCopyText(singlePath, 'путь')}
+                        disabled={isClosing}
+                        onClick={() => {
+                          if (!isClosing) onCopyText(singlePath, 'путь');
+                        }}
                       >
                         <CopyIcon className="ic12" />
                       </button>
@@ -173,7 +188,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                           <button
                             type="button"
                             className="exp-inline-link"
-                            onClick={onCancelFolderSize}
+                            disabled={isClosing}
+                            onClick={() => {
+                              if (!isClosing) onCancelFolderSize();
+                            }}
                           >
                             Отмена
                           </button>
@@ -184,7 +202,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                         <button
                           type="button"
                           className="exp-inline-link"
-                          onClick={() => onComputeFolderSize(singlePath)}
+                          disabled={isClosing}
+                          onClick={() => {
+                            if (!isClosing) onComputeFolderSize(singlePath);
+                          }}
                         >
                           Подсчитать
                         </button>
@@ -233,8 +254,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                       ref={hiddenCbRef}
                       type="checkbox"
                       checked={details.isHidden}
-                      disabled={details.isVirtual || attrSaving}
-                      onChange={(e) => onToggleHidden(e.target.checked)}
+                      disabled={details.isVirtual || attrSaving || isClosing}
+                      onChange={(e) => {
+                        if (!isClosing) onToggleHidden(e.target.checked);
+                      }}
                     />
                     <span>Скрытый</span>
                   </label>
@@ -243,8 +266,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                       ref={readonlyCbRef}
                       type="checkbox"
                       checked={details.isReadonly}
-                      disabled={details.isVirtual || attrSaving}
-                      onChange={(e) => onToggleReadonly(e.target.checked)}
+                      disabled={details.isVirtual || attrSaving || isClosing}
+                      onChange={(e) => {
+                        if (!isClosing) onToggleReadonly(e.target.checked);
+                      }}
                     />
                     <span>Только для чтения</span>
                   </label>
@@ -269,7 +294,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                         <button
                           type="button"
                           className="exp-inline-link"
-                          onClick={onCancelSha256}
+                          disabled={isClosing}
+                          onClick={() => {
+                            if (!isClosing) onCancelSha256();
+                          }}
                         >
                           Отмена
                         </button>
@@ -277,7 +305,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                         <button
                           type="button"
                           className="exp-inline-link"
-                          onClick={() => onCopyText(resolvedSha.hash, 'SHA-256')}
+                          disabled={isClosing}
+                          onClick={() => {
+                            if (!isClosing) onCopyText(resolvedSha.hash, 'SHA-256');
+                          }}
                         >
                           Копировать
                         </button>
@@ -285,7 +316,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
                         <button
                           type="button"
                           className="exp-inline-link is-accent"
-                          onClick={() => onComputeSha256(singlePath)}
+                          disabled={isClosing}
+                          onClick={() => {
+                            if (!isClosing) onComputeSha256(singlePath);
+                          }}
                         >
                           Вычислить
                         </button>
@@ -313,9 +347,9 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
           <button
             type="button"
             className="exp-btn-subtle"
-            disabled={!details || details.isVirtual || details.paths.length === 0}
+            disabled={isClosing || !details || details.isVirtual || details.paths.length === 0}
             onClick={() => {
-              if (details && !details.isVirtual) {
+              if (!isClosing && details && !details.isVirtual) {
                 onOpenNativeProperties(details.paths);
               }
             }}
@@ -328,7 +362,10 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
             ref={closeBtnRef}
             type="button"
             className="exp-btn-subtle"
-            onClick={onClose}
+            disabled={isClosing}
+            onClick={() => {
+              if (!isClosing) onClose();
+            }}
           >
             Закрыть
           </button>

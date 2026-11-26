@@ -117,6 +117,7 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   ChargingBoltIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -152,7 +153,6 @@ import {
 } from '../Icons';
 import { ObsidianSlider } from '../ObsidianSlider';
 import {
-  UNIFIED_CONTEXT_MENU_WIDTH,
   UnifiedContextMenu,
   type UnifiedContextEntry,
 } from '../UnifiedContextMenu';
@@ -492,7 +492,7 @@ function useSpaceWidgetCards({
 
   // Audio switcher overflow, initial no-anim gate, drag coalescing & live WASAPI peaks
   const [devOverflowOpen, setDevOverflowOpen] = useState(false);
-  const devDropdownPresence = useAnimatedPresence(devOverflowOpen, 95);
+  const devDropdownPresence = useAnimatedPresence(devOverflowOpen, 110);
   const devRowRef = useRef<HTMLDivElement>(null);
   const [segReady, setSegReady] = useState(false);
   const [sliderAnimReady, setSliderAnimReady] = useState(false);
@@ -583,7 +583,7 @@ function useSpaceWidgetCards({
     };
   }, []);
 
-  // Dismiss audio output dropdown on outside pointerdown or Escape
+  // Dismiss audio output dropdown on outside pointerdown (Escape handled by UnifiedContextMenu)
   useEffect(() => {
     if (!devOverflowOpen) return;
     const onPointerDown = (e: MouseEvent) => {
@@ -591,17 +591,9 @@ function useSpaceWidgetCards({
         setDevOverflowOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setDevOverflowOpen(false);
-      }
-    };
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [devOverflowOpen]);
 
@@ -953,22 +945,31 @@ function useSpaceWidgetCards({
         )}
 
         {hasOverflow && devDropdownPresence.mounted && (
-          <div className="qs-dev-dropdown" data-phase={devDropdownPresence.phase}>
-            {allDevices.map((d, idx) => (
-              <button
-                key={d.id || `all-dev-${d.name}-${idx}`}
-                type="button"
-                className={`pp-row ${d.isDefault ? 'active' : ''}`}
-                onClick={() => switchOutput(d.id)}
-              >
-                <span className="pp-ic"><VolIcon /></span>
-                <div className="pp-meta">
-                  <div className="pp-name">{d.shortName}</div>
-                  <div className="pp-sub">{d.name}</div>
-                </div>
-              </button>
-            ))}
-          </div>
+          <UnifiedContextMenu
+            mode="floating"
+            phase={devDropdownPresence.phase}
+            keyboardEnabled={devOverflowOpen}
+            slidingTrack
+            className="qs-dev-dropdown"
+            ariaLabel="Устройства вывода звука"
+            resetKey={`start-dev-${allDevices.length}`}
+            initialFocusId={allDevices.find((d) => d.isDefault)?.id ?? allDevices[0]?.id ?? null}
+            onClose={() => setDevOverflowOpen(false)}
+            onClick={(e) => e.stopPropagation()}
+            entries={allDevices.map<UnifiedContextEntry>((d, idx) => ({
+              kind: 'item',
+              id: d.id || `all-dev-${d.name}-${idx}`,
+              label: d.name,
+              title: d.name,
+              active: d.isDefault,
+              checked: d.isDefault,
+              icon: d.isDefault ? <CheckIcon size={13} /> : <VolIcon className="ic14" />,
+              onSelect: () => {
+                if (!devOverflowOpen) return;
+                switchOutput(d.id);
+              },
+            }))}
+          />
         )}
       </div>
     );
@@ -3204,14 +3205,8 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
     (e: React.MouseEvent, entry: DisplayedGameEntry) => {
       e.preventDefault();
       e.stopPropagation();
-      const menuW = UNIFIED_CONTEXT_MENU_WIDTH;
-      const menuH = entry.featured ? 260 : 150;
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-      const x = Math.max(12, Math.min(e.clientX, vw - menuW - 12));
-      const y = Math.max(12, Math.min(e.clientY, vh - menuH - 12));
       setGameAddOpen(false);
-      setGameCtx({ x, y, entry });
+      setGameCtx({ x: e.clientX, y: e.clientY, entry });
     },
     [],
   );
@@ -3973,7 +3968,7 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
         )
       : null;
 
-  const panelClass = `space-panel space-layout${rapidSwitch ? ' rapid' : ''}${hasWidgets ? '' : ' no-widgets'}`;
+  const panelClass = `space-panel space-layout${rapidSwitch ? ' rapid' : ''}${spaceDir === 0 ? ' is-initial' : ''}${hasWidgets ? '' : ' no-widgets'}`;
   const panelStyle = { ['--space-dir' as string]: spaceDir } as React.CSSProperties;
 
   const renderSpaceActionButtons = () => (
@@ -4501,11 +4496,10 @@ export const StartSpaces: React.FC<StartSpacesProps> = ({
               phase={gameCtxPresence.phase}
               header={activeGameCtxSource.entry.name}
               entries={gameCtxEntries}
-              style={{
-                left: activeGameCtxSource.x,
-                top: activeGameCtxSource.y,
-                zIndex: 96,
-              }}
+              anchorX={activeGameCtxSource.x}
+              anchorY={activeGameCtxSource.y}
+              viewportMargin={12}
+              style={{ zIndex: 96 }}
               keyboardEnabled={Boolean(gameCtx)}
               onClose={() => setGameCtx(null)}
               onClick={(e) => e.stopPropagation()}

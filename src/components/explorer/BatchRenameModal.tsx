@@ -8,6 +8,7 @@ import {
   type BatchRenameOptions,
 } from '../../lib/explorerFileOpsLogic';
 import type { BatchRenamePair } from '../../lib/ipc';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
 import { CloseWindowIcon } from '../Icons';
 
@@ -16,6 +17,7 @@ export interface BatchRenameModalProps {
   existingSiblingNames: ReadonlyMap<string, ReadonlySet<string>> | ReadonlySet<string>;
   submitting: boolean;
   submitError: string | null;
+  phase?: PresencePhase;
   onSubmit: (pairs: BatchRenamePair[]) => void;
   onClose: () => void;
 }
@@ -37,33 +39,45 @@ export const BatchRenameModal: React.FC<BatchRenameModalProps> = ({
   existingSiblingNames,
   submitting,
   submitError,
+  phase = 'open',
   onSubmit,
   onClose,
 }) => {
   const [opts, setOpts] = useState<BatchRenameOptions>(DEFAULT_BATCH_RENAME_OPTIONS);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const wasClosingRef = useRef(false);
+  const isClosing = phase === 'closing' || phase === 'hidden';
+  const actionsDisabled = submitting || isClosing;
 
   useEffect(() => {
-    findInputRef.current?.focus();
-  }, []);
+    if (wasClosingRef.current && !isClosing) {
+      setOpts(DEFAULT_BATCH_RENAME_OPTIONS);
+    }
+    wasClosingRef.current = isClosing;
+    if (!isClosing) {
+      findInputRef.current?.focus();
+    }
+  }, [isClosing]);
 
   const plan = useMemo(
     () => computeBatchRenamePlan(entries, opts, existingSiblingNames),
     [entries, opts, existingSiblingNames],
   );
 
-  const canApply = !submitting && !plan.hasErrors && plan.validPairs.length > 0;
+  const canApply = !actionsDisabled && !plan.hasErrors && plan.validPairs.length > 0;
 
   return (
     <div
       className="exp-modal-backdrop"
+      data-phase={phase}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting) onClose();
+        if (e.target === e.currentTarget && !actionsDisabled) onClose();
       }}
     >
       <div
         className="exp-modal exp-modal-batch"
+        data-phase={phase}
         role="dialog"
         aria-modal="true"
         aria-labelledby="exp-batch-rename-title"
@@ -82,8 +96,10 @@ export const BatchRenameModal: React.FC<BatchRenameModalProps> = ({
             type="button"
             className="exp-mini-icon-btn"
             aria-label="Закрыть окно"
-            disabled={submitting}
-            onClick={onClose}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onClose();
+            }}
           >
             <CloseWindowIcon className="ic12" />
           </button>
@@ -310,8 +326,10 @@ export const BatchRenameModal: React.FC<BatchRenameModalProps> = ({
           <button
             type="button"
             className="exp-btn-subtle"
-            disabled={submitting}
-            onClick={onClose}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onClose();
+            }}
           >
             Отмена
           </button>
@@ -319,7 +337,9 @@ export const BatchRenameModal: React.FC<BatchRenameModalProps> = ({
             type="button"
             className="exp-btn-primary"
             disabled={!canApply}
-            onClick={() => onSubmit(plan.validPairs)}
+            onClick={() => {
+              if (canApply) onSubmit(plan.validPairs);
+            }}
           >
             {submitting
               ? 'Переименование…'

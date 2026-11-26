@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { CloseWindowIcon } from '../Icons';
 
 export type ProcessModalState =
@@ -20,6 +21,7 @@ export type ProcessModalState =
 export interface ProcessConfirmModalProps {
   modal: ProcessModalState;
   busy?: boolean;
+  phase?: PresencePhase;
   onCancel: () => void;
   onConfirmCritical: () => void;
   onEnableAdminPermanent: () => void;
@@ -29,19 +31,25 @@ export interface ProcessConfirmModalProps {
 export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
   modal,
   busy = false,
+  phase = 'open',
   onCancel,
   onConfirmCritical,
   onEnableAdminPermanent,
   onRunAdminOnce,
 }) => {
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const isClosing = phase === 'closing' || phase === 'hidden';
+  const actionsDisabled = busy || isClosing;
 
   // Always place initial focus on "Отмена" (`file-dialog-modal` safety guard)
   useEffect(() => {
-    cancelBtnRef.current?.focus();
-  }, [modal]);
+    if (!isClosing) {
+      cancelBtnRef.current?.focus();
+    }
+  }, [modal, isClosing]);
 
   useEffect(() => {
+    if (isClosing) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -53,20 +61,22 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [busy, onCancel]);
+  }, [busy, isClosing, onCancel]);
 
   return (
     <div
       className="tm-modal-backdrop"
+      data-phase={phase}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) {
+        if (e.target === e.currentTarget && !actionsDisabled) {
           onCancel();
         }
       }}
     >
       <div
         className="tm-modal file-dialog-modal"
+        data-phase={phase}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="tmModalTitle"
@@ -89,8 +99,10 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
             type="button"
             className="tm-drawer-close"
             aria-label="Закрыть диалог"
-            disabled={busy}
-            onClick={onCancel}
+            disabled={actionsDisabled}
+            onClick={() => {
+              if (!actionsDisabled) onCancel();
+            }}
           >
             <CloseWindowIcon className="ic12" />
           </button>
@@ -138,16 +150,20 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
               ref={cancelBtnRef}
               type="button"
               className="tm-btn"
-              disabled={busy}
-              onClick={onCancel}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onCancel();
+              }}
             >
               Отмена
             </button>
             <button
               type="button"
               className="tm-btn tm-btn-danger"
-              disabled={busy}
-              onClick={onConfirmCritical}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onConfirmCritical();
+              }}
             >
               Всё равно выполнить
             </button>
@@ -158,8 +174,10 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
               type="button"
               className="tm-btn tm-btn-primary"
               style={{ width: '100%' }}
-              disabled={busy}
-              onClick={onEnableAdminPermanent}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onEnableAdminPermanent();
+              }}
             >
               Включить режим администратора (один раз)
             </button>
@@ -167,8 +185,10 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
               type="button"
               className="tm-btn"
               style={{ width: '100%' }}
-              disabled={busy}
-              onClick={onRunAdminOnce}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onRunAdminOnce();
+              }}
             >
               Выполнить разово от имени администратора
             </button>
@@ -177,8 +197,10 @@ export const ProcessConfirmModal: React.FC<ProcessConfirmModalProps> = ({
               type="button"
               className="tm-btn tm-btn-subtle"
               style={{ width: '100%' }}
-              disabled={busy}
-              onClick={onCancel}
+              disabled={actionsDisabled}
+              onClick={() => {
+                if (!actionsDisabled) onCancel();
+              }}
             >
               Отмена
             </button>

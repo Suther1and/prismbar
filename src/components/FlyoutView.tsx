@@ -349,6 +349,7 @@ export const FlyoutView: React.FC = () => {
   const previewMonitorRef = useRef<'primary' | 'secondary' | undefined>(undefined);
   const trayCtxItemRef = useRef<TrayAppItem | null>(null);
   const devMenuOpenRef = useRef<boolean>(false);
+  const weatherRef = useRef<WeatherSnapshot | null>(null);
   const weatherCityOpenRef = useRef<boolean>(false);
   const weatherCitySearchSeqRef = useRef<number>(0);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -371,10 +372,12 @@ export const FlyoutView: React.FC = () => {
   previewGroupKeyRef.current = previewGroupKey;
   trayCtxItemRef.current = trayCtxItem;
   devMenuOpenRef.current = devMenuOpen;
+  weatherRef.current = weather;
   weatherCityOpenRef.current = weatherCityOpen;
 
-  const trayCtxPresence = useAnimatedPresence(Boolean(trayCtxItem), 95);
-  const devMenuPresence = useAnimatedPresence(devMenuOpen, 95);
+  const trayCtxPresence = useAnimatedPresence(Boolean(trayCtxItem), 110);
+  const devMenuPresence = useAnimatedPresence(devMenuOpen, 110);
+  const weatherCityPresence = useAnimatedPresence(weatherCityOpen, 115);
 
   const clearPreviewCloseTimers = useCallback(() => {
     previewCloseTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -547,7 +550,11 @@ export const FlyoutView: React.FC = () => {
           setWeatherCityQuery('');
           setWeatherCityResults([]);
           setWeatherCityError(null);
-          setWeatherLoading(true);
+          // Avoid immediate `.spinning` icon twitch when cached weather data is already present
+          const hasCachedWeather = Boolean(weatherRef.current?.available);
+          if (!hasCachedWeather) {
+            setWeatherLoading(true);
+          }
           ipc<TestBarConfig>('get_config')
             .then((next) => setConfig((prev) => applyConfigUpdate(prev, next)))
             .catch(() => {});
@@ -746,7 +753,7 @@ export const FlyoutView: React.FC = () => {
                 ],
                 {
                   duration: exitMotion.durationMs,
-                  easing: 'cubic-bezier(0.4, 0, 1, 1)',
+                  easing: 'cubic-bezier(0.23, 1, 0.32, 1)',
                   fill: 'forwards',
                 },
               );
@@ -1235,6 +1242,8 @@ export const FlyoutView: React.FC = () => {
   // Auto-fit flyout height for dynamic post-open content (Jump List, audio sessions, media strip, alerts, weather, battery)
   useEffect(() => {
     if (!req || isClosing || anim.phase === 'closed' || !jumpListReady) return;
+    // Defer non-urgent Weather flyout height resizes until entrance settles to prevent mid-spring icon jitter
+    if (req.kind === 'weather' && !enterReady) return;
     const needsAutoHeight =
       isAppContextKind(req.kind) ||
       isBarContextKind(req.kind) ||
@@ -1290,6 +1299,8 @@ export const FlyoutView: React.FC = () => {
     weather?.daily.length,
     weather?.stale,
     weatherCityOpen,
+    weatherCityPresence.mounted,
+    enterReady,
     weatherCityResults.length,
     weatherCitySearching,
     weatherCityError,
@@ -1949,24 +1960,31 @@ export const FlyoutView: React.FC = () => {
               </div>
 
               {devMenuPresence.mounted && overflowDevs.length > 0 && (
-                <div
+                <UnifiedContextMenu
+                  mode="embedded"
+                  phase={devMenuPresence.phase}
+                  keyboardEnabled={devMenuOpen}
+                  slidingTrack
                   className="qs-dev-list-inflow"
-                  data-phase={devMenuPresence.phase}
+                  ariaLabel="Устройства вывода звука"
+                  resetKey={`flyout-dev-${allDevs.length}`}
+                  initialFocusId={allDevs.find((d) => d.isDefault)?.id ?? allDevs[0]?.id ?? null}
+                  onClose={() => setDevMenuOpen(false)}
                   onClick={(e) => e.stopPropagation()}
-                >
-                  {allDevs.map((d, idx) => (
-                    <button
-                      key={d.id || `all-dev-${d.name}-${idx}`}
-                      type="button"
-                      className={`ctx-item ${d.isDefault ? 'focused' : ''}`}
-                      title={d.name}
-                      onClick={() => selectOutputDevice(d.id)}
-                    >
-                      {d.isDefault ? <CheckIcon size={13} /> : <VolIcon className="ic14" />}
-                      <span className="ctx-item-label">{d.name}</span>
-                    </button>
-                  ))}
-                </div>
+                  entries={allDevs.map<UnifiedContextEntry>((d, idx) => ({
+                    kind: 'item',
+                    id: d.id || `all-dev-${d.name}-${idx}`,
+                    label: d.name,
+                    title: d.name,
+                    active: d.isDefault,
+                    checked: d.isDefault,
+                    icon: d.isDefault ? <CheckIcon size={13} /> : <VolIcon className="ic14" />,
+                    onSelect: () => {
+                      if (!devMenuOpen) return;
+                      selectOutputDevice(d.id);
+                    },
+                  }))}
+                />
               )}
             </>
           )}
@@ -2262,6 +2280,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     const selectWeatherCity = (opt: WeatherCityOption) => {
+      if (!weatherCityOpen) return;
       setWeatherCityError(null);
       setWeatherCityOpen(false);
       setWeatherLoading(true);
@@ -2285,6 +2304,7 @@ export const FlyoutView: React.FC = () => {
     };
 
     const resetWeatherToAuto = () => {
+      if (!weatherCityOpen) return;
       setWeatherCityError(null);
       setWeatherCityOpen(false);
       setWeatherLoading(true);
@@ -2343,14 +2363,26 @@ export const FlyoutView: React.FC = () => {
             </div>
           </div>
 
-          {weatherCityOpen && (
-            <div className="weather-city-drawer">
+          {weatherCityPresence.mounted && (() => {
+            const weatherDrawerClosing =
+              !weatherCityOpen ||
+              weatherCityPresence.phase === 'closing' ||
+              weatherCityPresence.phase === 'hidden';
+            return (
+            <div
+              className="weather-city-drawer"
+              data-phase={weatherCityPresence.phase}
+              inert={weatherDrawerClosing || undefined}
+            >
               <div className="weather-city-search-row">
                 <input
                   type="text"
                   className="weather-city-input"
                   value={weatherCityQuery}
-                  onChange={(e) => setWeatherCityQuery(e.target.value)}
+                  disabled={weatherDrawerClosing}
+                  onChange={(e) => {
+                    if (!weatherDrawerClosing) setWeatherCityQuery(e.target.value);
+                  }}
                   placeholder="Поиск города…"
                   aria-label="Поиск города"
                   autoFocus
@@ -2358,6 +2390,7 @@ export const FlyoutView: React.FC = () => {
                 <button
                   type="button"
                   className={`weather-auto-btn ${isAutoLocation ? 'active' : ''}`}
+                  disabled={weatherDrawerClosing}
                   onClick={resetWeatherToAuto}
                 >
                   Авто
@@ -2390,6 +2423,7 @@ export const FlyoutView: React.FC = () => {
                         key={`${opt.name}-${opt.lat}-${opt.lon}-${idx}`}
                         type="button"
                         className="weather-city-opt"
+                        disabled={weatherDrawerClosing}
                         onClick={() => selectWeatherCity(opt)}
                       >
                         <span className="weather-city-opt-name">{opt.name}</span>
@@ -2400,7 +2434,8 @@ export const FlyoutView: React.FC = () => {
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {weather?.available ? (
             <>

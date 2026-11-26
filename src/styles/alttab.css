@@ -195,9 +195,7 @@
   gap: 8px;
   cursor: pointer;
   outline: none;
-  transition:
-    border-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
-    background-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out);
+  transition: none;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
@@ -242,10 +240,15 @@
   opacity: 0;
   z-index: 3;
   transition:
-    opacity calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
-    background-color calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
-    color calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
-    border-color calc(120ms * var(--motion-duration-scale, 1)) var(--k-ease-out);
+    opacity var(--dur-micro) var(--k-ease-out),
+    background-color var(--dur-micro) var(--k-ease-out),
+    color var(--dur-micro) var(--k-ease-out),
+    border-color var(--dur-micro) var(--k-ease-out),
+    transform var(--dur-press) var(--k-ease-out);
+}
+
+.alttab-close-btn:active {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .alttab-card:hover .alttab-close-btn,
@@ -472,9 +475,7 @@
   gap: 10px;
   cursor: pointer;
   outline: none;
-  transition:
-    border-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out),
-    background-color calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out);
+  transition: none;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }

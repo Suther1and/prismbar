@@ -43,9 +43,9 @@
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
   transition:
-    opacity calc(140ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform calc(180ms * var(--motion-duration-scale, 1)) var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
-  animation: osdEnterBottom calc(180ms * var(--motion-duration-scale, 1))
+    opacity var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-panel) var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
+  animation: osdEnterBottom var(--dur-panel)
     var(--k-ease-spring, cubic-bezier(0.16, 1, 0.3, 1)) both;
 }
 
@@ -58,8 +58,8 @@
   opacity: 0;
   transform: translate3d(0, 5px, 0) scale(0.98);
   transition:
-    opacity calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform calc(130ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .osd-capsule[data-edge="top"][data-phase="exiting"] {
@@ -132,8 +132,8 @@
   transform-origin: left center;
   will-change: transform;
   transition:
-    transform calc(135ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-    background-color calc(135ms * var(--motion-duration-scale, 1)) ease;
+    transform var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color var(--dur-micro) var(--ease-out);
 }
 
 .osd-bar-fill.is-muted {

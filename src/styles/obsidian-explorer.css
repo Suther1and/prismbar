@@ -685,6 +685,17 @@
   opacity: 0.48;
 }
 
+@keyframes expTabIn {
+  from {
+    opacity: 0;
+    transform: translate3d(-6px, 0, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
 .exp-tab {
   position: relative;
   overflow: hidden;
@@ -704,7 +715,16 @@
   justify-content: space-between;
   gap: 6px;
   cursor: pointer;
-  transition: background-color 135ms var(--k-ease-out), border-color 135ms var(--k-ease-out), color 135ms var(--k-ease-out);
+  animation: expTabIn var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) backwards;
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-tab:active {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .exp-tab:hover {
@@ -877,7 +897,15 @@
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 135ms var(--k-ease-out), color 135ms var(--k-ease-out), border-color 135ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-icon-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .exp-icon-btn:hover:not(:disabled) {
@@ -1398,7 +1426,15 @@
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 135ms var(--k-ease-out), border-color 135ms var(--k-ease-out), color 135ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-btn-subtle:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .exp-btn-subtle:hover {
@@ -1420,7 +1456,7 @@
   color: var(--ink-muted, #9494a3);
 }
 
-/* Popovers (⋯ overflow & breadcrumb subfolder dropdown) */
+/* Popovers (Search Filter & Favorites Customizer) */
 .exp-popover {
   position: fixed;
   min-width: 236px;
@@ -1436,6 +1472,40 @@
   flex-direction: column;
   gap: 2px;
   z-index: 85;
+  transform-origin: top left;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.exp-popover[data-phase="entering"],
+.exp-popover[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, -5px, 0) scale(0.965);
+  transition: none;
+}
+
+.exp-popover[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-popover[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, -4px, 0) scale(0.975);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.ucm-floating.exp-ucm-popover {
+  width: auto;
+  min-width: 236px;
+  max-width: 310px;
+  z-index: 95;
 }
 
 .exp-popover-item {
@@ -1506,8 +1576,20 @@
   background: transparent;
 }
 
+@keyframes expDualPaneIn {
+  from {
+    opacity: 0.25;
+    transform: translate3d(12px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .exp-pane + .exp-pane {
   border-left: 1px solid var(--border-hairline, rgba(244, 244, 246, 0.075));
+  animation: expDualPaneIn var(--dur-panel) var(--ease-spring, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
 }
 
 .exp-pane-indicator {
@@ -2115,6 +2197,32 @@ body.exp-col-resizing * {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.exp-toast[data-phase="entering"],
+.exp-toast[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.97);
+  transition: none;
+}
+
+.exp-toast[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-toast[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.98);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 /* ======================== WORK BODY: PANES + COLLAPSIBLE 292PX INSPECTOR ======================== */
@@ -2394,6 +2502,32 @@ body.exp-col-resizing * {
   gap: 12px;
   overflow-y: auto;
   overflow-x: hidden;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.exp-inspector[data-phase="entering"],
+.exp-inspector[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(16px, 0, 0);
+  transition: none;
+}
+
+.exp-inspector[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    transform var(--dur-panel) var(--k-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+}
+
+.exp-inspector[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(12px, 0, 0);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-insp-head {
@@ -2730,7 +2864,15 @@ body.exp-col-resizing * {
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background-color 135ms var(--k-ease-out), border-color 135ms var(--k-ease-out), color 135ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-btn-create:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .exp-btn-create:hover:not(:disabled),
@@ -2761,12 +2903,20 @@ body.exp-col-resizing * {
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 120ms var(--k-ease-out), border-color 120ms var(--k-ease-out), opacity 120ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-btn-primary:hover:not(:disabled) {
   background: var(--accent-btn-hover, #a63a13);
   border-color: var(--accent-btn-hover, #a63a13);
+}
+
+.exp-btn-primary:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .exp-btn-primary:disabled {
@@ -2790,12 +2940,20 @@ body.exp-col-resizing * {
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 120ms var(--k-ease-out), border-color 120ms var(--k-ease-out), opacity 120ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-btn-danger:hover:not(:disabled) {
   background: #9e2828;
   border-color: #9e2828;
+}
+
+.exp-btn-danger:active:not(:disabled) {
+  transform: scale(var(--press-scale-btn, 0.97));
 }
 
 .exp-btn-danger:disabled {
@@ -2963,6 +3121,32 @@ body.exp-col-resizing * {
   flex-direction: column;
   gap: 8px;
   z-index: 92;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.exp-progress-card[data-phase="entering"],
+.exp-progress-card[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 12px, 0) scale(0.97);
+  transition: none;
+}
+
+.exp-progress-card[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-progress-card[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.98);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-progress-card.has-conflict {
@@ -3124,6 +3308,23 @@ body.exp-col-resizing * {
   padding: 18px;
 }
 
+.exp-modal-backdrop[data-phase="entering"],
+.exp-modal-backdrop[data-phase="hidden"] {
+  opacity: 0;
+  transition: none;
+}
+
+.exp-modal-backdrop[data-phase="open"] {
+  opacity: 1;
+  transition: opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-modal-backdrop[data-phase="closing"] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
 .exp-modal {
   width: 100%;
   max-height: calc(100vh - 36px);
@@ -3135,6 +3336,32 @@ body.exp-col-resizing * {
   flex-direction: column;
   overflow: hidden;
   color: var(--ink-primary, #f4f4f6);
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.exp-modal[data-phase="entering"],
+.exp-modal[data-phase="hidden"] {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.97);
+  transition: none;
+}
+
+.exp-modal[data-phase="open"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-sheet) var(--ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.exp-modal[data-phase="closing"] {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.98);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-modal-batch {
@@ -3472,6 +3699,7 @@ body.exp-col-resizing * {
 .exp-ctx-menu {
   position: fixed;
   z-index: 98;
+  width: auto;
   min-width: 268px;
   max-width: 340px;
   max-height: calc(100vh - 52px);
@@ -3484,9 +3712,7 @@ body.exp-col-resizing * {
     0 0 0 1px rgba(255, 255, 255, 0.04);
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-gutter: stable;
+  overflow: hidden;
   outline: none;
   color: var(--ink-primary, #f4f4f6);
   user-select: none;
@@ -3787,15 +4013,20 @@ body.exp-col-resizing * {
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background-color 135ms var(--k-ease-out),
-    border-color 135ms var(--k-ease-out),
-    color 135ms var(--k-ease-out);
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-btn-quicklook:hover:not(:disabled) {
   background: var(--bg-surface-2, #1f1f26);
   border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
   color: var(--ink-primary, #f4f4f6);
+}
+
+.exp-btn-quicklook:active:not(:disabled) {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .exp-btn-quicklook.is-active {
@@ -3843,7 +4074,27 @@ body.exp-col-resizing * {
   align-items: center;
   justify-content: center;
   padding: 12px;
-  animation: expQlBackdropIn 140ms var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
+}
+
+.exp-ql-backdrop:not([data-phase]) {
+  animation: expQlBackdropIn calc(140ms * var(--motion-duration-scale, 1)) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
+}
+
+.exp-ql-backdrop[data-phase="entering"],
+.exp-ql-backdrop[data-phase="hidden"] {
+  opacity: 0;
+  transition: none;
+}
+
+.exp-ql-backdrop[data-phase="open"] {
+  opacity: 1;
+  transition: opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.exp-ql-backdrop[data-phase="closing"] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-ql-stage {
@@ -3869,15 +4120,20 @@ body.exp-col-resizing * {
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background-color 135ms var(--k-ease-out),
-    border-color 135ms var(--k-ease-out),
-    color 135ms var(--k-ease-out),
-    opacity 135ms var(--k-ease-out);
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-ql-nav-btn:hover:not(:disabled) {
   background: var(--bg-surface-3, #282831);
   border-color: var(--accent-border, rgba(217, 88, 38, 0.36));
+}
+
+.exp-ql-nav-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-icon, 0.92));
 }
 
 .exp-ql-nav-btn:focus-visible {
@@ -3905,7 +4161,36 @@ body.exp-col-resizing * {
   outline: none;
   color: var(--ink-primary, #f4f4f6);
   transform-origin: center 60%;
-  animation: expQlScaleIn 240ms var(--ease-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.exp-ql-card:not([data-phase]) {
+  animation: expQlScaleIn calc(240ms * var(--motion-duration-scale, 1)) var(--ease-spring, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+.exp-ql-card[data-phase="entering"],
+.exp-ql-card[data-phase="hidden"] {
+  opacity: 0;
+  transform: perspective(1100px) rotateX(-5deg) translate3d(0, 12px, 0) scale(0.96);
+  transition: none;
+}
+
+.exp-ql-card[data-phase="open"] {
+  opacity: 1;
+  transform: perspective(1100px) rotateX(0deg) translate3d(0, 0, 0) scale(1);
+  transition:
+    opacity var(--dur-panel) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform calc(240ms * var(--motion-duration-scale, 1)) var(--ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.exp-ql-card[data-phase="closing"] {
+  opacity: 0;
+  transform: perspective(1100px) rotateX(2deg) translate3d(0, 8px, 0) scale(0.975);
+  pointer-events: none;
+  transition:
+    opacity var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-exit) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-ql-head {
@@ -5290,12 +5575,19 @@ body.exp-col-resizing * {
   gap: 11px;
   min-width: 0;
   overflow: hidden;
-  transition: background-color 135ms var(--k-ease-out), border-color 135ms var(--k-ease-out);
+  transition:
+    background-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color var(--dur-micro) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform var(--dur-press) var(--k-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
 .exp-hub-folder-card:hover {
   background: var(--bg-surface-2, #1f1f26);
   border-color: var(--border-strong, rgba(244, 244, 246, 0.155));
+}
+
+.exp-hub-folder-card:active {
+  transform: scale(var(--press-scale-card, 0.985));
 }
 
 .exp-hub-folder-wrap.has-tag-color .exp-hub-folder-card {
