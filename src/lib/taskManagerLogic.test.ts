@@ -18,6 +18,7 @@ import {
 } from '../components/taskmanager/taskManagerIcons';
 import {
   buildPerformanceChartSeries,
+  buildProcessColumnTotals,
   buildProcessRows,
   buildTelemetryStripCells,
   buildTopConsumersForSubsystem,
@@ -50,6 +51,7 @@ import {
   formatPortsSummary,
   formatPriorityLabelRu,
   formatProcessActionErrorRu,
+  formatProcessGpuPctRu,
   formatProcessNetRu,
   formatRamPairRu,
   formatScanPhaseRu,
@@ -1663,5 +1665,127 @@ describe('Story 3.6 — Epic 3 Obsidian Task Manager & Helper cleanup contracts'
     expect(libSrc).toContain('async fn run_task_manager_modal_picker');
     expect(libSrc).toContain('run_task_manager_modal_picker(app, move || locks_startup::pick_lock_target_dialog(&kind))');
     expect(libSrc).toContain('run_task_manager_modal_picker(app, locks_startup::pick_startup_program_dialog)');
+  });
+
+  it('computes live Task Manager process column totals, uniform GPU %, and disconnected-registered reconnect CTA', () => {
+    // 1. Null telemetry falls back honestly to — across all 5 resource columns
+    const emptyTotals = buildProcessColumnTotals(null);
+    expect(emptyTotals.cpu.value).toBe('—');
+    expect(emptyTotals.ram.value).toBe('—');
+    expect(emptyTotals.gpu.value).toBe('—');
+    expect(emptyTotals.disk.value).toBe('—');
+    expect(emptyTotals.net.value).toBe('—');
+
+    // 2. Loaded telemetry populates values, tooltips, and semantic warn/danger tones
+    const snap = createMockUnifiedTelemetry(true);
+    const liveTotals = buildProcessColumnTotals(snap);
+    expect(liveTotals.cpu.value).toBe('28%');
+    expect(liveTotals.cpu.tone).toBe('normal');
+    expect(liveTotals.ram.value).toBe('29%');
+    expect(liveTotals.ram.tooltip).toContain('18.4 / 64 ГБ');
+    expect(liveTotals.gpu.value).toBe('19%');
+    expect(liveTotals.gpu.tooltip).toContain('RTX 4080');
+    expect(liveTotals.disk.value).toContain('МБ/с');
+    expect(liveTotals.net.value).toContain('Мбит/с');
+
+    // High load >=70% warn and >=88% danger + unavailable GPU + offline network
+    const stressed = {
+      ...snap,
+      cpuPct: 74,
+      ramPct: 91,
+      gpuAvailable: false,
+      gpus: [],
+      disks: [{ ...snap.disks[0], activePct: 90 }],
+      network: { ...snap.network, online: false, rxBytesPerSec: 0, txBytesPerSec: 0 },
+    };
+    const stressTotals = buildProcessColumnTotals(stressed);
+    expect(stressTotals.cpu.tone).toBe('warn');
+    expect(stressTotals.ram.tone).toBe('danger');
+    expect(stressTotals.gpu.value).toBe('—');
+    expect(stressTotals.disk.tone).toBe('danger');
+    expect(stressTotals.net.value).toBe('—');
+    expect(stressTotals.net.tone).toBe('warn');
+
+    // Full-duplex per-direction utilization: 450 Mbps RX + 450 Mbps TX on 1 Gbps must stay normal
+    const fullDuplexMid = buildProcessColumnTotals({
+      ...snap,
+      network: {
+        ...snap.network,
+        online: true,
+        linkSpeedBps: 1_000_000_000,
+        rxBytesPerSec: 56_250_000, // 450 Mbps
+        txBytesPerSec: 56_250_000, // 450 Mbps
+      },
+    });
+    expect(fullDuplexMid.net.tone).toBe('normal');
+
+    const singleDirWarn = buildProcessColumnTotals({
+      ...snap,
+      network: {
+        ...snap.network,
+        online: true,
+        linkSpeedBps: 1_000_000_000,
+        rxBytesPerSec: 93_750_000, // 750 Mbps
+        txBytesPerSec: 12_500_000, // 100 Mbps
+      },
+    });
+    expect(singleDirWarn.net.tone).toBe('warn');
+
+    const singleDirDanger = buildProcessColumnTotals({
+      ...snap,
+      network: {
+        ...snap.network,
+        online: true,
+        linkSpeedBps: 1_000_000_000,
+        rxBytesPerSec: 1_250_000, // 10 Mbps
+        txBytesPerSec: 115_000_000, // 920 Mbps
+      },
+    });
+    expect(singleDirDanger.net.tone).toBe('danger');
+
+    // 3. GPU % column strictly formats percentages (never mixes МБ VRAM into % column)
+    expect(formatProcessGpuPctRu(0)).toBe('0.0%');
+    expect(formatProcessGpuPctRu(null)).toBe('0.0%');
+    expect(formatProcessGpuPctRu(Number.NaN)).toBe('0.0%');
+    expect(formatProcessGpuPctRu(-2)).toBe('0.0%');
+    expect(formatProcessGpuPctRu(3.0)).toBe('3.0%');
+    expect(formatProcessGpuPctRu(14.04)).toBe('14.0%');
+    expect(formatProcessGpuPctRu(125)).toBe('100.0%');
+
+    // 4. Disconnected-registered helper exposes inline Reconnect action & aligned copy
+    const discReg = createMockHelperStatus('disconnected_registered');
+    expect(discReg.connected).toBe(false);
+    expect(discReg.taskRegistered).toBe(true);
+    const discVm = deriveHelperViewModel(discReg);
+    expect(discVm.showReconnectButton).toBe(true);
+    expect(discVm.sidebarSubtitle).toContain('Переподключить');
+    expect(deriveHelperViewModel(createMockHelperStatus('non_admin')).showReconnectButton).toBe(false);
+    expect(deriveHelperViewModel(createMockHelperStatus('admin_scheduled')).showReconnectButton).toBe(false);
+
+    // 5. SSR TaskManagerView renders two-line column totals, uniform GPU % cells, and collapsed 1-click reconnect
+    const tmHtml = renderToStaticMarkup(React.createElement(TaskManagerView));
+    expect(tmHtml).toContain('data-col-total="cpu"');
+    expect(tmHtml).toContain('data-col-total="ram"');
+    expect(tmHtml).toContain('data-col-total="gpu"');
+    expect(tmHtml).toContain('data-col-total="disk"');
+    expect(tmHtml).toContain('data-col-total="net"');
+    expect(tmHtml).toContain('--tm-sb-w');
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = {
+        location: { search: '?mockCollapsed=1&mockHelper=disconnected_registered' },
+      };
+      const collapsedHtml = renderToStaticMarkup(React.createElement(TaskManagerView));
+      expect(collapsedHtml).toContain('tm-helper-collapsed-reconnect');
+      expect(collapsedHtml).toContain('data-helper-inline-reconnect="true"');
+      expect(collapsedHtml).toContain('aria-label="Переподключить помощник"');
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });

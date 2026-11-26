@@ -51,6 +51,7 @@ import {
   validateWindowsFilenameClient,
 } from './explorerFileOpsLogic';
 
+export const VIRTUAL_NEWTAB_URI = 'explorer://newtab';
 export const VIRTUAL_RECENT_URI = 'explorer://recent';
 export const VIRTUAL_TRASH_URI = 'explorer://trash';
 export const VIRTUAL_NETWORK_URI = 'explorer://network';
@@ -160,6 +161,11 @@ export function makeTagLocation(tagId: string): string {
   return `${VIRTUAL_TAG_PREFIX}${tagId.trim().toLowerCase()}`;
 }
 
+export function isNewTabLocation(path: string | null | undefined): boolean {
+  if (!path) return false;
+  return path.trim().toLowerCase().replace(/\/+$/, '') === VIRTUAL_NEWTAB_URI;
+}
+
 export function isVirtualLocation(path: string | null | undefined): boolean {
   if (!path) return false;
   const low = path.trim().toLowerCase();
@@ -187,6 +193,7 @@ export function deriveTabLabel(path: string, tagDefs?: readonly ExplorerTagDef[]
     return found ? `Тег: ${found.label}` : 'Тег';
   }
   const low = trimmed.toLowerCase().replace(/\/+$/, '');
+  if (low === VIRTUAL_NEWTAB_URI) return 'Новая вкладка';
   if (low === VIRTUAL_RECENT_URI) return 'Недавние';
   if (low === VIRTUAL_TRASH_URI) return 'Корзина';
   if (low === VIRTUAL_NETWORK_URI) return 'Сеть';
@@ -198,6 +205,450 @@ export function deriveTabLabel(path: string, tagDefs?: readonly ExplorerTagDef[]
   }
   const parts = normalized.split('\\').filter(Boolean);
   return parts[parts.length - 1] || trimmed;
+}
+
+export type ExplorerTabIconKind =
+  | 'newtab'
+  | 'desktop'
+  | 'downloads'
+  | 'documents'
+  | 'pictures'
+  | 'music'
+  | 'videos'
+  | 'home'
+  | 'drive'
+  | 'recent'
+  | 'trash'
+  | 'network'
+  | 'tag'
+  | 'folder';
+
+export interface ExplorerTabDisplay {
+  label: string;
+  iconKind: ExplorerTabIconKind;
+  customIconId?: string;
+  tagColor?: string;
+  tagColors: string[];
+  tooltip: string;
+  isNewTab: boolean;
+}
+
+export interface ResolveExplorerTabDisplayInput {
+  path: string;
+  quickRoots?: readonly QuickRoot[];
+  drives?: readonly DriveEntry[];
+  favorites?: readonly ExplorerFavorite[];
+  tagDefs?: readonly ExplorerTagDef[];
+  tagDefsMap?: ReadonlyMap<string, ExplorerTagDef>;
+  fileTags?: Record<string, string[]>;
+}
+
+const KNOWN_USER_SUBFOLDER_DISPLAY: Record<
+  string,
+  { label: string; iconKind: ExplorerTabIconKind }
+> = {
+  desktop: { label: 'Рабочий стол', iconKind: 'desktop' },
+  downloads: { label: 'Загрузки', iconKind: 'downloads' },
+  documents: { label: 'Документы', iconKind: 'documents' },
+  pictures: { label: 'Изображения', iconKind: 'pictures' },
+  music: { label: 'Музыка', iconKind: 'music' },
+  videos: { label: 'Видео', iconKind: 'videos' },
+};
+
+function mapQuickRootKindToTabDisplay(
+  kind: string | null | undefined,
+  fallbackLabel?: string,
+): { label: string; iconKind: ExplorerTabIconKind } | null {
+  switch (kind?.trim().toLowerCase()) {
+    case 'desktop':
+      return { label: fallbackLabel?.trim() || 'Рабочий стол', iconKind: 'desktop' };
+    case 'downloads':
+      return { label: fallbackLabel?.trim() || 'Загрузки', iconKind: 'downloads' };
+    case 'documents':
+      return { label: fallbackLabel?.trim() || 'Документы', iconKind: 'documents' };
+    case 'pictures':
+      return { label: fallbackLabel?.trim() || 'Изображения', iconKind: 'pictures' };
+    case 'music':
+      return { label: fallbackLabel?.trim() || 'Музыка', iconKind: 'music' };
+    case 'videos':
+      return { label: fallbackLabel?.trim() || 'Видео', iconKind: 'videos' };
+    case 'home':
+      return { label: 'Профиль', iconKind: 'home' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Resolves rich display metadata for an Explorer tab or Smart Hub card:
+ * localized Russian name, crisp outline icon kind, tag/favorite accent colors, and tooltip.
+ */
+export function resolveExplorerTabDisplay(
+  input: ResolveExplorerTabDisplayInput,
+): ExplorerTabDisplay {
+  const trimmed = (input.path ?? '').trim();
+  const defsList = input.tagDefs ?? DEFAULT_EXPLORER_TAGS;
+  const defsMap =
+    input.tagDefsMap ?? new Map<string, ExplorerTagDef>(defsList.map((t) => [t.id, t]));
+
+  if (isNewTabLocation(trimmed)) {
+    return {
+      label: 'Новая вкладка',
+      iconKind: 'newtab',
+      tagColors: [],
+      tooltip: 'Новая вкладка',
+      isNewTab: true,
+    };
+  }
+
+  const tagId = getTagIdFromLocation(trimmed);
+  if (tagId) {
+    const found = defsMap.get(tagId) ?? defsList.find((t) => t.id === tagId);
+    const label = found ? `Тег: ${found.label}` : 'Тег';
+    return {
+      label,
+      iconKind: 'tag',
+      tagColor: found?.color,
+      tagColors: found?.color ? [found.color] : [],
+      tooltip: label,
+      isNewTab: false,
+    };
+  }
+
+  const low = trimmed.toLowerCase().replace(/\/+$/, '');
+  if (low === VIRTUAL_RECENT_URI) {
+    return {
+      label: 'Недавние',
+      iconKind: 'recent',
+      tagColors: [],
+      tooltip: 'Недавние файлы',
+      isNewTab: false,
+    };
+  }
+  if (low === VIRTUAL_TRASH_URI) {
+    return {
+      label: 'Корзина',
+      iconKind: 'trash',
+      tagColors: [],
+      tooltip: 'Корзина',
+      isNewTab: false,
+    };
+  }
+  if (low === VIRTUAL_NETWORK_URI) {
+    return {
+      label: 'Сеть',
+      iconKind: 'network',
+      tagColors: [],
+      tooltip: 'Сеть',
+      isNewTab: false,
+    };
+  }
+
+  if (!trimmed) {
+    return {
+      label: 'Проводник',
+      iconKind: 'folder',
+      tagColors: [],
+      tooltip: 'Проводник',
+      isNewTab: false,
+    };
+  }
+
+  const normKey = normalizeLocationKey(trimmed);
+  const tagIds = getTagsForPath(input.fileTags, trimmed);
+  const tagColors: string[] = [];
+  for (const id of tagIds) {
+    const c = defsMap.get(id)?.color;
+    if (c && !tagColors.includes(c)) tagColors.push(c);
+  }
+  const matchedFavorite = input.favorites?.find((f) => normalizeLocationKey(f.path) === normKey);
+  const resolvedTagColor =
+    resolveFolderTagColor(tagIds, defsMap) ?? matchedFavorite?.color ?? undefined;
+  const effectiveColors =
+    tagColors.length > 0 ? tagColors : resolvedTagColor ? [resolvedTagColor] : [];
+
+  const normalized = trimmed.replace(/\//g, '\\');
+  if (/^[a-zA-Z]:\\?$/.test(normalized)) {
+    const letter = `${normalized[0].toUpperCase()}:`;
+    const canonicalDrivePath = `${letter}\\`;
+    const matchedDrive = input.drives?.find(
+      (d) =>
+        d.letter.trim().toUpperCase() === letter ||
+        normalizeLocationKey(d.path) === normalizeLocationKey(canonicalDrivePath),
+    );
+    const volLabel = matchedDrive?.label?.trim();
+    const label = volLabel
+      ? volLabel.toUpperCase().includes(letter)
+        ? volLabel
+        : `${volLabel} (${letter})`
+      : `Диск ${letter}`;
+    return {
+      label,
+      iconKind: 'drive',
+      ...(resolvedTagColor ? { tagColor: resolvedTagColor } : {}),
+      tagColors: effectiveColors,
+      tooltip: volLabel ? `${volLabel} (${canonicalDrivePath})` : `Диск ${canonicalDrivePath}`,
+      isNewTab: false,
+    };
+  }
+
+  const matchedRoot = input.quickRoots?.find((qr) => normalizeLocationKey(qr.path) === normKey);
+  if (matchedRoot) {
+    const mapped = mapQuickRootKindToTabDisplay(matchedRoot.kind, matchedRoot.label);
+    if (mapped) {
+      return {
+        label: mapped.label,
+        iconKind: mapped.iconKind,
+        ...(resolvedTagColor ? { tagColor: resolvedTagColor } : {}),
+        tagColors: effectiveColors,
+        tooltip: trimmed,
+        isNewTab: false,
+      };
+    }
+  }
+
+  const cleanNoTrailing = normalized.replace(/\\+$/, '');
+  if (/^[a-zA-Z]:\\users\\[^\\]+$/i.test(cleanNoTrailing)) {
+    return {
+      label: 'Профиль',
+      iconKind: 'home',
+      ...(resolvedTagColor ? { tagColor: resolvedTagColor } : {}),
+      tagColors: effectiveColors,
+      tooltip: trimmed,
+      isNewTab: false,
+    };
+  }
+
+  const knownSubMatch = cleanNoTrailing.match(
+    /^[a-zA-Z]:\\users\\[^\\]+(?:\\onedrive)?\\(desktop|downloads|documents|pictures|music|videos)$/i,
+  );
+  if (knownSubMatch) {
+    const known = KNOWN_USER_SUBFOLDER_DISPLAY[knownSubMatch[1].toLowerCase()];
+    if (known) {
+      return {
+        label: known.label,
+        iconKind: known.iconKind,
+        ...(resolvedTagColor ? { tagColor: resolvedTagColor } : {}),
+        tagColors: effectiveColors,
+        tooltip: trimmed,
+        isNewTab: false,
+      };
+    }
+  }
+
+  const customIconId =
+    matchedFavorite?.icon && matchedFavorite.icon !== 'folder' ? matchedFavorite.icon : undefined;
+  return {
+    label: deriveTabLabel(trimmed, defsList),
+    iconKind: 'folder',
+    ...(customIconId ? { customIconId } : {}),
+    ...(resolvedTagColor ? { tagColor: resolvedTagColor } : {}),
+    tagColors: effectiveColors,
+    tooltip: trimmed,
+    isNewTab: false,
+  };
+}
+
+// ======================= SMART NEW TAB HUB FRECENCY HISTORY =======================
+
+export const EXPLORER_FOLDER_VISITS_STORAGE_KEY = 'prismbar:explorer:folder-visits:v1';
+export const MAX_VISITED_FOLDERS = 48;
+
+export interface VisitedFolderEntry {
+  path: string;
+  visits: number;
+  lastVisitedMs: number;
+}
+
+export interface SmartFolderSuggestion {
+  path: string;
+  visits: number;
+  lastVisitedMs: number;
+  score: number;
+  source: 'visited' | 'favorite' | 'quickroot';
+}
+
+export function computeFolderFrecencyScore(
+  entry: Pick<VisitedFolderEntry, 'visits' | 'lastVisitedMs'>,
+  nowMs = Date.now(),
+): number {
+  const safeVisits = Number.isFinite(entry.visits) ? Math.max(1, entry.visits) : 1;
+  const ageMs = Math.max(0, nowMs - (Number.isFinite(entry.lastVisitedMs) ? entry.lastVisitedMs : 0));
+  const ageDays = ageMs / (24 * 60 * 60 * 1000);
+  // 7-day half-life decay + mild recency boost for visits within the last 24h
+  const decay = Math.pow(0.5, ageDays / 7);
+  const recencyBoost = ageDays < 1 ? 1.5 * (1 - ageDays) : 0;
+  return safeVisits * decay + recencyBoost;
+}
+
+export function sanitizeVisitedFolders(
+  raw: unknown,
+  nowMs = Date.now(),
+): VisitedFolderEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const byKey = new Map<string, VisitedFolderEntry>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<VisitedFolderEntry>;
+    const cleanPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+    if (!cleanPath || isVirtualLocation(cleanPath)) continue;
+    const key = normalizeLocationKey(cleanPath);
+    if (!key) continue;
+    const visits =
+      typeof obj.visits === 'number' && Number.isFinite(obj.visits)
+        ? Math.max(1, Math.min(100_000, Math.floor(obj.visits)))
+        : 1;
+    const lastVisitedMs =
+      typeof obj.lastVisitedMs === 'number' && Number.isFinite(obj.lastVisitedMs) && obj.lastVisitedMs > 0
+        ? Math.floor(obj.lastVisitedMs)
+        : nowMs;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, { path: cleanPath, visits, lastVisitedMs });
+    } else {
+      byKey.set(key, {
+        path: lastVisitedMs >= prev.lastVisitedMs ? cleanPath : prev.path,
+        visits: Math.max(prev.visits, visits),
+        lastVisitedMs: Math.max(prev.lastVisitedMs, lastVisitedMs),
+      });
+    }
+  }
+  return Array.from(byKey.values())
+    .sort((a, b) => computeFolderFrecencyScore(b, nowMs) - computeFolderFrecencyScore(a, nowMs))
+    .slice(0, MAX_VISITED_FOLDERS);
+}
+
+export function recordFolderVisit(
+  entries: readonly VisitedFolderEntry[],
+  path: string,
+  nowMs = Date.now(),
+): VisitedFolderEntry[] {
+  const cleanPath = (path ?? '').trim();
+  if (!cleanPath || isVirtualLocation(cleanPath)) return [...entries];
+  const key = normalizeLocationKey(cleanPath);
+  if (!key) return [...entries];
+
+  let found = false;
+  const next: VisitedFolderEntry[] = entries.map((item) => {
+    if (normalizeLocationKey(item.path) !== key) return item;
+    found = true;
+    return {
+      path: cleanPath,
+      visits: Math.min(100_000, Math.max(1, item.visits) + 1),
+      lastVisitedMs: Math.max(nowMs, item.lastVisitedMs),
+    };
+  });
+  if (!found) {
+    next.push({ path: cleanPath, visits: 1, lastVisitedMs: nowMs });
+  }
+  return next
+    .sort(
+      (a, b) =>
+        computeFolderFrecencyScore(b, nowMs) - computeFolderFrecencyScore(a, nowMs) ||
+        b.lastVisitedMs - a.lastVisitedMs,
+    )
+    .slice(0, MAX_VISITED_FOLDERS);
+}
+
+export function dismissVisitedFolder(
+  entries: readonly VisitedFolderEntry[],
+  path: string,
+): VisitedFolderEntry[] {
+  const key = normalizeLocationKey(path);
+  if (!key) return [...entries];
+  return entries.filter((item) => normalizeLocationKey(item.path) !== key);
+}
+
+export function getSmartFolderSuggestions(input: {
+  visits: readonly VisitedFolderEntry[];
+  quickRoots?: readonly QuickRoot[];
+  favorites?: readonly ExplorerFavorite[];
+  limit?: number;
+  nowMs?: number;
+}): SmartFolderSuggestion[] {
+  const limit = Math.max(1, Math.min(24, Math.floor(input.limit ?? 8)));
+  const nowMs = input.nowMs ?? Date.now();
+  const out: SmartFolderSuggestion[] = [];
+  const seen = new Set<string>();
+
+  const rankedVisits = [...input.visits]
+    .filter((v) => Boolean(v.path?.trim()) && !isVirtualLocation(v.path))
+    .map((v) => ({
+      entry: v,
+      score: computeFolderFrecencyScore(v, nowMs),
+    }))
+    .sort(
+      (a, b) => b.score - a.score || b.entry.lastVisitedMs - a.entry.lastVisitedMs,
+    );
+
+  for (const { entry, score } of rankedVisits) {
+    const key = normalizeLocationKey(entry.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      path: entry.path,
+      visits: entry.visits,
+      lastVisitedMs: entry.lastVisitedMs,
+      score,
+      source: 'visited',
+    });
+    if (out.length >= limit) return out;
+  }
+
+  for (const fav of input.favorites ?? []) {
+    if (fav.isFile || isVirtualLocation(fav.path)) continue;
+    const key = normalizeLocationKey(fav.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      path: fav.path,
+      visits: 0,
+      lastVisitedMs: 0,
+      score: 0,
+      source: 'favorite',
+    });
+    if (out.length >= limit) return out;
+  }
+
+  for (const qr of input.quickRoots ?? []) {
+    if (isVirtualLocation(qr.path)) continue;
+    const key = normalizeLocationKey(qr.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      path: qr.path,
+      visits: 0,
+      lastVisitedMs: 0,
+      score: 0,
+      source: 'quickroot',
+    });
+    if (out.length >= limit) return out;
+  }
+
+  return out;
+}
+
+export function loadVisitedFolders(): VisitedFolderEntry[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(EXPLORER_FOLDER_VISITS_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeVisitedFolders(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function saveVisitedFolders(entries: readonly VisitedFolderEntry[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(
+      EXPLORER_FOLDER_VISITS_STORAGE_KEY,
+      JSON.stringify(sanitizeVisitedFolders(entries)),
+    );
+  } catch {
+    // Ignore storage quota or restricted-context failures
+  }
 }
 
 export function clampGridTileSize(px: number): number {
@@ -1725,11 +2176,15 @@ const MOCK_FOLDERS: Record<string, FileEntry[]> = {
     mkMockEntry('C:\\Users\\Artyom\\Videos', 'Captures', { isDir: true }),
     mkMockEntry('C:\\Users\\Artyom\\Videos', 'explorer-60fps.mp4', { category: 'video', extension: 'mp4', sizeBytes: 64_100_000, hasPreview: true }),
   ],
+  'c:\\users\\artyom\\music': [
+    mkMockEntry('C:\\Users\\Artyom\\Music', 'ambient-focus.flac', { category: 'audio', extension: 'flac', sizeBytes: 41_200_000 }),
+  ],
   'c:\\users\\artyom': [
     mkMockEntry('C:\\Users\\Artyom', 'Desktop', { isDir: true }),
     mkMockEntry('C:\\Users\\Artyom', 'Downloads', { isDir: true }),
     mkMockEntry('C:\\Users\\Artyom', 'Documents', { isDir: true }),
     mkMockEntry('C:\\Users\\Artyom', 'Pictures', { isDir: true }),
+    mkMockEntry('C:\\Users\\Artyom', 'Music', { isDir: true }),
     mkMockEntry('C:\\Users\\Artyom', 'Videos', { isDir: true }),
   ],
   'c:\\': [
@@ -1745,6 +2200,7 @@ const MOCK_FOLDERS: Record<string, FileEntry[]> = {
 
 function buildMockBreadcrumbs(normPath: string): BreadcrumbPart[] {
   const low = normPath.toLowerCase();
+  if (low === VIRTUAL_NEWTAB_URI) return [{ name: 'Новая вкладка', path: VIRTUAL_NEWTAB_URI }];
   if (low === VIRTUAL_RECENT_URI) return [{ name: 'Недавние', path: VIRTUAL_RECENT_URI }];
   if (low === VIRTUAL_TRASH_URI) return [{ name: 'Корзина', path: VIRTUAL_TRASH_URI }];
   if (low === VIRTUAL_NETWORK_URI) return [{ name: 'Сеть', path: VIRTUAL_NETWORK_URI }];
@@ -1972,6 +2428,18 @@ export function getMockDirectoryListing(
   const showHidden = opts?.showHidden ?? false;
   const overlay = ensureMockOverlay();
 
+  if (key === VIRTUAL_NEWTAB_URI) {
+    return {
+      currentPath: VIRTUAL_NEWTAB_URI,
+      parentPath: null,
+      breadcrumbs: buildMockBreadcrumbs(VIRTUAL_NEWTAB_URI),
+      entries: [],
+      totalCount: 0,
+      drives: MOCK_DRIVES,
+      quickRoots: MOCK_QUICK_ROOTS,
+    };
+  }
+
   if (key === VIRTUAL_RECENT_URI) {
     const proj = overlay.get('d:\\projects\\prismbar') ?? [];
     const dl = overlay.get('c:\\users\\artyom\\downloads') ?? [];
@@ -2056,6 +2524,27 @@ export function getMockDirectoryListing(
     drives: MOCK_DRIVES,
     quickRoots: MOCK_QUICK_ROOTS,
   };
+}
+
+export function getMockVisitedFolders(): VisitedFolderEntry[] {
+  return [
+    { path: 'D:\\Projects\\PrismBar', visits: 18, lastVisitedMs: MOCK_NOW_MS - 120_000 },
+    { path: 'C:\\Users\\Artyom\\Downloads', visits: 12, lastVisitedMs: MOCK_NOW_MS - 600_000 },
+    { path: 'D:\\Projects\\PrismBar\\src\\components\\explorer', visits: 9, lastVisitedMs: MOCK_NOW_MS - 1_500_000 },
+    { path: 'C:\\Users\\Artyom\\Desktop', visits: 7, lastVisitedMs: MOCK_NOW_MS - 3_600_000 },
+    { path: 'C:\\Users\\Artyom\\Documents', visits: 5, lastVisitedMs: MOCK_NOW_MS - 18_000_000 },
+    { path: 'D:\\Archive', visits: 4, lastVisitedMs: MOCK_NOW_MS - 86_400_000 },
+  ];
+}
+
+export function getMockRecentFiles(): FileEntry[] {
+  const overlay = ensureMockOverlay();
+  const proj = overlay.get('d:\\projects\\prismbar') ?? [];
+  const dl = overlay.get('c:\\users\\artyom\\downloads') ?? [];
+  const docs = overlay.get('c:\\users\\artyom\\documents') ?? [];
+  const pics = overlay.get('c:\\users\\artyom\\pictures') ?? [];
+  const picks = [proj[4], proj[5], dl[2], proj[9], docs[1], pics[1]].filter(Boolean);
+  return sortMockEntries(picks, 'date', 'desc');
 }
 
 export function getMockSubfolders(path: string, showHidden = false): BreadcrumbPart[] {

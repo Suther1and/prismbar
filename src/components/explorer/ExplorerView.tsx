@@ -18,6 +18,7 @@ import {
   formatFileDate,
   formatFileSize,
   formatObjectCountRu,
+  formatRussianCount,
   getEntryTypeLabel,
   navigateHistoryBack,
   navigateHistoryForward,
@@ -28,6 +29,7 @@ import {
   type ExplorerSortDir,
   type ExplorerStandaloneViewMode,
   type FileEntry,
+  type QuickRoot,
 } from '../../lib/fileExplorerLogic';
 import {
   activateTab,
@@ -43,17 +45,23 @@ import {
   cycleActiveTab,
   DEFAULT_EXPLORER_COL_WIDTHS,
   deriveTabLabel,
+  dismissVisitedFolder,
   getActiveTab,
   getMockDirectoryListing,
   getMockItemInspectorDetails,
+  getMockRecentFiles,
   getMockSubfolders,
   getMockTaggedDirectoryListing,
+  getMockVisitedFolders,
   getPaneState,
   getTagIdFromLocation,
   getTagsForPath,
   hydrateWorkspaceFromConfig,
+  isNewTabLocation,
+  isTagLocation,
   isVirtualLocation,
   loadExplorerColWidths,
+  loadVisitedFolders,
   makeTagLocation,
   MOCK_DEFAULT_PATH,
   mockBatchRename,
@@ -84,16 +92,19 @@ import {
   defaultFavoriteIconForFile,
   pinFavorite,
   pinFavoritesAt,
+  recordFolderVisit,
   removeFileTagsForPaths,
   reopenLastClosedTab,
   reorderFavorites,
   reorderTabs,
+  resolveExplorerTabDisplay,
   resolveFolderSortPref,
   resolveFolderTagColor,
   resizeExplorerColumn,
   restoreDefaultFavorites,
   rewriteFileTagsForRenames,
   saveExplorerColWidths,
+  saveVisitedFolders,
   searchMockSubfolders,
   seedUnifiedFavorites,
   serializeWorkspaceToPatch,
@@ -107,6 +118,7 @@ import {
   unpinFavorite,
   updateFavoriteStyle,
   updateTabInPane,
+  VIRTUAL_NEWTAB_URI,
   VIRTUAL_NETWORK_URI,
   VIRTUAL_RECENT_URI,
   VIRTUAL_TRASH_URI,
@@ -116,6 +128,7 @@ import {
   type ExplorerTabState,
   type ExplorerWorkspaceState,
   type PinFavoriteItemInput,
+  type VisitedFolderEntry,
 } from '../../lib/explorerSessionLogic';
 import {
   applyExplorerFilters,
@@ -265,11 +278,13 @@ import {
   defaultFavoriteIconForKind,
   FAVORITE_COLOR_SWATCHES,
   FAVORITE_ICON_OPTIONS,
+  renderExplorerTabIcon,
   renderFavoriteIcon,
   renderFileCategoryIcon,
 } from './explorerIcons';
 import { BatchRenameModal } from './BatchRenameModal';
 import { ExplorerContextMenu } from './ExplorerContextMenu';
+import { ExplorerNewTabHub } from './ExplorerNewTabHub';
 import { FileInspector } from './FileInspector';
 import { MillerColumnsView, type MillerColumnRecord } from './MillerColumnsView';
 import { PermanentDeleteModal } from './PermanentDeleteModal';
@@ -719,6 +734,22 @@ interface ExplorerPaneSurfaceProps {
   listColWidths: ExplorerListColumnWidths;
   onChangeListColWidths: (next: ExplorerListColumnWidths, persist?: boolean) => void;
   onResetListColWidths: () => void;
+  drives: readonly DriveEntry[];
+  quickRoots: readonly QuickRoot[];
+  favorites: readonly ExplorerFavorite[];
+  tagDefs: readonly ExplorerTagDef[];
+  tagCountsMap: Record<string, number>;
+  visitedFolders: readonly VisitedFolderEntry[];
+  hubRecentFiles: readonly FileEntry[];
+  onHubNavigate: (pane: ExplorerPaneId, tabId: string, path: string, inNewTab?: boolean) => void;
+  onHubOpenFile: (entry: FileEntry) => void;
+  onHubRevealFileFolder: (
+    pane: ExplorerPaneId,
+    tabId: string,
+    entry: FileEntry,
+    inNewTab?: boolean,
+  ) => void;
+  onDismissVisitedFolder: (path: string) => void;
 }
 
 const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
@@ -779,9 +810,21 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   listColWidths,
   onChangeListColWidths,
   onResetListColWidths,
+  drives,
+  quickRoots,
+  favorites,
+  tagDefs,
+  tagCountsMap,
+  visitedFolders,
+  hubRecentFiles,
+  onHubNavigate,
+  onHubOpenFile,
+  onHubRevealFileFolder,
+  onDismissVisitedFolder,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const headRef = useRef<HTMLDivElement>(null);
+  const paneTabListRef = useRef<HTMLDivElement>(null);
   const colResizeCleanupRef = useRef<(() => void) | null>(null);
   const [resizingCol, setResizingCol] = useState<ExplorerListDividerKey | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number; sbWidth: number }>({
@@ -1032,6 +1075,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   };
 
   const isVirtualTab = isVirtualLocation(activeTab.path);
+  const isNewTab = isNewTabLocation(activeTab.path);
   const renamingKey = renamingPath ? normalizeLocationKey(renamingPath) : '';
   const isPaneDropTarget =
     dropTargetKind === 'pane' &&
@@ -1039,6 +1083,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     normalizeLocationKey(dropTargetPath) === normalizeLocationKey(activeTab.path);
 
   const showListHeader =
+    !isNewTab &&
     effectiveRenderMode === 'list' &&
     !(tabRecord.error && !subSearchBanner) &&
     !(entries.length === 0 && !tabRecord.loading && !subSearchBanner?.active);
@@ -1048,6 +1093,21 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       colResizeCleanupRef.current();
     }
   }, [showListHeader]);
+
+  // Keep active tab scrolled into view in dual-pane per-pane tab strips
+  useEffect(() => {
+    if (!isDual) return;
+    const listEl = paneTabListRef.current;
+    if (!listEl) return;
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(activeTab.id)
+        : activeTab.id.replace(/["\\]/g, '\\$&');
+    const activeEl = listEl.querySelector<HTMLElement>(`[data-tab-id="${escaped}"]`);
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    }
+  }, [isDual, activeTab.id, paneTabs.length]);
 
   return (
     <section
@@ -1065,70 +1125,106 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       <div className="exp-pane-indicator" aria-hidden="true" />
 
       {isDual && (
-        <div className="exp-pane-tabstrip" role="tablist" aria-label={`Вкладки панели (${paneId === 'left' ? 'левая' : 'правая'})`}>
-          <div className="exp-tab-list">
-            {paneTabs.map((tab) => {
-              const isTabActive = tab.id === activeTab.id;
-              const isDraggingThis = tabDrag?.active && tabDrag.pane === paneId && tabDrag.fromId === tab.id;
-              const isTabDropTarget =
-                dropTargetKind === 'tab' &&
-                Boolean(dropTargetPath) &&
-                normalizeLocationKey(dropTargetPath) === normalizeLocationKey(tab.path);
-              const dragCls =
-                tabDrag?.active && tabDrag.pane === paneId && tabDrag.overId === tab.id && tabDrag.fromId !== tab.id
-                  ? tabDrag.position === 'after'
-                    ? ' is-drag-after'
-                    : ' is-drag-before'
-                  : '';
-              return (
-                <div
-                  key={tab.id}
-                  className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}${isTabDropTarget ? ' is-drop-target' : ''}`}
-                  data-tab-drop-pane={paneId}
-                  data-tab-drop-id={tab.id}
-                  data-tab-drop-path={tab.path}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={isTabActive}
-                    className={`exp-tab${isTabActive ? ' is-active' : ''}`}
-                    title={tab.path}
-                    onClick={() => onActivateTab(paneId, tab.id)}
-                    onMouseDown={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                      }
-                    }}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        onCloseTab(paneId, tab.id);
-                      }
-                    }}
-                    onPointerDown={(e) => onTabPointerDown(paneId, tab.id, e)}
+        <div className="exp-pane-tabstrip">
+          <div className="exp-tab-bar-group">
+            <div
+              ref={paneTabListRef}
+              className="exp-tab-list"
+              role="tablist"
+              aria-label={`Вкладки панели (${paneId === 'left' ? 'левая' : 'правая'})`}
+              onWheel={(e) => {
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
+                  e.currentTarget.scrollLeft += e.deltaY;
+                }
+              }}
+            >
+              {paneTabs.map((tab) => {
+                const isTabActive = tab.id === activeTab.id;
+                const display = resolveExplorerTabDisplay({
+                  path: tab.path,
+                  quickRoots,
+                  drives,
+                  favorites,
+                  tagDefs,
+                  tagDefsMap,
+                  fileTags,
+                });
+                const isDraggingThis = tabDrag?.active && tabDrag.pane === paneId && tabDrag.fromId === tab.id;
+                const isTabDropTarget =
+                  dropTargetKind === 'tab' &&
+                  Boolean(dropTargetPath) &&
+                  normalizeLocationKey(dropTargetPath) === normalizeLocationKey(tab.path);
+                const dragCls =
+                  tabDrag?.active && tabDrag.pane === paneId && tabDrag.overId === tab.id && tabDrag.fromId !== tab.id
+                    ? tabDrag.position === 'after'
+                      ? ' is-drag-after'
+                      : ' is-drag-before'
+                    : '';
+                return (
+                  <div
+                    key={tab.id}
+                    className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}${isTabDropTarget ? ' is-drop-target' : ''}`}
+                    data-tab-drop-pane={paneId}
+                    data-tab-drop-id={tab.id}
+                    data-tab-drop-path={tab.path}
                   >
-                    <span className="exp-tab-title">{tab.label}</span>
-                    <span
-                      role="button"
-                      tabIndex={-1}
-                      className="exp-tab-close"
-                      aria-label={`Закрыть вкладку ${tab.label}`}
-                      title="Закрыть вкладку (Ctrl+W)"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onCloseTab(paneId, tab.id);
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isTabActive}
+                      data-tab-id={tab.id}
+                      data-tab-icon={display.iconKind}
+                      className={`exp-tab${isTabActive ? ' is-active' : ''}${display.tagColor ? ' has-tag-color' : ''}`}
+                      style={
+                        display.tagColor
+                          ? ({ '--exp-tab-tag': display.tagColor } as React.CSSProperties)
+                          : undefined
+                      }
+                      title={display.tooltip}
+                      onClick={() => onActivateTab(paneId, tab.id)}
+                      onMouseDown={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                        }
                       }}
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          onCloseTab(paneId, tab.id);
+                        }
+                      }}
+                      onPointerDown={(e) => onTabPointerDown(paneId, tab.id, e)}
                     >
-                      <CloseWindowIcon className="ic12" />
-                    </span>
-                  </button>
-                </div>
-              );
-            })}
+                      <span className="exp-tab-icon" aria-hidden="true">
+                        {renderExplorerTabIcon(
+                          display.iconKind,
+                          'ic13',
+                          display.tagColor,
+                          display.customIconId,
+                        )}
+                      </span>
+                      <span className="exp-tab-title">{display.label}</span>
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        className="exp-tab-close"
+                        aria-label={`Закрыть вкладку ${display.label}`}
+                        title="Закрыть вкладку (Ctrl+W)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCloseTab(paneId, tab.id);
+                        }}
+                      >
+                        <CloseWindowIcon className="ic12" />
+                      </span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
             <button
               type="button"
-              className="exp-icon-btn"
+              className="exp-icon-btn exp-tab-add-btn"
               title="Новая вкладка (Ctrl+T)"
               aria-label="Новая вкладка"
               onClick={() => onNewTab(paneId)}
@@ -1264,6 +1360,32 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
         </div>
       )}
 
+      {isNewTab ? (
+        <div className="exp-pane-hub-wrap">
+          <ExplorerNewTabHub
+            key={activeTab.id}
+            paneId={paneId}
+            isActivePane={isActivePane}
+            visitedFolders={visitedFolders}
+            recentFiles={hubRecentFiles}
+            drives={drives}
+            quickRoots={quickRoots}
+            favorites={favorites}
+            tagDefs={tagDefs}
+            tagDefsMap={tagDefsMap}
+            tagCountsMap={tagCountsMap}
+            fileTags={fileTags}
+            onNavigate={(targetPath, inNewTab) =>
+              onHubNavigate(paneId, activeTab.id, targetPath, inNewTab)
+            }
+            onOpenFile={onHubOpenFile}
+            onRevealFileFolder={(entry, inNewTab) =>
+              onHubRevealFileFolder(paneId, activeTab.id, entry, inNewTab)
+            }
+            onDismissVisitedFolder={onDismissVisitedFolder}
+          />
+        </div>
+      ) : (
       <div
         ref={viewportRef}
         tabIndex={-1}
@@ -1306,6 +1428,21 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                 <span>Выше</span>
               </button>
             </div>
+          </div>
+        ) : tabRecord.loading && entries.length === 0 && !tabRecord.error && !subSearchBanner?.active ? (
+          <div
+            className="exp-loading-skeleton"
+            aria-busy="true"
+            aria-label="Загрузка содержимого папки"
+            data-explorer-loading="true"
+          >
+            {[0, 1, 2, 3, 4, 5, 6].map((idx) => (
+              <div key={idx} className="exp-skeleton-row">
+                <span className="exp-skeleton-icon" aria-hidden="true" />
+                <span className={`exp-skeleton-bar is-name is-w-${idx % 3}`} aria-hidden="true" />
+                <span className="exp-skeleton-bar is-meta" aria-hidden="true" />
+              </div>
+            ))}
           </div>
         ) : entries.length === 0 && !tabRecord.loading && !subSearchBanner?.active ? (
           searchActive ? (
@@ -1662,17 +1799,86 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
           </div>
         )}
       </div>
+      )}
     </section>
   );
 };
 
+interface ExplorerPreviewParams {
+  mockHub: 'populated' | 'empty' | null;
+  mockTabs: 'many' | null;
+  mockDual: boolean;
+}
+
+function readExplorerPreviewParams(): ExplorerPreviewParams {
+  if (typeof window === 'undefined') {
+    return { mockHub: null, mockTabs: null, mockDual: false };
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const rawHub = sp.get('mockHub');
+  const mockHub = rawHub === 'populated' || rawHub === 'empty' ? rawHub : null;
+  const mockTabs = sp.get('mockTabs') === 'many' ? 'many' : null;
+  const mockDual = sp.get('mockDual') === '1';
+  return { mockHub, mockTabs, mockDual };
+}
+
 export const ExplorerView: React.FC = () => {
   const tauriEnv = isTauri();
+  const previewParams = useMemo(() => readExplorerPreviewParams(), []);
   const [workspace, setWorkspace] = useState<ExplorerWorkspaceState>(() => {
-    let ws = hydrateWorkspaceFromConfig(null, tauriEnv ? '' : MOCK_DEFAULT_PATH);
+    const startPath =
+      !tauriEnv && previewParams.mockHub ? VIRTUAL_NEWTAB_URI : tauriEnv ? '' : MOCK_DEFAULT_PATH;
+    let ws = hydrateWorkspaceFromConfig(null, startPath);
     if (!tauriEnv) {
       const initial = getMockDirectoryListing(MOCK_DEFAULT_PATH);
       ws = seedUnifiedFavorites(ws, initial.quickRoots);
+      if (previewParams.mockHub === 'populated') {
+        ws = {
+          ...ws,
+          fileTags: {
+            'd:\\projects\\prismbar': ['orange'],
+            'c:\\users\\artyom\\downloads': ['blue'],
+            'd:\\archive': ['purple'],
+            'd:\\projects\\prismbar\\explorerview.tsx': ['red'],
+            'd:\\projects\\prismbar\\theme.json': ['green'],
+          },
+        };
+      }
+      if (previewParams.mockTabs === 'many') {
+        ws = {
+          ...ws,
+          fileTags: {
+            'd:\\projects\\prismbar': ['orange'],
+            'd:\\projects\\prismbar\\src': ['blue'],
+            'd:\\archive': ['purple'],
+            'c:\\users\\artyom\\documents': ['green'],
+          },
+        };
+        const samplePaths = [
+          'C:\\Users\\Artyom\\Desktop',
+          'C:\\Users\\Artyom\\Documents',
+          'C:\\Users\\Artyom\\Downloads',
+          'C:\\Users\\Artyom\\Pictures',
+          'C:\\Users\\Artyom\\Music',
+          'C:\\Users\\Artyom\\Videos',
+          'C:\\Users\\Artyom',
+          'C:\\',
+          'D:\\',
+          'D:\\Projects\\PrismBar\\src',
+          'D:\\Archive',
+          makeTagLocation('red'),
+          VIRTUAL_RECENT_URI,
+          VIRTUAL_NEWTAB_URI,
+        ];
+        for (const p of samplePaths) {
+          ws = openNewTab(ws, 'left', p, { activate: false });
+        }
+        ws = activateTab(ws, 'left', ws.left.tabs[0].id);
+      }
+      if (previewParams.mockDual) {
+        ws = toggleDualPane(ws, VIRTUAL_NEWTAB_URI);
+        ws = openNewTab(ws, 'right', 'C:\\Users\\Artyom\\Downloads', { activate: false });
+      }
     }
     return ws;
   });
@@ -1702,8 +1908,20 @@ export const ExplorerView: React.FC = () => {
     saveExplorerColWidths(DEFAULT_EXPLORER_COL_WIDTHS);
   }, []);
 
-  // Directory listings keyed by tabId
+  // Directory listings keyed by tabId + path-level listing cache for zero-flicker new tabs
   const [tabRecords, setTabRecords] = useState<Record<string, TabListingRecord>>({});
+  const dirListingCacheRef = useRef<Map<string, DirectoryListing>>(new Map());
+  const [visitedFolders, setVisitedFolders] = useState<VisitedFolderEntry[]>(() => {
+    if (tauriEnv) return loadVisitedFolders();
+    if (previewParams.mockHub === 'empty') return [];
+    const stored = loadVisitedFolders();
+    return stored.length > 0 ? stored : getMockVisitedFolders();
+  });
+  const [hubRecentFiles, setHubRecentFiles] = useState<FileEntry[]>(() =>
+    tauriEnv ? [] : previewParams.mockHub === 'empty' ? [] : getMockRecentFiles(),
+  );
+  const recentFetchedAtRef = useRef<number>(0);
+  const lastVisitTrackRef = useRef<{ key: string; at: number } | null>(null);
   const [sidebarMeta, setSidebarMeta] = useState<{
     drives: DriveEntry[];
     quickRoots: DirectoryListing['quickRoots'];
@@ -1917,6 +2135,7 @@ export const ExplorerView: React.FC = () => {
   const activeDisplayEntriesRef = useRef<FileEntry[]>([]);
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const topTabListRef = useRef<HTMLDivElement>(null);
   const pathInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const filterBtnRef = useRef<HTMLButtonElement>(null);
@@ -1928,12 +2147,22 @@ export const ExplorerView: React.FC = () => {
   const leftActiveTab = getActiveTab(workspace, 'left');
   const rightActiveTab = workspace.dualPane ? getActiveTab(workspace, 'right') : null;
   const activeTab = getActiveTab(workspace, activePaneId);
+  const isLeftNewTab = isNewTabLocation(leftActiveTab.path);
+  const isActiveNewTab = isNewTabLocation(activeTab.path);
   const activeRecord: TabListingRecord = tabRecords[activeTab.id] ?? {
     listing: null,
-    loading: true,
+    loading: !isActiveNewTab,
     error: null,
   };
-  const isMillerView = !workspace.dualPane && leftActiveTab.viewMode === 'columns';
+  const isTabInMillerMode = (
+    ws: ExplorerWorkspaceState,
+    tab: { path: string; viewMode: string },
+  ): boolean =>
+    !ws.dualPane &&
+    tab.viewMode === 'columns' &&
+    !isNewTabLocation(tab.path) &&
+    !isTagLocation(tab.path);
+  const isMillerView = isTabInMillerMode(workspace, leftActiveTab);
   const activeSubSearchRootPath = isMillerView
     ? getMillerDeepestDir(millerTrail, leftActiveTab.path)
     : activeTab.path;
@@ -2030,6 +2259,115 @@ export const ExplorerView: React.FC = () => {
     return () => obs.disconnect();
   }, []);
 
+  const makeListingCacheKey = useCallback(
+    (
+      path: string,
+      showHidden: boolean,
+      sortBy: ExplorerSortBy,
+      sortDir: ExplorerSortDir,
+    ): string => {
+      const norm = normalizeLocationKey(path);
+      if (!norm) return '';
+      return `${norm}|${showHidden ? '1' : '0'}|${sortBy}|${sortDir}`;
+    },
+    [],
+  );
+
+  const cacheDirectoryListing = useCallback(
+    (
+      listing: DirectoryListing,
+      opts: { showHidden: boolean; sortBy: ExplorerSortBy; sortDir: ExplorerSortDir },
+    ) => {
+      const norm = normalizeLocationKey(listing.currentPath);
+      if (!norm) return;
+      if (norm === VIRTUAL_RECENT_URI) {
+        setHubRecentFiles(listing.entries.filter((e) => !e.isDir).slice(0, 8));
+        recentFetchedAtRef.current = Date.now();
+        return;
+      }
+      if (isVirtualLocation(listing.currentPath)) return;
+      const key = makeListingCacheKey(
+        listing.currentPath,
+        opts.showHidden,
+        opts.sortBy,
+        opts.sortDir,
+      );
+      if (!key) return;
+      const cache = dirListingCacheRef.current;
+      if (cache.has(key)) {
+        cache.delete(key);
+      }
+      cache.set(key, listing);
+      if (cache.size > 64) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+    },
+    [makeListingCacheKey],
+  );
+
+  const trackFolderVisit = useCallback((path: string) => {
+    if (!path || isVirtualLocation(path)) return;
+    const key = normalizeLocationKey(path);
+    if (!key) return;
+    const now = Date.now();
+    if (
+      lastVisitTrackRef.current &&
+      lastVisitTrackRef.current.key === key &&
+      now - lastVisitTrackRef.current.at < 1500
+    ) {
+      return;
+    }
+    lastVisitTrackRef.current = { key, at: now };
+    setVisitedFolders((prev) => {
+      const next = recordFolderVisit(prev, path, now);
+      saveVisitedFolders(next);
+      return next;
+    });
+  }, []);
+
+  const handleDismissVisitedFolder = useCallback((path: string) => {
+    setVisitedFolders((prev) => {
+      const next = dismissVisitedFolder(prev, path);
+      saveVisitedFolders(next);
+      return next;
+    });
+  }, []);
+
+  const refreshHubRecentFiles = useCallback(
+    async (force = false) => {
+      if (!tauriEnv) {
+        if (force) {
+          setHubRecentFiles(getMockRecentFiles());
+        }
+        return;
+      }
+      const now = Date.now();
+      if (!force && recentFetchedAtRef.current > 0 && now - recentFetchedAtRef.current < 30_000) {
+        return;
+      }
+      recentFetchedAtRef.current = now;
+      try {
+        const res = await listDirectory(VIRTUAL_RECENT_URI, {
+          sortBy: 'date',
+          sortDir: 'desc',
+          showHidden: false,
+        });
+        if (!mountedRef.current) return;
+        setHubRecentFiles(res.entries.filter((e) => !e.isDir).slice(0, 8));
+        if (res.drives.length > 0 || res.quickRoots.length > 0) {
+          setSidebarMeta({ drives: res.drives, quickRoots: res.quickRoots });
+          if (res.quickRoots.length > 0 && !workspaceRef.current.favoritesSeeded) {
+            updateWorkspace((prev) => seedUnifiedFavorites(prev, res.quickRoots), true);
+          }
+        }
+      } catch {
+        // Ignore background recent refresh failures cleanly
+      }
+    },
+    [tauriEnv, updateWorkspace],
+  );
+
   const fetchListingForTab = useCallback(
     async (
       pane: ExplorerPaneId,
@@ -2040,22 +2378,38 @@ export const ExplorerView: React.FC = () => {
         sortDir: ExplorerSortDir;
         showHidden: boolean;
         silent?: boolean;
+        recordVisit?: boolean;
         selectAfterLoad?: string | null;
       },
     ): Promise<DirectoryListing | null> => {
+      if (isNewTabLocation(path)) {
+        setTabRecords((prev) => {
+          const cur = prev[tabId];
+          if (cur && cur.listing === null && !cur.loading && cur.error === null) return prev;
+          return { ...prev, [tabId]: { listing: null, loading: false, error: null } };
+        });
+        void refreshHubRecentFiles(false);
+        return null;
+      }
+
       const gen = globalGenRef.current;
       const nextSeq = (tabSeqRef.current.get(tabId) ?? 0) + 1;
       tabSeqRef.current.set(tabId, nextSeq);
 
+      const cacheKey = makeListingCacheKey(path, opts.showHidden, opts.sortBy, opts.sortDir);
+      const cachedForPath = (cacheKey ? dirListingCacheRef.current.get(cacheKey) : undefined) ?? null;
       if (!opts.silent) {
-        setTabRecords((prev) => ({
-          ...prev,
-          [tabId]: {
-            listing: prev[tabId]?.listing ?? null,
-            loading: true,
-            error: null,
-          },
-        }));
+        setTabRecords((prev) => {
+          const seedListing = prev[tabId]?.listing ?? cachedForPath;
+          return {
+            ...prev,
+            [tabId]: {
+              listing: seedListing,
+              loading: seedListing === null,
+              error: null,
+            },
+          };
+        });
       }
 
       try {
@@ -2114,6 +2468,11 @@ export const ExplorerView: React.FC = () => {
           ...prev,
           [tabId]: { listing: res, loading: false, error: null },
         }));
+        cacheDirectoryListing(res, opts);
+        const shouldRecordVisit = opts.recordVisit ?? !opts.silent;
+        if (shouldRecordVisit && !isVirtualLocation(res.currentPath)) {
+          trackFolderVisit(res.currentPath);
+        }
         if (res.drives.length > 0 || res.quickRoots.length > 0) {
           setSidebarMeta({ drives: res.drives, quickRoots: res.quickRoots });
         }
@@ -2225,7 +2584,15 @@ export const ExplorerView: React.FC = () => {
         return null;
       }
     },
-    [tauriEnv, updateWorkspace, showToast],
+    [
+      tauriEnv,
+      updateWorkspace,
+      showToast,
+      makeListingCacheKey,
+      cacheDirectoryListing,
+      trackFolderVisit,
+      refreshHubRecentFiles,
+    ],
   );
 
   // Consume open-location handoffs with deduplication so mount + event never double-open tabs
@@ -2478,6 +2845,7 @@ export const ExplorerView: React.FC = () => {
                       normalizeLocationKey(leftPrev.currentPath) ===
                         normalizeLocationKey(left.path),
                   ),
+                  recordVisit: false,
                 });
                 if (wsNow.dualPane && wsNow.right.tabs.length > 0) {
                   const right = getActiveTab(wsNow, 'right');
@@ -2491,6 +2859,7 @@ export const ExplorerView: React.FC = () => {
                         normalizeLocationKey(rightPrev.currentPath) ===
                           normalizeLocationKey(right.path),
                     ),
+                    recordVisit: false,
                   });
                 }
               }
@@ -2588,6 +2957,7 @@ export const ExplorerView: React.FC = () => {
   ]);
 
   // Ensure active visible tab(s) always have loaded listings when switching tabs/sort/hidden/dual-pane
+  const lastRecordedNavRef = useRef<{ left: string; right: string }>({ left: '', right: '' });
   const leftLoadKey = `${leftActiveTab.id}|${leftActiveTab.path}|${leftActiveTab.sortBy}|${leftActiveTab.sortDir}|${workspace.showHidden}`;
   const rightLoadKey = rightActiveTab
     ? `${rightActiveTab.id}|${rightActiveTab.path}|${rightActiveTab.sortBy}|${rightActiveTab.sortDir}|${workspace.showHidden}`
@@ -2595,32 +2965,92 @@ export const ExplorerView: React.FC = () => {
 
   useEffect(() => {
     if (!hydrated || (tauriEnv && !winState.visible)) return;
+    if (isNewTabLocation(leftActiveTab.path)) {
+      lastRecordedNavRef.current.left = `${leftActiveTab.id}|${VIRTUAL_NEWTAB_URI}`;
+      setTabRecords((prev) => {
+        const cur = prev[leftActiveTab.id];
+        if (cur && cur.listing === null && !cur.loading && cur.error === null) return prev;
+        return { ...prev, [leftActiveTab.id]: { listing: null, loading: false, error: null } };
+      });
+      void refreshHubRecentFiles(false);
+      return;
+    }
+    const leftNavSig = `${leftActiveTab.id}|${normalizeLocationKey(leftActiveTab.path)}`;
+    const shouldRecordLeftVisit = lastRecordedNavRef.current.left !== leftNavSig;
+    if (shouldRecordLeftVisit) {
+      lastRecordedNavRef.current.left = leftNavSig;
+    }
     const prevListing = tabRecordsRef.current[leftActiveTab.id]?.listing ?? null;
+    const leftCacheKey = makeListingCacheKey(
+      leftActiveTab.path,
+      workspace.showHidden,
+      leftActiveTab.sortBy,
+      leftActiveTab.sortDir,
+    );
+    const cachedListing = (leftCacheKey ? dirListingCacheRef.current.get(leftCacheKey) : undefined) ?? null;
+    if (cachedListing) {
+      setTabRecords((prev) => ({
+        ...prev,
+        [leftActiveTab.id]: { listing: cachedListing, loading: false, error: null },
+      }));
+    }
     void fetchListingForTab('left', leftActiveTab.id, leftActiveTab.path, {
       sortBy: leftActiveTab.sortBy,
       sortDir: leftActiveTab.sortDir,
       showHidden: workspace.showHidden,
       silent: Boolean(
-        prevListing &&
-          normalizeLocationKey(prevListing.currentPath) ===
-            normalizeLocationKey(leftActiveTab.path),
+        cachedListing ||
+          (prevListing &&
+            normalizeLocationKey(prevListing.currentPath) ===
+              normalizeLocationKey(leftActiveTab.path)),
       ),
+      recordVisit: shouldRecordLeftVisit,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [leftLoadKey, hydrated, tauriEnv, winState.visible]);
 
   useEffect(() => {
     if (!hydrated || !rightActiveTab || (tauriEnv && !winState.visible)) return;
+    if (isNewTabLocation(rightActiveTab.path)) {
+      lastRecordedNavRef.current.right = `${rightActiveTab.id}|${VIRTUAL_NEWTAB_URI}`;
+      setTabRecords((prev) => {
+        const cur = prev[rightActiveTab.id];
+        if (cur && cur.listing === null && !cur.loading && cur.error === null) return prev;
+        return { ...prev, [rightActiveTab.id]: { listing: null, loading: false, error: null } };
+      });
+      void refreshHubRecentFiles(false);
+      return;
+    }
+    const rightNavSig = `${rightActiveTab.id}|${normalizeLocationKey(rightActiveTab.path)}`;
+    const shouldRecordRightVisit = lastRecordedNavRef.current.right !== rightNavSig;
+    if (shouldRecordRightVisit) {
+      lastRecordedNavRef.current.right = rightNavSig;
+    }
     const prevListing = tabRecordsRef.current[rightActiveTab.id]?.listing ?? null;
+    const rightCacheKey = makeListingCacheKey(
+      rightActiveTab.path,
+      workspace.showHidden,
+      rightActiveTab.sortBy,
+      rightActiveTab.sortDir,
+    );
+    const cachedListing = (rightCacheKey ? dirListingCacheRef.current.get(rightCacheKey) : undefined) ?? null;
+    if (cachedListing) {
+      setTabRecords((prev) => ({
+        ...prev,
+        [rightActiveTab.id]: { listing: cachedListing, loading: false, error: null },
+      }));
+    }
     void fetchListingForTab('right', rightActiveTab.id, rightActiveTab.path, {
       sortBy: rightActiveTab.sortBy,
       sortDir: rightActiveTab.sortDir,
       showHidden: workspace.showHidden,
       silent: Boolean(
-        prevListing &&
-          normalizeLocationKey(prevListing.currentPath) ===
-            normalizeLocationKey(rightActiveTab.path),
+        cachedListing ||
+          (prevListing &&
+            normalizeLocationKey(prevListing.currentPath) ===
+              normalizeLocationKey(rightActiveTab.path)),
       ),
+      recordVisit: shouldRecordRightVisit,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rightLoadKey, hydrated, tauriEnv, winState.visible]);
@@ -2928,7 +3358,7 @@ export const ExplorerView: React.FC = () => {
 
   // Sync Miller trail whenever active left tab path changes or switching into Columns view
   useEffect(() => {
-    if (!leftActiveTab.path) return;
+    if (!leftActiveTab.path || !isMillerView) return;
     setMillerTrail((prev) => syncMillerTrailToPath(prev, leftActiveTab.path));
   }, [leftActiveTab.path, isMillerView]);
 
@@ -3025,6 +3455,7 @@ export const ExplorerView: React.FC = () => {
         sortDir: leftTab.sortDir,
         showHidden: wsNow.showHidden,
         silent: true,
+        recordVisit: false,
       });
     }
     if (wsNow.dualPane && wsNow.right.tabs.length > 0) {
@@ -3035,6 +3466,7 @@ export const ExplorerView: React.FC = () => {
           sortDir: rightTab.sortDir,
           showHidden: wsNow.showHidden,
           silent: true,
+          recordVisit: false,
         });
       }
     }
@@ -3840,10 +4272,21 @@ export const ExplorerView: React.FC = () => {
 
   // Navigation & actions
   const navigatePaneTab = useCallback(
-    (pane: ExplorerPaneId, tabId: string, targetPath: string) => {
+    (
+      pane: ExplorerPaneId,
+      tabId: string,
+      targetPath: string,
+      opts?: { selectPath?: string | null },
+    ) => {
       const clean = targetPath.trim();
       if (!clean) return;
       pendingSelectByTabRef.current.delete(tabId);
+      if (opts?.selectPath) {
+        pendingSelectByTabRef.current.set(tabId, {
+          dirKey: normalizeLocationKey(clean),
+          selectPath: opts.selectPath,
+        });
+      }
       setCrumbDropdown(null);
       setFilterPopoverPos(null);
       setPathEditing(false);
@@ -3851,9 +4294,41 @@ export const ExplorerView: React.FC = () => {
       if (pane === 'left') {
         setMillerTrail((prev) => syncMillerTrailToPath(prev, clean));
       }
+      const wsNow = workspaceRef.current;
+      const curTab = getPaneState(wsNow, pane).tabs.find((t) => t.id === tabId);
+      const resolvedSort = resolveFolderSortPref(wsNow.folderSortPrefs, clean);
+      const sortBy = resolvedSort?.sortBy ?? curTab?.sortBy ?? 'name';
+      const sortDir = resolvedSort?.sortDir ?? curTab?.sortDir ?? 'asc';
+      const cacheKey = makeListingCacheKey(clean, wsNow.showHidden, sortBy, sortDir);
+      const cached = cacheKey ? dirListingCacheRef.current.get(cacheKey) : undefined;
+      if (isNewTabLocation(clean)) {
+        setTabRecords((prev) => ({
+          ...prev,
+          [tabId]: { listing: null, loading: false, error: null },
+        }));
+      } else if (cached) {
+        setTabRecords((prev) => ({
+          ...prev,
+          [tabId]: { listing: cached, loading: false, error: null },
+        }));
+      } else {
+        const leavingNewTab = isNewTabLocation(curTab?.path ?? '');
+        setTabRecords((prev) => {
+          const cur = prev[tabId];
+          const keepListing = Boolean(cur?.listing) && !cur?.error && !leavingNewTab;
+          return {
+            ...prev,
+            [tabId]: {
+              listing: keepListing ? cur!.listing : null,
+              loading: true,
+              error: null,
+            },
+          };
+        });
+      }
       updateWorkspace((prev) => navigateTabInPane(prev, pane, tabId, clean));
     },
-    [updateWorkspace, cancelSearchAndFolderWorkForNav],
+    [updateWorkspace, cancelSearchAndFolderWorkForNav, makeListingCacheKey],
   );
 
   const navigateActiveTo = useCallback(
@@ -3866,6 +4341,48 @@ export const ExplorerView: React.FC = () => {
     [navigatePaneTab],
   );
 
+  const seedHistoryTabRecord = useCallback(
+    (
+      ws: ExplorerWorkspaceState,
+      tab: { id: string; path: string; sortBy: ExplorerSortBy; sortDir: ExplorerSortDir },
+      nextPath: string,
+    ) => {
+      if (isNewTabLocation(nextPath)) {
+        setTabRecords((prev) => ({
+          ...prev,
+          [tab.id]: { listing: null, loading: false, error: null },
+        }));
+        return;
+      }
+      const resolvedSort = resolveFolderSortPref(ws.folderSortPrefs, nextPath);
+      const sortBy = resolvedSort?.sortBy ?? tab.sortBy;
+      const sortDir = resolvedSort?.sortDir ?? tab.sortDir;
+      const cacheKey = makeListingCacheKey(nextPath, ws.showHidden, sortBy, sortDir);
+      const cached = cacheKey ? dirListingCacheRef.current.get(cacheKey) : undefined;
+      if (cached) {
+        setTabRecords((prev) => ({
+          ...prev,
+          [tab.id]: { listing: cached, loading: false, error: null },
+        }));
+        return;
+      }
+      const leavingNewTab = isNewTabLocation(tab.path);
+      setTabRecords((prev) => {
+        const cur = prev[tab.id];
+        const keepListing = Boolean(cur?.listing) && !cur?.error && !leavingNewTab;
+        return {
+          ...prev,
+          [tab.id]: {
+            listing: keepListing ? cur!.listing : null,
+            loading: true,
+            error: null,
+          },
+        };
+      });
+    },
+    [makeListingCacheKey],
+  );
+
   const handleGoBack = useCallback(() => {
     const ws = workspaceRef.current;
     const pane = ws.dualPane ? ws.activePane : 'left';
@@ -3875,10 +4392,11 @@ export const ExplorerView: React.FC = () => {
     setCrumbDropdown(null);
     setFilterPopoverPos(null);
     cancelSearchAndFolderWorkForNav();
+    seedHistoryTabRecord(ws, tab, nav.path);
     updateWorkspace((prev) =>
       navigateTabInPane(prev, pane, tab.id, nav.path!, { nextHistory: nav.state }),
     );
-  }, [updateWorkspace, cancelSearchAndFolderWorkForNav]);
+  }, [updateWorkspace, cancelSearchAndFolderWorkForNav, seedHistoryTabRecord]);
 
   const handleGoForward = useCallback(() => {
     const ws = workspaceRef.current;
@@ -3889,16 +4407,17 @@ export const ExplorerView: React.FC = () => {
     setCrumbDropdown(null);
     setFilterPopoverPos(null);
     cancelSearchAndFolderWorkForNav();
+    seedHistoryTabRecord(ws, tab, nav.path);
     updateWorkspace((prev) =>
       navigateTabInPane(prev, pane, tab.id, nav.path!, { nextHistory: nav.state }),
     );
-  }, [updateWorkspace, cancelSearchAndFolderWorkForNav]);
+  }, [updateWorkspace, cancelSearchAndFolderWorkForNav, seedHistoryTabRecord]);
 
   const handleGoUp = useCallback(() => {
     const ws = workspaceRef.current;
     const pane = ws.dualPane ? ws.activePane : 'left';
     const tab = getActiveTab(ws, pane);
-    if (!ws.dualPane && tab.viewMode === 'columns' && millerTrailRef.current.columnPaths.length > 1) {
+    if (isTabInMillerMode(ws, tab) && millerTrailRef.current.columnPaths.length > 1) {
       const parentCol =
         millerTrailRef.current.columnPaths[millerTrailRef.current.columnPaths.length - 2];
       if (parentCol) {
@@ -3917,12 +4436,16 @@ export const ExplorerView: React.FC = () => {
     const ws = workspaceRef.current;
     const pane = ws.dualPane ? ws.activePane : 'left';
     const tab = getActiveTab(ws, pane);
+    if (isNewTabLocation(tab.path)) {
+      void refreshHubRecentFiles(true);
+      return;
+    }
     void fetchListingForTab(pane, tab.id, tab.path, {
       sortBy: tab.sortBy,
       sortDir: tab.sortDir,
       showHidden: ws.showHidden,
     });
-    if (!ws.dualPane && tab.viewMode === 'columns') {
+    if (isTabInMillerMode(ws, tab)) {
       for (const colPath of millerTrailRef.current.columnPaths) {
         void fetchMillerColumn(colPath, {
           sortBy: tab.sortBy,
@@ -3933,7 +4456,7 @@ export const ExplorerView: React.FC = () => {
       }
     }
     setInspectorRefreshNonce((n) => n + 1);
-  }, [fetchListingForTab, fetchMillerColumn]);
+  }, [fetchListingForTab, fetchMillerColumn, refreshHubRecentFiles]);
 
   const handleToggleMaximize = useCallback(async () => {
     if (!tauriEnv) {
@@ -4061,6 +4584,11 @@ export const ExplorerView: React.FC = () => {
 
   const handleCloseTabAction = useCallback(
     (pane: ExplorerPaneId, tabId: string) => {
+      closeContextMenu();
+      setCreateMenuPos(null);
+      setCrumbDropdown(null);
+      setMoreMenuPos(null);
+      setFilterPopoverPos(null);
       const result = closeTab(workspaceRef.current, pane, tabId);
       if (result.shouldHideWindow) {
         handleHideWindow();
@@ -4070,27 +4598,72 @@ export const ExplorerView: React.FC = () => {
       setWorkspace(result.state);
       scheduleSessionSave();
     },
-    [handleHideWindow, scheduleSessionSave],
+    [closeContextMenu, handleHideWindow, scheduleSessionSave],
   );
 
   const handleNewTabAction = useCallback(
     (pane: ExplorerPaneId, path?: string) => {
+      closeContextMenu();
+      setCreateMenuPos(null);
+      setCrumbDropdown(null);
+      setMoreMenuPos(null);
+      setFilterPopoverPos(null);
       const ws = workspaceRef.current;
-      const seedPath = path ?? getActiveTab(ws, pane).path;
-      updateWorkspace((prev) => openNewTab(prev, pane, seedPath, { activate: true }));
+      const seedPath = path?.trim() || VIRTUAL_NEWTAB_URI;
+      const nextWs = openNewTab(ws, pane, seedPath, { activate: true });
+      if (nextWs === ws) return;
+      const newTab = getActiveTab(nextWs, pane);
+      if (isNewTabLocation(seedPath)) {
+        setPathEditing(false);
+        if (typeof document !== 'undefined') {
+          const activeEl = document.activeElement as HTMLElement | null;
+          if (
+            activeEl &&
+            (activeEl === pathInputRef.current ||
+              activeEl === searchInputRef.current ||
+              Boolean(activeEl.closest('.exp-toolbar, .exp-path-bar, .exp-hub-jump-box')))
+          ) {
+            activeEl.blur();
+          }
+        }
+        setTabRecords((prev) => ({
+          ...prev,
+          [newTab.id]: { listing: null, loading: false, error: null },
+        }));
+      } else {
+        const cacheKey = makeListingCacheKey(
+          seedPath,
+          nextWs.showHidden,
+          newTab.sortBy,
+          newTab.sortDir,
+        );
+        const cached = cacheKey ? dirListingCacheRef.current.get(cacheKey) : undefined;
+        setTabRecords((prev) => ({
+          ...prev,
+          [newTab.id]: cached
+            ? { listing: cached, loading: false, error: null }
+            : { listing: null, loading: true, error: null },
+        }));
+      }
+      workspaceRef.current = nextWs;
+      setWorkspace(nextWs);
+      scheduleSessionSave();
     },
-    [updateWorkspace],
+    [closeContextMenu, makeListingCacheKey, scheduleSessionSave],
   );
 
   const handleActivateTabAction = useCallback(
     (pane: ExplorerPaneId, tabId: string) => {
+      closeContextMenu();
+      setCreateMenuPos(null);
       setCrumbDropdown(null);
+      setMoreMenuPos(null);
       setFilterPopoverPos(null);
       setPathEditing(false);
       cancelSearchAndFolderWorkForNav();
       updateWorkspace((prev) => activateTab(prev, pane, tabId));
     },
-    [updateWorkspace, cancelSearchAndFolderWorkForNav],
+    [closeContextMenu, updateWorkspace, cancelSearchAndFolderWorkForNav],
   );
 
   const handleActivatePaneAction = useCallback(
@@ -4104,10 +4677,13 @@ export const ExplorerView: React.FC = () => {
   );
 
   const handleToggleDualPane = useCallback(() => {
+    closeContextMenu();
+    setCreateMenuPos(null);
     setCrumbDropdown(null);
+    setMoreMenuPos(null);
     setFilterPopoverPos(null);
     updateWorkspace((prev) => toggleDualPane(prev));
-  }, [updateWorkspace]);
+  }, [closeContextMenu, updateWorkspace]);
 
   const handleViewModeChange = useCallback(
     (nextMode: ExplorerStandaloneViewMode) => {
@@ -4336,7 +4912,8 @@ export const ExplorerView: React.FC = () => {
     setCrumbDropdown(null);
     setMoreMenuPos(null);
     setFilterPopoverPos(null);
-    setPathDraft(getEffectiveCurrentPath());
+    const curPath = getEffectiveCurrentPath();
+    setPathDraft(isNewTabLocation(curPath) ? '' : curPath);
     setPathEditing(true);
     requestAnimationFrame(() => {
       const inp = pathInputRef.current;
@@ -4604,10 +5181,93 @@ export const ExplorerView: React.FC = () => {
   const handleMiddleOpenFolder = useCallback(
     (pane: ExplorerPaneId, entry: FileEntry) => {
       if (!entry.isDir) return;
-      updateWorkspace((prev) => openNewTab(prev, pane, entry.path, { activate: false }));
+      const ws = workspaceRef.current;
+      const nextWs = openNewTab(ws, pane, entry.path, { activate: false });
+      if (nextWs === ws) return;
+      const nextPane = getPaneState(nextWs, pane);
+      const created = nextPane.tabs[nextPane.tabs.length - 1];
+      if (created) {
+        const cacheKey = makeListingCacheKey(
+          entry.path,
+          nextWs.showHidden,
+          created.sortBy,
+          created.sortDir,
+        );
+        const cached = cacheKey ? dirListingCacheRef.current.get(cacheKey) : undefined;
+        setTabRecords((prev) => ({
+          ...prev,
+          [created.id]: cached
+            ? { listing: cached, loading: false, error: null }
+            : { listing: null, loading: true, error: null },
+        }));
+      }
+      workspaceRef.current = nextWs;
+      setWorkspace(nextWs);
+      scheduleSessionSave();
       showToast(`Открыто в новой вкладке: ${entry.name}`);
     },
-    [updateWorkspace, showToast],
+    [makeListingCacheKey, scheduleSessionSave, showToast],
+  );
+
+  const handleHubNavigate = useCallback(
+    (pane: ExplorerPaneId, tabId: string, targetPath: string, inNewTab = false) => {
+      const clean = targetPath.trim();
+      if (!clean) return;
+      if (inNewTab) {
+        handleNewTabAction(pane, clean);
+        return;
+      }
+      navigatePaneTab(pane, tabId, clean);
+    },
+    [handleNewTabAction, navigatePaneTab],
+  );
+
+  const handleHubOpenFile = useCallback(
+    (entry: FileEntry) => {
+      if (tauriEnv) {
+        void fsOpenItem(entry.path).catch((err) => showToast(formatIpcError(err)));
+      } else {
+        showToast(`Открытие файла: ${entry.name}`);
+      }
+    },
+    [tauriEnv, showToast],
+  );
+
+  const handleHubRevealFileFolder = useCallback(
+    (pane: ExplorerPaneId, tabId: string, entry: FileEntry, inNewTab = false) => {
+      const parent = extractParentPathLocal(entry.path);
+      if (!parent) return;
+      if (inNewTab) {
+        closeContextMenu();
+        const ws = workspaceRef.current;
+        const nextWs = openNewTab(ws, pane, parent, { activate: true });
+        if (nextWs === ws) return;
+        const newTab = getActiveTab(nextWs, pane);
+        pendingSelectByTabRef.current.set(newTab.id, {
+          dirKey: normalizeLocationKey(parent),
+          selectPath: entry.path,
+        });
+        const cacheKey = makeListingCacheKey(
+          parent,
+          nextWs.showHidden,
+          newTab.sortBy,
+          newTab.sortDir,
+        );
+        const cached = cacheKey ? dirListingCacheRef.current.get(cacheKey) : undefined;
+        setTabRecords((prev) => ({
+          ...prev,
+          [newTab.id]: cached
+            ? { listing: cached, loading: false, error: null }
+            : { listing: null, loading: true, error: null },
+        }));
+        workspaceRef.current = nextWs;
+        setWorkspace(nextWs);
+        scheduleSessionSave();
+        return;
+      }
+      navigatePaneTab(pane, tabId, parent, { selectPath: entry.path });
+    },
+    [closeContextMenu, makeListingCacheKey, navigatePaneTab, scheduleSessionSave],
   );
 
   const handleSortColumn = useCallback(
@@ -4816,6 +5476,7 @@ export const ExplorerView: React.FC = () => {
             sortDir: leftTab.sortDir,
             showHidden: wsNow.showHidden,
             silent: true,
+            recordVisit: false,
             selectAfterLoad:
               selectList.length === 1 && selectTargetKey === leftKey ? selectList[0] : null,
           }),
@@ -4832,6 +5493,7 @@ export const ExplorerView: React.FC = () => {
               sortDir: rightTab.sortDir,
               showHidden: wsNow.showHidden,
               silent: true,
+              recordVisit: false,
               selectAfterLoad:
                 selectList.length === 1 && selectTargetKey === rightKey ? selectList[0] : null,
             }),
@@ -4839,7 +5501,7 @@ export const ExplorerView: React.FC = () => {
         }
       }
 
-      if (!wsNow.dualPane && leftTab.viewMode === 'columns') {
+      if (isTabInMillerMode(wsNow, leftTab)) {
         for (const colPath of millerTrailRef.current.columnPaths) {
           const ck = normalizeLocationKey(colPath);
           if (refreshAll || dirKeys.has(ck)) {
@@ -7355,8 +8017,7 @@ export const ExplorerView: React.FC = () => {
       const curLeft = getActiveTab(ws, 'left');
       const deepest = getMillerDeepestDir(millerTrailRef.current, curLeft.path);
       const inMillerNow =
-        !ws.dualPane &&
-        curLeft.viewMode === 'columns' &&
+        isTabInMillerMode(ws, curLeft) &&
         !(
           filterRef.current.scope === 'subfolders' &&
           isSearchOrFilterActive(filterRef.current) &&
@@ -7523,7 +8184,7 @@ export const ExplorerView: React.FC = () => {
         }
         const wsEsc = workspaceRef.current;
         const cur = getActiveTab(wsEsc);
-        const inMillerEsc = !wsEsc.dualPane && cur.viewMode === 'columns';
+        const inMillerEsc = isTabInMillerMode(wsEsc, cur);
         const trailEsc = millerTrailRef.current;
         if (
           inMillerEsc &&
@@ -7566,6 +8227,70 @@ export const ExplorerView: React.FC = () => {
         e.preventDefault();
         handleHideWindow();
         return;
+      }
+
+      // Tab & dual-pane shortcuts (`F3`, `Ctrl+T`, `Ctrl+Shift+T`, `Ctrl+W`, `Ctrl+Tab`) stay
+      // responsive even while the Smart New Tab Hub jump bar or search input has focus
+      // (blocked while any modal, rename, or menu popover is open).
+      if (
+        !hasModalOpen &&
+        !renameStateRef.current &&
+        !contextMenuRef.current &&
+        !createMenuPos &&
+        !crumbDropdown &&
+        !moreMenuPos &&
+        !filterPopoverPos &&
+        !favCtxMenu &&
+        !favStylePopover &&
+        !favPlusMenuPos
+      ) {
+        if (e.key === 'F3' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+          e.preventDefault();
+          handleToggleDualPane();
+          return;
+        }
+
+        if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyT') {
+          e.preventDefault();
+          const ws = workspaceRef.current;
+          const pane = ws.dualPane ? ws.activePane : 'left';
+          handleNewTabAction(pane);
+          return;
+        }
+
+        if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyT') {
+          e.preventDefault();
+          closeContextMenu();
+          setCreateMenuPos(null);
+          setCrumbDropdown(null);
+          setMoreMenuPos(null);
+          setFilterPopoverPos(null);
+          updateWorkspace((prev) => reopenLastClosedTab(prev));
+          return;
+        }
+
+        if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyW') {
+          e.preventDefault();
+          const ws = workspaceRef.current;
+          const pane = ws.dualPane ? ws.activePane : 'left';
+          const tab = getActiveTab(ws, pane);
+          handleCloseTabAction(pane, tab.id);
+          return;
+        }
+
+        if (e.ctrlKey && !e.altKey && e.key === 'Tab') {
+          e.preventDefault();
+          closeContextMenu();
+          setCreateMenuPos(null);
+          setCrumbDropdown(null);
+          setMoreMenuPos(null);
+          setFilterPopoverPos(null);
+          const ws = workspaceRef.current;
+          const pane = ws.dualPane ? ws.activePane : 'left';
+          cancelSearchAndFolderWorkForNav();
+          updateWorkspace((prev) => cycleActiveTab(prev, pane, e.shiftKey ? -1 : 1));
+          return;
+        }
       }
 
       if (editing) return;
@@ -7690,47 +8415,9 @@ export const ExplorerView: React.FC = () => {
         return;
       }
 
-      if (e.key === 'F3') {
-        e.preventDefault();
-        handleToggleDualPane();
-        return;
-      }
-
       if (e.key === 'F5' || (e.ctrlKey && !e.shiftKey && e.code === 'KeyR')) {
         e.preventDefault();
         handleRefreshActive();
-        return;
-      }
-
-      if (e.ctrlKey && !e.shiftKey && e.code === 'KeyT') {
-        e.preventDefault();
-        const ws = workspaceRef.current;
-        const pane = ws.dualPane ? ws.activePane : 'left';
-        handleNewTabAction(pane);
-        return;
-      }
-
-      if (e.ctrlKey && e.shiftKey && e.code === 'KeyT') {
-        e.preventDefault();
-        updateWorkspace((prev) => reopenLastClosedTab(prev));
-        return;
-      }
-
-      if (e.ctrlKey && !e.shiftKey && e.code === 'KeyW') {
-        e.preventDefault();
-        const ws = workspaceRef.current;
-        const pane = ws.dualPane ? ws.activePane : 'left';
-        const tab = getActiveTab(ws, pane);
-        handleCloseTabAction(pane, tab.id);
-        return;
-      }
-
-      if (e.ctrlKey && e.key === 'Tab') {
-        e.preventDefault();
-        const ws = workspaceRef.current;
-        const pane = ws.dualPane ? ws.activePane : 'left';
-        cancelSearchAndFolderWorkForNav();
-        updateWorkspace((prev) => cycleActiveTab(prev, pane, e.shiftKey ? -1 : 1));
         return;
       }
 
@@ -7770,7 +8457,7 @@ export const ExplorerView: React.FC = () => {
         const pane = ws.dualPane ? ws.activePane : 'left';
         const tab = getActiveTab(ws, pane);
         const entries = activeDisplayEntriesRef.current;
-        if (entries.length > 0 && !(tab.viewMode === 'columns' && !ws.dualPane)) {
+        if (entries.length > 0 && !isTabInMillerMode(ws, tab)) {
           e.preventDefault();
           updateWorkspace(
             (prev) =>
@@ -7804,8 +8491,7 @@ export const ExplorerView: React.FC = () => {
       const leftTabCur = getActiveTab(wsCur, 'left');
       const deepestCur = getMillerDeepestDir(millerTrailRef.current, leftTabCur.path);
       const inMillerNow =
-        !wsCur.dualPane &&
-        leftTabCur.viewMode === 'columns' &&
+        isTabInMillerMode(wsCur, leftTabCur) &&
         !(
           filterRef.current.scope === 'subfolders' &&
           isSearchOrFilterActive(filterRef.current) &&
@@ -8008,6 +8694,11 @@ export const ExplorerView: React.FC = () => {
   // Status bar summary
   const activeRawEntries = activeRecord.listing?.entries ?? [];
   const selectedSummary = useMemo(() => {
+    if (isActiveNewTab) {
+      return sidebarMeta.drives.length > 0
+        ? `${formatRussianCount(sidebarMeta.drives.length, 'диск', 'диска', 'дисков')} · Новая вкладка`
+        : 'Новая вкладка';
+    }
     if (isMillerView && !isSubfolderSearchMode) {
       if (millerFocusedEntry) {
         return millerFocusedEntry.isDir
@@ -8039,6 +8730,8 @@ export const ExplorerView: React.FC = () => {
     const base = `Выбрано: ${activeTab.selectedPaths.length}`;
     return fileCount > 0 ? `${base} · ${formatFileSize(totalBytes, false)}` : base;
   }, [
+    isActiveNewTab,
+    sidebarMeta.drives.length,
     isMillerView,
     isSubfolderSearchMode,
     millerFocusedEntry,
@@ -8058,6 +8751,9 @@ export const ExplorerView: React.FC = () => {
   const activePathKey = normalizeLocationKey(activeTab.path);
 
   const activeBreadcrumbs = useMemo<BreadcrumbPart[]>(() => {
+    if (isActiveNewTab) {
+      return [{ name: 'Новая вкладка', path: VIRTUAL_NEWTAB_URI }];
+    }
     if (isMillerView && !isSubfolderSearchMode) {
       const deepDir = getMillerDeepestDir(millerTrail, leftActiveTab.path);
       const deepRec = millerRecords[normalizeLocationKey(deepDir)];
@@ -8095,6 +8791,21 @@ export const ExplorerView: React.FC = () => {
     if (!el || pathEditing) return;
     el.scrollLeft = el.scrollWidth;
   }, [activeBreadcrumbs, pathEditing]);
+
+  // Keep the active tab scrolled into view when opening or cycling many tabs in single-pane mode
+  useEffect(() => {
+    if (workspace.dualPane) return;
+    const listEl = topTabListRef.current;
+    if (!listEl) return;
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(leftActiveTab.id)
+        : leftActiveTab.id.replace(/["\\]/g, '\\$&');
+    const activeEl = listEl.querySelector<HTMLElement>(`[data-tab-id="${escaped}"]`);
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+    }
+  }, [workspace.dualPane, leftActiveTab.id, workspace.left.tabs.length]);
 
   return (
     <div ref={rootRef} className="exp-root" data-shell-window="explorer" tabIndex={-1}>
@@ -8472,71 +9183,110 @@ export const ExplorerView: React.FC = () => {
             onDoubleClick={handleChromeDoubleClick}
           >
             {!workspace.dualPane ? (
-              <div className="exp-tab-list" role="tablist" aria-label="Вкладки проводника">
-                {workspace.left.tabs.map((tab) => {
-                  const isTabActive = tab.id === leftActiveTab.id;
-                  const isDraggingThis =
-                    tabDrag?.active && tabDrag.pane === 'left' && tabDrag.fromId === tab.id;
-                  const isTabDropTarget =
-                    activeDropTargetKind === 'tab' &&
-                    Boolean(activeDropTargetPath) &&
-                    normalizeLocationKey(activeDropTargetPath) === normalizeLocationKey(tab.path);
-                  const dragCls =
-                    tabDrag?.active &&
-                    tabDrag.pane === 'left' &&
-                    tabDrag.overId === tab.id &&
-                    tabDrag.fromId !== tab.id
-                      ? tabDrag.position === 'after'
-                        ? ' is-drag-after'
-                        : ' is-drag-before'
-                      : '';
-                  return (
-                    <div
-                      key={tab.id}
-                      className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}${isTabDropTarget ? ' is-drop-target' : ''}`}
-                      data-tab-drop-pane="left"
-                      data-tab-drop-id={tab.id}
-                      data-tab-drop-path={tab.path}
-                    >
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={isTabActive}
-                        className={`exp-tab${isTabActive ? ' is-active' : ''}`}
-                        title={tab.path}
-                        onClick={() => handleActivateTabAction('left', tab.id)}
-                        onMouseDown={(e) => {
-                          if (e.button === 1) e.preventDefault();
-                        }}
-                        onAuxClick={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            handleCloseTabAction('left', tab.id);
-                          }
-                        }}
-                        onPointerDown={(e) => handleTabPointerDown('left', tab.id, e)}
+              <div className="exp-tab-bar-group">
+                <div
+                  ref={topTabListRef}
+                  className="exp-tab-list"
+                  role="tablist"
+                  aria-label="Вкладки проводника"
+                  onWheel={(e) => {
+                    if (
+                      Math.abs(e.deltaY) > Math.abs(e.deltaX) &&
+                      e.currentTarget.scrollWidth > e.currentTarget.clientWidth
+                    ) {
+                      e.currentTarget.scrollLeft += e.deltaY;
+                    }
+                  }}
+                >
+                  {workspace.left.tabs.map((tab) => {
+                    const isTabActive = tab.id === leftActiveTab.id;
+                    const display = resolveExplorerTabDisplay({
+                      path: tab.path,
+                      quickRoots: sidebarMeta.quickRoots,
+                      drives: sidebarMeta.drives,
+                      favorites: workspace.favorites,
+                      tagDefs: workspace.tagDefs,
+                      tagDefsMap,
+                      fileTags: workspace.fileTags,
+                    });
+                    const isDraggingThis =
+                      tabDrag?.active && tabDrag.pane === 'left' && tabDrag.fromId === tab.id;
+                    const isTabDropTarget =
+                      activeDropTargetKind === 'tab' &&
+                      Boolean(activeDropTargetPath) &&
+                      normalizeLocationKey(activeDropTargetPath) === normalizeLocationKey(tab.path);
+                    const dragCls =
+                      tabDrag?.active &&
+                      tabDrag.pane === 'left' &&
+                      tabDrag.overId === tab.id &&
+                      tabDrag.fromId !== tab.id
+                        ? tabDrag.position === 'after'
+                          ? ' is-drag-after'
+                          : ' is-drag-before'
+                        : '';
+                    return (
+                      <div
+                        key={tab.id}
+                        className={`exp-tab-wrap${isDraggingThis ? ' is-dragging' : ''}${dragCls}${isTabDropTarget ? ' is-drop-target' : ''}`}
+                        data-tab-drop-pane="left"
+                        data-tab-drop-id={tab.id}
+                        data-tab-drop-path={tab.path}
                       >
-                        <span className="exp-tab-title">{tab.label}</span>
-                        <span
-                          role="button"
-                          tabIndex={-1}
-                          className="exp-tab-close"
-                          aria-label={`Закрыть вкладку ${tab.label}`}
-                          title="Закрыть вкладку (Ctrl+W)"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCloseTabAction('left', tab.id);
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={isTabActive}
+                          data-tab-id={tab.id}
+                          data-tab-icon={display.iconKind}
+                          className={`exp-tab${isTabActive ? ' is-active' : ''}${display.tagColor ? ' has-tag-color' : ''}`}
+                          style={
+                            display.tagColor
+                              ? ({ '--exp-tab-tag': display.tagColor } as React.CSSProperties)
+                              : undefined
+                          }
+                          title={display.tooltip}
+                          onClick={() => handleActivateTabAction('left', tab.id)}
+                          onMouseDown={(e) => {
+                            if (e.button === 1) e.preventDefault();
                           }}
+                          onAuxClick={(e) => {
+                            if (e.button === 1) {
+                              e.preventDefault();
+                              handleCloseTabAction('left', tab.id);
+                            }
+                          }}
+                          onPointerDown={(e) => handleTabPointerDown('left', tab.id, e)}
                         >
-                          <CloseWindowIcon className="ic12" />
-                        </span>
-                      </button>
-                    </div>
-                  );
-                })}
+                          <span className="exp-tab-icon" aria-hidden="true">
+                            {renderExplorerTabIcon(
+                              display.iconKind,
+                              'ic13',
+                              display.tagColor,
+                              display.customIconId,
+                            )}
+                          </span>
+                          <span className="exp-tab-title">{display.label}</span>
+                          <span
+                            role="button"
+                            tabIndex={-1}
+                            className="exp-tab-close"
+                            aria-label={`Закрыть вкладку ${display.label}`}
+                            title="Закрыть вкладку (Ctrl+W)"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCloseTabAction('left', tab.id);
+                            }}
+                          >
+                            <CloseWindowIcon className="ic12" />
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
                 <button
                   type="button"
-                  className="exp-icon-btn"
+                  className="exp-icon-btn exp-tab-add-btn"
                   title="Новая вкладка (Ctrl+T)"
                   aria-label="Новая вкладка"
                   onClick={() => handleNewTabAction('left')}
@@ -8964,7 +9714,11 @@ export const ExplorerView: React.FC = () => {
                     paneTabs={workspace.left.tabs}
                     activeTab={leftActiveTab}
                     tabRecord={
-                      tabRecords[leftActiveTab.id] ?? { listing: null, loading: true, error: null }
+                      tabRecords[leftActiveTab.id] ?? {
+                        listing: null,
+                        loading: !isLeftNewTab,
+                        error: null,
+                      }
                     }
                     displayEntries={leftDisplayEntries}
                     relativeDirMap={
@@ -9029,6 +9783,17 @@ export const ExplorerView: React.FC = () => {
                     listColWidths={listColWidths}
                     onChangeListColWidths={handleChangeListColWidths}
                     onResetListColWidths={handleResetListColWidths}
+                    drives={sidebarMeta.drives}
+                    quickRoots={sidebarMeta.quickRoots}
+                    favorites={workspace.favorites}
+                    tagDefs={workspace.tagDefs}
+                    tagCountsMap={tagCountsMap}
+                    visitedFolders={visitedFolders}
+                    hubRecentFiles={hubRecentFiles}
+                    onHubNavigate={handleHubNavigate}
+                    onHubOpenFile={handleHubOpenFile}
+                    onHubRevealFileFolder={handleHubRevealFileFolder}
+                    onDismissVisitedFolder={handleDismissVisitedFolder}
                   />
 
                   {workspace.dualPane && rightActiveTab && (
@@ -9039,7 +9804,11 @@ export const ExplorerView: React.FC = () => {
                       paneTabs={workspace.right.tabs}
                       activeTab={rightActiveTab}
                       tabRecord={
-                        tabRecords[rightActiveTab.id] ?? { listing: null, loading: true, error: null }
+                        tabRecords[rightActiveTab.id] ?? {
+                          listing: null,
+                          loading: !isNewTabLocation(rightActiveTab.path),
+                          error: null,
+                        }
                       }
                       displayEntries={rightDisplayEntries}
                       relativeDirMap={
@@ -9104,6 +9873,17 @@ export const ExplorerView: React.FC = () => {
                       listColWidths={listColWidths}
                       onChangeListColWidths={handleChangeListColWidths}
                       onResetListColWidths={handleResetListColWidths}
+                      drives={sidebarMeta.drives}
+                      quickRoots={sidebarMeta.quickRoots}
+                      favorites={workspace.favorites}
+                      tagDefs={workspace.tagDefs}
+                      tagCountsMap={tagCountsMap}
+                      visitedFolders={visitedFolders}
+                      hubRecentFiles={hubRecentFiles}
+                      onHubNavigate={handleHubNavigate}
+                      onHubOpenFile={handleHubOpenFile}
+                      onHubRevealFileFolder={handleHubRevealFileFolder}
+                      onDismissVisitedFolder={handleDismissVisitedFolder}
                     />
                   )}
                 </div>

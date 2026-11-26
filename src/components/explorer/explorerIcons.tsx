@@ -1,11 +1,13 @@
 import React from 'react';
 import {
+  AppsGridIcon,
   BookmarkIcon,
   BriefcaseIcon,
   ClockRecentIcon,
   CloudIcon,
   DesktopMonitorIcon,
   DownloadIcon,
+  DriveIcon,
   FileArchiveIcon,
   FileAudioIcon,
   FileCodeIcon,
@@ -15,12 +17,15 @@ import {
   FileSvg,
   FileVideoIcon,
   FolderSvg,
+  GlobeSvg,
   HeartIcon,
   HomeIcon,
   MusicNoteIcon,
   StarOutlineIcon,
   TerminalIcon,
+  TrashIcon,
 } from '../Icons';
+import type { ExplorerTabIconKind } from '../../lib/explorerSessionLogic';
 
 export type FavoriteIconId =
   | 'folder'
@@ -140,6 +145,75 @@ export function renderFavoriteIcon(
   if (color && iconId && iconId !== 'folder') {
     return (
       <span className="exp-fav-icon-tint" style={{ color }}>
+        {icon}
+      </span>
+    );
+  }
+  return icon;
+}
+
+const TagOutlineGlyph: React.FC<{ className?: string }> = ({ className = 'ic14' }) => (
+  <svg
+    className={className}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L3 13V4a1 1 0 0 1 1-1h9l7.59 7.59a2 2 0 0 1 0 2.82z" />
+    <circle cx="8" cy="8" r="1.25" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export function renderExplorerTabIcon(
+  iconKind: ExplorerTabIconKind,
+  className = 'ic14',
+  color?: string | null,
+  customIconId?: string | null,
+): React.ReactNode {
+  if (iconKind === 'folder' && customIconId && customIconId !== 'folder') {
+    return renderFavoriteIcon(customIconId, className, color);
+  }
+  const icon = (() => {
+    switch (iconKind) {
+      case 'newtab':
+        return <AppsGridIcon className={className} />;
+      case 'desktop':
+        return <DesktopMonitorIcon className={className} />;
+      case 'downloads':
+        return <DownloadIcon className={className} />;
+      case 'documents':
+        return <FileDocIcon className={className} />;
+      case 'pictures':
+        return <FileImageIcon className={className} />;
+      case 'music':
+        return <MusicNoteIcon className={className} />;
+      case 'videos':
+        return <FileVideoIcon className={className} />;
+      case 'home':
+        return <HomeIcon className={className} />;
+      case 'drive':
+        return <DriveIcon className={className} />;
+      case 'recent':
+        return <ClockRecentIcon className={className} />;
+      case 'trash':
+        return <TrashIcon className={className} />;
+      case 'network':
+        return <GlobeSvg className={className} />;
+      case 'tag':
+        return <TagOutlineGlyph className={className} />;
+      case 'folder':
+      default:
+        return <FolderSvg className={className} color={color || undefined} />;
+    }
+  })();
+
+  if (color && iconKind !== 'folder') {
+    return (
+      <span className="exp-tab-icon-tint" style={{ color }}>
         {icon}
       </span>
     );
