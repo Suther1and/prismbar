@@ -321,3 +321,79 @@ export function createBrowserPreviewOsdPayload(search: string): OsdPayload {
 export function isBarOsdCategory(category: OsdCategory): boolean {
   return category === 'volume' || category === 'brightness';
 }
+
+export type OsdLayoutFlagId =
+  | 'ru'
+  | 'us'
+  | 'gb'
+  | 'ua'
+  | 'de'
+  | 'fr'
+  | 'es'
+  | 'pl'
+  | 'kz'
+  | 'by'
+  | 'it'
+  | 'tr'
+  | 'jp'
+  | 'cn'
+  | 'kr';
+
+const OSD_LAYOUT_FLAG_MAP: Record<string, OsdLayoutFlagId> = {
+  RU: 'ru',
+  RUS: 'ru',
+  EN: 'us',
+  ENG: 'us',
+  US: 'us',
+  USA: 'us',
+  GB: 'gb',
+  UK: 'gb',
+  GBR: 'gb',
+  UA: 'ua',
+  UKR: 'ua',
+  DE: 'de',
+  DEU: 'de',
+  GER: 'de',
+  FR: 'fr',
+  FRA: 'fr',
+  FRE: 'fr',
+  ES: 'es',
+  ESP: 'es',
+  SPA: 'es',
+  PL: 'pl',
+  POL: 'pl',
+  KZ: 'kz',
+  KK: 'kz',
+  KAZ: 'kz',
+  BY: 'by',
+  BE: 'by',
+  BEL: 'by',
+  IT: 'it',
+  ITA: 'it',
+  TR: 'tr',
+  TUR: 'tr',
+  JP: 'jp',
+  JA: 'jp',
+  JPN: 'jp',
+  CN: 'cn',
+  ZH: 'cn',
+  CHN: 'cn',
+  KR: 'kr',
+  KO: 'kr',
+  KOR: 'kr',
+};
+
+/** Maps a normalized keyboard layout code (`RU`, `EN`/`US`, `GB`/`UK`, etc.) to a crisp vector flag ID, or `null` for unmapped codes. */
+export function resolveOsdLayoutFlagId(code: string | null | undefined): OsdLayoutFlagId | null {
+  const raw = (code ?? '').trim().toUpperCase();
+  if (!raw) return null;
+  if (OSD_LAYOUT_FLAG_MAP[raw]) return OSD_LAYOUT_FLAG_MAP[raw];
+  const parts = raw.split(/[-_]/).filter(Boolean);
+  if (parts.length >= 2) {
+    const region = parts[parts.length - 1];
+    if (OSD_LAYOUT_FLAG_MAP[region]) return OSD_LAYOUT_FLAG_MAP[region];
+    const lang = parts[0];
+    if (OSD_LAYOUT_FLAG_MAP[lang]) return OSD_LAYOUT_FLAG_MAP[lang];
+  }
+  return null;
+}

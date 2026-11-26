@@ -3,7 +3,7 @@ title: 'Clipboard HUD (Win+V) with PNG screenshot history, search, pinning & Shi
 type: 'feature'
 ticket: '3'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: 'c97dc21'
 route: 'full'
 route_source: 'auto'

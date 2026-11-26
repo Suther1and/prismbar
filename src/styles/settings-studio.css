@@ -127,8 +127,27 @@
 }
 
 .studio-modal .set-nav-item {
+  position: relative;
   justify-content: flex-start;
   gap: 9px;
+  padding-left: 12px;
+}
+
+.studio-modal .set-nav-item.active {
+  border-color: transparent;
+  background: var(--accent-soft, rgba(217, 88, 38, 0.14));
+}
+
+.studio-modal .set-nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 2.5px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--accent, #d95826);
+  transform: translate3d(0, -50%, 0);
 }
 
 .studio-modal .set-brand-sub,
@@ -745,14 +764,19 @@
 }
 
 .studio-update-bar-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: rgb(var(--accent-rgb));
-  transition: width 160ms ease;
+  transform-origin: left center;
+  transform: scaleX(var(--pct, 0));
+  transition: transform 160ms ease;
 }
 
 .studio-update-bar-fill.indeterminate {
   width: 38%;
+  transform: none;
+  transition: none;
   animation: studioUpdateIndeterminate 1.2s ease-in-out infinite;
 }
 

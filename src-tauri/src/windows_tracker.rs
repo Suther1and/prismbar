@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -99,9 +100,95 @@ pub struct OwnDesktopWindowEntry {
 /// shell/overlay/underlay windows remain strictly excluded (`AD-9` §2).
 static OWN_DESKTOP_WINDOWS: OnceLock<Mutex<HashMap<isize, OwnDesktopWindowEntry>>> =
     OnceLock::new();
+/// Registered `taskbar` / `taskbar-secondary` HWNDs. Clicking PrismBar's own taskbar activates
+/// its WebView2 on the shared GUI thread right before `onClick` fires, temporarily moving
+/// `GetForegroundWindow()` away from `explorer` / `task_manager`; tracking taskbar chrome HWNDs
+/// lets second-click minimize toggle work identically for PrismBar's own desktop windows.
+static TASKBAR_CHROME_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+/// Last active non-chrome foreground HWND (third-party apps and registered PrismBar desktop
+/// windows, excluding `taskbar` / `start` / `flyout` / `osd` / `clipboard` chrome overlays).
+static LAST_DESKTOP_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 
 fn own_desktop_windows() -> &'static Mutex<HashMap<isize, OwnDesktopWindowEntry>> {
     OWN_DESKTOP_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn taskbar_chrome_hwnds() -> &'static Mutex<HashSet<isize>> {
+    TASKBAR_CHROME_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn register_taskbar_chrome_hwnd(hwnd_raw: isize) {
+    if hwnd_raw != 0 {
+        lock_unpoisoned(taskbar_chrome_hwnds()).insert(hwnd_raw);
+    }
+}
+
+pub fn is_taskbar_chrome_hwnd(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    lock_unpoisoned(taskbar_chrome_hwnds()).contains(&hwnd_raw)
+}
+
+pub fn last_desktop_foreground_hwnd() -> isize {
+    LAST_DESKTOP_FOREGROUND.load(Ordering::SeqCst)
+}
+
+pub fn clear_last_desktop_foreground() {
+    LAST_DESKTOP_FOREGROUND.store(0, Ordering::SeqCst);
+}
+
+pub fn clear_last_desktop_foreground_if(hwnd_raw: isize) {
+    if hwnd_raw != 0 {
+        let _ = LAST_DESKTOP_FOREGROUND.compare_exchange(
+            hwnd_raw,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+/// Pure decision helper for second-click taskbar minimize toggling.
+/// Returns `true` when `target_hwnd` is actively foreground (directly, or immediately prior to a
+/// same-thread click on PrismBar's own `taskbar` chrome) and is not already minimized.
+pub fn should_toggle_minimize_window(
+    target_hwnd: isize,
+    toggle_minimize: bool,
+    is_iconic: bool,
+    current_fg: isize,
+    current_fg_is_taskbar_chrome: bool,
+    last_desktop_fg: isize,
+) -> bool {
+    if target_hwnd == 0 || !toggle_minimize || is_iconic {
+        return false;
+    }
+    if current_fg == target_hwnd {
+        return true;
+    }
+    current_fg_is_taskbar_chrome && last_desktop_fg == target_hwnd
+}
+
+/// Live Win32 wrapper over [`should_toggle_minimize_window`] for taskbar click handling.
+pub fn should_minimize_on_taskbar_toggle(hwnd_raw: isize, toggle_minimize: bool) -> bool {
+    if hwnd_raw == 0 || !toggle_minimize {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let fg_raw = GetForegroundWindow().0 as isize;
+        should_toggle_minimize_window(
+            hwnd_raw,
+            toggle_minimize,
+            IsIconic(hwnd).as_bool(),
+            fg_raw,
+            is_taskbar_chrome_hwnd(fg_raw),
+            last_desktop_foreground_hwnd(),
+        )
+    }
 }
 
 pub fn register_own_desktop_window(
@@ -205,6 +292,7 @@ pub fn record_window_mru(hwnd_raw: isize) {
     if is_own_process_hwnd(hwnd_raw) && lookup_own_desktop_window(hwnd_raw).is_none() {
         return;
     }
+    LAST_DESKTOP_FOREGROUND.store(hwnd_raw, Ordering::SeqCst);
     let mut guard = lock_unpoisoned(mru_window_history());
     update_mru_history(&mut guard, hwnd_raw, MAX_MRU_WINDOW_HISTORY);
 }
@@ -214,6 +302,7 @@ pub fn remove_window_mru(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    clear_last_desktop_foreground_if(hwnd_raw);
     crate::config::lock_unpoisoned(mru_window_history()).retain(|&h| h != hwnd_raw);
 }
 
@@ -2039,10 +2128,34 @@ pub fn list_open_window_groups_cached_with_sources(
     let (primary_monitor_rc, primary_work_rc) = primary_monitor_rects();
     let prev_monitors = lock_unpoisoned(last_window_monitor()).clone();
 
+    let own_desktop_map = own_desktop_windows_snapshot();
+    let raw_fg = unsafe { GetForegroundWindow() };
+    let raw_fg_isize = raw_fg.0 as isize;
+    let effective_fg = if raw_fg_isize != 0 && is_taskbar_chrome_hwnd(raw_fg_isize) {
+        let last_fg = last_desktop_foreground_hwnd();
+        if last_fg != 0 {
+            let h = HWND(last_fg as *mut _);
+            if unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } {
+                h
+            } else {
+                raw_fg
+            }
+        } else {
+            raw_fg
+        }
+    } else {
+        if raw_fg_isize != 0
+            && (!is_own_process_hwnd(raw_fg_isize) || own_desktop_map.contains_key(&raw_fg_isize))
+        {
+            LAST_DESKTOP_FOREGROUND.store(raw_fg_isize, Ordering::SeqCst);
+        }
+        raw_fg
+    };
+
     let mut ctx = Ctx {
         own_pid: unsafe { GetCurrentProcessId() },
-        own_desktop_map: own_desktop_windows_snapshot(),
-        fg_hwnd: unsafe { GetForegroundWindow() },
+        own_desktop_map,
+        fg_hwnd: effective_fg,
         primary_monitor_rc,
         primary_work_rc,
         prev_monitors,
@@ -2250,12 +2363,22 @@ pub fn focus_or_toggle_window(hwnd_raw: isize, toggle_minimize: bool) {
             return;
         }
         let fg = GetForegroundWindow();
-        if toggle_minimize && fg == hwnd && !IsIconic(hwnd).as_bool() {
+        let fg_raw = fg.0 as isize;
+        let is_iconic = IsIconic(hwnd).as_bool();
+        if should_toggle_minimize_window(
+            hwnd_raw,
+            toggle_minimize,
+            is_iconic,
+            fg_raw,
+            is_taskbar_chrome_hwnd(fg_raw),
+            last_desktop_foreground_hwnd(),
+        ) {
+            clear_last_desktop_foreground_if(hwnd_raw);
             let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
             return;
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        if IsIconic(hwnd).as_bool() {
+        if is_iconic {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         } else {
             let _ = ShowWindowAsync(hwnd, SW_SHOW);
@@ -2284,6 +2407,9 @@ pub fn focus_or_toggle_window(hwnd_raw: isize, toggle_minimize: bool) {
 
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        if !is_own_process_hwnd(hwnd_raw) || lookup_own_desktop_window(hwnd_raw).is_some() {
+            LAST_DESKTOP_FOREGROUND.store(hwnd_raw, Ordering::SeqCst);
+        }
 
         if target_attached {
             let _ = AttachThreadInput(cur_tid, target_tid, false);
@@ -6173,5 +6299,78 @@ mod tests {
         let (got_key, got_data) = lookup_cached_window_icon(&own_win, &cache);
         assert_eq!(got_key.as_deref(), Some(expected_key.as_str()));
         assert_eq!(got_data.as_deref(), Some("data:image/png;base64,TEST"));
+    }
+
+    #[test]
+    fn taskbar_second_click_minimize_handles_same_thread_taskbar_activation_for_own_windows() {
+        let explorer_hwnd = 0x1001_isize;
+        let tm_hwnd = 0x1002_isize;
+        let taskbar_hwnd = 0x2001_isize;
+        let start_hwnd = 0x2002_isize;
+        let chrome_hwnd = 0x3001_isize;
+
+        // Direct foreground match minimizes
+        assert!(should_toggle_minimize_window(
+            explorer_hwnd,
+            true,
+            false,
+            explorer_hwnd,
+            false,
+            explorer_hwnd,
+        ));
+        // Same-thread taskbar click temporarily moved GetForegroundWindow() to taskbar chrome:
+        // own desktop window (`explorer` / `task_manager`) still minimizes cleanly on 2nd click!
+        assert!(should_toggle_minimize_window(
+            explorer_hwnd,
+            true,
+            false,
+            taskbar_hwnd,
+            true,
+            explorer_hwnd,
+        ));
+        assert!(should_toggle_minimize_window(
+            tm_hwnd,
+            true,
+            false,
+            taskbar_hwnd,
+            true,
+            tm_hwnd,
+        ));
+        // Already minimized window restores instead of minimizing again
+        assert!(!should_toggle_minimize_window(
+            explorer_hwnd,
+            true,
+            true,
+            taskbar_hwnd,
+            true,
+            explorer_hwnd,
+        ));
+        // Different window was last active -> focuses clicked window instead of minimizing
+        assert!(!should_toggle_minimize_window(
+            explorer_hwnd,
+            true,
+            false,
+            taskbar_hwnd,
+            true,
+            chrome_hwnd,
+        ));
+        // Start menu open (not taskbar chrome) -> clicking Explorer focuses Explorer & closes Start
+        assert!(!should_toggle_minimize_window(
+            explorer_hwnd,
+            true,
+            false,
+            start_hwnd,
+            false,
+            explorer_hwnd,
+        ));
+        // Explicit non-toggle focus (e.g. Alt+Tab / preview card click) never minimizes
+        assert!(!should_toggle_minimize_window(
+            explorer_hwnd,
+            false,
+            false,
+            explorer_hwnd,
+            false,
+            explorer_hwnd,
+        ));
     }
 }

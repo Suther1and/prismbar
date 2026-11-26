@@ -1535,7 +1535,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                       className={`studio-update-bar-fill ${pct == null && !isInstalling ? 'indeterminate' : ''}`.trim()}
                       style={
                         pct != null || isInstalling
-                          ? { width: `${isInstalling ? 100 : pct}%` }
+                          ? ({ '--pct': (isInstalling ? 100 : pct ?? 0) / 100 } as React.CSSProperties)
                           : undefined
                       }
                     />

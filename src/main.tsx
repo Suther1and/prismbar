@@ -4,6 +4,7 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import './styles/fonts.css';
 import './styles/tokens.css';
 import './styles/themes.css';
+import './styles/shell-host.css';
 import { TaskbarView } from './components/TaskbarView';
 import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';

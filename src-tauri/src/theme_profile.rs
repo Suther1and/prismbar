@@ -11,9 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const THEME_SCHEMA_VERSION: u32 = 1;
-pub const LOCKED_TASKBAR_HEIGHT_PX: u32 = 52;
+pub const LOCKED_TASKBAR_HEIGHT_PX: u32 = 58;
 pub const SCRIM_THRESHOLD_OPACITY: f64 = 0.70;
-pub const DEFAULT_SCRIM_ALPHA: f64 = 0.76;
+pub const MIN_GLASS_OPACITY: f64 = 0.28;
+pub const DEFAULT_SCRIM_ALPHA: f64 = 0.22;
+pub const MAX_SCRIM_ALPHA: f64 = 0.38;
 pub const DEFAULT_ACCENT_HEX: &str = "#d95826";
 pub const DEFAULT_ACCENT_RGB: &str = "217, 88, 38";
 pub const DEFAULT_PRESET_ID: &str = "architectural-obsidian";
@@ -1443,9 +1445,28 @@ fn normalize_palette(p: &mut ThemePalette) {
 
 fn normalize_glass(g: &mut ThemeGlass) {
     g.depth_preset = normalize_depth_preset(&g.depth_preset).to_string();
-    g.opacity = clamp_f64(g.opacity, 1.0, 0.55, 1.0);
+    g.opacity = clamp_f64(g.opacity, 1.0, MIN_GLASS_OPACITY, 1.0);
     g.backdrop_mode = normalize_backdrop_mode(&g.backdrop_mode).to_string();
     g.specular_bevel = clamp_f64(g.specular_bevel, 0.0, 0.0, 1.0);
+}
+
+pub fn compute_scrim_alpha(opacity: f64) -> f64 {
+    let op = clamp_f64(opacity, 1.0, MIN_GLASS_OPACITY, 1.0);
+    if op >= SCRIM_THRESHOLD_OPACITY {
+        return DEFAULT_SCRIM_ALPHA;
+    }
+    let t = ((SCRIM_THRESHOLD_OPACITY - op) / (SCRIM_THRESHOLD_OPACITY - MIN_GLASS_OPACITY))
+        .clamp(0.0, 1.0);
+    ((DEFAULT_SCRIM_ALPHA + t * (MAX_SCRIM_ALPHA - DEFAULT_SCRIM_ALPHA)) * 1000.0).round() / 1000.0
+}
+
+pub fn glass_depth_preset_defaults(depth: &str) -> (f64, &'static str, f64) {
+    match normalize_depth_preset(depth) {
+        "light" => (0.78, "blur", 0.0),
+        "frosted" => (0.56, "blur", 0.0),
+        "liquid" => (0.36, "blur", 0.6),
+        _ => (1.0, "none", 0.0),
+    }
 }
 
 fn normalize_accent(a: &mut ThemeAccent) {
@@ -1734,6 +1755,24 @@ fn adjust_dark_surface_rgb(
     hsl_to_rgb(nh, ns, nl)
 }
 
+fn resolve_ink_muted_for_surface(s3_rgb: (u8, u8, u8)) -> String {
+    let base_rgb: (u8, u8, u8) = (0x94, 0x94, 0xa3);
+    if wcag_contrast_ratio(base_rgb, s3_rgb) >= 4.5 {
+        return "#9494a3".to_string();
+    }
+    let (h, s, start_l) = rgb_to_hsl(base_rgb.0, base_rgb.1, base_rgb.2);
+    let mut candidate = base_rgb;
+    let mut l = start_l + 0.004;
+    while l <= 0.85 {
+        candidate = hsl_to_rgb(h, s, l);
+        if wcag_contrast_ratio(candidate, s3_rgb) >= 4.5 {
+            break;
+        }
+        l += 0.004;
+    }
+    format_hex(candidate.0, candidate.1, candidate.2)
+}
+
 fn derive_accent_variants(hex: &str) -> (String, String, String) {
     if hex.eq_ignore_ascii_case(DEFAULT_ACCENT_HEX) {
         return (
@@ -1881,8 +1920,9 @@ pub fn compute_resolved_tokens(
         _ => ((1.0 / speed_scale) * 100.0).round() / 100.0,
     };
 
-    let opacity = clamp_f64(glass.opacity, 1.0, 0.55, 1.0);
+    let opacity = clamp_f64(glass.opacity, 1.0, MIN_GLASS_OPACITY, 1.0);
     let scrim_active = opacity < SCRIM_THRESHOLD_OPACITY;
+    let ink_muted = resolve_ink_muted_for_surface(s3_rgb);
 
     ResolvedTokens {
         bg_canvas: format_hex(canvas_rgb.0, canvas_rgb.1, canvas_rgb.2),
@@ -1895,7 +1935,7 @@ pub fn compute_resolved_tokens(
             elevated_rgb.0, elevated_rgb.1, elevated_rgb.2
         ),
         surface_scrim: scrim_hex,
-        scrim_alpha: DEFAULT_SCRIM_ALPHA,
+        scrim_alpha: compute_scrim_alpha(opacity),
         scrim_active,
         surface_rgb_hi: format!("{}, {}, {}", s1_rgb.0, s1_rgb.1, s1_rgb.2),
         surface_rgb_lo: format!("{}, {}, {}", canvas_rgb.0, canvas_rgb.1, canvas_rgb.2),
@@ -1903,7 +1943,7 @@ pub fn compute_resolved_tokens(
         border_strong: format!("rgba(244, 244, 246, {})", format_alpha_3(strong_alpha)),
         ink_primary: "#f4f4f6".to_string(),
         ink_secondary: "#a6a6b2".to_string(),
-        ink_muted: "#9494a3".to_string(),
+        ink_muted,
         ink_disabled: "#646473".to_string(),
         accent_hex,
         accent_rgb: accent_rgb.clone(),
@@ -1938,6 +1978,9 @@ pub fn compute_resolved_tokens(
 
 fn map_legacy_glass_depth(depth: &str) -> (&'static str, f64, &'static str) {
     match depth.trim().to_ascii_lowercase().as_str() {
+        "light" => ("light", 0.78, "blur"),
+        "frosted" => ("frosted", 0.56, "blur"),
+        "liquid" => ("liquid", 0.36, "blur"),
         "crystal" => ("light", 0.64, "blur"),
         "obsidian" => ("frosted", 0.74, "blur"),
         "solid" | "matte" => ("matte", 1.0, "none"),
@@ -2357,7 +2400,11 @@ mod tests {
         assert_eq!(rt.bg_surface_3, "#282831");
         assert_eq!(rt.bg_elevated, "rgba(24, 24, 30, 0.97)");
         assert_eq!(rt.surface_scrim, "#09090c");
-        assert_eq!(rt.scrim_alpha, 0.76);
+        assert!(
+            (0.22..=0.38).contains(&rt.scrim_alpha),
+            "scrim_alpha {} must stay within smooth 0.22..=0.38 range",
+            rt.scrim_alpha
+        );
         assert!(!rt.scrim_active);
         assert_eq!(rt.surface_rgb_hi, "23, 23, 28");
         assert_eq!(rt.surface_rgb_lo, "14, 14, 17");
@@ -2394,7 +2441,7 @@ mod tests {
         assert_eq!(rt.density_scale, 1.0);
         assert_eq!(rt.font_scale, 1.0);
         assert_eq!(rt.motion_duration_scale, 1.0);
-        assert_eq!(rt.taskbar_height_px, 52);
+        assert_eq!(rt.taskbar_height_px, 58);
 
         // Verify exact serialized JSON key names on disk (all 45 resolvedTokens keys)
         let disk_val: Value =
@@ -2404,7 +2451,7 @@ mod tests {
         assert!(rt_obj.contains_key("bgSurface1"));
         assert!(rt_obj.contains_key("bgSurface2"));
         assert!(rt_obj.contains_key("bgSurface3"));
-        assert_eq!(rt_obj["taskbarHeightPx"], 52);
+        assert_eq!(rt_obj["taskbarHeightPx"], 58);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2540,7 +2587,7 @@ mod tests {
         assert_eq!(p.palette.border_strength, 2.0);
         assert_eq!(p.palette.gradient_strength, 1.0);
         assert_eq!(p.glass.depth_preset, "matte");
-        assert_eq!(p.glass.opacity, 0.55);
+        assert_eq!(p.glass.opacity, 0.28);
         assert_eq!(p.glass.backdrop_mode, "none");
         assert_eq!(p.glass.specular_bevel, 0.0);
         assert_eq!(p.accent.mode, "custom");
@@ -2553,7 +2600,7 @@ mod tests {
         assert_eq!(p.motion.preset, "fluid_spring");
         assert_eq!(p.motion.speed_scale, 0.5);
         assert!(p.resolved_tokens.scrim_active);
-        assert_eq!(p.resolved_tokens.taskbar_height_px, 52);
+        assert_eq!(p.resolved_tokens.taskbar_height_px, 58);
 
         // Exact scrim threshold boundary: 0.69 -> true, 0.70 -> false
         p.glass.opacity = 0.69;
@@ -2569,7 +2616,7 @@ mod tests {
         p.geometry.font_scale = 1.15;
         p.normalize_and_resolve_with_os_accent(None);
         assert_eq!(p.resolved_tokens.row_height_px, 42);
-        assert_eq!(p.resolved_tokens.taskbar_height_px, 52);
+        assert_eq!(p.resolved_tokens.taskbar_height_px, 58);
 
         // Backdrop opacity/mode gating: Mica/Acrylic/Blur with opacity < 1.0 activates even when depthPreset == "matte"
         p.glass.depth_preset = "matte".into();
@@ -2613,6 +2660,7 @@ mod tests {
                 ("bgRail", parse_hex_rgb(&rt.bg_rail).unwrap()),
                 ("bgSurface1", parse_hex_rgb(&rt.bg_surface_1).unwrap()),
                 ("bgSurface2", parse_hex_rgb(&rt.bg_surface_2).unwrap()),
+                ("bgSurface3", parse_hex_rgb(&rt.bg_surface_3).unwrap()),
                 ("surfaceScrim", parse_hex_rgb(&rt.surface_scrim).unwrap()),
             ];
             for (ink_name, ink_rgb) in inks {
@@ -2990,10 +3038,10 @@ mod tests {
 
         assert_eq!(imported.revision, 5, "revision must stay strictly monotonic");
         assert_eq!(imported.palette.base_preset, "pine");
-        assert_eq!(imported.glass.opacity, 0.55, "opacity clamped to AD-8 min");
+        assert_eq!(imported.glass.opacity, 0.28, "opacity clamped to AD-8 min");
         assert!(imported.resolved_tokens.scrim_active);
         assert_eq!(imported.resolved_tokens.accent_hex, "#9a75f5");
-        assert_eq!(imported.resolved_tokens.taskbar_height_px, 52);
+        assert_eq!(imported.resolved_tokens.taskbar_height_px, 58);
         assert_eq!(
             imported.extra.get("futureRoot"),
             Some(&Value::String("preserved".into()))

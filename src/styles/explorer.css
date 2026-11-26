@@ -37,7 +37,7 @@
   padding: 12px 20px 14px 20px;
   background: var(--bg-canvas, #0e0e11);
   border-top: 1px solid var(--border-hairline);
-  animation: fxPanelIn 170ms var(--spring) both;
+  animation: fxPanelIn 170ms var(--ease-expo) both;
 }
 
 /* When mounted inside .space-stage (which already provides 12px 20px 14px 20px padding) */
@@ -49,7 +49,7 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
-  animation: fxPanelIn 170ms var(--spring) both;
+  animation: fxPanelIn 170ms var(--ease-expo) both;
 }
 
 .fx-shell {
@@ -1134,7 +1134,7 @@
   display: flex;
   flex-direction: column;
   transform-origin: top left;
-  animation: fxCtxIn 130ms var(--spring) both;
+  animation: fxCtxIn 130ms var(--ease-expo) both;
 }
 
 /* Category Icon Accents */

@@ -3,7 +3,7 @@ title: 'Startup Manager — all 4 Startup Sources, reversible toggles, New/Broke
 type: 'feature'
 ticket: '5'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '5743c40fc881428b5f5aec11314333443ad64d9d'
 route: 'full'
 route_source: 'auto'

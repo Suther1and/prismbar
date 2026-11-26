@@ -3,7 +3,7 @@ title: 'Miller Columns (Колонки), collapsible 292px File Inspector, share
 type: 'feature'
 ticket: '2'
 created: '2026-11-24'
-status: 'built'
+status: done
 baseline_revision: '2dea185ef5c93e40cc71e6c4f91df076b9adb51e'
 route: 'full'
 route_source: 'auto'

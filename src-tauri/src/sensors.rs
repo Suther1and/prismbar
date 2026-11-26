@@ -1674,4 +1674,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn verify_file_sha256_accepts_valid_and_rejects_tampered_or_missing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismbar_sha256_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let file_path = dir.join("pawnio_setup_payload.bin");
+        let payload = b"PrismBar-PawnIO-Release-Verification-Payload-v2.0";
+        fs::write(&file_path, payload).expect("write test payload");
+
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let mut expected_lower = String::with_capacity(64);
+        for b in hasher.finalize() {
+            use std::fmt::Write;
+            let _ = write!(&mut expected_lower, "{b:02x}");
+        }
+        let expected_upper_padded = format!("  {}  ", expected_lower.to_ascii_uppercase());
+
+        let verified = verify_file_sha256(&file_path, &expected_upper_padded)
+            .expect("valid payload must pass SHA-256 verification");
+        assert_eq!(verified, expected_lower);
+
+        // Tamper 1 byte -> deterministic rejection mentioning mismatch
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xFF;
+        fs::write(&file_path, &tampered).expect("write tampered payload");
+        let mismatch_err = verify_file_sha256(&file_path, &expected_lower)
+            .expect_err("tampered payload must fail SHA-256 verification");
+        assert!(mismatch_err.contains("SHA-256 не совпала"));
+
+        // Missing file -> readable open error
+        let missing_err = verify_file_sha256(&dir.join("missing.bin"), &expected_lower)
+            .expect_err("missing file must error");
+        assert!(missing_err.contains("Не удалось открыть файл"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

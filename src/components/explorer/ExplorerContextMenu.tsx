@@ -19,7 +19,7 @@ import type {
   ExplorerStandaloneViewMode,
   FileEntry,
 } from '../../lib/fileExplorerLogic';
-import type { ContextMenuExtras } from '../../lib/ipc';
+import type { ContextMenuExtras, ExplorerTagDef } from '../../lib/ipc';
 import {
   AppsGridIcon,
   CheckIcon,
@@ -66,6 +66,11 @@ export interface ExplorerContextMenuProps {
   onQuickLook?: (entry: FileEntry) => void;
   /** Optional Story 3.4 extension slot — strictly omitted from menu when undefined. */
   onInspectLock?: (paths: string[]) => void;
+  /** Finder-style colored tags picker row (hidden when undefined). */
+  tagDefs?: readonly ExplorerTagDef[];
+  selectedTagIds?: ReadonlySet<string>;
+  mixedTagIds?: ReadonlySet<string>;
+  onToggleTag?: (tagId: string) => void;
 }
 
 const InfoCircleGlyph: React.FC = () => (
@@ -283,6 +288,10 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
   onClose,
   onQuickLook,
   onInspectLock,
+  tagDefs,
+  selectedTagIds,
+  mixedTagIds,
+  onToggleTag,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef<Map<number, HTMLButtonElement | null>>(new Map());
@@ -298,7 +307,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
 
   const [pos, setPos] = useState<{ x: number; y: number }>(() => {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const vh = typeof window !== 'undefined' ? Math.max(200, window.innerHeight - 36) : 764;
     const clamped = clampContextMenuPosition({
       anchorX,
       anchorY,
@@ -310,6 +319,8 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
     });
     return { x: clamped.x, y: clamped.y };
   });
+
+  const supportsTags = Boolean(tagDefs && tagDefs.length > 0 && onToggleTag);
 
   const items = useMemo(
     () =>
@@ -329,6 +340,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
         panel,
         supportsQuickLook: Boolean(onQuickLook),
         supportsLockInspector: Boolean(onInspectLock),
+        supportsTags,
       }),
     [
       targetKind,
@@ -346,6 +358,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
       panel,
       onQuickLook,
       onInspectLock,
+      supportsTags,
     ],
   );
 
@@ -374,7 +387,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
       menuWidth: mw,
       menuHeight: mh,
       viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
+      viewportHeight: Math.max(200, window.innerHeight - 36),
       margin: 8,
     });
     setPos((prev) => (prev.x === clamped.x && prev.y === clamped.y ? prev : { x: clamped.x, y: clamped.y }));
@@ -426,6 +439,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
           panel: sub,
           supportsQuickLook: Boolean(onQuickLook),
           supportsLockInspector: Boolean(onInspectLock),
+          supportsTags,
         });
         setHighlightIndex(firstEnabledMenuIndex(subItems));
       } else {
@@ -447,6 +461,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
       extrasLoading,
       onQuickLook,
       onInspectLock,
+      supportsTags,
     ],
   );
 
@@ -472,6 +487,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
             panel: 'root',
             supportsQuickLook: Boolean(onQuickLook),
             supportsLockInspector: Boolean(onInspectLock),
+            supportsTags,
           });
           const idx = rootItems.findIndex((it) => it.id === triggerId);
           setHighlightIndex(idx >= 0 ? idx : firstEnabledMenuIndex(rootItems));
@@ -495,6 +511,7 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
       extrasLoading,
       onQuickLook,
       onInspectLock,
+      supportsTags,
     ],
   );
 
@@ -668,6 +685,49 @@ export const ExplorerContextMenu: React.FC<ExplorerContextMenuProps> = ({
         {items.map((item, idx) => {
           if (item.kind === 'separator') {
             return <div key={item.id} className="exp-ctx-sep" role="separator" />;
+          }
+
+          if (item.kind === 'tags') {
+            return (
+              <div
+                key={item.id}
+                className="exp-ctx-tags-row"
+                role="group"
+                aria-label="Теги"
+                data-ctx-action={item.id}
+                onMouseEnter={() => setHighlightIndex(-1)}
+              >
+                <span className="exp-ctx-tags-label">Теги</span>
+                <div className="exp-ctx-tags-dots">
+                  {(tagDefs ?? []).map((tag) => {
+                    const isApplied = Boolean(selectedTagIds?.has(tag.id));
+                    const isMixed = !isApplied && Boolean(mixedTagIds?.has(tag.id));
+                    return (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        className={`exp-ctx-tag-btn${isApplied ? ' is-applied' : ''}${isMixed ? ' is-mixed' : ''}`}
+                        data-ctx-tag-id={tag.id}
+                        title={
+                          isApplied
+                            ? `Снять тег «${tag.label}»`
+                            : `Назначить тег «${tag.label}»`
+                        }
+                        aria-label={tag.label}
+                        aria-pressed={isApplied}
+                        onClick={() => onToggleTag?.(tag.id)}
+                      >
+                        <span
+                          className="exp-ctx-tag-dot"
+                          style={{ backgroundColor: tag.color }}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
           }
 
           const isHighlighted = idx === highlightIndex && !item.disabled;

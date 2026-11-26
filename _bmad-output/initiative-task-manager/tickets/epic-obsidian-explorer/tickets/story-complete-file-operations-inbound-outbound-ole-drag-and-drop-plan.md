@@ -3,7 +3,7 @@ title: 'Complete file operations, inbound/outbound OLE Drag-and-Drop, progress/c
 type: 'feature'
 ticket: '3'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '14ae6d8f6567c088c50e525cf098b38f998a701a'
 route: 'full'
 route_source: 'auto'

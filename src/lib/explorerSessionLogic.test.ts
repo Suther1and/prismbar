@@ -8,35 +8,55 @@ import {
   activateTab,
   applyOpenLocationHandoff,
   applySelectionClick,
+  buildExplorerListGridTemplate,
+  buildTagCountsMap,
   clampGridTileSize,
   closeTab,
   computeGridRowHeightForTileSize,
   createExplorerTab,
   cycleActiveTab,
+  DEFAULT_EXPLORER_COL_WIDTHS,
+  DEFAULT_EXPLORER_TAGS,
   deriveTabLabel,
   getActiveTab,
   getMockDirectoryListing,
   getMockSubfolders,
+  getMockTaggedDirectoryListing,
+  getTagIdFromLocation,
   GRID_TILE_DEFAULT_PX,
   GRID_TILE_MAX_PX,
   GRID_TILE_MIN_PX,
   hydrateWorkspaceFromConfig,
+  isTagLocation,
   isVirtualLocation,
+  makeTagLocation,
   MOCK_DEFAULT_PATH,
   MOCK_EMPTY_PATH,
   MOCK_STRESS_10K_PATH,
   navigateTabInPane,
+  normalizeExplorerColWidths,
   openNewTab,
   pinFavorite,
+  pinFavoritesAt,
+  removeFileTagsForPaths,
   reopenLastClosedTab,
   reorderFavorites,
   reorderTabs,
+  resizeExplorerColumn,
+  resolveFolderSortPref,
+  resolveFolderTagColor,
+  restoreDefaultFavorites,
+  rewriteFileTagsForRenames,
+  seedUnifiedFavorites,
   serializeWorkspaceToPatch,
+  setTabSortAndPersist,
   setTabViewMode,
   stepGridTileSize,
   switchActivePane,
   toggleDualPane,
+  toggleTagForPaths,
   unpinFavorite,
+  updateFavoriteStyle,
   VIRTUAL_NETWORK_URI,
   VIRTUAL_RECENT_URI,
   VIRTUAL_TRASH_URI,
@@ -374,8 +394,8 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(explorerCss).toContain('container-type: inline-size');
     expect(explorerCss).not.toContain('translateY(-');
     expect(themesCss).toContain('.exp-pane-viewport');
-    expect(themesCss).toContain('.exp-list-surface');
-    expect(themesCss).toContain('.exp-grid-surface');
+    expect(explorerCss).toContain('.exp-list-surface');
+    expect(explorerCss).toContain('.exp-grid-surface');
     expect(themesCss).toContain('.exp-miller-wrap');
     expect(themesCss).toContain('.exp-inspector');
   });
@@ -521,5 +541,235 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     const subheadBack = explorerCss.match(/\.exp-ctx-subhead-back\s*\{([^}]*)\}/);
     expect(subheadBack).not.toBeNull();
     expect(subheadBack?.[1]).toContain('color: var(--accent-hover, #e56c3c)');
+  });
+
+  it('persists per-folder sort preferences, unified customizable favorites, and Finder-style colored tags cleanly', () => {
+    // 1. Per-folder sort persistence across navigation & tabs
+    let ws = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    const leftTabId = ws.left.activeTabId;
+    ws = setTabSortAndPersist(ws, 'left', leftTabId, 'date', 'desc', 100);
+    expect(getActiveTab(ws, 'left').sortBy).toBe('date');
+    expect(getActiveTab(ws, 'left').sortDir).toBe('desc');
+    expect(resolveFolderSortPref(ws.folderSortPrefs, MOCK_DEFAULT_PATH)).toEqual({
+      sortBy: 'date',
+      sortDir: 'desc',
+    });
+
+    // Navigate to Downloads (no saved pref -> falls back to default name/asc) and back (restores date/desc)
+    ws = navigateTabInPane(ws, 'left', leftTabId, 'C:\\Users\\Artyom\\Downloads');
+    expect(getActiveTab(ws, 'left').sortBy).toBe('name');
+    expect(getActiveTab(ws, 'left').sortDir).toBe('asc');
+    ws = navigateTabInPane(ws, 'left', leftTabId, MOCK_DEFAULT_PATH);
+    expect(getActiveTab(ws, 'left').sortBy).toBe('date');
+    expect(getActiveTab(ws, 'left').sortDir).toBe('desc');
+
+    // New tab inherits folder's remembered sort
+    ws = openNewTab(ws, 'left', 'D:\\Projects\\PrismBar');
+    expect(getActiveTab(ws, 'left').sortBy).toBe('date');
+    expect(getActiveTab(ws, 'left').sortDir).toBe('desc');
+
+    // 2. Unified seeded favorites + custom icon/color + reorder + restore defaults
+    const quickRoots = getMockDirectoryListing(MOCK_DEFAULT_PATH).quickRoots;
+    ws = seedUnifiedFavorites(ws, quickRoots);
+    expect(ws.favoritesSeeded).toBe(true);
+    expect(ws.favorites[0].path).toBe(VIRTUAL_RECENT_URI);
+    const dlFav = ws.favorites.find((f) => f.label === 'Загрузки');
+    expect(dlFav).toBeDefined();
+    ws = {
+      ...ws,
+      favorites: updateFavoriteStyle(ws.favorites, dlFav!.id, {
+        icon: 'star',
+        color: '#d95826',
+      }),
+    };
+    expect(ws.favorites.find((f) => f.id === dlFav!.id)?.icon).toBe('star');
+    expect(ws.favorites.find((f) => f.id === dlFav!.id)?.color).toBe('#d95826');
+
+    ws = {
+      ...ws,
+      favorites: unpinFavorite(ws.favorites, dlFav!.id),
+    };
+    // seedUnifiedFavorites does not overwrite user edits once favoritesSeeded is true
+    expect(seedUnifiedFavorites(ws, quickRoots).favorites.some((f) => f.id === dlFav!.id)).toBe(false);
+    // restoreDefaultFavorites explicitly brings defaults back
+    ws = restoreDefaultFavorites(ws, quickRoots);
+    expect(ws.favorites.some((f) => f.label === 'Загрузки')).toBe(true);
+
+    // 3. Finder-style tags, tag:<id> virtual listing, path rewrites & deletion cleanup
+    const fileA = 'D:\\Projects\\PrismBar\\ExplorerView.tsx';
+    const fileB = 'D:\\Projects\\PrismBar\\assets\\palette-swatch.svg';
+    const toggledA = toggleTagForPaths({}, [fileA, fileB], 'red');
+    expect(toggledA.applied).toBe(true);
+    expect(buildTagCountsMap(toggledA.fileTags).red).toBe(2);
+
+    const toggledAll = toggleTagForPaths(toggledA.fileTags, [fileA], 'red');
+    expect(toggledAll.applied).toBe(false);
+    expect(buildTagCountsMap(toggledAll.fileTags).red).toBe(1);
+
+    const tagged = getMockTaggedDirectoryListing('red', toggledAll.fileTags, {
+      tagDefs: DEFAULT_EXPLORER_TAGS,
+    });
+    expect(isTagLocation(tagged.currentPath)).toBe(true);
+    expect(getTagIdFromLocation(tagged.currentPath)).toBe('red');
+    expect(tagged.entries.map((e) => e.path)).toEqual([fileB]);
+    expect(deriveTabLabel(makeTagLocation('red'), DEFAULT_EXPLORER_TAGS)).toBe('Тег: Красный');
+
+    const rewritten = rewriteFileTagsForRenames(toggledAll.fileTags, [
+      { oldPath: 'D:\\Projects\\PrismBar\\assets', newPath: 'D:\\Projects\\PrismBar\\media' },
+    ]);
+    expect(rewritten['d:\\projects\\prismbar\\media\\palette-swatch.svg']).toEqual(['red']);
+    expect(rewritten['d:\\projects\\prismbar\\assets\\palette-swatch.svg']).toBeUndefined();
+
+    const cleaned = removeFileTagsForPaths(rewritten, ['D:\\Projects\\PrismBar\\media']);
+    expect(Object.keys(cleaned)).toHaveLength(0);
+
+    const explorerHtml = renderToStaticMarkup(React.createElement(ExplorerView));
+    expect(explorerHtml).toContain('data-sidebar-tags="true"');
+    expect(explorerHtml).toContain('Красный');
+    expect(explorerHtml).toContain('data-fav-plus-trigger="true"');
+    expect(explorerHtml).toContain('data-fav-pin-zone="end"');
+  });
+
+  it('pins dragged folders and files at exact insertion positions in Favorites and round-trips isFile', () => {
+    let ws = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    const quickRoots = getMockDirectoryListing(MOCK_DEFAULT_PATH).quickRoots;
+    ws = seedUnifiedFavorites(ws, quickRoots);
+    const desktopFav = ws.favorites.find((f) => f.label === 'Рабочий стол')!;
+
+    // Drag a folder + markdown file right before Desktop
+    const pinRes = pinFavoritesAt(
+      ws.favorites,
+      [
+        { path: 'D:\\Projects\\PrismBar', label: 'PrismBar', isFile: false },
+        { path: 'D:\\Projects\\PrismBar\\README.md', label: 'README.md', isFile: true, category: 'document' },
+      ],
+      { targetId: desktopFav.id, position: 'before' },
+    );
+    expect(pinRes.addedCount).toBe(2);
+    expect(pinRes.alreadyPinnedCount).toBe(0);
+    const deskIdx = pinRes.favorites.findIndex((f) => f.id === desktopFav.id);
+    expect(pinRes.favorites[deskIdx - 2].path).toBe('D:\\Projects\\PrismBar');
+    expect(pinRes.favorites[deskIdx - 2].isFile).toBeUndefined();
+    expect(pinRes.favorites[deskIdx - 1].path).toBe('D:\\Projects\\PrismBar\\README.md');
+    expect(pinRes.favorites[deskIdx - 1].isFile).toBe(true);
+    expect(pinRes.favorites[deskIdx - 1].icon).toBe('doc');
+
+    // Duplicate drag is cleanly deduplicated
+    const dupRes = pinFavoritesAt(pinRes.favorites, [
+      { path: 'd:/projects/prismbar/readme.md', isFile: true },
+    ]);
+    expect(dupRes.addedCount).toBe(0);
+    expect(dupRes.alreadyPinnedCount).toBe(1);
+
+    // Serialize -> hydrate preserves isFile cleanly
+    ws = { ...ws, favorites: pinRes.favorites };
+    const patch = serializeWorkspaceToPatch(ws);
+    const rehydrated = hydrateWorkspaceFromConfig(
+      {
+        ...patch,
+        leftPane: patch.leftPane!,
+        rightPane: patch.rightPane!,
+        dualPane: patch.dualPane!,
+        activePane: patch.activePane!,
+        sidebarCollapsed: patch.sidebarCollapsed!,
+        showHidden: patch.showHidden!,
+        gridTileSize: patch.gridTileSize!,
+        favorites: patch.favorites!,
+      },
+      MOCK_DEFAULT_PATH,
+    );
+    const rehydratedMd = rehydrated.favorites.find((f) => f.label === 'README.md');
+    expect(rehydratedMd?.isFile).toBe(true);
+    expect(rehydratedMd?.icon).toBe('doc');
+  });
+
+  it('resolveFolderTagColor picks the most recently applied valid tag color and falls back cleanly', () => {
+    const tagMap = new Map(DEFAULT_EXPLORER_TAGS.map((t) => [t.id, t]));
+    expect(resolveFolderTagColor(undefined, tagMap)).toBeUndefined();
+    expect(resolveFolderTagColor([], tagMap)).toBeUndefined();
+    expect(resolveFolderTagColor(['unknown'], tagMap)).toBeUndefined();
+    expect(resolveFolderTagColor(['red'], tagMap)).toBe('#e05252');
+    // Multiple tags: most recently appended tag wins so toggling a new tag updates folder color immediately
+    expect(resolveFolderTagColor(['blue', 'red'], tagMap)).toBe('#e05252');
+    expect(resolveFolderTagColor(['blue', 'unknown'], tagMap)).toBe('#38bdf8');
+
+    // End-to-end with toggleTagForPaths
+    let tags: Record<string, string[]> = {};
+    const folder = 'D:\\Projects\\PrismBar\\src';
+    tags = toggleTagForPaths(tags, [folder], 'blue').fileTags;
+    expect(resolveFolderTagColor(tags[folder.toLowerCase()], tagMap)).toBe('#38bdf8');
+    tags = toggleTagForPaths(tags, [folder], 'red').fileTags;
+    expect(resolveFolderTagColor(tags[folder.toLowerCase()], tagMap)).toBe('#e05252');
+    tags = toggleTagForPaths(tags, [folder], 'red').fileTags;
+    expect(resolveFolderTagColor(tags[folder.toLowerCase()], tagMap)).toBe('#38bdf8');
+    tags = toggleTagForPaths(tags, [folder], 'blue').fileTags;
+    expect(resolveFolderTagColor(tags[folder.toLowerCase()], tagMap)).toBeUndefined();
+  });
+
+  it('resizes Explorer list columns 1:1 with pointer, handles 4K panes, snaps name to auto-fill, never clips, and keeps header transparent without WebView2 blur box', async () => {
+    expect(buildExplorerListGridTemplate(DEFAULT_EXPLORER_COL_WIDTHS)).toBe(
+      'minmax(150px, 1fr) minmax(92px, 132px) minmax(76px, 118px) minmax(64px, 84px)',
+    );
+
+    const renderedDefault = { name: 600, date: 132, type: 118, size: 84 };
+    // Dragging "Имя | Изменён" left locks a narrower track so "Изменён / Тип / Размер" pull left
+    const narrower = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'name', renderedDefault, -280, 934);
+    expect(narrower.name).toBe(320);
+    expect(buildExplorerListGridTemplate(narrower)).toBe(
+      'minmax(130px, 320px) minmax(92px, 132px) minmax(76px, 118px) minmax(64px, 84px)',
+    );
+
+    // Dragging "Имя | Изменён" back to the right edge snaps cleanly to auto-fill `null`
+    const snapped = resizeExplorerColumn(narrower, 'name', { ...renderedDefault, name: 320 }, 300, 934);
+    expect(snapped.name).toBeNull();
+
+    // Wide 4K monitor (innerW=1600, rendered name=1266): dragging -5px moves smoothly to 1261 without jumping to 960
+    const wide4k = resizeExplorerColumn(
+      DEFAULT_EXPLORER_COL_WIDTHS,
+      'name',
+      { name: 1266, date: 132, type: 118, size: 84 },
+      -5,
+      1600,
+    );
+    expect(wide4k.name).toBe(1261);
+
+    // Default 1fr mode: dragging "Изменён | Тип" right trades 1:1 with "Тип" (divider tracks cursor)
+    const tradedDate = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'date', renderedDefault, 24, 934);
+    expect(tradedDate).toEqual({ name: null, date: 156, type: 94, size: 84 });
+
+    // Both modes: dragging "Тип | Размер" left widens "Размер" and narrows "Тип" 1:1
+    const tradedSize = resizeExplorerColumn(DEFAULT_EXPLORER_COL_WIDTHS, 'type', renderedDefault, -30, 934);
+    expect(tradedSize).toEqual({ name: null, date: 132, type: 88, size: 114 });
+
+    // Pulled-left mode: dragging "Изменён | Тип" right grows "Изменён" into available slack without shrinking "Тип"
+    const widerDateInSlack = resizeExplorerColumn(narrower, 'date', { ...renderedDefault, name: 320 }, 48, 934);
+    expect(widerDateInSlack).toEqual({ name: 320, date: 180, type: 118, size: 84 });
+
+    // Narrowed window with CSS-compressed name: dragging "Изменён | Тип" uses rendered name (316), never snapping down
+    const compressedPane = resizeExplorerColumn(
+      { name: 450, date: 132, type: 118, size: 84 },
+      'date',
+      { name: 316, date: 132, type: 118, size: 84 },
+      10,
+      650,
+    );
+    expect(compressedPane.date).toBe(142);
+    expect(compressedPane.type).toBe(108);
+
+    // Normalization rejects NaN and clamps out-of-range persisted widths
+    expect(
+      normalizeExplorerColWidths({ name: 40, date: Number.NaN, type: 500, size: 12 }),
+    ).toEqual({
+      name: 130,
+      date: 132,
+      type: 280,
+      size: 64,
+    });
+
+    // Regression guard: `.exp-tbl-head` must stay transparent without `backdrop-filter` so transparent WebView2 never paints a black rectangle
+    const explorerCss = await readTextAsset('../styles/obsidian-explorer.css');
+    const themesCss = await readTextAsset('../styles/themes.css');
+    expect(explorerCss).toMatch(/\.exp-tbl-head\s*\{[^}]*background:\s*transparent;/);
+    expect(themesCss).not.toMatch(/\.exp-tbl-head\s*\{[^}]*backdrop-filter:/);
   });
 });

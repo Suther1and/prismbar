@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   formatFileDate,
   formatFileSize,
@@ -9,6 +9,7 @@ import {
 } from '../../lib/fileExplorerLogic';
 import { isVirtualLocation, normalizeLocationKey } from '../../lib/explorerSessionLogic';
 import type { FolderSizeUpdate, ItemInspectorDetails, Sha256Result } from '../../lib/ipc';
+import { isMarkdownFile, MarkdownPreview } from '../../lib/markdownPreview';
 import { CloseWindowIcon, CopyIcon, FileSvg, FolderSvg } from '../Icons';
 import { renderFileCategoryIcon } from './explorerIcons';
 
@@ -25,6 +26,8 @@ export interface FileInspectorProps {
   sha256Error: string | null;
   folderSize: FolderSizeUpdate | null;
   folderSizeComputing: boolean;
+  /** Optional tag color tint for tagged folder glyphs. */
+  folderTagColor?: string;
   onComputeSha256: (path: string) => void;
   onCancelSha256: () => void;
   onCopyText: (text: string, label: string) => void;
@@ -36,6 +39,8 @@ export interface FileInspectorProps {
   onOpenQuickLook?: (entry: FileEntry) => void;
   /** Optional Lock Inspector handoff slot (wired in Epic 3 Story 3.4; omitted until active so zero dead buttons render). */
   onInspectLock?: (path: string) => void;
+  /** Safe external link opener for compact Markdown preview links. */
+  onOpenExternalUrl?: (url: string) => void;
 }
 
 export const FileInspector: React.FC<FileInspectorProps> = ({
@@ -51,6 +56,7 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
   sha256Error,
   folderSize,
   folderSizeComputing,
+  folderTagColor,
   onComputeSha256,
   onCancelSha256,
   onCopyText,
@@ -60,9 +66,16 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
   onClose,
   onOpenQuickLook,
   onInspectLock,
+  onOpenExternalUrl,
 }) => {
   const isMiller = variant === 'miller';
   const rootClass = isMiller ? 'exp-miller-preview' : 'exp-inspector';
+  const inspectedSinglePath = selectedEntries.length === 1 ? selectedEntries[0]?.path ?? '' : '';
+  const [mdRawMode, setMdRawMode] = useState(false);
+
+  useEffect(() => {
+    setMdRawMode(false);
+  }, [inspectedSinglePath]);
 
   // Multi-selection summary state
   if (selectedEntries.length > 1) {
@@ -196,6 +209,8 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
     !effectiveIsDir &&
     matchedDetails?.textPreview !== null &&
     matchedDetails?.textPreview !== undefined;
+  const isMarkdownPreview = hasTextPreview && isMarkdownFile(null, effectiveExt);
+  const showRenderedMdPreview = isMarkdownPreview && !mdRawMode;
   const attrFlags: string[] = [];
   if (matchedDetails?.isHidden ?? targetEntry.isHidden) attrFlags.push('Скрытый');
   if (matchedDetails?.isReadonly) attrFlags.push('Только чтение');
@@ -225,14 +240,38 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
       )}
 
       {/* Live Preview Surface */}
-      <div className={`exp-insp-preview-box${hasTextPreview ? ' is-code' : ''}`}>
+      <div
+        className={`exp-insp-preview-box${hasTextPreview ? ' is-code' : ''}${showRenderedMdPreview ? ' is-markdown' : ''}`}
+      >
         {hasTextPreview ? (
           <>
             <div className="exp-insp-code-head">
               <span className="exp-mono">{effectiveExt ? effectiveExt.toUpperCase() : 'TEXT'}</span>
-              {matchedDetails?.textTruncated && <span className="exp-insp-pill">≤ 4 КБ</span>}
+              <div className="exp-insp-code-head-right">
+                {matchedDetails?.textTruncated && <span className="exp-insp-pill">≤ 4 КБ</span>}
+                {isMarkdownPreview && (
+                  <button
+                    type="button"
+                    className="exp-insp-md-toggle"
+                    onClick={() => setMdRawMode((prev) => !prev)}
+                    title={mdRawMode ? 'Показать форматированный Markdown' : 'Показать исходный текст'}
+                  >
+                    {mdRawMode ? 'Просмотр' : 'Исходник'}
+                  </button>
+                )}
+              </div>
             </div>
-            <pre className="exp-insp-code">{matchedDetails?.textPreview || ' '}</pre>
+            {showRenderedMdPreview ? (
+              <div key={effectivePath} className="exp-insp-md-scroll">
+                <MarkdownPreview
+                  content={matchedDetails?.textPreview || ''}
+                  compact
+                  onOpenExternalUrl={onOpenExternalUrl}
+                />
+              </div>
+            ) : (
+              <pre className="exp-insp-code">{matchedDetails?.textPreview || ' '}</pre>
+            )}
           </>
         ) : previewThumbUri ? (
           <img
@@ -243,7 +282,15 @@ export const FileInspector: React.FC<FileInspectorProps> = ({
           />
         ) : (
           <div className="exp-insp-glyph-wrap">
-            <div className={`exp-insp-glyph${effectiveIsDir ? ' is-folder' : ''}`} aria-hidden="true">
+            <div
+              className={`exp-insp-glyph${effectiveIsDir ? ' is-folder' : ''}${effectiveIsDir && folderTagColor ? ' has-tag-color' : ''}`}
+              style={
+                effectiveIsDir && folderTagColor
+                  ? ({ '--folder-tag-color': folderTagColor } as React.CSSProperties)
+                  : undefined
+              }
+              aria-hidden="true"
+            >
               {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
             </div>
             <span className="exp-insp-ext-badge exp-mono">

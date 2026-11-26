@@ -3,7 +3,7 @@ title: 'Refactor sweep — Epic 2 Obsidian Explorer cleanup'
 type: 'refactor'
 ticket: '6'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '6bf5059154a64166e3ab2094478d891225aa5fd9'
 route: 'full'
 route_source: 'auto'

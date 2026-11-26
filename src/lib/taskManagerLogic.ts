@@ -222,7 +222,7 @@ export function resolveTaskManagerShortcut(
   const alt = Boolean(event.altKey);
   const meta = Boolean(event.metaKey);
 
-  if (key === 'Escape') {
+  if (key === 'Escape' && !ctrl && !shift && !alt && !meta) {
     if (ctx.hasOpenModal) return { type: 'close_modal' };
     if (ctx.hasOpenContextMenu) return { type: 'close_context_menu' };
     if (ctx.hasOpenPopover) return { type: 'close_popover' };

@@ -3,7 +3,7 @@ title: 'Performance workspace — flat 5-metric telemetry strip, 60s crosshair c
 type: 'feature'
 ticket: '3'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: 'c670bece7d8a44ae79d3ea6ee52c76c397cb8f9c'
 route: 'full'
 route_source: 'auto'

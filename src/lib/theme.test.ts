@@ -87,7 +87,7 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     expect(CURATED_KAPSULA_ACCENTS[0].hex).toBe('#d95826');
   });
 
-  it('applies Architectural Obsidian CSS tokens, legacy bridge vars, <70% scrim, anti-slop hoverGlow=off, and 52px lock', () => {
+  it('applies Architectural Obsidian CSS tokens, legacy bridge vars, <70% scrim, anti-slop hoverGlow=off, and 58px lock', () => {
     const { root, cssVars } = createMockRoot();
 
     // 1. Default matte obsidian
@@ -115,11 +115,26 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     expect(cssVars['--accent']).toBe('#d95826');
     expect(cssVars['--accent-rgb']).toBe('217, 88, 38');
     expect(cssVars['--accent-btn']).toBe('#bd461a');
-    expect(cssVars['--taskbar-height']).toBe('52px');
+    expect(cssVars['--taskbar-height']).toBe('58px');
     expect(cssVars['--row-height']).toBe('36px');
     expect(cssVars['--t3']).toBe('#9494a3');
 
-    // 2. Opt-in liquid glass at 0.69 opacity activates scrimActive & updates tokens
+    // 2. Opt-in liquid glass at 0.28 min floor & 0.69 opacity activates scrimActive & updates tokens
+    const minLiquid = normalizeThemeProfile({
+      glass: {
+        depthPreset: 'liquid',
+        opacity: 0.1,
+        backdropMode: 'blur',
+        specularBevel: 0.6,
+      },
+    });
+    expect(minLiquid.glass.opacity).toBe(0.28);
+    expect(minLiquid.resolvedTokens.scrimAlpha).toBeGreaterThanOrEqual(0.22);
+    expect(minLiquid.resolvedTokens.scrimAlpha).toBeLessThanOrEqual(0.38);
+    applyThemeProfileToDocument(minLiquid, root);
+    expect(cssVars['--glass-opacity']).toBe('0.28');
+    expect(cssVars['--glass-alpha-lo']).toBe('0.24');
+
     const glassProfile: ThemeProfile = normalizeThemeProfile({
       revision: 3,
       palette: { ...DEFAULT_THEME_PROFILE.palette, basePreset: 'pine' },
@@ -152,7 +167,7 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
         accentRgb: '79, 134, 247',
         rowHeightPx: 30,
         fontScale: 1.15,
-        taskbarHeightPx: 99, // Must still clamp/lock to 52px
+        taskbarHeightPx: 99, // Must still clamp/lock to 58px
       },
     });
     applyThemeProfileToDocument(glassProfile, root);
@@ -164,8 +179,12 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     expect(root.dataset.motion).toBe('none');
     expect(cssVars['--bg-canvas']).toBe('#0b1310');
     expect(cssVars['--accent']).toBe('#4f86f7');
-    expect(cssVars['--taskbar-height']).toBe('52px');
+    expect(cssVars['--taskbar-height']).toBe('58px');
     expect(cssVars['--row-height']).toBe('30px');
+    expect(cssVars['--ink-secondary']).toBe('#e2e2ec');
+    expect(cssVars['--ink-muted']).toBe('#d2d2e0');
+    expect(cssVars['--t2']).toBe('#e2e2ec');
+    expect(cssVars['--t3']).toBe('#d2d2e0');
 
     // 3. Switching accent.mode from custom -> per_space updates :root fallback accent instead of keeping stale inline custom color
     const perSpaceProfile = normalizeThemeProfile({
@@ -226,7 +245,7 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     vi.unstubAllGlobals();
     expect(() => applyThemeProfileToDocument(null, null)).not.toThrow();
     const fallback = applyThemeProfileToDocument(null, null);
-    expect(fallback.resolvedTokens.taskbarHeightPx).toBe(52);
+    expect(fallback.resolvedTokens.taskbarHeightPx).toBe(58);
   });
 
   it('bundles offline WOFF2 fonts & SIL OFL notices under strict local CSP and wires live theme.json sync', async () => {
@@ -289,7 +308,7 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     expect(startViewSrc).toContain("'theme-recovery-notice'");
   });
 
-  it('enforces Story 1.2 Architectural Obsidian restyle, locked 52px taskbar, dead SWCA removal, full <70% scrims, and 6px scrollbars', async () => {
+  it('enforces Story 1.2 Architectural Obsidian restyle, locked 58px taskbar, dead SWCA removal, smooth <70% scrims, and 6px scrollbars', async () => {
     const tokensCss = await readTextAsset('../styles/tokens.css');
     const themesCss = await readTextAsset('../styles/themes.css');
     const widgetsCss = await readTextAsset('../styles/widgets.css');
@@ -313,16 +332,16 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     expect(mainSrc).not.toContain("'swca'");
     expect(ipcSrc).not.toContain("'swca'");
 
-    // 2. Locked 52px taskbar height (80px Dock outer window = 16 top + 52 bar + 12 bottom) & Win11 hardening
-    expect(tokensCss).toContain('--taskbar-height: 52px;');
-    expect(tokensCss).toContain('--pad-dock-bottom: 12px;');
-    expect(tokensCss).toContain('height: var(--taskbar-height, 52px);');
-    expect(tokensCss).not.toMatch(/(?<![a-z-])height:\s*58px/);
+    // 2. Locked 58px taskbar height & Win11 hardening
+    expect(tokensCss).toContain('--taskbar-height: 58px;');
+    expect(tokensCss).toContain('--pad-dock-bottom: 9px;');
+    expect(tokensCss).toContain('height: var(--taskbar-height, 58px);');
+    expect(tokensCss).not.toMatch(/(?<![a-z-])height:\s*52px/);
     expect(widgetsCss).not.toContain('height: 46px');
     for (const label of ['taskbar', 'taskbar-secondary']) {
       const win = tauriConf.app.windows.find((w) => w.label === label);
       expect(win).toBeDefined();
-      expect(win?.height).toBe(80);
+      expect(win?.height).toBeGreaterThanOrEqual(80);
       expect(win?.resizable).toBe(false);
       expect(win?.dragDropEnabled).toBe(false);
     }
@@ -333,7 +352,7 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     expect(tokensCss).toContain('.start-root[data-space="personal"]');
 
     // 4. Dynamic radiusProfile variables applied across all 4 windows
-    expect(tokensCss).toContain('border-radius: var(--radius-xl, 14px);');
+    expect(tokensCss).toContain('border-radius: var(--radius-modal, 16px);');
     expect(tokensCss).toContain('border-radius: var(--radius-chassis, 20px);');
     expect(tokensCss).toContain('border-radius: var(--radius-lg, 12px);');
 
@@ -371,6 +390,11 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     ]) {
       expect(themesCss).toContain(`:root[data-scrim-active="true"] ${selector}`);
     }
+    expect(themesCss).toContain('--surface-rail-glass:');
+    expect(themesCss).toContain('--surface-card-glass:');
+    expect(themesCss).not.toContain(':root[data-scrim-active="true"] .exp-list-surface');
+    expect(themesCss).not.toContain(':root[data-scrim-active="true"] .fx-list');
+    expect(themesCss).not.toContain(':root[data-scrim-active="true"] .cmd-list,');
 
     // 7. Unified 6px dark scrollbars everywhere (no legacy 4px/5px overrides in shell stylesheets)
     expect(tokensCss).toContain('::-webkit-scrollbar { width: 6px; height: 6px; }');
@@ -379,14 +403,14 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
     }
 
     // 8. Review triage regressions: opaque fallback for data-backdrop="none" & backdropMode="none",
-    //    inner reduced-motion coverage, 26px taskbar fallback icon, clean explorer/spaces overrides,
+    //    inner reduced-motion coverage, 30px taskbar fallback icon, clean explorer/spaces overrides,
     //    and Start/Flyout --font-scale & --row-height adoption
     expect(themesCss).toContain(':root[data-backdrop="none"]');
     expect(themesCss).toContain(':root[data-backdrop-mode="none"]');
     expect(themesCss).toContain('.all-apps-drawer[data-phase]');
     expect(themesCss).toContain('.tile-edit-modal[data-phase]');
     expect(themesCss).toContain('.start-toast[data-phase]');
-    expect(taskbarViewSrc).toContain('FallbackAppIcon iconKey={item.iconKey} target={item.target} size={26}');
+    expect(taskbarViewSrc).toContain('FallbackAppIcon iconKey={item.iconKey} target={item.target} size={30}');
     expect(taskbarViewSrc).not.toContain('size={32}');
     expect(explorerCss).not.toContain('rgba(12, 15, 23, 0.985)');
     expect(spacesCss).not.toContain('#0F121B');

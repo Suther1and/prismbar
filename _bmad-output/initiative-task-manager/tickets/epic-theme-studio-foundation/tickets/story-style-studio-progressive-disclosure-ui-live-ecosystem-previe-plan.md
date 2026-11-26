@@ -3,7 +3,7 @@ title: 'Style Studio (Студия стиля) progressive-disclosure UI, live e
 type: 'feature'
 ticket: '3'
 created: '2026-11-24'
-status: 'built'
+status: done
 baseline_revision: 'e81afd9e3b1dad8cd24a0594b2d8790ec33dd040'
 route: 'full'
 route_source: 'auto'

@@ -6,13 +6,18 @@ import {
   type DirectoryListing,
   type FileEntry,
 } from '../../lib/fileExplorerLogic';
-import { deriveTabLabel, isVirtualLocation, normalizeLocationKey } from '../../lib/explorerSessionLogic';
+import {
+  deriveTabLabel,
+  isVirtualLocation,
+  normalizeLocationKey,
+  resolveFolderTagColor,
+} from '../../lib/explorerSessionLogic';
 import {
   computeRenameSelectionRange,
   type DragDropTargetKind,
 } from '../../lib/explorerFileOpsLogic';
 import type { MillerTrailState } from '../../lib/explorerSearchLogic';
-import type { FolderSizeUpdate, ItemInspectorDetails, Sha256Result } from '../../lib/ipc';
+import type { ExplorerTagDef, FolderSizeUpdate, ItemInspectorDetails, Sha256Result } from '../../lib/ipc';
 import { ChevronRightIcon, RefreshIcon } from '../Icons';
 import { renderFileCategoryIcon } from './explorerIcons';
 import { FileInspector } from './FileInspector';
@@ -28,6 +33,10 @@ export interface MillerColumnsViewProps {
   columnRecords: Record<string, MillerColumnRecord>;
   rowHeight: number;
   thumbMap: Record<string, string>;
+  failedThumbKeys?: ReadonlySet<string>;
+  thumbsEnabled?: boolean;
+  fileTags?: Record<string, string[]>;
+  tagDefsMap?: ReadonlyMap<string, ExplorerTagDef>;
   folderSizeMap: Record<string, FolderSizeUpdate>;
   showFolderSizes: boolean;
   focusedEntry: FileEntry | null;
@@ -49,12 +58,14 @@ export interface MillerColumnsViewProps {
   onComputeFolderSize: (path: string) => void;
   onCancelFolderSize: () => void;
   onVisibleEntriesChange: (dirPath: string, entries: FileEntry[]) => void;
+  onItemHoverChange?: (entry: FileEntry | null) => void;
   searchActive?: boolean;
   filteredColIndex?: number;
   onResetSearch?: () => void;
   onSearchSubfolders?: () => void;
   onOpenQuickLook?: (entry: FileEntry) => void;
   onInspectLock?: (path: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
   cutPathSet?: ReadonlySet<string>;
   renamingPath?: string | null;
   renameDraft?: string;
@@ -90,6 +101,10 @@ interface MillerColumnPaneProps {
   selectedPath: string | null;
   rowHeight: number;
   thumbMap: Record<string, string>;
+  failedThumbKeys?: ReadonlySet<string>;
+  thumbsEnabled?: boolean;
+  fileTags?: Record<string, string[]>;
+  tagDefsMap?: ReadonlyMap<string, ExplorerTagDef>;
   folderSizeMap: Record<string, FolderSizeUpdate>;
   showFolderSizes: boolean;
   onSelectItem: (colIndex: number, entry: FileEntry) => void;
@@ -97,6 +112,7 @@ interface MillerColumnPaneProps {
   onFocusColumn: (colIndex: number) => void;
   onRetryColumn: (dirPath: string) => void;
   onVisibleEntriesChange: (dirPath: string, entries: FileEntry[]) => void;
+  onItemHoverChange?: (entry: FileEntry | null) => void;
   isFilteredCol?: boolean;
   onResetSearch?: () => void;
   onSearchSubfolders?: () => void;
@@ -191,6 +207,10 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   selectedPath,
   rowHeight,
   thumbMap,
+  failedThumbKeys,
+  thumbsEnabled = false,
+  fileTags,
+  tagDefsMap,
   folderSizeMap,
   showFolderSizes,
   onSelectItem,
@@ -198,6 +218,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   onFocusColumn,
   onRetryColumn,
   onVisibleEntriesChange,
+  onItemHoverChange,
   isFilteredCol = false,
   onResetSearch,
   onSearchSubfolders,
@@ -307,8 +328,10 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
 
       <div
         ref={scrollRef}
+        tabIndex={-1}
         className="exp-miller-col-scroll"
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onMouseLeave={() => onItemHoverChange?.(null)}
         style={{ '--exp-miller-row-h': `${millerRowHeight}px` } as React.CSSProperties}
       >
         {record.error ? (
@@ -370,6 +393,16 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                 normalizeLocationKey(dropTargetPath) === entryKey;
               const thumbKey = `${entry.path}|${entry.modifiedMs}|32`;
               const thumbUri = thumbMap[thumbKey];
+              const isThumbPending =
+                thumbsEnabled &&
+                !entry.isDir &&
+                entry.hasPreview &&
+                !thumbUri &&
+                !failedThumbKeys?.has(thumbKey);
+              const entryTagIds = fileTags?.[entryKey];
+              const folderTagColor = entry.isDir
+                ? resolveFolderTagColor(entryTagIds, tagDefsMap)
+                : undefined;
               const fSize = entry.isDir && showFolderSizes ? folderSizeMap[entryKey] : null;
               if (isRenaming && onRenameDraftChange && onCommitRename && onCancelRename) {
                 return (
@@ -384,8 +417,18 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                     <span className="exp-miller-item-left">
                       {thumbUri ? (
                         <img src={thumbUri} alt="" className="exp-row-thumb" draggable={false} />
+                      ) : isThumbPending ? (
+                        <span className="exp-thumb-pending is-row" aria-hidden="true" />
                       ) : (
-                        <span className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}`} aria-hidden="true">
+                        <span
+                          className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}${folderTagColor ? ' has-tag-color' : ''}`}
+                          style={
+                            folderTagColor
+                              ? ({ '--folder-tag-color': folderTagColor } as React.CSSProperties)
+                              : undefined
+                          }
+                          aria-hidden="true"
+                        >
                           {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14')}
                         </span>
                       )}
@@ -412,9 +455,14 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                   data-drop-folder-path={entry.isDir ? entry.path : undefined}
                   className={`exp-miller-item${isSelected ? ' is-active' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}${isCut ? ' is-cut' : ''}${isFolderDropTarget ? ' is-drop-target' : ''}`}
                   title={entry.name}
+                  onMouseEnter={() => onItemHoverChange?.(entry)}
+                  onMouseLeave={() => onItemHoverChange?.(null)}
                   onClick={() => onSelectItem(colIndex, entry)}
                   onDoubleClick={() => onOpenEntry(entry)}
-                  onPointerDown={(e) => onItemPointerDown?.(entry, e)}
+                  onPointerDown={(e) => {
+                    scrollRef.current?.focus?.({ preventScroll: true });
+                    onItemPointerDown?.(entry, e);
+                  }}
                   onContextMenu={(e) => {
                     e.stopPropagation();
                     if (onItemContextMenu) {
@@ -425,12 +473,37 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                   <span className="exp-miller-item-left">
                     {thumbUri ? (
                       <img src={thumbUri} alt="" className="exp-row-thumb" draggable={false} />
+                    ) : isThumbPending ? (
+                      <span className="exp-thumb-pending is-row" aria-hidden="true" />
                     ) : (
-                      <span className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}`} aria-hidden="true">
+                      <span
+                        className={`exp-row-icon${entry.isDir ? ' is-folder' : ''}${folderTagColor ? ' has-tag-color' : ''}`}
+                        style={
+                          folderTagColor
+                            ? ({ '--folder-tag-color': folderTagColor } as React.CSSProperties)
+                            : undefined
+                        }
+                        aria-hidden="true"
+                      >
                         {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14')}
                       </span>
                     )}
                     <span className="exp-miller-item-name">{entry.name}</span>
+                    {entryTagIds && entryTagIds.length > 0 && tagDefsMap && (
+                      <span className="exp-entry-tags" aria-hidden="true">
+                        {entryTagIds.map((tid) => {
+                          const def = tagDefsMap.get(tid);
+                          return def ? (
+                            <span
+                              key={tid}
+                              className="exp-entry-tag-dot"
+                              style={{ backgroundColor: def.color }}
+                              title={def.label}
+                            />
+                          ) : null;
+                        })}
+                      </span>
+                    )}
                   </span>
                   <span className="exp-miller-item-right">
                     {fSize && !fSize.error && (
@@ -459,6 +532,10 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   columnRecords,
   rowHeight,
   thumbMap,
+  failedThumbKeys,
+  thumbsEnabled = false,
+  fileTags,
+  tagDefsMap,
   folderSizeMap,
   showFolderSizes,
   focusedEntry,
@@ -480,12 +557,14 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   onComputeFolderSize,
   onCancelFolderSize,
   onVisibleEntriesChange,
+  onItemHoverChange,
   searchActive = false,
   filteredColIndex,
   onResetSearch,
   onSearchSubfolders,
   onOpenQuickLook,
   onInspectLock,
+  onOpenExternalUrl,
   cutPathSet,
   renamingPath,
   renameDraft,
@@ -547,6 +626,10 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
             selectedPath={trail.selectedByCol[idx] ?? null}
             rowHeight={rowHeight}
             thumbMap={thumbMap}
+            failedThumbKeys={failedThumbKeys}
+            thumbsEnabled={thumbsEnabled}
+            fileTags={fileTags}
+            tagDefsMap={tagDefsMap}
             folderSizeMap={folderSizeMap}
             showFolderSizes={showFolderSizes}
             onSelectItem={onSelectItem}
@@ -554,6 +637,7 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
             onFocusColumn={onFocusColumn}
             onRetryColumn={onRetryColumn}
             onVisibleEntriesChange={onVisibleEntriesChange}
+            onItemHoverChange={onItemHoverChange}
             isFilteredCol={searchActive && idx === effectiveFilteredColIndex}
             onResetSearch={onResetSearch}
             onSearchSubfolders={onSearchSubfolders}
@@ -588,6 +672,14 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
         sha256Error={sha256Error}
         folderSize={focusedFolderSize}
         folderSizeComputing={folderSizeComputing}
+        folderTagColor={
+          focusedEntry?.isDir
+            ? resolveFolderTagColor(
+                fileTags?.[normalizeLocationKey(focusedEntry.path)],
+                tagDefsMap,
+              )
+            : undefined
+        }
         onComputeSha256={onComputeSha256}
         onCancelSha256={onCancelSha256}
         onCopyText={onCopyText}
@@ -596,6 +688,7 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
         onOpenEntry={onOpenEntry}
         onOpenQuickLook={onOpenQuickLook}
         onInspectLock={onInspectLock}
+        onOpenExternalUrl={onOpenExternalUrl}
       />
     </div>
   );

@@ -22,13 +22,16 @@ import {
   getQuickLookLanguageLabel,
   QUICKLOOK_PDF_ZOOM_MAX,
   QUICKLOOK_PDF_ZOOM_MIN,
+  QUICKLOOK_WRAPPED_MAX_LINES,
   QUICKLOOK_ZOOM_MAX,
   QUICKLOOK_ZOOM_MIN,
+  shouldDefaultWordWrap,
   stepQuickLookZoom,
   tokenizeCodeLines,
   type CodeLine,
   type QuickLookPosition,
 } from '../../lib/quickLookLogic';
+import { isMarkdownFile, MarkdownPreview } from '../../lib/markdownPreview';
 import { ObsidianSlider } from '../ObsidianSlider';
 import {
   CheckIcon,
@@ -59,6 +62,8 @@ export interface QuickLookModalProps {
   sha256Error: string | null;
   folderSize: FolderSizeUpdate | null;
   folderSizeComputing: boolean;
+  /** Optional tag color tint when previewing a tagged folder. */
+  folderTagColor?: string;
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
@@ -68,6 +73,7 @@ export interface QuickLookModalProps {
   onComputeFolderSize: (path: string) => void;
   onCancelFolderSize: () => void;
   onCopyText: (text: string, label: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
 }
 
 type PdfJsModule = typeof import('pdfjs-dist');
@@ -703,39 +709,58 @@ const CODE_FALLBACK_VIEWPORT_PX = 360;
 
 interface QuickLookCodeStageProps {
   path: string;
+  rawText: string;
   lines: readonly CodeLine[];
+  language: string | null;
+  extension: string;
   languageLabel: string;
   textTruncated: boolean;
   textBytesRead: number;
   sizeBytes: number;
   copied: boolean;
   onCopy: () => void;
+  onOpenExternalUrl?: (url: string) => void;
 }
 
 const QuickLookCodeStage: React.FC<QuickLookCodeStageProps> = ({
   path,
+  rawText,
   lines,
+  language,
+  extension,
   languageLabel,
   textTruncated,
   textBytesRead,
   sizeBytes,
   copied,
   onCopy,
+  onOpenExternalUrl,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(CODE_FALLBACK_VIEWPORT_PX);
+  const isMd = isMarkdownFile(language, extension);
+  const [mdMode, setMdMode] = useState<'rendered' | 'source'>(() =>
+    isMd ? 'rendered' : 'source',
+  );
+  const [wordWrap, setWordWrap] = useState<boolean>(() =>
+    shouldDefaultWordWrap(language, extension),
+  );
 
   useEffect(() => {
+    setMdMode(isMarkdownFile(language, extension) ? 'rendered' : 'source');
+    setWordWrap(shouldDefaultWordWrap(language, extension));
     setScrollTop(0);
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
     }
-  }, [path]);
+  }, [path, language, extension]);
+
+  const showRenderedMd = isMd && mdMode === 'rendered';
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || showRenderedMd) return;
     const measure = () => {
       const h = el.clientHeight;
       if (h > 0) setViewportHeight((prev) => (prev === h ? prev : h));
@@ -745,7 +770,7 @@ const QuickLookCodeStage: React.FC<QuickLookCodeStageProps> = ({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [showRenderedMd]);
 
   const range = useMemo(
     () =>
@@ -759,15 +784,23 @@ const QuickLookCodeStage: React.FC<QuickLookCodeStageProps> = ({
     [lines.length, scrollTop, viewportHeight],
   );
 
+  const isWrappedTruncated = wordWrap && lines.length > QUICKLOOK_WRAPPED_MAX_LINES;
   const visibleLines = useMemo(
-    () => lines.slice(range.startIndex, range.endIndex),
-    [lines, range.startIndex, range.endIndex],
+    () =>
+      wordWrap
+        ? lines.slice(0, QUICKLOOK_WRAPPED_MAX_LINES)
+        : lines.slice(range.startIndex, range.endIndex),
+    [lines, range.startIndex, range.endIndex, wordWrap],
   );
 
   const gutterWidthPx = Math.max(44, String(Math.max(1, lines.length)).length * 8 + 20);
 
   return (
-    <div className="exp-ql-code-wrap" data-ql-stage="text">
+    <div
+      className="exp-ql-code-wrap"
+      data-ql-stage={showRenderedMd ? 'markdown' : 'text'}
+      data-ql-md-mode={isMd ? mdMode : undefined}
+    >
       <div className="exp-ql-code-bar">
         <div className="exp-ql-ctrl-group">
           <span className="exp-ql-lang-pill exp-mono">{languageLabel}</span>
@@ -778,49 +811,96 @@ const QuickLookCodeStage: React.FC<QuickLookCodeStageProps> = ({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className={`exp-ql-pill-btn${copied ? ' is-ok' : ''}`}
-          onClick={onCopy}
-        >
-          {copied ? <CheckIcon className="ic12" /> : <CopyIcon className="ic12" />}
-          <span>{copied ? 'Скопировано' : 'Копировать'}</span>
-        </button>
-      </div>
-
-      <div
-        ref={scrollRef}
-        className="exp-ql-code-scroll"
-        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-      >
-        <div
-          className="exp-ql-code-table exp-mono"
-          style={{ '--exp-ql-gutter-w': `${gutterWidthPx}px` } as React.CSSProperties}
-        >
-          {range.topSpacerPx > 0 && (
-            <div style={{ height: `${range.topSpacerPx}px` }} aria-hidden="true" />
-          )}
-          {visibleLines.map((line) => (
-            <div key={line.lineNumber} className="exp-ql-code-line">
-              <span className="exp-ql-line-no" aria-hidden="true">
-                {line.lineNumber}
-              </span>
-              <span className="exp-ql-line-text">
-                {line.tokens.length === 0
-                  ? ' '
-                  : line.tokens.map((tok, i) => (
-                      <span key={i} className={`exp-ql-tok-${tok.kind}`}>
-                        {tok.text}
-                      </span>
-                    ))}
-              </span>
+        <div className="exp-ql-ctrl-group">
+          {isMd && (
+            <div className="exp-ql-seg" role="tablist" aria-label="Режим просмотра Markdown">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mdMode === 'rendered'}
+                className={`exp-ql-seg-btn${mdMode === 'rendered' ? ' is-active' : ''}`}
+                onClick={() => setMdMode('rendered')}
+              >
+                Просмотр
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mdMode === 'source'}
+                className={`exp-ql-seg-btn${mdMode === 'source' ? ' is-active' : ''}`}
+                onClick={() => setMdMode('source')}
+              >
+                Исходник
+              </button>
             </div>
-          ))}
-          {range.bottomSpacerPx > 0 && (
-            <div style={{ height: `${range.bottomSpacerPx}px` }} aria-hidden="true" />
           )}
+          {!showRenderedMd && (
+            <button
+              type="button"
+              className={`exp-ql-pill-btn${wordWrap ? ' is-active' : ''}`}
+              aria-pressed={wordWrap}
+              data-ql-word-wrap={wordWrap ? 'true' : 'false'}
+              onClick={() => setWordWrap((prev) => !prev)}
+              title="Переносить длинные строки"
+            >
+              <span>Перенос</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`exp-ql-pill-btn${copied ? ' is-ok' : ''}`}
+            onClick={onCopy}
+          >
+            {copied ? <CheckIcon className="ic12" /> : <CopyIcon className="ic12" />}
+            <span>{copied ? 'Скопировано' : 'Копировать'}</span>
+          </button>
         </div>
       </div>
+
+      {showRenderedMd ? (
+        <div key={path} className="exp-ql-md-scroll">
+          <MarkdownPreview content={rawText} onOpenExternalUrl={onOpenExternalUrl} />
+        </div>
+      ) : (
+        <div
+          ref={scrollRef}
+          className="exp-ql-code-scroll"
+          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        >
+          <div
+            className={`exp-ql-code-table exp-mono${wordWrap ? ' is-wrapped' : ''}`}
+            style={{ '--exp-ql-gutter-w': `${gutterWidthPx}px` } as React.CSSProperties}
+          >
+            {!wordWrap && range.topSpacerPx > 0 && (
+              <div style={{ height: `${range.topSpacerPx}px` }} aria-hidden="true" />
+            )}
+            {visibleLines.map((line) => (
+              <div key={line.lineNumber} className="exp-ql-code-line">
+                <span className="exp-ql-line-no" aria-hidden="true">
+                  {line.lineNumber}
+                </span>
+                <span className="exp-ql-line-text">
+                  {line.tokens.length === 0
+                    ? ' '
+                    : line.tokens.map((tok, i) => (
+                        <span key={i} className={`exp-ql-tok-${tok.kind}`}>
+                          {tok.text}
+                        </span>
+                      ))}
+                </span>
+              </div>
+            ))}
+            {isWrappedTruncated && (
+              <div className="exp-ql-wrap-note exp-mono">
+                Показаны первые {QUICKLOOK_WRAPPED_MAX_LINES} строк в режиме переноса. Отключите «Перенос» для просмотра всех {lines.length} строк.
+              </div>
+            )}
+            {!wordWrap && range.bottomSpacerPx > 0 && (
+              <div style={{ height: `${range.bottomSpacerPx}px` }} aria-hidden="true" />
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -839,6 +919,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   sha256Error,
   folderSize,
   folderSizeComputing,
+  folderTagColor,
   onPrev,
   onNext,
   onClose,
@@ -848,6 +929,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
   onComputeFolderSize,
   onCancelFolderSize,
   onCopyText,
+  onOpenExternalUrl,
 }) => {
   const cardRef = useRef<HTMLDivElement>(null);
   const imgStageRef = useRef<HTMLDivElement>(null);
@@ -1189,7 +1271,12 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
           <header className="exp-ql-head">
             <div className="exp-ql-head-left">
               <span
-                className={`exp-ql-head-icon${effectiveIsDir ? ' is-folder' : ''}`}
+                className={`exp-ql-head-icon${effectiveIsDir ? ' is-folder' : ''}${effectiveIsDir && folderTagColor ? ' has-tag-color' : ''}`}
+                style={
+                  effectiveIsDir && folderTagColor
+                    ? ({ '--folder-tag-color': folderTagColor } as React.CSSProperties)
+                    : undefined
+                }
                 aria-hidden="true"
               >
                 {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic16')}
@@ -1438,20 +1525,29 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
             ) : effectiveKind === 'text' && matchedSession ? (
               <QuickLookCodeStage
                 path={entry.path}
+                rawText={matchedSession.textContent ?? ''}
                 lines={codeLines}
+                language={matchedSession.language ?? null}
+                extension={effectiveExt}
                 languageLabel={getQuickLookLanguageLabel(matchedSession.language, effectiveExt)}
                 textTruncated={matchedSession.textTruncated}
                 textBytesRead={matchedSession.textBytesRead}
                 sizeBytes={matchedSession.sizeBytes}
                 copied={copiedCode}
                 onCopy={handleCopyCodeContent}
+                onOpenExternalUrl={onOpenExternalUrl}
               />
             ) : (
               /* Category 5: Folder & Binary Summary Card (reusing Story 2.2 SHA-256 & Folder Size) */
               <div className="exp-ql-summary-wrap" data-ql-stage={effectiveKind}>
                 <div className="exp-ql-summary-hero">
                   <div
-                    className={`exp-ql-summary-glyph${effectiveIsDir ? ' is-folder' : ''}`}
+                    className={`exp-ql-summary-glyph${effectiveIsDir ? ' is-folder' : ''}${effectiveIsDir && folderTagColor ? ' has-tag-color' : ''}`}
+                    style={
+                      effectiveIsDir && folderTagColor
+                        ? ({ '--folder-tag-color': folderTagColor } as React.CSSProperties)
+                        : undefined
+                    }
                     aria-hidden="true"
                   >
                     {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}

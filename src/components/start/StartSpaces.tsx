@@ -855,9 +855,7 @@ function useSpaceWidgetCards({
 
 
   const renderAudioDeviceBar = () => {
-    if (!audio) {
-      return <div className="qs-dev-placeholder" aria-hidden="true" />;
-    }
+    if (!audio) return null;
     const allDevices = audio.devices ?? [];
     if (allDevices.length === 0) return null;
 

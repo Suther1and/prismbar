@@ -690,6 +690,13 @@ enum AudioCommand {
         event_ctx: Option<GUID>,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
+    StepMasterVolume {
+        delta_pct: i32,
+        reply: mpsc::SyncSender<Result<AudioMasterState, String>>,
+    },
+    ToggleMasterMute {
+        reply: mpsc::SyncSender<Result<AudioMasterState, String>>,
+    },
     SetMicMuted {
         muted: bool,
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -1360,6 +1367,115 @@ impl AudioWorkerState {
         Err("Не удалось изменить общую громкость".to_string())
     }
 
+    unsafe fn handle_step_master_volume(
+        &mut self,
+        delta_pct: i32,
+    ) -> Result<AudioMasterState, String> {
+        self.last_raw_state = None;
+        for attempt in 0..2 {
+            if !self.sync_render_endpoint(attempt > 0)? {
+                return Err("Нет активного аудиоустройства вывода".to_string());
+            }
+            let (short_name, res) = {
+                let r = self
+                    .render
+                    .as_ref()
+                    .ok_or_else(|| "Нет активного аудиоустройства вывода".to_string())?;
+                let short_name = r.short_name.clone();
+                let vol = r
+                    .endpoint_vol
+                    .as_ref()
+                    .ok_or_else(|| "IAudioEndpointVolume недоступен".to_string())?;
+                let step_res = match (vol.GetMasterVolumeLevelScalar(), vol.GetMute()) {
+                    (Ok(scalar), Ok(muted_raw)) => {
+                        let cur_pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u32;
+                        let cur_muted = muted_raw.as_bool();
+                        let (next_pct, next_muted) =
+                            compute_stepped_master_volume(cur_pct, cur_muted, delta_pct);
+                        let next_scalar = (next_pct.min(100) as f32) / 100.0;
+                        let ctx_ptr = &PRISMBAR_VOLUME_EVENT_CTX_SILENT as *const GUID;
+                        vol.SetMasterVolumeLevelScalar(next_scalar, ctx_ptr)
+                            .and_then(|()| {
+                                if next_muted != cur_muted {
+                                    vol.SetMute(next_muted, ctx_ptr)
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                            .map(|()| (next_pct, next_muted))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                };
+                (short_name, step_res)
+            };
+            match res {
+                Ok((master_volume, master_muted)) => {
+                    let mic_muted = self.read_capture_muted();
+                    return Ok(AudioMasterState {
+                        available: true,
+                        master_volume,
+                        master_muted,
+                        mic_muted,
+                        default_device_short_name: short_name,
+                    });
+                }
+                Err(_) if attempt == 0 => {
+                    self.render = None;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("Не удалось изменить шаг громкости".to_string())
+    }
+
+    unsafe fn handle_toggle_master_mute(&mut self) -> Result<AudioMasterState, String> {
+        self.last_raw_state = None;
+        for attempt in 0..2 {
+            if !self.sync_render_endpoint(attempt > 0)? {
+                return Err("Нет активного аудиоустройства вывода".to_string());
+            }
+            let (short_name, res) = {
+                let r = self
+                    .render
+                    .as_ref()
+                    .ok_or_else(|| "Нет активного аудиоустройства вывода".to_string())?;
+                let short_name = r.short_name.clone();
+                let vol = r
+                    .endpoint_vol
+                    .as_ref()
+                    .ok_or_else(|| "IAudioEndpointVolume недоступен".to_string())?;
+                let toggle_res = match (vol.GetMasterVolumeLevelScalar(), vol.GetMute()) {
+                    (Ok(scalar), Ok(muted_raw)) => {
+                        let cur_pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u32;
+                        let next_muted = !muted_raw.as_bool();
+                        let ctx_ptr = &PRISMBAR_VOLUME_EVENT_CTX_SILENT as *const GUID;
+                        vol.SetMute(next_muted, ctx_ptr)
+                            .map(|()| (cur_pct, next_muted))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                };
+                (short_name, toggle_res)
+            };
+            match res {
+                Ok((master_volume, master_muted)) => {
+                    let mic_muted = self.read_capture_muted();
+                    return Ok(AudioMasterState {
+                        available: true,
+                        master_volume,
+                        master_muted,
+                        mic_muted,
+                        default_device_short_name: short_name,
+                    });
+                }
+                Err(_) if attempt == 0 => {
+                    self.render = None;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("Не удалось переключить звук".to_string())
+    }
+
     unsafe fn handle_set_mic_muted(&mut self, muted: bool) -> Result<(), String> {
         self.last_raw_state = None;
         for attempt in 0..2 {
@@ -1536,6 +1652,12 @@ fn audio_worker_main(
                         "Не удалось инициализировать COM для аудиоподсистемы".to_string(),
                     ));
                 }
+                AudioCommand::StepMasterVolume { reply, .. }
+                | AudioCommand::ToggleMasterMute { reply } => {
+                    let _ = reply.send(Err(
+                        "Не удалось инициализировать COM для аудиоподсистемы".to_string(),
+                    ));
+                }
                 AudioCommand::SetMicMuted { reply, .. } => {
                     let _ = reply.send(Err(
                         "Не удалось инициализировать COM для микрофона".to_string(),
@@ -1611,6 +1733,12 @@ fn audio_worker_main(
                 } => {
                     let _ =
                         reply.send(state.handle_set_master_volume(volume_pct, muted, event_ctx));
+                }
+                AudioCommand::StepMasterVolume { delta_pct, reply } => {
+                    let _ = reply.send(state.handle_step_master_volume(delta_pct));
+                }
+                AudioCommand::ToggleMasterMute { reply } => {
+                    let _ = reply.send(state.handle_toggle_master_mute());
                 }
                 AudioCommand::SetMicMuted { muted, reply } => {
                     let _ = reply.send(state.handle_set_mic_muted(muted));
@@ -1852,6 +1980,48 @@ pub fn set_master_volume_with_context(
 
 pub fn set_master_volume(volume_pct: u32, muted: Option<bool>) -> Result<(), String> {
     set_master_volume_with_context(volume_pct, muted, None)
+}
+
+/// Pure step computation for master volume hotkey adjustments:
+/// adjusts `0..=100` clamped by `delta_pct` and unmutes when changing volume (`delta_pct != 0`).
+pub fn compute_stepped_master_volume(
+    current_pct: u32,
+    current_muted: bool,
+    delta_pct: i32,
+) -> (u32, bool) {
+    let base = current_pct.min(100) as i32;
+    let next_pct = (base + delta_pct).clamp(0, 100) as u32;
+    let next_muted = if delta_pct != 0 { false } else { current_muted };
+    (next_pct, next_muted)
+}
+
+/// Atomically adjusts master volume by `delta_pct` (`-100..=100`, unmuting when nonzero)
+/// using the silent context GUID so PrismBar's WASAPI listener does not emit a duplicate push.
+pub fn step_master_volume(delta_pct: i32) -> Result<AudioMasterState, String> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    audio_worker()
+        .tx
+        .try_send(AudioCommand::StepMasterVolume {
+            delta_pct,
+            reply: reply_tx,
+        })
+        .map_err(|_| "Аудиоворкер перегружен".to_string())?;
+    reply_rx
+        .recv_timeout(AUDIO_WORKER_TIMEOUT)
+        .map_err(|_| "Превышено время ожидания изменения громкости".to_string())?
+}
+
+/// Toggles master output mute using the silent context GUID so the OSD can render immediately
+/// without generating a redundant push notification.
+pub fn toggle_master_mute() -> Result<AudioMasterState, String> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    audio_worker()
+        .tx
+        .try_send(AudioCommand::ToggleMasterMute { reply: reply_tx })
+        .map_err(|_| "Аудиоворкер перегружен".to_string())?;
+    reply_rx
+        .recv_timeout(AUDIO_WORKER_TIMEOUT)
+        .map_err(|_| "Превышено время ожидания переключения звука".to_string())?
 }
 
 pub fn set_mic_muted(muted: bool) -> Result<(), String> {
@@ -2740,5 +2910,15 @@ mod tests {
         assert_eq!(silent.master.master_volume, 48);
         assert!(!silent.master.master_muted);
         assert!(silent.master.available);
+    }
+
+    #[test]
+    fn stepped_master_volume_clamps_and_unmutes_cleanly() {
+        assert_eq!(compute_stepped_master_volume(50, false, 2), (52, false));
+        assert_eq!(compute_stepped_master_volume(99, false, 2), (100, false));
+        assert_eq!(compute_stepped_master_volume(1, false, -2), (0, false));
+        assert_eq!(compute_stepped_master_volume(20, true, 2), (22, false));
+        assert_eq!(compute_stepped_master_volume(0, true, -2), (0, false));
+        assert_eq!(compute_stepped_master_volume(34, true, 0), (34, true));
     }
 }

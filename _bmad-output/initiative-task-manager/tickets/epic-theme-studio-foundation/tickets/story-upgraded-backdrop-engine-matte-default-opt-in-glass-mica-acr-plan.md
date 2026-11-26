@@ -3,7 +3,7 @@ title: 'Upgraded Backdrop engine (Matte default, opt-in Glass/Mica/Acrylic) & Ar
 type: 'feature'
 ticket: '2'
 created: '2026-11-24'
-status: 'built'
+status: done
 baseline_revision: 'b89b12fd1e720e256e030681ce348415cd11beca'
 route: 'full'
 route_source: 'auto'

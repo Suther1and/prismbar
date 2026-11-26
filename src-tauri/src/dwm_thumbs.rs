@@ -449,6 +449,7 @@ enum ThumbCmd {
         viewport_width: f64,
         viewport_height: f64,
         slots: Vec<AltTabThumbSlot>,
+        owner_must_be_visible: bool,
         reply: mpsc::SyncSender<Vec<AltTabThumbSyncResult>>,
     },
     UnregisterTarget {
@@ -551,6 +552,7 @@ struct ThumbsWorkerState {
     hwnd: HWND,
     class_registered: bool,
     visible: bool,
+    synced_epoch: u64,
     thumbs: HashMap<isize, isize>, // target_hwnd -> HTHUMBNAIL
 }
 
@@ -560,6 +562,7 @@ impl ThumbsWorkerState {
             hwnd: HWND::default(),
             class_registered: false,
             visible: false,
+            synced_epoch: 0,
             thumbs: HashMap::new(),
         }
     }
@@ -686,6 +689,15 @@ impl ThumbsWorkerState {
                 self.hide_and_clear();
                 return;
             }
+            // If `sync_slots` already completed for this session epoch and bound zero live
+            // thumbnails (e.g. minimized-only windows), never reveal an empty backing HWND.
+            if self.synced_epoch == expected_epoch && self.thumbs.is_empty() {
+                if self.visible && !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    self.visible = false;
+                }
+                return;
+            }
             // Place `alttab-thumbs` strictly below `alttab` (`hWndInsertAfter = owner`).
             let _ = SetWindowPos(
                 self.hwnd,
@@ -702,6 +714,7 @@ impl ThumbsWorkerState {
 
     fn hide_and_clear(&mut self) {
         self.clear_all_thumbnails();
+        self.synced_epoch = 0;
         if !self.hwnd.0.is_null() {
             unsafe {
                 if IsWindow(self.hwnd).as_bool() {
@@ -712,13 +725,20 @@ impl ThumbsWorkerState {
         self.visible = false;
     }
 
-    fn read_live_owner_bounds(&self, owner_hwnd: isize, expected_epoch: u64) -> Option<(HWND, RECT, i32, i32)> {
+    fn read_live_owner_bounds(
+        &self,
+        owner_hwnd: isize,
+        expected_epoch: u64,
+        owner_must_be_visible: bool,
+    ) -> Option<(HWND, RECT, i32, i32, bool)> {
         unsafe {
             let owner = HWND(owner_hwnd as *mut _);
-            if THUMBS_EPOCH.load(Ordering::Acquire) != expected_epoch
-                || !IsWindow(owner).as_bool()
-                || !IsWindowVisible(owner).as_bool()
+            if THUMBS_EPOCH.load(Ordering::Acquire) != expected_epoch || !IsWindow(owner).as_bool()
             {
+                return None;
+            }
+            let owner_visible = IsWindowVisible(owner).as_bool();
+            if owner_must_be_visible && !owner_visible {
                 return None;
             }
             let mut rc = RECT::default();
@@ -727,7 +747,7 @@ impl ThumbsWorkerState {
             }
             let w = (rc.right - rc.left).max(0);
             let h = (rc.bottom - rc.top).max(0);
-            (w > 0 && h > 0).then_some((owner, rc, w, h))
+            (w > 0 && h > 0).then_some((owner, rc, w, h, owner_visible))
         }
     }
 
@@ -898,7 +918,14 @@ impl ThumbsWorkerState {
         }
     }
 
-    fn apply_host_visibility(&mut self, owner: HWND, owner_rc: RECT, client_w: i32, client_h: i32) {
+    fn apply_host_visibility(
+        &mut self,
+        owner: HWND,
+        owner_rc: RECT,
+        client_w: i32,
+        client_h: i32,
+        owner_visible: bool,
+    ) {
         // Only show `alttab-thumbs` strictly below `owner` when at least one live thumbnail is bound;
         // otherwise hide `alttab-thumbs` immediately so minimized-only sessions show zero backing HWND.
         if self.thumbs.is_empty() {
@@ -912,18 +939,42 @@ impl ThumbsWorkerState {
             }
             return;
         }
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                owner,
-                owner_rc.left,
-                owner_rc.top,
-                client_w,
-                client_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
-            );
+        if owner_visible {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    owner,
+                    owner_rc.left,
+                    owner_rc.top,
+                    client_w,
+                    client_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
+                );
+            }
+            self.visible = true;
+        } else {
+            // Pre-reveal warm binding (during the 110ms Alt+Tab reveal delay): position and keep
+            // `alttab-thumbs` strictly hidden until `show_behind` reveals it with `alttab`.
+            if self.visible {
+                unsafe {
+                    if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                }
+                self.visible = false;
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    owner,
+                    owner_rc.left,
+                    owner_rc.top,
+                    client_w,
+                    client_h,
+                    SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
         }
-        self.visible = true;
     }
 
     fn sync_slots(
@@ -933,6 +984,7 @@ impl ThumbsWorkerState {
         viewport_width: f64,
         viewport_height: f64,
         slots: &[AltTabThumbSlot],
+        owner_must_be_visible: bool,
     ) -> Vec<AltTabThumbSyncResult> {
         if THUMBS_EPOCH.load(Ordering::Acquire) != expected_epoch
             || owner_hwnd == 0
@@ -946,9 +998,9 @@ impl ThumbsWorkerState {
         }
 
         // Read `alttab`'s live physical rect without showing `self.hwnd` upfront:
-        // reject immediately if `hide_and_clear()` bumped the epoch or `owner` is no longer visible.
-        let Some((owner, owner_rc, client_w, client_h)) =
-            self.read_live_owner_bounds(owner_hwnd, expected_epoch)
+        // reject immediately if `hide_and_clear()` bumped the epoch or `owner` is invalid/closed.
+        let Some((owner, owner_rc, client_w, client_h, _)) =
+            self.read_live_owner_bounds(owner_hwnd, expected_epoch, owner_must_be_visible)
         else {
             self.hide_and_clear();
             return Vec::new();
@@ -969,21 +1021,25 @@ impl ThumbsWorkerState {
             })
             .collect();
 
-        // Re-check epoch and owner visibility right before showing `alttab-thumbs` so a concurrent
-        // `hide_and_clear()` during thumbnail binding cannot leave leaked `HTHUMBNAIL`s or re-show.
+        // Re-check epoch and owner validity right before positioning/showing `alttab-thumbs` so a
+        // concurrent `hide_and_clear()` during thumbnail binding cannot leak `HTHUMBNAIL`s.
+        let owner_visible = unsafe { IsWindow(owner).as_bool() && IsWindowVisible(owner).as_bool() };
         let still_valid = THUMBS_EPOCH.load(Ordering::Acquire) == expected_epoch
-            && unsafe { IsWindow(owner).as_bool() && IsWindowVisible(owner).as_bool() };
+            && unsafe { IsWindow(owner).as_bool() }
+            && (!owner_must_be_visible || owner_visible);
         if !still_valid {
             self.hide_and_clear();
             return Vec::new();
         }
 
-        self.apply_host_visibility(owner, owner_rc, client_w, client_h);
+        self.synced_epoch = expected_epoch;
+        self.apply_host_visibility(owner, owner_rc, client_w, client_h, owner_visible);
         results
     }
 
     fn destroy(&mut self) {
         self.clear_all_thumbnails();
+        self.synced_epoch = 0;
         unsafe {
             if !self.hwnd.0.is_null() {
                 if IsWindow(self.hwnd).as_bool() {
@@ -1023,6 +1079,7 @@ fn process_pending_cmds(state: &mut ThumbsWorkerState, rx: &Receiver<ThumbCmd>) 
                 viewport_width,
                 viewport_height,
                 slots,
+                owner_must_be_visible,
                 reply,
             } => {
                 let res = state.sync_slots(
@@ -1031,6 +1088,7 @@ fn process_pending_cmds(state: &mut ThumbsWorkerState, rx: &Receiver<ThumbCmd>) 
                     viewport_width,
                     viewport_height,
                     &slots,
+                    owner_must_be_visible,
                 );
                 let _ = reply.send(res);
             }
@@ -1161,16 +1219,13 @@ pub fn show_behind(owner_hwnd: isize, rect_px: PixelRect) {
     }
 }
 
-/// Synchronizes live DWM thumbnail bindings for all reported CSS slot rects and returns exact
-/// CSS-space destination rects (for SVG alpha=0 cutout holes) plus fallback status/snapshots.
-/// Rejects and clears without showing whenever `THUMBS_EPOCH` advanced past `expected_epoch`
-/// or `owner_hwnd` is no longer visible.
-pub fn sync_slots(
+fn sync_slots_inner(
     owner_hwnd: isize,
     expected_epoch: u64,
     viewport_width: f64,
     viewport_height: f64,
     slots: Vec<AltTabThumbSlot>,
+    owner_must_be_visible: bool,
 ) -> Vec<AltTabThumbSyncResult> {
     if THUMBS_EPOCH.load(Ordering::Acquire) != expected_epoch {
         return Vec::new();
@@ -1192,6 +1247,7 @@ pub fn sync_slots(
                 viewport_width,
                 viewport_height,
                 slots: slots.clone(),
+                owner_must_be_visible,
                 reply: reply_tx,
             })
         })
@@ -1202,6 +1258,47 @@ pub fn sync_slots(
     reply_rx
         .recv_timeout(std::time::Duration::from_millis(250))
         .unwrap_or_default()
+}
+
+/// Synchronizes live DWM thumbnail bindings for all reported CSS slot rects and returns exact
+/// CSS-space destination rects (for SVG alpha=0 cutout holes) plus fallback status/snapshots.
+/// Rejects and clears without showing whenever `THUMBS_EPOCH` advanced past `expected_epoch`
+/// or `owner_hwnd` is no longer visible.
+pub fn sync_slots(
+    owner_hwnd: isize,
+    expected_epoch: u64,
+    viewport_width: f64,
+    viewport_height: f64,
+    slots: Vec<AltTabThumbSlot>,
+) -> Vec<AltTabThumbSyncResult> {
+    sync_slots_inner(
+        owner_hwnd,
+        expected_epoch,
+        viewport_width,
+        viewport_height,
+        slots,
+        true,
+    )
+}
+
+/// Pre-reveal variant used during the 110ms Alt+Tab reveal delay: binds and positions live DWM
+/// thumbnails cleanly even while `owner_hwnd` (`alttab`) is still hidden (`SW_HIDE`), keeping
+/// `alttab-thumbs` hidden until `show_behind()` reveals both windows atomically.
+pub fn sync_slots_allow_hidden(
+    owner_hwnd: isize,
+    expected_epoch: u64,
+    viewport_width: f64,
+    viewport_height: f64,
+    slots: Vec<AltTabThumbSlot>,
+) -> Vec<AltTabThumbSyncResult> {
+    sync_slots_inner(
+        owner_hwnd,
+        expected_epoch,
+        viewport_width,
+        viewport_height,
+        slots,
+        false,
+    )
 }
 
 fn hide_and_clear_thumbs_only() {
@@ -1508,6 +1605,7 @@ mod tests {
                         height: 100.0,
                         clip_rect: None,
                     }],
+                    owner_must_be_visible: true,
                     reply: tx,
                 })
             })
@@ -1566,5 +1664,71 @@ mod tests {
         assert!(
             compute_clipped_thumbnail_rects(full_slot, Some(offscreen_clip), 1600, 800).is_none()
         );
+    }
+
+    #[test]
+    fn sync_slots_allow_hidden_binds_while_hidden_and_hide_and_clear_keeps_hidden() {
+        let mut st = ThumbsWorkerState::new();
+        assert!(st.ensure_window());
+        let hidden_owner = st.hwnd.0 as isize;
+        let visible_target =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow().0 as isize };
+        let epoch = current_epoch();
+
+        // Position hidden `alttab-thumbs` with a non-empty rect so `GetWindowRect` succeeds while hidden.
+        unsafe {
+            let _ = SetWindowPos(
+                st.hwnd,
+                HWND::default(),
+                40,
+                40,
+                400,
+                220,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+        }
+
+        // Strict `sync_slots` rejects a hidden owner, whereas `owner_must_be_visible: false`
+        // (used during the 110ms quick-switch window) accepts and keeps `alttab-thumbs` hidden.
+        let rejected = st.sync_slots(
+            hidden_owner,
+            epoch,
+            400.0,
+            220.0,
+            &[AltTabThumbSlot {
+                hwnd: visible_target,
+                x: 16.0,
+                y: 16.0,
+                width: 160.0,
+                height: 90.0,
+                clip_rect: None,
+            }],
+            true,
+        );
+        assert!(rejected.is_empty());
+
+        let prebound = st.sync_slots(
+            hidden_owner,
+            epoch,
+            400.0,
+            220.0,
+            &[AltTabThumbSlot {
+                hwnd: 0x7FFF_5678,
+                x: 16.0,
+                y: 16.0,
+                width: 160.0,
+                height: 90.0,
+                clip_rect: None,
+            }],
+            false,
+        );
+        assert_eq!(prebound.len(), 1);
+        assert_eq!(st.synced_epoch, epoch);
+        assert!(!st.visible, "pre-reveal sync must NEVER show alttab-thumbs prematurely");
+
+        st.hide_and_clear();
+        assert_eq!(st.synced_epoch, 0);
+        assert!(!st.visible);
+        st.destroy();
     }
 }

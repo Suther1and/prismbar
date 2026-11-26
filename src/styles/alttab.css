@@ -352,10 +352,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  padding-right: 22px;
 }
 
 .alttab-preview-wire-app {
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-size: max(11px, calc(11px * var(--font-scale, 1)));
   font-weight: 500;
   color: var(--ink-secondary, #a6a6b2);
@@ -411,6 +412,7 @@
   gap: 7px;
   min-width: 0;
   height: 22px;
+  padding-right: 4px;
   flex-shrink: 0;
 }
 

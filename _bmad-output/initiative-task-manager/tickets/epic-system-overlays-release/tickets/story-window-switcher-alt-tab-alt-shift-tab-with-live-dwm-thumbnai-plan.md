@@ -3,7 +3,7 @@ title: 'Window Switcher (Alt+Tab / Alt+Shift+Tab) with live DWM thumbnails, MRU 
 type: 'feature'
 ticket: '1'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '6c3b2a4dd9fba49187bfa945f64868f8856b364b'
 route: 'full'
 route_source: 'auto'

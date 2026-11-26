@@ -3,7 +3,7 @@ title: 'Refactor sweep — Epic 3 Obsidian Task Manager & Helper cleanup'
 type: 'refactor'
 ticket: '6'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: 'a6f2e543eb289beb186b39ba762f5d7eeec56fb4'
 route: 'full'
 route_source: 'auto'

@@ -3,7 +3,7 @@ title: 'Frameless multi-window shell host & centralized non-blocking global hotk
 type: 'feature'
 ticket: '4'
 created: '2026-11-24'
-status: 'built'
+status: done
 baseline_revision: '63deb0064cf0d3282f1c40697655718ae86ea3f7'
 route: 'full'
 route_source: 'auto'

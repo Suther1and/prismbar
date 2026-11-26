@@ -3,7 +3,7 @@ title: 'Win+E Obsidian Explorer window, tabs, F3 dual-pane, sidebar rail, unifie
 type: 'feature'
 ticket: '1'
 created: '2026-11-24'
-status: 'built'
+status: done
 baseline_revision: '4bf89bc306c442cb90ccf95f361ee39297c9d54e'
 route: 'full'
 route_source: 'auto'

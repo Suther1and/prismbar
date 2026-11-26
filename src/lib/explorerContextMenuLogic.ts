@@ -47,6 +47,11 @@ export interface ContextMenuSeparator {
   id: string;
 }
 
+export interface ContextMenuTagsRowItem {
+  kind: 'tags';
+  id: 'tags-picker';
+}
+
 export interface ContextMenuActionItem {
   kind: 'action';
   id: string;
@@ -63,7 +68,10 @@ export interface ContextMenuActionItem {
   appPayload?: OpenWithApp;
 }
 
-export type ContextMenuItem = ContextMenuSeparator | ContextMenuActionItem;
+export type ContextMenuItem =
+  | ContextMenuSeparator
+  | ContextMenuActionItem
+  | ContextMenuTagsRowItem;
 
 export interface ExplorerContextMenuBuildContext {
   targetKind: ContextMenuTargetKind;
@@ -83,6 +91,8 @@ export interface ExplorerContextMenuBuildContext {
   supportsQuickLook?: boolean;
   /** Optional Story 3.4 extension slot — strictly omitted unless provided. */
   supportsLockInspector?: boolean;
+  /** Optional Finder-style colored tag picker row — strictly omitted unless opted in. */
+  supportsTags?: boolean;
 }
 
 export interface ClampMenuInput {
@@ -634,6 +644,9 @@ export function buildExplorerContextMenuItems(
       label: 'Открыть терминал здесь',
       icon: 'terminal',
     });
+  }
+
+  if (entries.length === 1 && allReal) {
     items.push({
       kind: 'action',
       id: 'toggle-pin',
@@ -669,6 +682,14 @@ export function buildExplorerContextMenuItems(
     shortcut: 'Alt+Enter',
     disabled: entries.length === 0,
   });
+
+  if (ctx.supportsTags && allReal && entries.length > 0) {
+    pushSeparator(items, 'sep-item-tags');
+    items.push({
+      kind: 'tags',
+      id: 'tags-picker',
+    });
+  }
 
   pushSeparator(items, 'sep-item-danger');
 

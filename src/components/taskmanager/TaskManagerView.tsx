@@ -3900,41 +3900,48 @@ export const TaskManagerView: React.FC = () => {
               </button>
             </div>
 
-            <div className="tm-search-wrap" data-no-drag="true">
-              <SearchIcon className="ic14" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                className="tm-search-input"
-                value={nav.searchQuery}
-                onChange={(e) => setNav((prev) => ({ ...prev, searchQuery: e.target.value }))}
-                placeholder={
-                  nav.section === 'startup'
-                    ? 'Поиск по имени, пути или источнику (Ctrl+F)…'
-                    : 'Имя, PID, путь или :порт (Ctrl+F)…'
-                }
-                aria-label={
-                  nav.section === 'startup'
-                    ? 'Поиск программ автозагрузки'
-                    : 'Поиск процессов или портов'
-                }
-              />
-              {nav.searchQuery && (
-                <button
-                  type="button"
-                  className="tm-search-clear"
-                  aria-label="Очистить поиск"
-                  onClick={() => {
-                    setNav((prev) => ({ ...prev, searchQuery: '' }));
-                    if (nav.section === 'processes') {
-                      focusProcessList();
-                    }
-                  }}
-                >
-                  <CloseWindowIcon className="ic12" />
-                </button>
-              )}
-            </div>
+            {(nav.section === 'processes' || nav.section === 'startup') && (
+              <div className="tm-search-wrap" data-no-drag="true">
+                <SearchIcon className="ic14" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className="tm-search-input"
+                  value={nav.searchQuery}
+                  onChange={(e) => setNav((prev) => ({ ...prev, searchQuery: e.target.value }))}
+                  placeholder={
+                    nav.section === 'startup'
+                      ? 'Поиск автозагрузки…'
+                      : 'Поиск: имя, PID…'
+                  }
+                  title={
+                    nav.section === 'startup'
+                      ? 'Поиск по имени, пути или источнику (Ctrl+F)'
+                      : 'Поиск по имени, PID, пути или :порту (Ctrl+F)'
+                  }
+                  aria-label={
+                    nav.section === 'startup'
+                      ? 'Поиск программ автозагрузки'
+                      : 'Поиск процессов или портов'
+                  }
+                />
+                {nav.searchQuery && (
+                  <button
+                    type="button"
+                    className="tm-search-clear"
+                    aria-label="Очистить поиск"
+                    onClick={() => {
+                      setNav((prev) => ({ ...prev, searchQuery: '' }));
+                      if (nav.section === 'processes') {
+                        focusProcessList();
+                      }
+                    }}
+                  >
+                    <CloseWindowIcon className="ic12" />
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="tm-topbar-right" data-no-drag="true">
               {nav.section === 'processes' && (

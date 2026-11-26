@@ -1,0 +1,273 @@
+/// <reference types="vite/client" />
+import { describe, expect, it } from 'vitest';
+import mainTsxSrc from '../main.tsx?raw';
+import styleStudioTsxSrc from '../components/studio/StyleStudio.tsx?raw';
+import { applyExplorerFilters, DEFAULT_EXPLORER_FILTER } from './explorerSearchLogic';
+import { computeVirtualListRange, type FileEntry } from './fileExplorerLogic';
+import { computeClientResolvedTokens, wcagContrastRatioHex } from './studioLogic';
+import { buildProcessRows, createMockProcessesSnapshot } from './taskManagerLogic';
+import {
+  applyThemeProfileToDocument,
+  CURATED_DARK_BASES,
+  DEFAULT_THEME_PROFILE,
+  LOCKED_TASKBAR_HEIGHT_PX,
+  SCRIM_THRESHOLD_OPACITY,
+  type ThemeProfile,
+  type ThemeRootTarget,
+} from './theme';
+
+async function loadAllStylesheets(): Promise<Map<string, string>> {
+  // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
+  const fsMod = await import('node:fs');
+  const stylesDir = new URL('../styles/', import.meta.url);
+  const files = (fsMod.readdirSync(stylesDir) as string[])
+    .filter((name) => name.endsWith('.css'))
+    .sort();
+  const out = new Map<string, string>();
+  for (const file of files) {
+    out.set(file, fsMod.readFileSync(new URL(file, stylesDir), 'utf8'));
+  }
+  return out;
+}
+
+function makeMockRoot(): ThemeRootTarget {
+  return {
+    dataset: {},
+    style: {
+      setProperty: () => {},
+    },
+  };
+}
+
+function makeProfileForBase(
+  basePreset: (typeof CURATED_DARK_BASES)[number]['id'],
+  opacity = 1.0,
+): ThemeProfile {
+  return {
+    ...DEFAULT_THEME_PROFILE,
+    palette: {
+      ...DEFAULT_THEME_PROFILE.palette,
+      basePreset,
+    },
+    glass: {
+      ...DEFAULT_THEME_PROFILE.glass,
+      depthPreset: opacity < 1 ? 'frosted' : 'matte',
+      backdropMode: opacity < 1 ? 'blur' : 'none',
+      opacity,
+    },
+  };
+}
+
+describe('Story 4.5 — PrismBar 2.0 end-to-end release verification & cross-module gates', () => {
+  it('bundles shell-host.css after themes.css and enforces >= 11px floor, opaque details drawer, scrim parity, and GPU transitions across all stylesheets', async () => {
+    const byName = await loadAllStylesheets();
+    expect(byName.size).toBeGreaterThanOrEqual(14);
+    expect(byName.has('shell-host.css')).toBe(true);
+
+    // 1. main.tsx imports shell-host.css right after themes.css and before Explorer / Task Manager CSS
+    const themesIdx = mainTsxSrc.indexOf("import './styles/themes.css';");
+    const shellHostIdx = mainTsxSrc.indexOf("import './styles/shell-host.css';");
+    const explorerIdx = mainTsxSrc.indexOf("import './styles/obsidian-explorer.css';");
+    const tmIdx = mainTsxSrc.indexOf("import './styles/task-manager.css';");
+    expect(themesIdx).toBeGreaterThan(-1);
+    expect(shellHostIdx).toBeGreaterThan(themesIdx);
+    expect(explorerIdx).toBeGreaterThan(shellHostIdx);
+    expect(tmIdx).toBeGreaterThan(explorerIdx);
+
+    const shellHostCss = byName.get('shell-host.css')!;
+    expect(shellHostCss).toContain('.shell-win-btn');
+    expect(shellHostCss).toContain('.shell-win-divider');
+    expect(shellHostCss).toContain('.shell-resize-handle');
+
+    // 2. Zero sub-11px font-size declarations (literal px or unguarded 0.90x font-scale calcs) in any stylesheet
+    for (const [file, content] of byName.entries()) {
+      for (const match of content.matchAll(/font-size\s*:\s*([0-9]+(?:\.[0-9]+)?)px/gi)) {
+        const px = Number(match[1]);
+        expect(px, `${file} contains sub-11px font-size: ${match[0]}`).toBeGreaterThanOrEqual(11);
+      }
+      for (const match of content.matchAll(
+        /(?:max\([^;{}]*,\s*)?calc\(\s*([0-9]+(?:\.[0-9]+)?)px\s*\*\s*var\(--[a-z-]*font-scale[^)]*\)\s*\)/gi,
+      )) {
+        const basePx = Number(match[1]);
+        if (basePx * 0.9 < 11) {
+          expect(
+            match[0],
+            `${file} contains unguarded font-scale calc < 11px at 0.90x: ${match[0]}`,
+          ).toMatch(/^max\(\s*11px\s*,/i);
+        }
+      }
+    }
+
+    // 3. Narrow Style Studio container query stacking & wrapping
+    const studioCss = byName.get('style-studio.css')!;
+    expect(studioCss).toContain('container-type: inline-size');
+    expect(studioCss).toContain('@container (max-width: 880px)');
+    expect(studioCss).toContain('@container (max-width: 780px)');
+    expect(studioCss).not.toContain('@media (max-width: 860px)');
+
+    // 4. Explorer default/narrow header discipline without breadcrumb left-clipping
+    const explorerCss = byName.get('obsidian-explorer.css')!;
+    expect(explorerCss).toContain('@container (max-width: 1040px)');
+    expect(explorerCss).toContain('@container (max-width: 900px)');
+    expect(explorerCss).toContain('@container (max-width: 660px)');
+    expect(explorerCss).toContain('@container (max-width: 560px)');
+    expect(explorerCss).toContain('.exp-crumb-btn.is-current');
+    expect(explorerCss).toContain('text-overflow: ellipsis');
+    expect(explorerCss).toContain('clamp(128px, 14cqi, 176px)');
+    expect(explorerCss.indexOf('@container (max-width: 1040px)')).toBeGreaterThan(
+      explorerCss.indexOf('.exp-search-wrap'),
+    );
+
+    // 5. Task Manager details drawer solid backing + backdrop-filter blur (no ghosting)
+    const tmCss = byName.get('task-manager.css')!;
+    const themesCss = byName.get('themes.css')!;
+    expect(tmCss).toMatch(/\.tm-details-drawer\s*\{[\s\S]*?backdrop-filter:\s*blur\(12px\)/);
+    expect(tmCss).toMatch(/\.tm-details-drawer\s*\{[\s\S]*?color-mix\(in srgb, var\(--bg-rail/);
+    expect(themesCss).toMatch(
+      /\.tm-details-drawer\s*\{\s*background:\s*color-mix\(in srgb, var\(--bg-rail/,
+    );
+
+    // 6. Flyout < 70% scrim selectors include .net-info-list and .qs-dev-list-inflow
+    expect(themesCss).toContain(':root[data-scrim-active="true"] .net-info-list');
+    expect(themesCss).toContain(':root[data-scrim-active="true"] .qs-dev-list-inflow');
+
+    // 7. Zero layout-transition `transition: width` or overshoot `cubic-bezier` across all 14 stylesheets
+    for (const [file, content] of byName.entries()) {
+      expect(content, `${file} contains transition on width`).not.toMatch(
+        /transition\s*:[^;{}]*\bwidth\b/i,
+      );
+      for (const match of content.matchAll(
+        /cubic-bezier\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*([^)]+)\)/gi,
+      )) {
+        const y1 = Number(match[2]);
+        const y2 = Number(match[4]);
+        expect(
+          y1 <= 1 && y2 <= 1,
+          `${file} contains overshoot cubic-bezier: ${match[0]}`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it('SM-1: filters and virtualizes 10,000 Explorer entries within <= 16 ms budget', () => {
+    const entries: FileEntry[] = Array.from({ length: 10_000 }, (_, i) => ({
+      name: i % 5 === 0 ? `Отчёт_${i}.pdf` : `Asset_Module_${i}.tsx`,
+      path: `C:\\Projects\\PrismBar\\Item_${i}`,
+      isDir: i % 17 === 0,
+      isHidden: false,
+      sizeBytes: i % 3 === 0 ? 2_400_000 : 18_500,
+      modifiedMs: 1_764_000_000_000 - i * 1_000,
+      extension: i % 5 === 0 ? 'pdf' : 'tsx',
+      category: i % 17 === 0 ? 'folder' : i % 5 === 0 ? 'document' : 'code',
+      hasPreview: i % 5 === 0,
+    }));
+
+    const filter = {
+      ...DEFAULT_EXPLORER_FILTER,
+      query: 'asset',
+      category: 'code' as const,
+      sizePreset: 'tiny' as const,
+    };
+
+    // Warm up V8 JIT once, then time the steady-state frame budget
+    applyExplorerFilters(entries, filter);
+    const t0 = performance.now();
+    const matched = applyExplorerFilters(entries, filter);
+    const virt = computeVirtualListRange({
+      totalCount: matched.length,
+      scrollTop: 7200,
+      viewportHeight: 680,
+      rowHeight: 36,
+      overscan: 6,
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(matched.length).toBeGreaterThan(500);
+    expect(elapsedMs).toBeLessThanOrEqual(16);
+    expect(virt.endIndex - virt.startIndex).toBeLessThan(60);
+    expect(
+      virt.topSpacerPx + (virt.endIndex - virt.startIndex) * 36 + virt.bottomSpacerPx,
+    ).toBe(virt.totalHeightPx);
+  });
+
+  it('SM-2: builds, groups, and filters 360 Task Manager processes within <= 16 ms budget', () => {
+    const snapshot = createMockProcessesSnapshot(true, 360);
+    expect(snapshot.processes.length).toBeGreaterThanOrEqual(300);
+
+    const input = {
+      processes: snapshot.processes,
+      viewMode: 'grouped' as const,
+      filterChip: 'all' as const,
+      searchQuery: '',
+      sortBy: 'cpu' as const,
+      sortDir: 'desc' as const,
+      expandedGroups: new Set<string>(),
+      backgroundCollapsed: false,
+    };
+
+    buildProcessRows(input);
+    const t0 = performance.now();
+    const res = buildProcessRows(input);
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThanOrEqual(16);
+    expect(res.totalMatchedProcesses).toBe(snapshot.processes.length);
+    expect(res.rows.length).toBeGreaterThan(20);
+  });
+
+  it('SM-3 & SM-C3: validates WCAG contrast across all 8 curated dark bases, 58px lock, smooth scrim trigger, cross-window propagation <= 150 ms, and <= 6 Studio groups', () => {
+    expect(LOCKED_TASKBAR_HEIGHT_PX).toBe(58);
+    expect(CURATED_DARK_BASES.length).toBe(8);
+
+    // Style Studio <= 6 top-level control groups
+    const studioGroups = new Set(
+      [...styleStudioTsxSrc.matchAll(/data-studio-group="([^"]+)"/g)].map((m) => m[1]),
+    );
+    expect(studioGroups.size).toBeGreaterThan(0);
+    expect(studioGroups.size).toBeLessThanOrEqual(6);
+
+    const t0 = performance.now();
+    for (const base of CURATED_DARK_BASES) {
+      const solidProfile = makeProfileForBase(base.id, 1.0);
+      const tokens = computeClientResolvedTokens(solidProfile);
+
+      expect(tokens.taskbarHeightPx).toBe(58);
+      expect(tokens.scrimActive).toBe(false);
+
+      for (const bg of [tokens.bgCanvas, tokens.bgSurface1, tokens.bgSurface2, tokens.bgSurface3]) {
+        expect(
+          wcagContrastRatioHex(tokens.inkPrimary, bg),
+          `${base.id} inkPrimary vs ${bg}`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          wcagContrastRatioHex(tokens.inkSecondary, bg),
+          `${base.id} inkSecondary vs ${bg}`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          wcagContrastRatioHex(tokens.inkMuted, bg),
+          `${base.id} inkMuted vs ${bg}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+
+      // Glass opacity < 70% activates smooth non-patchy scrim across all shell targets
+      const glassProfile = makeProfileForBase(base.id, SCRIM_THRESHOLD_OPACITY - 0.15);
+      const glassTokens = computeClientResolvedTokens(glassProfile);
+      expect(glassTokens.scrimActive).toBe(true);
+      expect(glassTokens.scrimAlpha).toBeGreaterThanOrEqual(0.22);
+      expect(glassTokens.scrimAlpha).toBeLessThanOrEqual(0.38);
+
+      const mockWindows = Array.from({ length: 9 }, () => makeMockRoot());
+      for (const target of mockWindows) {
+        const applyStart = performance.now();
+        applyThemeProfileToDocument(
+          { ...glassProfile, resolvedTokens: glassTokens },
+          target,
+        );
+        expect(performance.now() - applyStart).toBeLessThan(10);
+        expect(target.dataset.scrimActive).toBe('true');
+      }
+    }
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThanOrEqual(150);
+  });
+});

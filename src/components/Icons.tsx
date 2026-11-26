@@ -688,6 +688,46 @@ export const ArrowDownIcon: React.FC<{ size?: number }> = ({ size = 10 }) => (
   </svg>
 );
 
+export const DesktopMonitorIcon: React.FC<{ className?: string }> = ({ className = 'ic16' }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="2.5" y="4" width="19" height="13" rx="2.2" />
+    <line x1="8" y1="20" x2="16" y2="20" />
+    <line x1="12" y1="17" x2="12" y2="20" />
+  </svg>
+);
+
+export const StarOutlineIcon: React.FC<{ className?: string }> = ({ className = 'ic16' }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <polygon points="12 3.2 14.9 9 21.2 9.9 16.6 14.4 17.7 20.7 12 17.7 6.3 20.7 7.4 14.4 2.8 9.9 9.1 9 12 3.2" />
+  </svg>
+);
+
+export const BriefcaseIcon: React.FC<{ className?: string }> = ({ className = 'ic16' }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3" y="7" width="18" height="13" rx="2.2" />
+    <path d="M8.5 7V5a1.5 1.5 0 0 1 1.5-1.5h4A1.5 1.5 0 0 1 15.5 5v2" />
+    <line x1="3" y1="12" x2="21" y2="12" />
+  </svg>
+);
+
+export const BookmarkIcon: React.FC<{ className?: string }> = ({ className = 'ic16' }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M6 4.5A1.5 1.5 0 0 1 7.5 3h9A1.5 1.5 0 0 1 18 4.5v16.5l-6-4-6 4V4.5z" />
+  </svg>
+);
+
+export const HeartIcon: React.FC<{ className?: string }> = ({ className = 'ic16' }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M12 20.2S4.2 15.1 4.2 9.4A4.4 4.4 0 0 1 12 6.8a4.4 4.4 0 0 1 7.8 2.6c0 5.7-7.8 10.8-7.8 10.8z" />
+  </svg>
+);
+
+export const CloudIcon: React.FC<{ className?: string }> = ({ className = 'ic16' }) => (
+  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M7.5 18.5h9.2a4.3 4.3 0 0 0 .7-8.54A5.5 5.5 0 0 0 6.7 8.8 4 4 0 0 0 7.5 18.5z" />
+  </svg>
+);
+
 export const FallbackAppIcon: React.FC<{
   iconKey?: string;
   kind?: string;

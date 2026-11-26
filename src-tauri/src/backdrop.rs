@@ -9,10 +9,10 @@
 //! Supported backdrop materials:
 //! - `none` / `matte` / `opacity >= 0.999`: underlay detached & hidden (`0` GPU blur).
 //! - `blur` (`light` | `frosted` | `liquid`): `HostBackdropBrush -> GaussianBlur (Hard) -> Saturation`
-//!   modulated smoothly by continuous `55%–100%` opacity.
+//!   modulated smoothly by continuous `28%–100%` opacity.
 //! - `mica`: native Windows 11 `Compositor::TryCreateBlurredWallpaperBackdropBrush()` with wide-blur
 //!   `HostBackdropBrush` fallback on unsupported builds.
-//! - `acrylic`: `HostBackdropBrush -> GaussianBlur (Hard) -> Saturation (1.42)` Win11 Acrylic depth.
+//! - `acrylic`: `HostBackdropBrush -> GaussianBlur (Hard) -> Saturation (1.45)` Win11 Acrylic depth.
 //! - Windows `EnableTransparency == 0` fallback: theme-matched opaque `bgCanvas` RGB color brush.
 //!
 //! All translucent modes clip strictly to the inner card bounds with `CompositionRoundedRectangleGeometry`
@@ -186,16 +186,16 @@ impl GlassDepth {
                 saturation: 1.0,
             },
             Self::Light => GlassEffectParams {
-                blur_amount: 16.0,
-                saturation: 1.12,
+                blur_amount: 12.0,
+                saturation: 1.18,
             },
             Self::Frosted => GlassEffectParams {
-                blur_amount: 28.0,
-                saturation: 1.24,
+                blur_amount: 20.0,
+                saturation: 1.32,
             },
             Self::Liquid => GlassEffectParams {
-                blur_amount: 40.0,
-                saturation: 1.36,
+                blur_amount: 24.0,
+                saturation: 1.48,
             },
         }
     }
@@ -226,7 +226,7 @@ impl NativeBackdropMode {
 pub struct BackdropStyle {
     pub depth: GlassDepth,
     pub mode: NativeBackdropMode,
-    /// Continuous opacity quantized to milli-units (`550..=1000` => `0.55..=1.0`).
+    /// Continuous opacity quantized to milli-units (`280..=1000` => `0.28..=1.0`).
     pub opacity_milli: u16,
     /// Active theme `bgCanvas` RGB used when OS `EnableTransparency == 0`.
     pub solid_rgb: (u8, u8, u8),
@@ -249,7 +249,7 @@ impl BackdropStyle {
         solid_rgb: (u8, u8, u8),
     ) -> Self {
         let op = if opacity.is_finite() {
-            opacity.clamp(0.55, 1.0)
+            opacity.clamp(0.28, 1.0)
         } else {
             1.0
         };
@@ -273,13 +273,13 @@ impl BackdropStyle {
     pub fn from_legacy_depth(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "crystal" | "light" => {
-                Self::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.88, DEFAULT_SOLID_FALLBACK_RGB)
+                Self::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.78, DEFAULT_SOLID_FALLBACK_RGB)
             }
             "obsidian" | "frosted" => {
-                Self::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 0.74, DEFAULT_SOLID_FALLBACK_RGB)
+                Self::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 0.56, DEFAULT_SOLID_FALLBACK_RGB)
             }
             "liquid" => {
-                Self::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.62, DEFAULT_SOLID_FALLBACK_RGB)
+                Self::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.36, DEFAULT_SOLID_FALLBACK_RGB)
             }
             _ => Self::matte_default(),
         }
@@ -298,9 +298,9 @@ impl BackdropStyle {
         if !self.requires_underlay() {
             return None;
         }
-        // Translucency in [0.0, 1.0]: 0.0 at 100% opaque, 1.0 at 55% most translucent.
-        let clamped_milli = self.opacity_milli.clamp(550, 1000);
-        let translucency = (1000 - clamped_milli) as f32 / 450.0;
+        // Translucency in [0.0, 1.0]: 0.0 at 100% opaque, 1.0 at 28% most translucent.
+        let clamped_milli = self.opacity_milli.clamp(280, 1000);
+        let translucency = (1000 - clamped_milli) as f32 / 720.0;
         let quantize_blur = |v: f32| -> f32 { ((v / 2.0).round() * 2.0).clamp(4.0, 64.0) };
 
         match self.mode {
@@ -315,8 +315,8 @@ impl BackdropStyle {
                 let base = effective_depth.base_effect_params();
                 let spread = match effective_depth {
                     GlassDepth::Light | GlassDepth::Matte => 8.0,
-                    GlassDepth::Frosted => 12.0,
-                    GlassDepth::Liquid => 16.0,
+                    GlassDepth::Frosted => 10.0,
+                    GlassDepth::Liquid => 12.0,
                 };
                 Some(GlassEffectParams {
                     blur_amount: quantize_blur(base.blur_amount + translucency * spread),
@@ -324,8 +324,8 @@ impl BackdropStyle {
                 })
             }
             NativeBackdropMode::Acrylic => Some(GlassEffectParams {
-                blur_amount: quantize_blur(24.0 + translucency * 16.0),
-                saturation: 1.42,
+                blur_amount: quantize_blur(20.0 + translucency * 12.0),
+                saturation: 1.45,
             }),
             NativeBackdropMode::Mica => Some(GlassEffectParams {
                 blur_amount: 56.0,
@@ -2396,7 +2396,7 @@ impl BackdropManager {
     }
 
     /// Synchronizes the full native backdrop material (`Matte` / `Blur` / `Mica` / `Acrylic`,
-    /// continuous `55%–100%` opacity, and active theme `bgCanvas` solid fallback RGB) across all
+    /// continuous `28%–100%` opacity, and active theme `bgCanvas` solid fallback RGB) across all
     /// surfaces and refreshes the Windows `EnableTransparency` registry setting.
     pub fn set_backdrop_style(&self, style: BackdropStyle) {
         self.post(BackdropCmd::SetBackdropStyle { style });
@@ -2579,22 +2579,53 @@ mod tests {
                 .requires_underlay()
         );
 
-        // Opt-in Glass presets increase blur smoothly from Light -> Frosted -> Liquid and modulate with opacity
+        // Opt-in Glass presets scale blur cleanly from Light -> Frosted -> Liquid and clamp at 0.28..=1.0
+        let clamped_min = BackdropStyle::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.05, (14, 14, 17));
+        assert_eq!(clamped_min.opacity_milli, 280);
+
         let light_hi = BackdropStyle::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.92, (14, 14, 17));
-        let light_lo = BackdropStyle::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.58, (14, 14, 17));
-        let frosted = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 0.74, (14, 14, 17));
-        let liquid = BackdropStyle::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.62, (14, 14, 17));
+        let light_lo = BackdropStyle::new(GlassDepth::Light, NativeBackdropMode::Blur, 0.28, (14, 14, 17));
+        let frosted_hi = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 0.95, (14, 14, 17));
+        let frosted = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Blur, 0.56, (14, 14, 17));
+        let liquid_hi = BackdropStyle::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.96, (14, 14, 17));
+        let liquid = BackdropStyle::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.36, (14, 14, 17));
+        let liquid_min = BackdropStyle::new(GlassDepth::Liquid, NativeBackdropMode::Blur, 0.28, (14, 14, 17));
+        let acrylic_hi = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Acrylic, 0.96, (11, 19, 16));
         let acrylic = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Acrylic, 0.68, (11, 19, 16));
+        let acrylic_min = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Acrylic, 0.28, (11, 19, 16));
         let mica = BackdropStyle::new(GlassDepth::Frosted, NativeBackdropMode::Mica, 0.80, (5, 5, 7));
 
         let p_light_hi = light_hi.effect_params().unwrap();
         let p_light_lo = light_lo.effect_params().unwrap();
+        let p_frosted_hi = frosted_hi.effect_params().unwrap();
         let p_frosted = frosted.effect_params().unwrap();
+        let p_liquid_hi = liquid_hi.effect_params().unwrap();
         let p_liquid = liquid.effect_params().unwrap();
+        let p_liquid_min = liquid_min.effect_params().unwrap();
+        let p_acrylic_hi = acrylic_hi.effect_params().unwrap();
         let p_acrylic = acrylic.effect_params().unwrap();
+        let p_acrylic_min = acrylic_min.effect_params().unwrap();
         let p_mica = mica.effect_params().unwrap();
 
         assert!(p_light_hi.blur_amount < p_light_lo.blur_amount);
+        assert!((12.0..=20.0).contains(&p_light_hi.blur_amount));
+        assert!((12.0..=20.0).contains(&p_light_lo.blur_amount));
+        assert!((p_light_lo.saturation - 1.18).abs() < 0.01);
+
+        assert!((20.0..=30.0).contains(&p_frosted_hi.blur_amount));
+        assert!((20.0..=30.0).contains(&p_frosted.blur_amount));
+        assert!((p_frosted.saturation - 1.32).abs() < 0.01);
+
+        assert!((24.0..=36.0).contains(&p_liquid_hi.blur_amount));
+        assert!((24.0..=36.0).contains(&p_liquid.blur_amount));
+        assert!((24.0..=36.0).contains(&p_liquid_min.blur_amount));
+        assert!((p_liquid.saturation - 1.48).abs() < 0.01);
+
+        assert!((20.0..=32.0).contains(&p_acrylic_hi.blur_amount));
+        assert!((20.0..=32.0).contains(&p_acrylic.blur_amount));
+        assert!((20.0..=32.0).contains(&p_acrylic_min.blur_amount));
+        assert!((p_acrylic.saturation - 1.45).abs() < 0.01);
+
         assert!(p_light_hi.blur_amount < p_frosted.blur_amount && p_frosted.blur_amount < p_liquid.blur_amount);
         assert!(p_acrylic.saturation > p_frosted.saturation);
         assert!(p_mica.blur_amount >= 50.0);

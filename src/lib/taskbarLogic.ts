@@ -622,19 +622,172 @@ export function buildPreviewFlyoutRequest(
 
 export type TaskbarClickAction =
   | { type: 'focus'; hwnd: number; toggleMinimize: boolean }
+  | { type: 'open_obsidian_explorer' }
+  | { type: 'open_obsidian_task_manager' }
   | { type: 'launch'; target: string; args: string | null };
+
+export const OBSIDIAN_EXPLORER_GROUP_KEY = 'prismbar:explorer';
+export const OBSIDIAN_TASK_MANAGER_GROUP_KEY = 'prismbar:task_manager';
+
+export function isExplorerPinTarget(item: {
+  id?: string | null;
+  pinId?: string | null;
+  iconKey?: string | null;
+  target?: string | null;
+}): boolean {
+  const id = (item.pinId || item.id || '').trim().toLowerCase();
+  if (id === 'explorer' || id === 'tb-explorer' || id === `run-${OBSIDIAN_EXPLORER_GROUP_KEY}`) {
+    return true;
+  }
+  const target = (item.target || '').trim().toLowerCase();
+  return (
+    target === OBSIDIAN_EXPLORER_GROUP_KEY ||
+    target === 'explorer.exe' ||
+    target.endsWith('\\explorer.exe')
+  );
+}
+
+/**
+ * Returns `true` whenever a taskbar slot represents PrismBar's Obsidian Explorer — whether
+ * pinned on Monitor 1 (when `winEEnabled`) or running unpinned on Monitor 1 / Monitor 2.
+ */
+export function isObsidianExplorerBarItem(
+  item: Pick<MergedBarItem, 'id' | 'pinId' | 'iconKey' | 'target' | 'pinned' | 'group' | 'remoteGroup'>,
+  winEEnabled: boolean,
+): boolean {
+  const groupKey = (item.group?.key || item.remoteGroup?.key || '').trim().toLowerCase();
+  if (groupKey === OBSIDIAN_EXPLORER_GROUP_KEY) return true;
+  const id = (item.id || '').trim().toLowerCase();
+  if (id === `run-${OBSIDIAN_EXPLORER_GROUP_KEY}`) return true;
+  const target = (item.target || '').trim().toLowerCase();
+  if (target === OBSIDIAN_EXPLORER_GROUP_KEY) return true;
+  return Boolean(winEEnabled && item.pinned && isExplorerPinTarget(item));
+}
+
+/**
+ * Returns `true` whenever a taskbar slot represents PrismBar's Obsidian Task Manager on any monitor.
+ */
+export function isObsidianTaskManagerBarItem(
+  item: Pick<MergedBarItem, 'id' | 'target' | 'group' | 'remoteGroup'>,
+): boolean {
+  const groupKey = (item.group?.key || item.remoteGroup?.key || '').trim().toLowerCase();
+  if (groupKey === OBSIDIAN_TASK_MANAGER_GROUP_KEY) return true;
+  const id = (item.id || '').trim().toLowerCase();
+  if (id === `run-${OBSIDIAN_TASK_MANAGER_GROUP_KEY}`) return true;
+  return (item.target || '').trim().toLowerCase() === OBSIDIAN_TASK_MANAGER_GROUP_KEY;
+}
+
+/**
+ * Checks whether a taskbar item (including an unpinned window on Monitor 2) already corresponds
+ * to an existing pin on the primary taskbar so right-click context menus show accurate pin/unpin
+ * state and never create duplicate pins.
+ */
+export function findExistingPinForBarItem(
+  item: Pick<MergedBarItem, 'id' | 'pinId' | 'iconKey' | 'target' | 'matchExe' | 'matchAumid' | 'group' | 'remoteGroup' | 'pinned'>,
+  allPins: readonly PinItem[] | null | undefined,
+  _winEEnabled?: boolean,
+): PinItem | null {
+  if (!allPins || allPins.length === 0) return null;
+  if (item.pinned && item.pinId) {
+    const exact = allPins.find((p) => p.id === item.pinId);
+    if (exact) return exact;
+  }
+  if (isObsidianExplorerBarItem(item, true)) {
+    const expPin = allPins.find((p) => isExplorerPinTarget(p));
+    if (expPin) return expPin;
+  }
+  const targetLow = (item.target || item.group?.exePath || '').trim().toLowerCase();
+  const aumidLow = (item.matchAumid || item.group?.aumid || '').trim().toLowerCase();
+  const exeLow = (item.matchExe || '').trim().toLowerCase();
+  for (const p of allPins) {
+    if (targetLow && p.target.trim().toLowerCase() === targetLow) return p;
+    if (aumidLow && p.matchAumid && p.matchAumid.trim().toLowerCase() === aumidLow) return p;
+    if (exeLow && p.matchExe && p.matchExe.trim().toLowerCase() === exeLow) return p;
+  }
+  return null;
+}
+
+/**
+ * When `Win+E` Obsidian Explorer interception is enabled, binds PrismBar's running
+ * `prismbar:explorer` window group directly onto the single pinned Explorer slot, omits the
+ * duplicate unpinned `run-prismbar:explorer` entry, and collapses any stray duplicate
+ * `prismbar:explorer` pin from older configs cleanly.
+ */
+export function mergeObsidianExplorerWithPins(
+  items: MergedBarItem[],
+  groups: readonly AppWindowGroup[],
+  allGroups: readonly AppWindowGroup[] | undefined,
+  winEEnabled: boolean,
+): MergedBarItem[] {
+  if (!winEEnabled) return items;
+  const explorerPinIdx = items.findIndex((item) => item.pinned && isExplorerPinTarget(item));
+  if (explorerPinIdx < 0) return items;
+
+  const runningLocalGroup =
+    groups.find((g) => g.key === OBSIDIAN_EXPLORER_GROUP_KEY) ??
+    items.find((item) => item.group?.key === OBSIDIAN_EXPLORER_GROUP_KEY)?.group;
+  const runningRemoteGroup =
+    !runningLocalGroup && allGroups
+      ? allGroups.find((g) => g.key === OBSIDIAN_EXPLORER_GROUP_KEY)
+      : undefined;
+
+  const next: MergedBarItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (
+      !item.pinned &&
+      (item.group?.key === OBSIDIAN_EXPLORER_GROUP_KEY ||
+        item.id === `run-${OBSIDIAN_EXPLORER_GROUP_KEY}`)
+    ) {
+      continue;
+    }
+    if (i !== explorerPinIdx && item.pinned && isExplorerPinTarget(item)) {
+      continue;
+    }
+    if (i === explorerPinIdx) {
+      const existingLocal = item.group;
+      let combinedGroup = existingLocal;
+      if (runningLocalGroup) {
+        if (existingLocal && existingLocal.key !== runningLocalGroup.key) {
+          combinedGroup = {
+            ...existingLocal,
+            isActive: existingLocal.isActive || runningLocalGroup.isActive,
+            windows: [...runningLocalGroup.windows, ...existingLocal.windows],
+          };
+        } else {
+          combinedGroup = runningLocalGroup;
+        }
+      }
+      next.push({
+        ...item,
+        group: combinedGroup,
+        remoteGroup: combinedGroup ? item.remoteGroup : (runningRemoteGroup ?? item.remoteGroup),
+      });
+    } else {
+      next.push(item);
+    }
+  }
+  return next;
+}
 
 /**
  * Resolves left-click behavior for a taskbar slot:
- * 1. Running window(s) on this monitor -> focus / cycle / toggle minimize.
- * 2. Pinned app currently running on another monitor (`remoteGroup`) -> focus that running window
+ * 1. Explicit escape-hatch (`openNativeWindow`, e.g. Shift+click on Explorer pin) -> launch target directly.
+ * 2. Running window(s) on this monitor -> focus / cycle / toggle minimize.
+ * 3. Pinned app currently running on another monitor (`remoteGroup`) -> focus that running window
  *    without minimizing it (`toggleMinimize: false`) so clicking e.g. Spark on Monitor 1 activates
  *    Spark on Monitor 2 cleanly.
- * 3. Otherwise -> launch `item.target`.
+ * 4. Pinned Explorer slot when `winEEnabled` -> open PrismBar Obsidian Explorer.
+ * 5. Pinned Obsidian Task Manager slot -> open PrismBar Obsidian Task Manager.
+ * 6. Otherwise -> launch `item.target`.
  */
 export function resolveTaskbarItemClick(
-  item: Pick<MergedBarItem, 'group' | 'remoteGroup' | 'target' | 'args'>,
+  item: Pick<MergedBarItem, 'id' | 'pinId' | 'iconKey' | 'group' | 'remoteGroup' | 'target' | 'args'>,
+  options?: { winEEnabled?: boolean; openNativeWindow?: boolean },
 ): TaskbarClickAction | null {
+  if (options?.openNativeWindow && item.target && !item.target.trim().toLowerCase().startsWith('prismbar:')) {
+    return { type: 'launch', target: item.target, args: item.args ?? null };
+  }
   const localWin = selectWindowToFocusOnTaskbarClick(item.group?.windows ?? []);
   if (localWin) {
     return { type: 'focus', hwnd: localWin.hwnd, toggleMinimize: localWin.toggleMinimize };
@@ -646,6 +799,12 @@ export function resolveTaskbarItemClick(
       remoteWins.find((w) => !w.isMinimized) ??
       remoteWins[0];
     return { type: 'focus', hwnd: preferred.hwnd, toggleMinimize: false };
+  }
+  if (options?.winEEnabled && isExplorerPinTarget(item)) {
+    return { type: 'open_obsidian_explorer' };
+  }
+  if ((item.target || '').trim().toLowerCase() === OBSIDIAN_TASK_MANAGER_GROUP_KEY) {
+    return { type: 'open_obsidian_task_manager' };
   }
   if (item.target) {
     return { type: 'launch', target: item.target, args: item.args ?? null };
@@ -725,8 +884,27 @@ export function buildStartContextMenuRequest(
  * preserving `matchExe`, `matchAumid`, `iconKey`, and `args` for clean deduplication (AD-4).
  */
 export function buildPinFromAppContext(payload: AppContextPayload, id = `tb-${Date.now()}`): PinItem {
-  const trimmedAumid = payload.aumid?.trim() || '';
   const rawTarget = payload.target?.trim() || '';
+  if (
+    rawTarget.toLowerCase() === OBSIDIAN_EXPLORER_GROUP_KEY ||
+    payload.id === `run-${OBSIDIAN_EXPLORER_GROUP_KEY}`
+  ) {
+    return {
+      id,
+      kind: 'app',
+      title: 'Проводник',
+      subtitle: 'Файлы и диски',
+      target: 'C:\\Windows\\explorer.exe',
+      args: null,
+      altAction: 'Новое окно',
+      accentRgb: '217,88,38',
+      iconKey: 'explorer',
+      iconData: null,
+      matchExe: 'explorer.exe',
+      matchAumid: null,
+    };
+  }
+  const trimmedAumid = payload.aumid?.trim() || '';
   const resolvedTarget =
     trimmedAumid && (!rawTarget || isNonLaunchableUwpHostExe(rawTarget))
       ? formatAppsFolderTarget(trimmedAumid)

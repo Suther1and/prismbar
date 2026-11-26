@@ -556,6 +556,26 @@ describe('Story 3.2 — Processes workspace groups, CLI ungrouping, :port search
       ),
     ).toEqual({ type: 'close_details' });
 
+    // Modified Escape combos (especially Ctrl+Shift+Esc) MUST NOT match plain Escape actions
+    for (const modEvt of [
+      { key: 'Escape', ctrlKey: true, shiftKey: true },
+      { key: 'Escape', ctrlKey: true },
+      { key: 'Escape', shiftKey: true },
+      { key: 'Escape', altKey: true },
+      { key: 'Escape', metaKey: true },
+    ]) {
+      expect(
+        resolveTaskManagerShortcut(modEvt, {
+          activeSection: 'processes',
+          searchQuery: '',
+          hasOpenPopover: false,
+          hasOpenModal: false,
+          hasOpenContextMenu: false,
+          hasOpenDetails: false,
+        }),
+      ).toBeNull();
+    }
+
     // Space Freeze, Del, Shift+Del, arrows, and type-anywhere on Processes
     const procCtx = {
       activeSection: 'processes' as const,

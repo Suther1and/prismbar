@@ -37,9 +37,9 @@ pub const WS_CAPTION_FLAG: u32 = 0x00C0_0000;
 /// Win32 `WS_THICKFRAME` bitmask.
 pub const WS_THICKFRAME_FLAG: u32 = 0x0004_0000;
 
-/// Logical reserved AppBar heights (AD-2 & AD-8 §4): locked 52px taskbar + 12px bottom gap in Dock mode (64px), 52px in Edge mode.
-pub const DOCK_APPBAR_LOGICAL_HEIGHT: i32 = 64;
-pub const EDGE_APPBAR_LOGICAL_HEIGHT: i32 = 52;
+/// Logical reserved AppBar heights (AD-2 & AD-8 §4): 58px taskbar + 9px bottom gap in Dock mode (67px), 58px in Edge mode.
+pub const DOCK_APPBAR_LOGICAL_HEIGHT: i32 = 67;
+pub const EDGE_APPBAR_LOGICAL_HEIGHT: i32 = 58;
 
 /// Minimum logical dimensions for resizable frameless desktop windows (`explorer`, `task_manager`, `AD-9` §3).
 pub const DESKTOP_WINDOW_MIN_WIDTH_LOGICAL: f64 = 780.0;
@@ -1140,7 +1140,9 @@ pub enum HotkeyEventSource {
 /// Normalized hotkey trigger class participating in cross-source deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyRelayKind {
+    ToggleStart,
     ToggleTaskManager,
+    OsdVolumeStep,
     AltTabStep { reverse: bool },
     AltTabNavigate,
     AltTabCommit,
@@ -1158,11 +1160,15 @@ pub enum TaskManagerHotkeyAction {
 /// Cross-source dedup window (ms) preventing duplicate fires when foreground elevation transitions
 /// between Medium-IL `WH_KEYBOARD_LL` and Elevated Helper relay.
 pub const HOTKEY_RELAY_DEDUP_WINDOW_MS: u64 = 140;
+/// Shorter cross-source dedup window (ms) for volume key repeats across elevation switches.
+pub const OSD_VOLUME_RELAY_DEDUP_WINDOW_MS: u64 = 60;
 
 #[derive(Debug, Default, Clone)]
 pub struct HotkeyRelayDeduplicator {
     last_relay_event_id: u64,
+    last_toggle_start: Option<(HotkeyEventSource, u64)>,
     last_toggle_tm: Option<(HotkeyEventSource, u64)>,
+    last_osd_volume: Option<(HotkeyEventSource, u64)>,
     last_alttab_step: Option<(HotkeyEventSource, u64)>,
 }
 
@@ -1192,19 +1198,21 @@ impl HotkeyRelayDeduplicator {
             self.last_relay_event_id = eid;
         }
 
-        let slot = match kind {
-            HotkeyRelayKind::ToggleTaskManager => Some(&mut self.last_toggle_tm),
-            HotkeyRelayKind::AltTabStep { .. } => Some(&mut self.last_alttab_step),
+        let (slot, window_ms) = match kind {
+            HotkeyRelayKind::ToggleStart => (Some(&mut self.last_toggle_start), HOTKEY_RELAY_DEDUP_WINDOW_MS),
+            HotkeyRelayKind::ToggleTaskManager => (Some(&mut self.last_toggle_tm), HOTKEY_RELAY_DEDUP_WINDOW_MS),
+            HotkeyRelayKind::OsdVolumeStep => (Some(&mut self.last_osd_volume), OSD_VOLUME_RELAY_DEDUP_WINDOW_MS),
+            HotkeyRelayKind::AltTabStep { .. } => (Some(&mut self.last_alttab_step), HOTKEY_RELAY_DEDUP_WINDOW_MS),
             HotkeyRelayKind::AltTabNavigate
             | HotkeyRelayKind::AltTabCommit
-            | HotkeyRelayKind::AltTabCancel => None,
+            | HotkeyRelayKind::AltTabCancel => (None, HOTKEY_RELAY_DEDUP_WINDOW_MS),
         };
 
         if let Some(slot) = slot {
             if let Some((prev_src, prev_ms)) = *slot {
                 if prev_src != source
                     && now_ms >= prev_ms
-                    && now_ms.saturating_sub(prev_ms) < HOTKEY_RELAY_DEDUP_WINDOW_MS
+                    && now_ms.saturating_sub(prev_ms) < window_ms
                 {
                     return false;
                 }
@@ -1507,6 +1515,21 @@ impl WindowCoordinator {
 
     pub fn is_start_open(&self) -> bool {
         self.start_open
+    }
+
+    /// Returns `true` when Start Menu or a non-preview interactive Flyout was dismissed within
+    /// `window_ms` of `now_ms`. Prevents taskbar clicks that dismissed a shell modal on
+    /// `WM_LBUTTONDOWN` from falsely minimizing the underlying active desktop window on `WM_LBUTTONUP`.
+    pub fn was_non_preview_modal_dismissed_within(&self, now_ms: u64, window_ms: u64) -> bool {
+        self.last_dismissed_ms.iter().any(|(trigger, dismissed_at)| {
+            let is_non_preview_modal = match trigger {
+                TriggerId::Start => true,
+                TriggerId::Flyout(kind) => *kind != FlyoutKind::Preview,
+            };
+            is_non_preview_modal
+                && now_ms >= *dismissed_at
+                && now_ms.saturating_sub(*dismissed_at) <= window_ms
+        })
     }
 
     pub fn is_start_visible(&self) -> bool {
@@ -2281,6 +2304,9 @@ pub struct AltTabSessionPayload {
 /// Focus-loss grace window in milliseconds immediately after opening `alttab` so transient
 /// WebView2 / elevated-window focus handoff jitter never immediately cancels the switcher.
 pub const ALTTAB_OPEN_FOCUS_GRACE_MS: u64 = 160;
+/// Delay in milliseconds before visually showing `alttab` & `alttab-thumbs` on the first `Alt+Tab`
+/// tap so quick switches (`< 110ms`) commit cleanly with zero visual flash.
+pub const ALTTAB_REVEAL_DELAY_MS: u64 = 110;
 
 /// Pure, authoritative Rust state machine for the Window Switcher (`Alt+Tab` / `Alt+Shift+Tab`).
 /// Owns MRU items, active selection, grid columns, compact/monitor scope, and directional wrap so
@@ -2288,6 +2314,7 @@ pub const ALTTAB_OPEN_FOCUS_GRACE_MS: u64 = 160;
 #[derive(Debug, Clone)]
 pub struct AltTabSession {
     active: bool,
+    revealed: bool,
     session_id: u64,
     opened_at_ms: u64,
     items: Vec<crate::windows_tracker::AltTabWindowItem>,
@@ -2310,6 +2337,7 @@ impl AltTabSession {
     pub fn new() -> Self {
         Self {
             active: false,
+            revealed: false,
             session_id: 0,
             opened_at_ms: 0,
             items: Vec::new(),
@@ -2323,10 +2351,25 @@ impl AltTabSession {
         }
     }
 
+    pub fn is_revealed(&self) -> bool {
+        self.active && self.revealed
+    }
+
+    /// Marks `session_id` visually revealed on screen and anchors `opened_at_ms` so the
+    /// focus-loss grace covers the reveal transition rather than hidden prewarm time.
+    pub fn mark_revealed(&mut self, session_id: u64, now_ms: u64) -> bool {
+        if !self.active || self.session_id != session_id || self.revealed {
+            return false;
+        }
+        self.revealed = true;
+        self.opened_at_ms = now_ms;
+        true
+    }
+
     /// Returns `true` when `WindowEvent::Focused(false)` on `alttab` should cancel the session
-    /// (active session past the `ALTTAB_OPEN_FOCUS_GRACE_MS` startup grace window).
+    /// (active, already revealed session past the `ALTTAB_OPEN_FOCUS_GRACE_MS` startup grace window).
     pub fn should_cancel_on_focus_lost(&self, now_ms: u64) -> bool {
-        if !self.active {
+        if !self.active || !self.revealed {
             return false;
         }
         now_ms >= self.opened_at_ms
@@ -2407,6 +2450,7 @@ impl AltTabSession {
         self.session_id = self.session_id.wrapping_add(1).max(1);
         self.opened_at_ms = opened_at_ms;
         self.active = true;
+        self.revealed = false;
         self.selected_index = match items.len() {
             0 => None,
             1 => Some(0),
@@ -2550,6 +2594,7 @@ impl AltTabSession {
     /// Closes the session and clears active state immediately.
     pub fn close(&mut self) {
         self.active = false;
+        self.revealed = false;
         self.items.clear();
         self.selected_index = None;
         self.overlay_rect_px = None;
@@ -2968,22 +3013,22 @@ mod tests {
     fn compute_appbar_rect_scales_across_dpis_and_modes() {
         let mon = mon_1080p();
 
-        // Locked 52px taskbar (64px Dock = 52 + 12 float, 52px Edge) across 100%..=225% DPI
+        // Locked 58px taskbar (67px Dock = 58 + 9 float, 58px Edge) across 100%..=225% DPI
         let cases = [
-            (96, BarMode::Dock, 64),
-            (120, BarMode::Dock, 80),
-            (144, BarMode::Dock, 96),
-            (168, BarMode::Dock, 112),
-            (192, BarMode::Dock, 128),
-            (216, BarMode::Dock, 144),
-            (0, BarMode::Dock, 64),
-            (96, BarMode::Edge, 52),
-            (120, BarMode::Edge, 65),
-            (144, BarMode::Edge, 78),
-            (168, BarMode::Edge, 91),
-            (192, BarMode::Edge, 104),
-            (216, BarMode::Edge, 117),
-            (0, BarMode::Edge, 52),
+            (96, BarMode::Dock, 67),
+            (120, BarMode::Dock, 84),
+            (144, BarMode::Dock, 101),
+            (168, BarMode::Dock, 117),
+            (192, BarMode::Dock, 134),
+            (216, BarMode::Dock, 151),
+            (0, BarMode::Dock, 67),
+            (96, BarMode::Edge, 58),
+            (120, BarMode::Edge, 73),
+            (144, BarMode::Edge, 87),
+            (168, BarMode::Edge, 102),
+            (192, BarMode::Edge, 116),
+            (216, BarMode::Edge, 131),
+            (0, BarMode::Edge, 58),
         ];
 
         for (dpi, mode, expected_h) in cases {
@@ -3031,8 +3076,8 @@ mod tests {
             if *expected_label == "taskbar" || *expected_label == "taskbar-secondary" {
                 assert_eq!(
                     win["height"].as_i64(),
-                    Some(80),
-                    "{expected_label} must reserve 80px logical height (16 top + 52 locked bar + 12 bottom)"
+                    Some(83),
+                    "{expected_label} must reserve 83px logical height (16 top + 58 locked bar + 9 bottom)"
                 );
             }
             if *expected_label == "taskbar-secondary" {
@@ -3440,24 +3485,24 @@ mod tests {
         assert!((compute_effective_scale(96, 3.0) - 2.25).abs() < 1e-9);
         assert!((compute_effective_scale(96, f64::NAN) - 1.0).abs() < 1e-9);
 
-        // 96 DPI + 140% TextScaleFactor -> Dock 64 * 1.4 = 89.6 -> 90px, Edge 52 * 1.4 = 72.8 -> 73px
+        // 96 DPI + 140% TextScaleFactor -> Dock 67 * 1.4 = 93.8 -> 94px, Edge 58 * 1.4 = 81.2 -> 81px
         let dock_140 = compute_appbar_rect_scaled(mon, compute_effective_scale(96, 1.4), BarMode::Dock);
-        assert_eq!(dock_140.height(), 90);
-        assert_eq!(dock_140.top, 1080 - 90);
+        assert_eq!(dock_140.height(), 94);
+        assert_eq!(dock_140.top, 1080 - 94);
         assert_eq!(dock_140.bottom, 1080);
 
         let edge_140 = compute_appbar_rect_scaled(mon, compute_effective_scale(96, 1.4), BarMode::Edge);
-        assert_eq!(edge_140.height(), 73);
-        assert_eq!(edge_140.top, 1080 - 73);
+        assert_eq!(edge_140.height(), 81);
+        assert_eq!(edge_140.top, 1080 - 81);
         assert_eq!(edge_140.bottom, 1080);
 
-        // 225% scaling -> Dock 64 * 2.25 = 144px, Edge 52 * 2.25 = 117px
-        assert_eq!(compute_appbar_rect_scaled(mon, 2.25, BarMode::Dock).height(), 144);
-        assert_eq!(compute_appbar_rect_scaled(mon, 2.25, BarMode::Edge).height(), 117);
+        // 225% scaling -> Dock 67 * 2.25 = 150.75 -> 151px, Edge 58 * 2.25 = 130.5 -> 131px
+        assert_eq!(compute_appbar_rect_scaled(mon, 2.25, BarMode::Dock).height(), 151);
+        assert_eq!(compute_appbar_rect_scaled(mon, 2.25, BarMode::Edge).height(), 131);
 
         // Invalid effective scale falls back safely to 1.0x
-        assert_eq!(compute_appbar_rect_scaled(mon, f64::NAN, BarMode::Dock).height(), 64);
-        assert_eq!(compute_appbar_rect_scaled(mon, -1.0, BarMode::Edge).height(), 52);
+        assert_eq!(compute_appbar_rect_scaled(mon, f64::NAN, BarMode::Dock).height(), 67);
+        assert_eq!(compute_appbar_rect_scaled(mon, -1.0, BarMode::Edge).height(), 58);
     }
 
     #[test]
@@ -4664,10 +4709,15 @@ mod tests {
         assert_eq!(snap_fwd.selected_index, Some(1));
         assert_eq!(snap_fwd.selected_hwnd, Some(20));
 
-        // Focus-loss grace window (`ALTTAB_OPEN_FOCUS_GRACE_MS = 160ms`)
+        // Focus-loss grace window only engages once revealed on screen (`mark_revealed`)
+        assert!(!sess.is_revealed());
         assert!(!sess.should_cancel_on_focus_lost(1000));
-        assert!(!sess.should_cancel_on_focus_lost(1000 + ALTTAB_OPEN_FOCUS_GRACE_MS - 1));
-        assert!(sess.should_cancel_on_focus_lost(1000 + ALTTAB_OPEN_FOCUS_GRACE_MS));
+        assert!(!sess.should_cancel_on_focus_lost(1000 + ALTTAB_OPEN_FOCUS_GRACE_MS));
+        assert!(sess.mark_revealed(snap_fwd.session_id, 1110));
+        assert!(sess.is_revealed());
+        assert!(!sess.should_cancel_on_focus_lost(1110));
+        assert!(!sess.should_cancel_on_focus_lost(1110 + ALTTAB_OPEN_FOCUS_GRACE_MS - 1));
+        assert!(sess.should_cancel_on_focus_lost(1110 + ALTTAB_OPEN_FOCUS_GRACE_MS));
 
         let snap_rev = sess.open(
             vec![mk(10), mk(20), mk(30), mk(40)],
@@ -5007,5 +5057,86 @@ mod tests {
         assert!(coord.has_open_overlay());
         coord.hide_shell_window("clipboard").unwrap();
         assert!(!coord.has_open_overlay());
+    }
+
+    #[test]
+    fn hotkey_relay_deduplicator_handles_toggle_start_and_osd_volume() {
+        let mut dedup = HotkeyRelayDeduplicator::default();
+        // Elevated ToggleStart accepted once, duplicate same relay id rejected, cross-source <140ms rejected
+        assert!(dedup.accept(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::ToggleStart,
+            Some(10),
+            1000
+        ));
+        assert!(!dedup.accept(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::ToggleStart,
+            Some(10),
+            1050
+        ));
+        assert!(!dedup.accept(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::ToggleStart,
+            None,
+            1050
+        ));
+        assert!(dedup.accept(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::ToggleStart,
+            None,
+            1000 + HOTKEY_RELAY_DEDUP_WINDOW_MS
+        ));
+
+        // OsdVolumeStep allows fast same-source key repeats, suppresses cross-source <60ms echo
+        assert!(dedup.accept(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::OsdVolumeStep,
+            None,
+            2000
+        ));
+        assert!(dedup.accept(
+            HotkeyEventSource::LocalMediumIl,
+            HotkeyRelayKind::OsdVolumeStep,
+            None,
+            2015
+        ));
+        assert!(!dedup.accept(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::OsdVolumeStep,
+            Some(11),
+            2040
+        ));
+        assert!(dedup.accept(
+            HotkeyEventSource::ElevatedHelperRelay,
+            HotkeyRelayKind::OsdVolumeStep,
+            Some(12),
+            2015 + OSD_VOLUME_RELAY_DEDUP_WINDOW_MS
+        ));
+    }
+
+    #[test]
+    fn non_preview_modal_dismiss_grace_suppresses_click_race_without_blocking_preview() {
+        let mut c = WindowCoordinator::new();
+        assert!(!c.was_non_preview_modal_dismissed_within(1000, 500));
+
+        // Open Start at t=1000 and dismiss on focus loss at t=1300 (simulating taskbar WM_LBUTTONDOWN)
+        let _ = c.request_toggle_start(None, 1000);
+        let _ = c.on_start_focus_lost_ex(1300, true);
+        assert!(!c.is_start_open());
+        assert!(c.was_non_preview_modal_dismissed_within(1380, 500));
+        assert!(c.was_non_preview_modal_dismissed_within(1800, 500));
+        assert!(!c.was_non_preview_modal_dismissed_within(1801, 500));
+
+        // Interactive flyout dismissal also triggers the grace window
+        let _ = c.request_open_flyout(FlyoutKind::Sound, 2000);
+        let _ = c.on_flyout_focus_lost_ex(2300, true);
+        assert!(c.was_non_preview_modal_dismissed_within(2400, 500));
+        assert!(!c.was_non_preview_modal_dismissed_within(2900, 500));
+
+        // Hover preview flyout must NEVER block second-click minimize toggling
+        c.last_dismissed_ms
+            .insert(TriggerId::Flyout(FlyoutKind::Preview), 3000);
+        assert!(!c.was_non_preview_modal_dismissed_within(3050, 500));
     }
 }

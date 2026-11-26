@@ -188,10 +188,10 @@
 
 :root[data-glass="light"],
 :root[data-glass="crystal"] {
-  --glass-alpha-hi: var(--glass-opacity, 0.88);
-  --glass-alpha-lo: var(--glass-opacity, 0.84);
-  --glass-fly-hi: var(--glass-opacity, 0.88);
-  --glass-fly-lo: var(--glass-opacity, 0.84);
+  --glass-alpha-hi: var(--glass-opacity, 0.78);
+  --glass-alpha-lo: var(--glass-opacity, 0.74);
+  --glass-fly-hi: var(--glass-opacity, 0.78);
+  --glass-fly-lo: var(--glass-opacity, 0.74);
   --glass-pop-hi: 0.97;
   --glass-pop-lo: 0.98;
   --glass-preview-hi: 0.92;
@@ -202,10 +202,10 @@
 
 :root[data-glass="frosted"],
 :root[data-glass="obsidian"] {
-  --glass-alpha-hi: var(--glass-opacity, 0.74);
-  --glass-alpha-lo: var(--glass-opacity, 0.70);
-  --glass-fly-hi: var(--glass-opacity, 0.75);
-  --glass-fly-lo: var(--glass-opacity, 0.71);
+  --glass-alpha-hi: var(--glass-opacity, 0.56);
+  --glass-alpha-lo: var(--glass-opacity, 0.52);
+  --glass-fly-hi: var(--glass-opacity, 0.56);
+  --glass-fly-lo: var(--glass-opacity, 0.52);
   --glass-pop-hi: 0.97;
   --glass-pop-lo: 0.98;
   --glass-preview-hi: 0.88;
@@ -215,10 +215,10 @@
 }
 
 :root[data-glass="liquid"] {
-  --glass-alpha-hi: var(--glass-opacity, 0.62);
-  --glass-alpha-lo: var(--glass-opacity, 0.58);
-  --glass-fly-hi: var(--glass-opacity, 0.64);
-  --glass-fly-lo: var(--glass-opacity, 0.60);
+  --glass-alpha-hi: var(--glass-opacity, 0.36);
+  --glass-alpha-lo: var(--glass-opacity, 0.32);
+  --glass-fly-hi: var(--glass-opacity, 0.38);
+  --glass-fly-lo: var(--glass-opacity, 0.34);
   --glass-pop-hi: 0.97;
   --glass-pop-lo: 0.98;
   --glass-preview-hi: 0.84;
@@ -317,7 +317,7 @@
 
 /* Opt-in fine-tuning hairline specular bevel & subtle accent ring (strictly 0 by default) */
 :root {
-  --bevel-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, calc(var(--specular-bevel, 0) * 0.14));
+  --bevel-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, calc(var(--specular-bevel, 0) * 0.22));
   --accent-optin-glow: 0 0 calc(var(--accent-glow-strength, 0) * 14px) rgba(var(--accent-rgb, 217, 88, 38), calc(var(--accent-glow-strength, 0) * 0.28));
 }
 
@@ -363,26 +363,21 @@
 .exp-ctx-menu,
 .exp-ql-card,
 .tm-ctx-menu,
-.tm-details-drawer,
 .tm-modal {
   background: var(--bg-elevated, rgba(24, 24, 30, 0.97));
 }
 
-/* --- Automatic <70% WCAG AA Contrast Scrim Guard (AD-8 §2, DESIGN.md) --- */
+.tm-details-drawer {
+  background: color-mix(in srgb, var(--bg-rail, #121216) 52%, var(--bg-surface-2, #1f1f26) 48%);
+}
+
+/* --- Automatic <70% WCAG AA Contrast Scrim Guard (non-stacking smooth glass tint) --- */
 :root[data-scrim-active="true"] .obs-scrim-surface,
 :root[data-scrim-active="true"] .exp-pane-viewport,
-:root[data-scrim-active="true"] .exp-list-surface,
-:root[data-scrim-active="true"] .exp-grid-surface,
 :root[data-scrim-active="true"] .exp-miller-wrap,
-:root[data-scrim-active="true"] .exp-miller-col,
-:root[data-scrim-active="true"] .exp-miller-preview,
-:root[data-scrim-active="true"] .exp-inspector,
 :root[data-scrim-active="true"] .fx-viewport,
-:root[data-scrim-active="true"] .fx-list,
-:root[data-scrim-active="true"] .fx-grid,
 :root[data-scrim-active="true"] .all-apps-list,
 :root[data-scrim-active="true"] .drawer-grid,
-:root[data-scrim-active="true"] .cmd-list,
 :root[data-scrim-active="true"] .cmd-list-wrap,
 :root[data-scrim-active="true"] .clip-list,
 :root[data-scrim-active="true"] .consumer-list,
@@ -394,14 +389,228 @@
 :root[data-scrim-active="true"] .telem-disks,
 :root[data-scrim-active="true"] .cal-alerts-list,
 :root[data-scrim-active="true"] .weather-daily-list,
+:root[data-scrim-active="true"] .net-info-list,
+:root[data-scrim-active="true"] .qs-dev-list-inflow,
 :root[data-scrim-active="true"] .ctx-scroll,
 :root[data-scrim-active="true"] .space-scroll-main {
-  background-color: color-mix(
-    in srgb,
-    var(--surface-scrim, #09090c) calc(var(--scrim-alpha, 0.76) * 100%),
-    transparent
+  background-color: transparent;
+}
+
+:root[data-scrim-active="true"] .obs-scrim-surface .obs-scrim-surface {
+  background-color: transparent;
+}
+
+/* --- Uniform Liquid Glass Surface System (Eliminates Opaque Patches in Translucent Mode) --- */
+:root[data-glass-opaque="false"] {
+  --ink-secondary: #e2e2ec !important;
+  --ink-muted: #d2d2e0 !important;
+  --k-ink-secondary: #e2e2ec !important;
+  --k-ink-muted: #d2d2e0 !important;
+  --t2: #e2e2ec !important;
+  --t3: #d2d2e0 !important;
+  --surface-rail-glass: rgba(
+    var(--theme-rgb-lo),
+    clamp(0.18, calc(var(--glass-opacity, 0.56) * 0.42), 0.52)
   );
-  border-radius: var(--radius-sm, 8px);
+  --surface-card-glass: rgba(
+    255,
+    255,
+    255,
+    clamp(0.055, calc((1 - var(--glass-opacity, 0.56)) * 0.08 + 0.035), 0.105)
+  );
+  --surface-card-hover-glass: rgba(
+    255,
+    255,
+    255,
+    clamp(0.10, calc((1 - var(--glass-opacity, 0.56)) * 0.13 + 0.06), 0.175)
+  );
+  --surface-1: var(--surface-card-glass);
+  --surface-2: var(--surface-card-glass);
+  --surface-2-hov: var(--surface-card-hover-glass);
+  --surface-well: rgba(
+    var(--theme-rgb-lo),
+    clamp(0.16, calc(var(--glass-opacity, 0.56) * 0.40), 0.52)
+  );
+}
+
+/* Uniform shell-wide contrast veil when vibrant wallpapers sit behind very low-opacity glass */
+:root[data-glass-opaque="false"][data-scrim-active="true"] {
+  --surface-shell: rgba(
+    var(--theme-rgb-lo),
+    clamp(0.62, calc(var(--glass-opacity, 0.56) + var(--scrim-alpha, 0.28) * 0.92), 0.90)
+  );
+}
+
+/* Shells & modals display live translucent glass immediately when opacity < 100% */
+:root[data-glass-opaque="false"] .settings-modal,
+:root[data-glass-opaque="false"] .start-chassis > .fx-root,
+:root[data-glass-opaque="false"] .ss-root {
+  background: var(--surface-shell);
+  box-shadow: var(--shadow-start), var(--bevel-inset-highlight, inset 0 1px 0 rgba(255, 255, 255, 0));
+}
+
+:root[data-glass-opaque="false"] .clip-hud {
+  background: rgba(
+    var(--theme-rgb-lo),
+    clamp(0.46, calc(var(--glass-opacity, 0.56) * 0.96 + 0.12), 0.94)
+  );
+  --ink-secondary: #d4d4df;
+  --ink-muted: #c2c2d0;
+}
+
+/* Structural nested chrome bars stay transparent so chassis glass never double-stacks into dark patches */
+:root[data-glass-opaque="false"] .settings-modal .ss-root,
+:root[data-glass-opaque="false"] .ss-standalone-modal,
+:root[data-glass-opaque="false"] .exp-main-col,
+:root[data-glass-opaque="false"] .exp-topbar,
+:root[data-glass-opaque="false"] .exp-tab-strip,
+:root[data-glass-opaque="false"] .exp-pane-tabstrip,
+:root[data-glass-opaque="false"] .exp-tbl-head-wrap,
+:root[data-glass-opaque="false"] .exp-tbl-head,
+:root[data-glass-opaque="false"] .exp-status-footer,
+:root[data-glass-opaque="false"] .exp-statusbar,
+:root[data-glass-opaque="false"] .clip-hud-head,
+:root[data-glass-opaque="false"] .clip-hud-foot,
+:root[data-glass-opaque="false"] .tm-header,
+:root[data-glass-opaque="false"] .tm-toolbar {
+  background: transparent;
+}
+
+:root[data-glass-opaque="false"] .exp-drive-bar {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+:root[data-glass-opaque="false"] .clip-hud-rich-pill {
+  background: rgba(var(--theme-rgb-lo), 0.56);
+  color: var(--ink-primary, #f4f4f6);
+  border: 1px solid rgba(244, 244, 246, 0.14);
+}
+
+:root[data-glass-opaque="false"] .tm-chip.is-active {
+  background: var(--surface-card-hover-glass);
+  border-color: rgba(244, 244, 246, 0.16);
+}
+
+:root[data-glass-opaque="false"] .tm-chip.is-active .tm-chip-count {
+  color: var(--ink-primary, #f4f4f6);
+}
+
+:root[data-glass-opaque="false"] .settings-backdrop,
+:root[data-glass-opaque="false"] .ss-standalone-backdrop {
+  background: rgba(6, 6, 9, 0.40);
+}
+
+/* Sidebars & inspector rails blend smoothly into the active glass material */
+:root[data-glass-opaque="false"] .exp-sidebar,
+:root[data-glass-opaque="false"] .exp-inspector,
+:root[data-glass-opaque="false"] .exp-miller-preview,
+:root[data-glass-opaque="false"] .tm-sidebar,
+:root[data-glass-opaque="false"] .studio-modal .set-sidebar,
+:root[data-glass-opaque="false"] .fx-sidebar,
+:root[data-glass-opaque="false"] .ss-header {
+  background: var(--surface-rail-glass);
+}
+
+/* Cards, controls, telemetry strips, tiles & pills share uniform translucent glass + hairline rim */
+:root[data-glass-opaque="false"] .tm-card,
+:root[data-glass-opaque="false"] .tm-telemetry-strip,
+:root[data-glass-opaque="false"] .ss-card,
+:root[data-glass-opaque="false"] .spot-card,
+:root[data-glass-opaque="false"] .app-tile:not(.hero):not(.has-custom-color),
+:root[data-glass-opaque="false"] .folder-card,
+:root[data-glass-opaque="false"] .qlink:not(.has-custom-color),
+:root[data-glass-opaque="false"] .exp-tab:not(.is-active),
+:root[data-glass-opaque="false"] .exp-crumbs-wrap,
+:root[data-glass-opaque="false"] .exp-search-box,
+:root[data-glass-opaque="false"] .exp-btn-subtle:not(.is-active),
+:root[data-glass-opaque="false"] .exp-dual-pill,
+:root[data-glass-opaque="false"] .exp-filter-chip:not(.is-active),
+:root[data-glass-opaque="false"] .exp-insp-kv,
+:root[data-glass-opaque="false"] .exp-insp-sha-card,
+:root[data-glass-opaque="false"] .exp-insp-preview-box,
+:root[data-glass-opaque="false"] .exp-md-code-block,
+:root[data-glass-opaque="false"] .exp-md-table th,
+:root[data-glass-opaque="false"] .exp-md-fm-chip,
+:root[data-glass-opaque="false"] .exp-tile:not(.is-selected),
+:root[data-glass-opaque="false"] .exp-tile-thumb,
+:root[data-glass-opaque="false"] .tm-helper-card,
+:root[data-glass-opaque="false"] .tm-sensor-cell,
+:root[data-glass-opaque="false"] .tm-perf-disk-item,
+:root[data-glass-opaque="false"] .tm-net-session-row,
+:root[data-glass-opaque="false"] .tm-lock-row,
+:root[data-glass-opaque="false"] .tm-startup-row,
+:root[data-glass-opaque="false"] .tb-media-pill:not(.tb-widget-pill) {
+  background: var(--surface-card-glass);
+  border-color: rgba(244, 244, 246, 0.10);
+}
+
+:root[data-glass-opaque="false"] .exp-crumbs-wrap:hover {
+  border-color: var(--border-strong, rgba(244, 244, 246, 0.22));
+}
+
+:root[data-glass-opaque="false"] .exp-crumbs-wrap.is-editing,
+:root[data-glass-opaque="false"] .exp-search-box:focus-within {
+  border-color: var(--accent-focus, rgba(217, 88, 38, 0.64));
+}
+
+:root[data-glass-opaque="false"] .exp-search-box.is-filtered:not(:focus-within) {
+  border-color: var(--accent-border, rgba(217, 88, 38, 0.42));
+}
+
+:root[data-glass-opaque="false"] .clip-hud-search,
+:root[data-glass-opaque="false"] .clip-hud-top-btn:not(.is-paused),
+:root[data-glass-opaque="false"] .clip-hud-card:not(.is-selected),
+:root[data-glass-opaque="false"] .clip-hud-code-body,
+:root[data-glass-opaque="false"] .clip-hud-img-wrap,
+:root[data-glass-opaque="false"] .clip-hud-clear-btn {
+  background: rgba(var(--theme-rgb-lo), 0.24);
+  border-color: rgba(244, 244, 246, 0.11);
+}
+
+:root[data-glass-opaque="false"] .clip-hud-card.is-selected,
+:root[data-glass-opaque="false"] .clip-hud-card:hover,
+:root[data-glass-opaque="false"] .clip-hud-top-btn:hover {
+  background: rgba(var(--theme-rgb-lo), 0.36);
+  border-color: rgba(244, 244, 246, 0.16);
+}
+
+:root[data-glass-opaque="false"] .exp-tab.is-active,
+:root[data-glass-opaque="false"] .ss-card:hover,
+:root[data-glass-opaque="false"] .spot-card:hover,
+:root[data-glass-opaque="false"] .app-tile:not(.hero):not(.has-custom-color):hover,
+:root[data-glass-opaque="false"] .folder-card:hover,
+:root[data-glass-opaque="false"] .qlink:not(.has-custom-color):hover,
+:root[data-glass-opaque="false"] .exp-tab:hover,
+:root[data-glass-opaque="false"] .exp-btn-subtle:hover,
+:root[data-glass-opaque="false"] .exp-sidebar-btn:hover,
+:root[data-glass-opaque="false"] .exp-drive-btn:hover,
+:root[data-glass-opaque="false"] .exp-file-row:hover,
+:root[data-glass-opaque="false"] .exp-tile:not(.is-selected):hover,
+:root[data-glass-opaque="false"] .tm-tel-cell:hover,
+:root[data-glass-opaque="false"] .tm-perf-disk-item:hover,
+:root[data-glass-opaque="false"] .tm-net-session-row:hover,
+:root[data-glass-opaque="false"] .tm-lock-row:hover,
+:root[data-glass-opaque="false"] .tm-startup-row:hover {
+  background: var(--surface-card-hover-glass);
+  border-color: rgba(244, 244, 246, 0.15);
+}
+
+:root[data-glass-opaque="false"] .tb-hover-pill,
+:root[data-glass-opaque="false"] .tb-btn:hover,
+:root[data-glass-opaque="false"] .tb-btn.active,
+:root[data-glass-opaque="false"] .tb-tray-btn:hover,
+:root[data-glass-opaque="false"] .tb-tray-btn.open,
+:root[data-glass-opaque="false"] .tb-widget-pill.tb-media-pill:hover,
+:root[data-glass-opaque="false"] .tb-widget-pill.tb-media-pill.open {
+  background: var(--surface-card-hover-glass);
+}
+
+:root[data-glass-opaque="false"] .k-seg-control {
+  background: var(--surface-well);
+}
+
+:root[data-glass-opaque="false"] .k-seg-thumb {
+  background: var(--surface-card-hover-glass);
 }
 
 /* --- Custom Global Accent Mode Override --- */

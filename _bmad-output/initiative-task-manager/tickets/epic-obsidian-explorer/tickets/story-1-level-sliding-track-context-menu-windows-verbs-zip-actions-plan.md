@@ -3,7 +3,7 @@ title: '1-level sliding-track Context Menu, Windows verbs, ZIP actions & Shift+R
 type: 'feature'
 ticket: '4'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: 'd4103e9c2f74e2aea87fe59cd01e57fb90777f2d'
 route: 'full'
 route_source: 'auto'

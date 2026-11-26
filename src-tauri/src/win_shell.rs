@@ -19,9 +19,12 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_NCRENDERING_ENABLED};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
-    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    EnumDisplayMonitors, GetDCEx, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, PatBlt,
+    ReleaseDC, BLACKNESS, DCX_CACHE, DCX_WINDOW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -39,8 +42,8 @@ use windows::Win32::System::Threading::{
     PROCESS_TERMINATE, SYNCHRONIZATION_ACCESS_RIGHTS, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    MDT_EFFECTIVE_DPI,
+    GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0,
@@ -60,24 +63,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CallWindowProcW, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetAncestor, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetShellWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostQuitMessage, PostThreadMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
-    TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GA_ROOT, GWLP_USERDATA,
-    GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SHOW_WINDOW_CMD, SM_CXSCREEN,
-    SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA, SPI_SETWORKAREA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostQuitMessage,
+    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, ShowWindowAsync,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GA_ROOT,
+    GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MINMAXINFO, MONITORINFOF_PRIMARY, MSG,
+    MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SM_CXPADDEDBORDER, SM_CXSCREEN,
+    SM_CXSIZEFRAME, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETICON, WM_SETTINGCHANGE, WM_SETTEXT, WM_SHOWWINDOW,
+    WM_SIZE, WM_STYLECHANGED, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_THEMECHANGED, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WNDPROC,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub use crate::coordinator::{FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL};
@@ -127,6 +134,9 @@ pub const HOTKEY_MASK_ALL: u32 = HOTKEY_MASK_START_WIN
     | HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC
     | HOTKEY_MASK_ALTTAB
     | HOTKEY_MASK_CLIPBOARD_WIN_V;
+/// Extra relay flag bit (kept outside `HOTKEY_MASK_ALL`) instructing Medium-IL & Elevated hooks
+/// to swallow `VK_VOLUME_*` hardware keys and drive WASAPI + PrismBar Volume OSD directly.
+pub const HOTKEY_MASK_OSD_SWALLOW_VOLUME: u32 = 1 << 16;
 
 /// Bitmask tracking modifier keys currently latched/intercepted by the router so teardown or
 /// emergency `Ctrl+Alt+Shift+Esc` releases them cleanly without leaving stuck keys (`AD-11` §3).
@@ -172,11 +182,15 @@ static LAST_ELEVATED_CHECK_HWND: AtomicIsize = AtomicIsize::new(0);
 
 static OVERLAY_ORIG_WNDPROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
 static DESKTOP_SUBCLASS_LABELS: OnceLock<Mutex<HashMap<isize, &'static str>>> = OnceLock::new();
+static DESKTOP_ZOOMED_STATE: OnceLock<Mutex<HashMap<isize, bool>>> = OnceLock::new();
+static DESKTOP_ICONIC_STATE: OnceLock<Mutex<HashMap<isize, bool>>> = OnceLock::new();
 static DESKTOP_BOUNDS_COMMIT_CB: OnceLock<Mutex<Option<Arc<dyn Fn(&'static str, isize) + Send + Sync>>>> = OnceLock::new();
+static DESKTOP_ZOOM_CHANGE_CB: OnceLock<Mutex<Option<Arc<dyn Fn(&'static str, isize, bool) + Send + Sync>>>> = OnceLock::new();
 static FLYOUT_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static OSD_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static FLYOUT_NON_ACTIVATING: AtomicBool = AtomicBool::new(false);
 static HOTKEY_ROUTER_MASK: AtomicU32 = AtomicU32::new(HOTKEY_MASK_DEFAULT);
+static OSD_SWALLOW_VOLUME_KEYS: AtomicBool = AtomicBool::new(false);
 static ALTTAB_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ALTTAB_HELPER_OWNS_SESSION: AtomicBool = AtomicBool::new(false);
 static LATCHED_MODIFIERS_MASK: AtomicU8 = AtomicU8::new(0);
@@ -198,8 +212,20 @@ fn desktop_subclass_labels() -> &'static Mutex<HashMap<isize, &'static str>> {
     DESKTOP_SUBCLASS_LABELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn desktop_zoomed_state() -> &'static Mutex<HashMap<isize, bool>> {
+    DESKTOP_ZOOMED_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn desktop_iconic_state() -> &'static Mutex<HashMap<isize, bool>> {
+    DESKTOP_ICONIC_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn desktop_bounds_commit_cb() -> &'static Mutex<Option<Arc<dyn Fn(&'static str, isize) + Send + Sync>>> {
     DESKTOP_BOUNDS_COMMIT_CB.get_or_init(|| Mutex::new(None))
+}
+
+fn desktop_zoom_change_cb() -> &'static Mutex<Option<Arc<dyn Fn(&'static str, isize, bool) + Send + Sync>>> {
+    DESKTOP_ZOOM_CHANGE_CB.get_or_init(|| Mutex::new(None))
 }
 
 pub fn set_desktop_bounds_commit_handler<F>(cb: F)
@@ -207,6 +233,16 @@ where
     F: Fn(&'static str, isize) + Send + Sync + 'static,
 {
     let mut slot = desktop_bounds_commit_cb()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = Some(Arc::new(cb));
+}
+
+pub fn set_desktop_zoom_change_handler<F>(cb: F)
+where
+    F: Fn(&'static str, isize, bool) + Send + Sync + 'static,
+{
+    let mut slot = desktop_zoom_change_cb()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     *slot = Some(Arc::new(cb));
@@ -241,6 +277,14 @@ pub fn set_hotkey_router_mask(mask: u32) {
 
 pub fn hotkey_router_mask() -> u32 {
     HOTKEY_ROUTER_MASK.load(Ordering::Acquire)
+}
+
+pub fn set_osd_swallow_volume_keys(swallow: bool) {
+    OSD_SWALLOW_VOLUME_KEYS.store(swallow, Ordering::Release);
+}
+
+pub fn osd_swallow_volume_keys() -> bool {
+    OSD_SWALLOW_VOLUME_KEYS.load(Ordering::Acquire)
 }
 
 pub fn is_alttab_session_active() -> bool {
@@ -401,6 +445,7 @@ pub enum ShellHookEvent {
     EmergencyRestore,
     GlobalMouseDown(i32, i32),
     OsdVolumeKey,
+    OsdVolumeStep(i32),
     OsdLockKey(OsdLockKeyKind),
     OsdLayoutHint { allow_cross_window: bool },
 }
@@ -951,7 +996,23 @@ pub fn recovery_workarea_path() -> PathBuf {
     let base = dirs::data_local_dir()
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
         .unwrap_or_else(std::env::temp_dir);
+    base.join("PrismBar").join("recovery-workarea.json")
+}
+
+/// Legacy TestBar work-area path retained as a read-only fallback so upgrades or crash recovery
+/// across the TestBar -> PrismBar rename still restore the original Windows work area.
+pub fn legacy_recovery_workarea_path() -> PathBuf {
+    let base = dirs::data_local_dir()
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
     base.join("TestBar").join("recovery-workarea.json")
+}
+
+pub fn load_workarea_snapshot_with_fallback(
+    primary_path: &Path,
+    legacy_path: &Path,
+) -> Option<WorkAreaSnapshot> {
+    load_workarea_snapshot_from(primary_path).or_else(|| load_workarea_snapshot_from(legacy_path))
 }
 
 pub fn primary_monitor_dpi() -> u32 {
@@ -1127,14 +1188,16 @@ fn select_capture_snapshot(
 pub fn capture_and_persist_original_workarea() -> Option<WorkAreaSnapshot> {
     let current = query_current_workarea_snapshot()?;
     let path = recovery_workarea_path();
-    let existing_disk = load_workarea_snapshot_from(&path);
+    let legacy_path = legacy_recovery_workarea_path();
+    let primary_disk = load_workarea_snapshot_from(&path);
+    let existing_disk = primary_disk.or_else(|| load_workarea_snapshot_from(&legacy_path));
     let (chosen, should_persist) =
         select_capture_snapshot(current, is_native_taskbar_visible(), existing_disk);
     {
         let mut guard = ORIGINAL_WORKAREA.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(chosen);
     }
-    if should_persist {
+    if should_persist || primary_disk.is_none() {
         let _ = save_workarea_snapshot_to(&path, &chosen);
     }
     Some(chosen)
@@ -1154,6 +1217,7 @@ fn is_workarea_compatible_with_monitor(wa: PixelRect, current_monitor: PixelRect
     wa.width() >= (current_monitor.width() / 2) && wa.height() >= (current_monitor.height() / 2)
 }
 
+#[cfg(test)]
 fn resolve_recovery_workarea(
     explicit: Option<PixelRect>,
     in_memory: Option<WorkAreaSnapshot>,
@@ -1161,7 +1225,25 @@ fn resolve_recovery_workarea(
     current_monitor: PixelRect,
     current_dpi: u32,
 ) -> Option<PixelRect> {
-    let disk_snap = load_workarea_snapshot_from(disk_path);
+    resolve_recovery_workarea_with_fallback(
+        explicit,
+        in_memory,
+        disk_path,
+        disk_path,
+        current_monitor,
+        current_dpi,
+    )
+}
+
+fn resolve_recovery_workarea_with_fallback(
+    explicit: Option<PixelRect>,
+    in_memory: Option<WorkAreaSnapshot>,
+    primary_disk_path: &Path,
+    legacy_disk_path: &Path,
+    current_monitor: PixelRect,
+    current_dpi: u32,
+) -> Option<PixelRect> {
+    let disk_snap = load_workarea_snapshot_with_fallback(primary_disk_path, legacy_disk_path);
     let explicit_valid = explicit.filter(|&r| {
         if !is_workarea_compatible_with_monitor(r, current_monitor) {
             return false;
@@ -1204,7 +1286,14 @@ fn get_recovery_workarea(explicit: Option<PixelRect>) -> Option<PixelRect> {
     let in_memory = *ORIGINAL_WORKAREA.lock().unwrap_or_else(|e| e.into_inner());
     let mon_px = primary_monitor_rect().to_pixel_rect();
     let dpi = primary_monitor_dpi();
-    resolve_recovery_workarea(explicit, in_memory, &recovery_workarea_path(), mon_px, dpi)
+    resolve_recovery_workarea_with_fallback(
+        explicit,
+        in_memory,
+        &recovery_workarea_path(),
+        &legacy_recovery_workarea_path(),
+        mon_px,
+        dpi,
+    )
 }
 
 fn invoke_chained_panic_restore<R, P>(restore_fn: R, prev_hook: P)
@@ -1458,25 +1547,174 @@ pub fn minimize_window(hwnd_raw: isize) {
     }
 }
 
-/// Applies frameless desktop-app styling (`explorer`, `task_manager`) without `WS_THICKFRAME`
-/// border artifacts (`AD-9` §1, §3): borderless `WS_POPUP`, `WS_EX_APPWINDOW`, non-topmost by
-/// default (topmost only when `always_on_top` is enabled), DWM NC rendering/border/auto-round
-/// disabled, and `WM_WINDOWPOSCHANGED` / `WM_EXITSIZEMOVE` subclass installed before frame change.
-pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top: bool) {
+/// Returns the visible on-screen pixel bounds of a frameless desktop window (`explorer`, `task_manager`).
+/// When natively maximized (`IsZoomed`), insets the raw `GetWindowRect` by the invisible
+/// `SM_CXSIZEFRAME + SM_CXPADDEDBORDER` border so the DComp blur underlay never spills outside the
+/// monitor work area.
+pub fn get_desktop_visible_pixel_rect(hwnd_raw: isize) -> Option<PixelRect> {
+    let mut rect = get_window_pixel_rect(hwnd_raw)?;
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if IsWindow(hwnd).as_bool() && IsZoomed(hwnd).as_bool() {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let frame_pad = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            if frame_pad > 0 && rect.width() > frame_pad * 2 && rect.height() > frame_pad * 2 {
+                rect = PixelRect::new(
+                    rect.left + frame_pad,
+                    rect.top + frame_pad,
+                    rect.right - frame_pad,
+                    rect.bottom - frame_pad,
+                );
+            }
+        }
+    }
+    Some(rect)
+}
+
+/// Returns `true` when `hwnd_raw` is natively maximized (`WS_MAXIMIZE` / `IsZoomed`).
+pub fn is_window_zoomed(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        IsWindow(hwnd).as_bool() && IsZoomed(hwnd).as_bool()
+    }
+}
+
+/// Clears native `WS_MAXIMIZE` (`IsZoomed`) on a desktop window so subsequent floating or
+/// work-area bounds are never inset by `WM_NCCALCSIZE` maximize frame pads.
+/// Updates `desktop_zoomed_state` first so programmatic restores never fire a spurious deferred
+/// zoom-change callback, and strips `WS_MAXIMIZE` silently when hidden so a hidden window is never
+/// prematurely displayed by `SW_RESTORE`.
+pub fn restore_zoomed_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
+        if IsWindow(hwnd).as_bool() && IsZoomed(hwnd).as_bool() {
+            if let Ok(mut map) = desktop_zoomed_state().lock() {
+                map.insert(hwnd_raw, false);
+            }
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let next_style =
+                    style & !(windows::Win32::UI::WindowsAndMessaging::WS_MAXIMIZE.0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
 
-        let strip_style = (WS_CAPTION.0
+/// Keeps DWM window corner rounding disabled on frameless desktop windows (`explorer`,
+/// `task_manager`) because `DWMNCRP_DISABLED` delegates exact corner curvature (Sharp / Standard /
+/// Soft) to CSS `border-radius` + our DComp Liquid Glass surface without DWM frame chrome.
+pub fn set_desktop_window_corner_preference(hwnd_raw: isize, _rounded: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+/// Clears the parent HWND's 32-bit GDI redirection bitmap to all-zero RGBA `(0, 0, 0, 0)` without
+/// touching child WebView2 DirectComposition visuals. Guarantees that no accidental GDI Aero-Basic
+/// caption/border pixels painted by `user32`/`tao` can ever bleed through translucent Liquid Glass.
+unsafe fn clear_desktop_gdi_surface(hwnd: HWND) {
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_ok() {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w > 0 && h > 0 {
+            let hdc = GetDCEx(hwnd, HRGN::default(), DCX_WINDOW | DCX_CACHE);
+            if !hdc.0.is_null() {
+                let _ = PatBlt(hdc, 0, 0, w, h, BLACKNESS);
+                let _ = ReleaseDC(hwnd, hdc);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct WtaOptions {
+    dw_flags: u32,
+    dw_mask: u32,
+}
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowThemeAttribute(
+        hwnd: HWND,
+        e_attribute: i32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// Applies frameless desktop-app styling (`explorer`, `task_manager`) while keeping full standard
+/// resizable app window styles (`WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU |
+/// WS_MINIMIZEBOX | WS_MAXIMIZEBOX` + `WS_EX_APPWINDOW`) so external window managers (Windropper,
+/// FancyZones, AquaSnap, Windows Snap) discover, drag, resize, and snap them cleanly with exact
+/// 1:1 `DWMWA_EXTENDED_FRAME_BOUNDS`.
+///
+/// Prevents BOTH Win11 DWM ghost caption buttons AND legacy GDI Aero-Basic titlebar bleed by
+/// combining:
+/// 1. `DWMNCRP_DISABLED` + `DWMWA_COLOR_NONE` + `DWMWCP_DONOTROUND` (DWM reports `0x0` caption
+///    button bounds and draws zero non-client pixels; CSS + DComp `backdrop.rs` own corner radius).
+/// 2. `SetWindowThemeAttribute(WTA_NONCLIENT, WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP)`.
+/// 3. Subclass `WM_NCCALCSIZE -> 0`, `WM_NCPAINT -> 0`, `WM_ERASEBKGND -> 1`, `WM_NCACTIVATE`
+///    forwarding `LPARAM(-1)`, `WS_VISIBLE` guard around `DefWindowProcW` for `WM_SETTEXT` /
+///    `WM_SETICON`, and `clear_desktop_gdi_surface` (`PatBlt(BLACKNESS)` -> `0x00000000` alpha=0 on
+///    parent GDI DC).
+pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        if !IsWindow(HWND(hwnd_raw as *mut _)).as_bool() {
+            return;
+        }
+    }
+    // Install borderless non-client subclass BEFORE mutating GWL_STYLE / SWP_FRAMECHANGED so
+    // `WM_NCCALCSIZE`, `WM_NCPAINT`, `WM_ERASEBKGND`, and `WM_NCACTIVATE` are intercepted immediately.
+    install_desktop_window_subclass(hwnd_raw, label);
+
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+
+        let strip_style = (WS_POPUP.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize;
+        let add_style = (WS_OVERLAPPED.0
+            | WS_CAPTION.0
             | WS_THICKFRAME.0
-            | WS_BORDER.0
-            | WS_DLGFRAME.0
             | WS_SYSMENU.0
             | WS_MINIMIZEBOX.0
-            | WS_MAXIMIZEBOX.0) as isize;
-        let add_style = (WS_POPUP.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0) as isize;
+            | WS_MAXIMIZEBOX.0
+            | WS_CLIPSIBLINGS.0
+            | WS_CLIPCHILDREN.0) as isize;
         let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         style = (style & !strip_style) | add_style;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style);
@@ -1495,6 +1733,20 @@ pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top:
             ex &= !(WS_EX_TOPMOST.0 as isize);
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+
+        // Instruct uxtheme never to draw caption text, icon, or system menu chrome.
+        const WTA_NONCLIENT: i32 = 1;
+        const WTNCA_ALL_SUPPRESS: u32 = 0x0000_000F; // NODRAWCAPTION | NODRAWICON | NOSYSMENU | NOMIRRORHELP
+        let wta = WtaOptions {
+            dw_flags: WTNCA_ALL_SUPPRESS,
+            dw_mask: WTNCA_ALL_SUPPRESS,
+        };
+        let _ = SetWindowThemeAttribute(
+            hwnd,
+            WTA_NONCLIENT,
+            &wta as *const WtaOptions as *const c_void,
+            std::mem::size_of::<WtaOptions>() as u32,
+        );
 
         let ncrp = DWMNCRP_DISABLED;
         let _ = DwmSetWindowAttribute(
@@ -1518,8 +1770,6 @@ pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top:
             std::mem::size_of_val(&pref) as u32,
         );
 
-        install_desktop_window_subclass(hwnd_raw, label);
-
         let z_insert = if always_on_top {
             HWND_TOPMOST
         } else {
@@ -1534,6 +1784,7 @@ pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top:
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
         );
+        clear_desktop_gdi_surface(hwnd);
     }
 }
 
@@ -1594,6 +1845,7 @@ pub fn set_desktop_window_visible(hwnd_raw: isize, visible: bool, always_on_top:
                 );
             }
             force_focus_window(hwnd_raw);
+            clear_desktop_gdi_surface(hwnd);
         } else {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -1611,6 +1863,7 @@ pub fn bring_desktop_window_over_fullscreen(hwnd_raw: isize, always_on_top: bool
         if !IsWindow(hwnd).as_bool() {
             return;
         }
+        allow_set_foreground_any();
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
@@ -1625,6 +1878,8 @@ pub fn bring_desktop_window_over_fullscreen(hwnd_raw: isize, always_on_top: bool
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
         );
+        force_focus_window(hwnd_raw);
+        clear_desktop_gdi_surface(hwnd);
         if !always_on_top {
             let _ = SetWindowPos(
                 hwnd,
@@ -1635,8 +1890,16 @@ pub fn bring_desktop_window_over_fullscreen(hwnd_raw: isize, always_on_top: bool
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
         }
-        force_focus_window(hwnd_raw);
     }
 }
 
@@ -2146,8 +2409,45 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
     }
 
+    let desktop_label = desktop_subclass_labels()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&hwnd_raw).copied());
+
     // Suppress all GDI non-client painting (prevents classic 23px title bar on DWMNCRP_DISABLED HWNDs).
     if msg == WM_NCPAINT {
+        if desktop_label.is_some() {
+            clear_desktop_gdi_surface(hwnd);
+        }
+        return LRESULT(0);
+    }
+
+    // Prevent GDI from ever filling a transparent desktop window's redirection surface with an
+    // opaque background brush behind translucent WebView2 Liquid Glass.
+    if desktop_label.is_some() && msg == WM_ERASEBKGND {
+        clear_desktop_gdi_surface(hwnd);
+        return LRESULT(1);
+    }
+
+    // Frameless desktop windows (`explorer`, `task_manager`) keep WS_THICKFRAME | WS_CAPTION for
+    // Windows Snap / Windropper / FancyZones while eliminating every pixel of native title bar and
+    // frame via WM_NCCALCSIZE -> 0 (insetting zoomed rects so maximized windows never clip offscreen).
+    if desktop_label.is_some() && msg == WM_NCCALCSIZE {
+        if wparam.0 != 0 && lparam.0 != 0 && IsZoomed(hwnd).as_bool() {
+            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let frame_pad = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            if frame_pad > 0 {
+                let r = &mut params.rgrc[0];
+                if r.right - r.left > frame_pad * 2 && r.bottom - r.top > frame_pad * 2 {
+                    r.left += frame_pad;
+                    r.top += frame_pad;
+                    r.right -= frame_pad;
+                    r.bottom -= frame_pad;
+                }
+            }
+        }
         return LRESULT(0);
     }
 
@@ -2159,11 +2459,29 @@ unsafe extern "system" fn overlay_wnd_proc(
         .unwrap_or(0);
 
     // Per MSDN, passing lParam = -1 on WM_NCACTIVATE prevents DefWindowProcW from repainting
-    // the non-client area while still letting tao's WndProc update WindowEvent::Focused.
+    // the non-client area while still letting tao's WndProc update WindowEvent::Focused cleanly
+    // without touching WS_VISIBLE during focus callbacks.
+    // For WM_SETTEXT and WM_SETICON (which go straight to DefWindowProcW without synchronous user
+    // callbacks), temporarily clear only the WS_VISIBLE bit around CallWindowProcW and restore
+    // only that bit onto the live GWL_STYLE afterwards so user32!xxxDrawCaption never paints
+    // classic Aero-Basic titlebars into the GDI redirection bitmap and concurrent style bits stay
+    // intact.
     let effective_lparam = if msg == WM_NCACTIVATE {
         LPARAM(-1)
     } else {
         lparam
+    };
+    let mask_visible_for_nc = desktop_label.is_some() && matches!(msg, WM_SETTEXT | WM_SETICON);
+    let masked_visible = if mask_visible_for_nc {
+        let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (st & (WS_VISIBLE.0 as isize)) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, st & !(WS_VISIBLE.0 as isize));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
     };
 
     let res = if orig != 0 {
@@ -2173,27 +2491,110 @@ unsafe extern "system" fn overlay_wnd_proc(
         DefWindowProcW(hwnd, msg, wparam, effective_lparam)
     };
 
+    if masked_visible {
+        let cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, cur | (WS_VISIBLE.0 as isize));
+    }
+    if desktop_label.is_some()
+        && matches!(
+            msg,
+            WM_NCACTIVATE
+                | WM_ACTIVATE
+                | WM_SETTEXT
+                | WM_SETICON
+                | WM_SETTINGCHANGE
+                | WM_THEMECHANGED
+                | WM_SYSCOLORCHANGE
+                | WM_SHOWWINDOW
+                | WM_SIZE
+                | WM_SYSCOMMAND
+                | WM_STYLECHANGED
+        )
+    {
+        clear_desktop_gdi_surface(hwnd);
+    }
+
+    if desktop_label.is_some() && msg == WM_GETMINMAXINFO && lparam.0 != 0 {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let scale = crate::coordinator::compute_effective_scale(dpi, windows_text_scale_factor());
+        let min_w = (crate::coordinator::DESKTOP_WINDOW_MIN_WIDTH_LOGICAL * scale).round() as i32;
+        let min_h = (crate::coordinator::DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL * scale).round() as i32;
+        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+        mmi.ptMinTrackSize.x = mmi.ptMinTrackSize.x.max(min_w);
+        mmi.ptMinTrackSize.y = mmi.ptMinTrackSize.y.max(min_h);
+        return LRESULT(0);
+    }
+
     if msg == WM_WINDOWPOSCHANGED && lparam.0 != 0 {
         let desktop_label = desktop_subclass_labels()
             .lock()
             .ok()
             .and_then(|m| m.get(&hwnd_raw).copied());
         if let Some(label) = desktop_label {
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let is_vis = IsWindowVisible(hwnd).as_bool();
+            let is_iconic = IsIconic(hwnd).as_bool();
+            let prev_iconic = desktop_iconic_state()
+                .lock()
+                .ok()
+                .map(|mut m| m.insert(hwnd_raw, is_iconic).unwrap_or(false))
+                .unwrap_or(false);
+            if !is_vis || is_iconic {
                 crate::backdrop::set_visible(label, false);
             } else {
                 let wp = &*(lparam.0 as *const WINDOWPOS);
                 let moved_or_sized =
                     (wp.flags.0 & (SWP_NOMOVE.0 | SWP_NOSIZE.0)) != (SWP_NOMOVE.0 | SWP_NOSIZE.0);
                 if moved_or_sized && wp.cx > 0 && wp.cy > 0 {
-                    crate::backdrop::sync_bounds(
-                        label,
-                        hwnd_raw,
-                        PixelRect::new(wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy),
-                    );
+                    let zoomed = IsZoomed(hwnd).as_bool();
+                    let prev_zoomed = desktop_zoomed_state()
+                        .lock()
+                        .ok()
+                        .map(|mut m| m.insert(hwnd_raw, zoomed).unwrap_or(false))
+                        .unwrap_or(false);
+                    let mut rect = PixelRect::new(wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy);
+                    if zoomed {
+                        let dpi = GetDpiForWindow(hwnd).max(96);
+                        let frame_pad = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                        if frame_pad > 0
+                            && rect.width() > frame_pad * 2
+                            && rect.height() > frame_pad * 2
+                        {
+                            rect = PixelRect::new(
+                                rect.left + frame_pad,
+                                rect.top + frame_pad,
+                                rect.right - frame_pad,
+                                rect.bottom - frame_pad,
+                            );
+                        }
+                        crate::backdrop::update_surface_radius(label, 0.0);
+                        set_desktop_window_corner_preference(hwnd_raw, false);
+                    }
+                    crate::backdrop::sync_bounds(label, hwnd_raw, rect);
+                    if prev_zoomed != zoomed {
+                        let cb = desktop_zoom_change_cb()
+                            .lock()
+                            .ok()
+                            .and_then(|slot| slot.clone());
+                        if let Some(handler) = cb {
+                            handler(label, hwnd_raw, zoomed);
+                        }
+                    }
                 }
-                if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
+                if prev_iconic {
+                    if let Some(rect) = get_desktop_visible_pixel_rect(hwnd_raw) {
+                        crate::backdrop::sync_bounds(label, hwnd_raw, rect);
+                    }
+                    crate::backdrop::set_visible(label, true);
                     crate::backdrop::sync_z_order(label, hwnd_raw);
+                } else if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
+                    crate::backdrop::sync_z_order(label, hwnd_raw);
+                }
+                if (wp.flags.0 & SWP_NOSIZE.0) == 0
+                    || (wp.flags.0 & (SWP_FRAMECHANGED.0 | SWP_SHOWWINDOW.0)) != 0
+                    || prev_iconic
+                {
+                    clear_desktop_gdi_surface(hwnd);
                 }
             }
         }
@@ -2203,6 +2604,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             .ok()
             .and_then(|m| m.get(&hwnd_raw).copied());
         if let Some(label) = desktop_label {
+            clear_desktop_gdi_surface(hwnd);
             let cb = desktop_bounds_commit_cb()
                 .lock()
                 .ok()
@@ -2219,6 +2621,14 @@ unsafe extern "system" fn overlay_wnd_proc(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&hwnd_raw);
         desktop_subclass_labels()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hwnd_raw);
+        desktop_zoomed_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hwnd_raw);
+        desktop_iconic_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&hwnd_raw);
@@ -3886,7 +4296,7 @@ impl RouterModifiers {
     }
 }
 
-fn is_ctrl_vk(vk: u16) -> bool {
+pub(crate) fn is_ctrl_vk(vk: u16) -> bool {
     vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0
 }
 
@@ -3940,10 +4350,29 @@ pub fn is_native_start_menu_exe(exe_path_or_name: &str) -> bool {
 ///   - Any other chord (`Win+D/E/R/V/Tab/Shift+S/Arrows/Space/1..9/...`) atomically forwards
 ///     `[win_vk DOWN, key DOWN]` and lets all subsequent chord keys & physical `Win UP` pass natively.
 /// - Modifier-first chords (e.g. `Shift+Win+S`) and elevated foreground windows pass straight through.
+const TRACKED_MOD_ASYNC_LAG_GRACE_MS: u64 = 250;
+
+#[inline]
+fn monotonic_hook_tick_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WinKeyStateMachine {
     lwin_down: bool,
     rwin_down: bool,
+    lctrl_down: bool,
+    rctrl_down: bool,
+    lshift_down: bool,
+    rshift_down: bool,
+    lalt_down: bool,
+    ralt_down: bool,
+    lctrl_down_ms: u64,
+    rctrl_down_ms: u64,
+    lshift_down_ms: u64,
+    rshift_down_ms: u64,
+    lalt_down_ms: u64,
+    ralt_down_ms: u64,
     win_forwarded: bool,
     combo_used: bool,
     suppress_start_on_win_up: bool,
@@ -3957,12 +4386,176 @@ impl WinKeyStateMachine {
         Self {
             lwin_down: false,
             rwin_down: false,
+            lctrl_down: false,
+            rctrl_down: false,
+            lshift_down: false,
+            rshift_down: false,
+            lalt_down: false,
+            ralt_down: false,
+            lctrl_down_ms: 0,
+            rctrl_down_ms: 0,
+            lshift_down_ms: 0,
+            rshift_down_ms: 0,
+            lalt_down_ms: 0,
+            ralt_down_ms: 0,
             win_forwarded: false,
             combo_used: false,
             suppress_start_on_win_up: false,
             swallowed_chord_vk: None,
             alttab_session_active: false,
             ctrl_shift_esc_held: false,
+        }
+    }
+
+    pub fn has_any_tracked_modifier(&self) -> bool {
+        self.lctrl_down
+            || self.rctrl_down
+            || self.lshift_down
+            || self.rshift_down
+            || self.lalt_down
+            || self.ralt_down
+    }
+
+    fn update_tracked_modifiers(&mut self, vk: u16, transition: KeyTransition, now_ms: u64) {
+        let is_down = transition == KeyTransition::Down;
+        match vk {
+            x if x == VK_LCONTROL.0 => {
+                self.lctrl_down = is_down;
+                if is_down {
+                    self.lctrl_down_ms = now_ms;
+                }
+            }
+            x if x == VK_RCONTROL.0 => {
+                self.rctrl_down = is_down;
+                if is_down {
+                    self.rctrl_down_ms = now_ms;
+                }
+            }
+            x if x == VK_CONTROL.0 => {
+                self.lctrl_down = is_down;
+                if is_down {
+                    self.lctrl_down_ms = now_ms;
+                } else {
+                    self.rctrl_down = false;
+                }
+            }
+            x if x == VK_LSHIFT.0 => {
+                self.lshift_down = is_down;
+                if is_down {
+                    self.lshift_down_ms = now_ms;
+                }
+            }
+            x if x == VK_RSHIFT.0 => {
+                self.rshift_down = is_down;
+                if is_down {
+                    self.rshift_down_ms = now_ms;
+                }
+            }
+            x if x == VK_SHIFT.0 => {
+                self.lshift_down = is_down;
+                if is_down {
+                    self.lshift_down_ms = now_ms;
+                } else {
+                    self.rshift_down = false;
+                }
+            }
+            x if x == VK_LMENU.0 => {
+                self.lalt_down = is_down;
+                if is_down {
+                    self.lalt_down_ms = now_ms;
+                }
+            }
+            x if x == VK_RMENU.0 => {
+                self.ralt_down = is_down;
+                if is_down {
+                    self.ralt_down_ms = now_ms;
+                }
+            }
+            x if x == VK_MENU.0 => {
+                self.lalt_down = is_down;
+                if is_down {
+                    self.lalt_down_ms = now_ms;
+                } else {
+                    self.ralt_down = false;
+                }
+            }
+            _ => {}
+        }
+        if !is_down && (is_ctrl_vk(vk) || is_shift_vk(vk)) {
+            // Auto-clear on Ctrl/Shift release so `ctrl_shift_esc_held` can never wedge if Esc Up
+            // happened after modifier release or was lost across focus transitions.
+            self.ctrl_shift_esc_held = false;
+        }
+    }
+
+    fn reconcile_tracked_modifiers_on_key(
+        &mut self,
+        vk: u16,
+        transition: KeyTransition,
+        flags: u32,
+        mods: RouterModifiers,
+        now_ms: u64,
+    ) {
+        if is_bare_modifier_vk(vk) {
+            return;
+        }
+        let is_chord_target = vk == VK_ESCAPE.0
+            || vk == VK_TAB.0
+            || vk == VK_LEFT.0
+            || vk == VK_RIGHT.0
+            || vk == VK_UP.0
+            || vk == VK_DOWN.0;
+
+        // If `GetAsyncKeyState` reports a modifier is UP, clear tracked state immediately on
+        // ordinary keys OR whenever the tracked KeyDown is older than the 250ms async lag grace
+        // window — bridging real chord lag while making stuck UAC/UIPI modifiers impossible.
+        if !mods.ctrl {
+            if self.lctrl_down
+                && (!is_chord_target
+                    || now_ms.saturating_sub(self.lctrl_down_ms) > TRACKED_MOD_ASYNC_LAG_GRACE_MS)
+            {
+                self.lctrl_down = false;
+            }
+            if self.rctrl_down
+                && (!is_chord_target
+                    || now_ms.saturating_sub(self.rctrl_down_ms) > TRACKED_MOD_ASYNC_LAG_GRACE_MS)
+            {
+                self.rctrl_down = false;
+            }
+            if !self.lctrl_down && !self.rctrl_down {
+                self.ctrl_shift_esc_held = false;
+            }
+        }
+        if !mods.shift {
+            if self.lshift_down
+                && (!is_chord_target
+                    || now_ms.saturating_sub(self.lshift_down_ms) > TRACKED_MOD_ASYNC_LAG_GRACE_MS)
+            {
+                self.lshift_down = false;
+            }
+            if self.rshift_down
+                && (!is_chord_target
+                    || now_ms.saturating_sub(self.rshift_down_ms) > TRACKED_MOD_ASYNC_LAG_GRACE_MS)
+            {
+                self.rshift_down = false;
+            }
+            if !self.lshift_down && !self.rshift_down {
+                self.ctrl_shift_esc_held = false;
+            }
+        }
+        if !mods.alt && (flags & LLKHF_ALTDOWN_FLAG) == 0 {
+            if self.lalt_down
+                && ((!is_chord_target && transition == KeyTransition::Down)
+                    || now_ms.saturating_sub(self.lalt_down_ms) > TRACKED_MOD_ASYNC_LAG_GRACE_MS)
+            {
+                self.lalt_down = false;
+            }
+            if self.ralt_down
+                && ((!is_chord_target && transition == KeyTransition::Down)
+                    || now_ms.saturating_sub(self.ralt_down_ms) > TRACKED_MOD_ASYNC_LAG_GRACE_MS)
+            {
+                self.ralt_down = false;
+            }
         }
     }
 
@@ -4090,6 +4683,32 @@ impl WinKeyStateMachine {
         fg_elevated: bool,
         router_mask: u32,
     ) -> WinHookDecision {
+        self.on_ll_key_event_routed_at(
+            vk,
+            transition,
+            flags,
+            dw_extra_info,
+            phys,
+            mods,
+            fg_elevated,
+            router_mask,
+            monotonic_hook_tick_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_ll_key_event_routed_at(
+        &mut self,
+        vk: u16,
+        transition: KeyTransition,
+        flags: u32,
+        dw_extra_info: usize,
+        phys: PhysicalKeySnapshot,
+        mods: RouterModifiers,
+        _fg_elevated: bool,
+        router_mask: u32,
+        now_ms: u64,
+    ) -> WinHookDecision {
         let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
         let is_injected = (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0;
 
@@ -4102,9 +4721,13 @@ impl WinKeyStateMachine {
             return WinHookDecision::PASS;
         }
 
-        let alt_down = (flags & LLKHF_ALTDOWN_FLAG) != 0 || mods.alt;
-        let ctrl_down = mods.ctrl;
-        let shift_down = mods.shift;
+        self.update_tracked_modifiers(vk, transition, now_ms);
+        self.reconcile_tracked_modifiers_on_key(vk, transition, flags, mods, now_ms);
+
+        let alt_down =
+            (flags & LLKHF_ALTDOWN_FLAG) != 0 || mods.alt || self.lalt_down || self.ralt_down;
+        let ctrl_down = mods.ctrl || self.lctrl_down || self.rctrl_down;
+        let shift_down = mods.shift || self.lshift_down || self.rshift_down;
         let any_non_win_mod = phys.modifier_down || ctrl_down || shift_down || alt_down;
 
         // Emergency recovery Ctrl+Alt+Shift+Esc is ALWAYS active in WH_KEYBOARD_LL regardless of
@@ -4201,13 +4824,8 @@ impl WinKeyStateMachine {
             }
         }
 
-        // Never trap elevated Admin windows when idle (UIPI blocks Medium-IL SendInput chord forwarding;
-        // Epic 3's Elevated Helper handles Ctrl+Shift+Esc & Alt+Tab over elevated windows per AD-11 §3).
-        if fg_elevated && !self.is_any_win_down() {
-            return WinHookDecision::PASS;
-        }
-
-        // Non-Win centralized chords when Win is NOT held:
+        // Non-Win centralized chords when Win is NOT held (UIPI naturally shields genuinely
+        // elevated windows from Medium-IL hooks, so no stale FG_IS_ELEVATED bypass here):
         if !self.is_any_win_down() && !is_win {
             // Ctrl+Shift+Esc -> Obsidian Task Manager (never shadows Ctrl+Alt+Shift+Esc because !alt_down)
             if (router_mask & HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC) != 0
@@ -5733,9 +6351,16 @@ fn is_vk_physically_down(vk: VIRTUAL_KEY) -> bool {
 
 fn query_router_modifiers(flags: u32) -> RouterModifiers {
     RouterModifiers {
-        ctrl: is_vk_physically_down(VK_CONTROL),
-        shift: is_vk_physically_down(VK_SHIFT),
-        alt: (flags & LLKHF_ALTDOWN_FLAG) != 0 || is_vk_physically_down(VK_MENU),
+        ctrl: is_vk_physically_down(VK_LCONTROL)
+            || is_vk_physically_down(VK_RCONTROL)
+            || is_vk_physically_down(VK_CONTROL),
+        shift: is_vk_physically_down(VK_LSHIFT)
+            || is_vk_physically_down(VK_RSHIFT)
+            || is_vk_physically_down(VK_SHIFT),
+        alt: (flags & LLKHF_ALTDOWN_FLAG) != 0
+            || is_vk_physically_down(VK_LMENU)
+            || is_vk_physically_down(VK_RMENU)
+            || is_vk_physically_down(VK_MENU),
     }
 }
 
@@ -5913,10 +6538,13 @@ where
         return false;
     }
 
-    // Hardware / headset volume keys may arrive either physical or driver-injected: observe
-    // non-swallowing without swallowing the key so media keys always pass to Windows (`AD-13`),
-    // while still tainting any armed layout chord and marking active Win combos as used.
+    // Hardware / headset volume keys may arrive either physical or driver-injected:
+    // - When PrismBar Volume OSD interception (`HOTKEY_MASK_OSD_SWALLOW_VOLUME`) is active,
+    //   swallow both Down & Up and enqueue `OsdVolumeStep` (+2 / -2 / 0 mute) so Windows never draws
+    //   a duplicate grey volume bar (`AD-13`).
+    // - When disabled, observe non-swallowing and pass straight through to Windows.
     if vk == VK_VOLUME_MUTE.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_UP.0 {
+        let swallow_volume = (router_mask & HOTKEY_MASK_OSD_SWALLOW_VOLUME) != 0;
         if transition == KeyTransition::Down {
             let _ = HOOK_OSD_KEY_STATE.try_with(|osd_cell| {
                 let mut osd_st = osd_cell.get();
@@ -5930,15 +6558,27 @@ where
                     cell.set(state);
                 }
             });
+            let ev = if swallow_volume {
+                let delta = if vk == VK_VOLUME_UP.0 {
+                    2
+                } else if vk == VK_VOLUME_DOWN.0 {
+                    -2
+                } else {
+                    0
+                };
+                ShellHookEvent::OsdVolumeStep(delta)
+            } else {
+                ShellHookEvent::OsdVolumeKey
+            };
             let _ = HOOK_EVENT_SENDER.try_with(|slot| {
                 if let Ok(guard) = slot.try_borrow() {
                     if let Some(sender) = guard.as_ref() {
-                        let _ = sender.try_send(ShellHookEvent::OsdVolumeKey);
+                        let _ = sender.try_send(ev);
                     }
                 }
             });
         }
-        return false;
+        return swallow_volume;
     }
 
     if is_injected && !is_win {
@@ -5971,6 +6611,7 @@ where
                 .try_with(|osd_cell| osd_cell.get().is_any_win_down())
                 .unwrap_or(false);
             let needs_mods = state.is_alttab_session_active()
+                || state.has_any_tracked_modifier()
                 || win_down_before
                 || osd_win_down_before
                 || is_win
@@ -6171,6 +6812,14 @@ where
     )
 }
 
+fn effective_ll_router_mask() -> u32 {
+    let mut mask = hotkey_router_mask();
+    if osd_swallow_volume_keys() {
+        mask |= HOTKEY_MASK_OSD_SWALLOW_VOLUME;
+    }
+    mask
+}
+
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         let suppress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6182,7 +6831,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 kb.flags.0,
                 kb.dwExtraInfo,
                 is_foreground_elevated(),
-                hotkey_router_mask(),
+                effective_ll_router_mask(),
                 query_physical_keys,
                 query_router_modifiers,
                 send_win_chord_forward,
@@ -6893,17 +7542,17 @@ mod tests {
     fn appbar_rect_anchors_to_primary_monitor_bottom_without_stacking() {
         let mon = PixelRect::new(0, 0, 3840, 1600);
         let dock_96 = compute_appbar_rect(mon, 96, BarMode::Dock);
-        assert_eq!(dock_96, PixelRect::new(0, 1600 - 64, 3840, 1600));
+        assert_eq!(dock_96, PixelRect::new(0, 1600 - 67, 3840, 1600));
         assert_eq!(
             resolve_bottom_appbar_rect(mon, dock_96.height()),
-            PixelRect::new(0, 1536, 3840, 1600)
+            PixelRect::new(0, 1533, 3840, 1600)
         );
 
         let edge_144 = compute_appbar_rect(mon, 144, BarMode::Edge);
-        assert_eq!(edge_144, PixelRect::new(0, 1600 - 78, 3840, 1600));
+        assert_eq!(edge_144, PixelRect::new(0, 1600 - 87, 3840, 1600));
         assert_eq!(
             resolve_bottom_appbar_rect(mon, edge_144.height()),
-            PixelRect::new(0, 1522, 3840, 1600)
+            PixelRect::new(0, 1513, 3840, 1600)
         );
 
         // Negative or oversized height clamps cleanly inside monitor bounds
@@ -6917,7 +7566,7 @@ mod tests {
         let mon = PixelRect::new(0, 0, 2560, 1440);
         let fake_state = Arc::new(Mutex::new(FakeShellState {
             monitor: mon,
-            dpi: 144, // 150% DPI -> Dock 64*1.5=96px, Edge 52*1.5=78px
+            dpi: 144, // 150% DPI -> Dock 67*1.5=101px, Edge 58*1.5=87px
             text_scale: 1.0,
             abm_new_results: VecDeque::from([false, true, true]), // 1st ABM_NEW fails -> must retry!
             querypos_bottom_offset: 0,
@@ -6961,7 +7610,7 @@ mod tests {
             assert_eq!(fake_state.lock().unwrap().ops, vec![FakeOp::AbmNew(false)]);
             fake_state.lock().unwrap().ops.clear();
 
-            // Next reconciliation retries ABM_NEW (which now succeeds) and reserves Dock 96px at 144 DPI
+            // Next reconciliation retries ABM_NEW (which now succeeds) and reserves Dock 101px at 144 DPI
             PostMessageW(
                 hwnd,
                 WM_APPBAR_CALLBACK,
@@ -6973,7 +7622,7 @@ mod tests {
                 ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 ShellAppBarEvent::PositionChanged
             );
-            let dock_144 = PixelRect::new(0, 1440 - 96, 2560, 1440);
+            let dock_144 = PixelRect::new(0, 1440 - 101, 2560, 1440);
             assert_eq!(
                 fake_state.lock().unwrap().ops,
                 vec![
@@ -7018,25 +7667,25 @@ mod tests {
             );
             assert_eq!(
                 fake_state.lock().unwrap().ops,
-                vec![FakeOp::AbmQueryPos(PixelRect::new(0, 1440 - 96, 2560, 1400))]
+                vec![FakeOp::AbmQueryPos(PixelRect::new(0, 1440 - 101, 2560, 1400))]
             );
             fake_state.lock().unwrap().querypos_bottom_offset = 0;
             fake_state.lock().unwrap().ops.clear();
 
-            // Live mode update to Edge switches height to 52 * 1.5 = 78px
+            // Live mode update to Edge switches height to 58 * 1.5 = 87px
             wnd.update_mode(BarMode::Edge);
             assert_eq!(
                 ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 ShellAppBarEvent::PositionChanged
             );
-            let edge_144 = PixelRect::new(0, 1440 - 78, 2560, 1440);
+            let edge_144 = PixelRect::new(0, 1440 - 87, 2560, 1440);
             assert_eq!(
                 fake_state.lock().unwrap().ops,
                 vec![FakeOp::AbmQueryPos(edge_144), FakeOp::AbmSetPos(edge_144)]
             );
             fake_state.lock().unwrap().ops.clear();
 
-            // WM_DPICHANGED propagates wparam DPI (192 = 200%) -> Edge 52 * 2 = 104px even while fake DPI is 144
+            // WM_DPICHANGED propagates wparam DPI (192 = 200%) -> Edge 58 * 2 = 116px even while fake DPI is 144
             let suggested = RECT::default();
             let _ = SendMessageW(
                 hwnd,
@@ -7048,7 +7697,7 @@ mod tests {
                 ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 ShellAppBarEvent::DpiChanged(192)
             );
-            let edge_192 = PixelRect::new(0, 1440 - 104, 2560, 1440);
+            let edge_192 = PixelRect::new(0, 1440 - 116, 2560, 1440);
             assert_eq!(
                 fake_state.lock().unwrap().ops,
                 vec![FakeOp::AbmQueryPos(edge_192), FakeOp::AbmSetPos(edge_192)]
@@ -7877,16 +8526,18 @@ mod tests {
         );
         assert_eq!(rx.try_recv().unwrap(), ShellHookEvent::ToggleStart);
 
-        // 6. Elevated Admin foreground window (fg_elevated = true): passes Win taps & chords completely untouched!
+        // 6. Stale FG_IS_ELEVATED flag (`fg_elevated = true`) does NOT cause false passthrough
+        //    leaks over Windows right after leaving an elevated window; truly elevated windows are
+        //    already shielded from Medium-IL hooks by Windows UIPI itself.
         forwarded.borrow_mut().clear();
-        assert!(!dispatch_ll_keyboard_event_ex(
+        assert!(dispatch_ll_keyboard_event_ex(
             WM_KEYDOWN, lwin, 0x5B, ext, 0, true, idle_phys, ok_forward
         ));
-        assert!(!dispatch_ll_keyboard_event_ex(
+        assert!(dispatch_ll_keyboard_event_ex(
             WM_KEYUP, lwin, 0x5B, ext | up, 0, true, idle_phys, ok_forward
         ));
         assert!(forwarded.borrow().is_empty());
-        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.try_recv().unwrap(), ShellHookEvent::ToggleStart);
 
         // 6b. UIPI fallback if SendInput unexpectedly returns false during chord forward:
         //     reverts win_forwarded and does NOT swallow the physical key!
@@ -7959,7 +8610,7 @@ mod tests {
         let mon = PixelRect::new(0, 0, 2560, 1440);
         let fake_state = Arc::new(Mutex::new(FakeShellState {
             monitor: mon,
-            dpi: 96,         // 100% DPI -> AppBar stays crisp 64px Dock / 52px Edge despite 140% TextScaleFactor!
+            dpi: 96,         // 100% DPI -> AppBar stays crisp 67px Dock / 58px Edge despite 140% TextScaleFactor!
             text_scale: 1.4,
             abm_new_results: VecDeque::from([true]),
             querypos_bottom_offset: 0,
@@ -7974,8 +8625,8 @@ mod tests {
         })
         .expect("spawn_with_ops failed");
 
-        // Dock 64px at 96 DPI (TextScaleFactor neutralized on taskbar)
-        let expected_dock = PixelRect::new(0, 1440 - 64, 2560, 1440);
+        // Dock 67px at 96 DPI (TextScaleFactor neutralized on taskbar)
+        let expected_dock = PixelRect::new(0, 1440 - 67, 2560, 1440);
         assert_eq!(
             fake_state.lock().unwrap().ops,
             vec![
@@ -7986,13 +8637,13 @@ mod tests {
         );
         fake_state.lock().unwrap().ops.clear();
 
-        // Edge 52px at 96 DPI
+        // Edge 58px at 96 DPI
         wnd.update_mode(BarMode::Edge);
         assert_eq!(
             ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             ShellAppBarEvent::PositionChanged
         );
-        let expected_edge = PixelRect::new(0, 1440 - 52, 2560, 1440);
+        let expected_edge = PixelRect::new(0, 1440 - 58, 2560, 1440);
         assert_eq!(
             fake_state.lock().unwrap().ops,
             vec![FakeOp::AbmQueryPos(expected_edge), FakeOp::AbmSetPos(expected_edge)]
@@ -8075,6 +8726,81 @@ mod tests {
         assert_eq!(
             resolve_recovery_workarea(Some(stale_96_dpi_wa), None, &path, mon_1440, 96),
             Some(stale_96_dpi_wa)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_workarea_uses_prismbar_primary_and_testbar_legacy_fallback() {
+        let primary = recovery_workarea_path();
+        let legacy = legacy_recovery_workarea_path();
+        assert_eq!(
+            primary.file_name().and_then(|n| n.to_str()),
+            Some("recovery-workarea.json")
+        );
+        assert_eq!(
+            primary
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("PrismBar")
+        );
+        assert_eq!(
+            legacy
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("TestBar")
+        );
+
+        let dir = unique_test_dir("recovery_prismbar_legacy");
+        let primary_path = dir.join("PrismBar").join("recovery-workarea.json");
+        let legacy_path = dir.join("TestBar").join("recovery-workarea.json");
+
+        let mon = PixelRect::new(0, 0, 1920, 1080);
+        let legacy_wa = PixelRect::new(0, 0, 1920, 1032);
+        let primary_wa = PixelRect::new(0, 0, 1920, 1028);
+
+        let legacy_snap = WorkAreaSnapshot {
+            work_area: legacy_wa,
+            primary_monitor: mon,
+            dpi: 96,
+        };
+        let primary_snap = WorkAreaSnapshot {
+            work_area: primary_wa,
+            primary_monitor: mon,
+            dpi: 96,
+        };
+
+        // 1. Missing primary + valid legacy -> resolves legacy TestBar snapshot cleanly
+        save_workarea_snapshot_to(&legacy_path, &legacy_snap).unwrap();
+        assert_eq!(
+            resolve_recovery_workarea_with_fallback(None, None, &primary_path, &legacy_path, mon, 96),
+            Some(legacy_wa)
+        );
+
+        // 2. Corrupt primary JSON + valid legacy -> resiliently falls back to legacy
+        std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
+        std::fs::write(&primary_path, "{corrupt json").unwrap();
+        assert_eq!(
+            resolve_recovery_workarea_with_fallback(None, None, &primary_path, &legacy_path, mon, 96),
+            Some(legacy_wa)
+        );
+
+        // 3. Valid primary overrides legacy TestBar snapshot
+        save_workarea_snapshot_to(&primary_path, &primary_snap).unwrap();
+        assert_eq!(
+            resolve_recovery_workarea_with_fallback(None, None, &primary_path, &legacy_path, mon, 96),
+            Some(primary_wa)
+        );
+
+        // 4. Both missing/corrupt -> None
+        std::fs::write(&primary_path, "nope").unwrap();
+        std::fs::write(&legacy_path, "nope").unwrap();
+        assert_eq!(
+            resolve_recovery_workarea_with_fallback(None, None, &primary_path, &legacy_path, mon, 96),
+            None
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -9459,8 +10185,24 @@ mod tests {
         //     reconciles against physical GetAsyncKeyState == false on next KeyDown.
         let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
         let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
-        // Elevated foreground bypasses router (state.is_any_win_down() stays false) while OSD sees Win Down
-        let _ = dispatch_key(WM_KEYDOWN, VK_LWIN.0, true, phys_lwin, no_mods);
+        // Disabled Win router bypasses state machine (`state.is_any_win_down() == false`) while OSD sees Win Down
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        let _ = dispatch_ll_keyboard_event_routed(
+            WM_KEYDOWN,
+            VK_LWIN.0 as u32,
+            0,
+            0,
+            0,
+            false,
+            0,
+            || phys_lwin,
+            |_| no_mods,
+            |_, _, _, _| true,
+            || {},
+            |_, _| {},
+            |_| {},
+        );
         assert!(HOOK_OSD_KEY_STATE.try_with(|c| c.get().is_any_win_down()).unwrap_or(false));
         // Win Up lost during UAC -> next Space Down sees phys_none and reconciles stuck Win away
         let _ = dispatch_key(WM_KEYDOWN, VK_SPACE.0, false, phys_none, no_mods);
@@ -9536,6 +10278,197 @@ mod tests {
         assert_eq!(rx.try_recv().ok(), Some(ShellHookEvent::OsdVolumeKey));
         let _ = dispatch_key(WM_KEYUP, VK_LWIN.0, false, phys_none, no_mods);
         assert_eq!(rx.try_recv().ok(), None);
+
+        // 16. Ctrl+Shift+Esc succeeds via hook-tracked modifiers even when GetAsyncKeyState lags,
+        //     auto-clears on modifier release, and reconciles stuck modifiers on regular key presses.
+        let mut sm_lag = WinKeyStateMachine::new();
+        assert_eq!(
+            sm_lag.on_ll_key_event_routed(
+                VK_LCONTROL.0,
+                KeyTransition::Down,
+                0,
+                0,
+                phys_none,
+                no_mods,
+                false,
+                HOTKEY_MASK_ALL,
+            ),
+            WinHookDecision::PASS
+        );
+        assert_eq!(
+            sm_lag.on_ll_key_event_routed(
+                VK_LSHIFT.0,
+                KeyTransition::Down,
+                0,
+                0,
+                phys_none,
+                no_mods,
+                false,
+                HOTKEY_MASK_ALL,
+            ),
+            WinHookDecision::PASS
+        );
+        let lag_esc = sm_lag.on_ll_key_event_routed(
+            VK_ESCAPE.0,
+            KeyTransition::Down,
+            0,
+            0,
+            phys_none,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(lag_esc.swallow);
+        assert_eq!(lag_esc.action, WinKeyAction::ToggleTaskManager);
+        // Releasing Shift before Esc auto-clears `ctrl_shift_esc_held` so next chord never wedges
+        let _ = sm_lag.on_ll_key_event_routed(
+            VK_LSHIFT.0,
+            KeyTransition::Up,
+            0,
+            0,
+            phys_none,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        let _ = sm_lag.on_ll_key_event_routed(
+            VK_ESCAPE.0,
+            KeyTransition::Up,
+            0,
+            0,
+            phys_none,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        // Normal typing when OS disagrees clears any orphaned hook-tracked modifiers
+        let _ = sm_lag.on_ll_key_event_routed(
+            b'A' as u16,
+            KeyTransition::Down,
+            0,
+            0,
+            phys_none,
+            no_mods,
+            false,
+            HOTKEY_MASK_ALL,
+        );
+        assert!(!sm_lag.has_any_tracked_modifier());
+
+        // 17. HOTKEY_MASK_OSD_SWALLOW_VOLUME swallows VK_VOLUME_* (Down & Up) and emits OsdVolumeStep(+2/-2/0)
+        let _ = HOOK_WIN_KEY_STATE.try_with(|c| c.set(WinKeyStateMachine::new()));
+        let _ = HOOK_OSD_KEY_STATE.try_with(|c| c.set(OsdKeyObserverState::new()));
+        let dispatch_vol_swallow = |msg: u32, vk: u16| {
+            dispatch_ll_keyboard_event_routed(
+                msg,
+                vk as u32,
+                0,
+                0,
+                0,
+                false,
+                HOTKEY_MASK_DEFAULT | HOTKEY_MASK_OSD_SWALLOW_VOLUME,
+                || phys_none,
+                |_| no_mods,
+                |_, _, _, _| true,
+                || {},
+                |_, _| {},
+                |_| {},
+            )
+        };
+        assert!(dispatch_vol_swallow(WM_KEYDOWN, VK_VOLUME_UP.0));
+        assert!(dispatch_vol_swallow(WM_KEYUP, VK_VOLUME_UP.0));
+        assert_eq!(rx.try_recv().ok(), Some(ShellHookEvent::OsdVolumeStep(2)));
+        assert!(dispatch_vol_swallow(WM_KEYDOWN, VK_VOLUME_DOWN.0));
+        assert!(dispatch_vol_swallow(WM_KEYUP, VK_VOLUME_DOWN.0));
+        assert_eq!(rx.try_recv().ok(), Some(ShellHookEvent::OsdVolumeStep(-2)));
+        assert!(dispatch_vol_swallow(WM_KEYDOWN, VK_VOLUME_MUTE.0));
+        assert!(dispatch_vol_swallow(WM_KEYUP, VK_VOLUME_MUTE.0));
+        assert_eq!(rx.try_recv().ok(), Some(ShellHookEvent::OsdVolumeStep(0)));
+
+        // 18. style_desktop_window keeps Windropper/Snap standard frame bits while subclass zeroes NC area
+        {
+            let _guard = SUBCLASS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut appbar = AppBarMessageWindow::spawn_with_ops(
+                BarMode::Dock,
+                Box::new(FakeAppBarShellOps {
+                    state: Arc::new(Mutex::new(FakeShellState {
+                        monitor: PixelRect::new(0, 0, 1920, 1080),
+                        dpi: 96,
+                        text_scale: 1.0,
+                        abm_new_results: VecDeque::from([true]),
+                        querypos_bottom_offset: 0,
+                        ops: Vec::new(),
+                    })),
+                }),
+                |_| {},
+            )
+            .expect("spawn dummy window");
+            let test_hwnd = appbar.hwnd();
+            style_desktop_window(test_hwnd, "explorer", false);
+            unsafe {
+                let hwnd = HWND(test_hwnd as *mut _);
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                let expected_bits = WS_CAPTION.0
+                    | WS_THICKFRAME.0
+                    | WS_SYSMENU.0
+                    | WS_MINIMIZEBOX.0
+                    | WS_MAXIMIZEBOX.0
+                    | WS_CLIPSIBLINGS.0
+                    | WS_CLIPCHILDREN.0;
+                assert_eq!(style & expected_bits, expected_bits);
+                assert_eq!(style & WS_POPUP.0, 0);
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                assert_ne!(ex & WS_EX_APPWINDOW.0, 0);
+                assert_eq!(ex & WS_EX_TOPMOST.0, 0);
+                assert_eq!(
+                    SendMessageW(hwnd, WM_NCCALCSIZE, WPARAM(0), LPARAM(0)),
+                    LRESULT(0)
+                );
+                assert_eq!(
+                    SendMessageW(hwnd, WM_ERASEBKGND, WPARAM(0), LPARAM(0)),
+                    LRESULT(1),
+                    "WM_ERASEBKGND must suppress opaque GDI background fills behind transparent WebView2"
+                );
+                let mut nc_enabled = BOOL(1);
+                if DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_ENABLED,
+                    &mut nc_enabled as *mut _ as *mut _,
+                    std::mem::size_of_val(&nc_enabled) as u32,
+                )
+                .is_ok()
+                {
+                    assert!(
+                        !nc_enabled.as_bool(),
+                        "style_desktop_window must disable DWM NC rendering so native caption buttons can never bleed through transparent glass"
+                    );
+                }
+                let mut cap_btn = RECT::default();
+                if DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_BUTTON_BOUNDS,
+                    &mut cap_btn as *mut _ as *mut _,
+                    std::mem::size_of_val(&cap_btn) as u32,
+                )
+                .is_ok()
+                {
+                    assert_eq!(
+                        cap_btn.right - cap_btn.left,
+                        0,
+                        "DWM must report zero native caption button width on frameless desktop windows"
+                    );
+                }
+                let mut mmi = MINMAXINFO::default();
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_GETMINMAXINFO,
+                    WPARAM(0),
+                    LPARAM(&mut mmi as *mut MINMAXINFO as isize),
+                );
+                assert!(mmi.ptMinTrackSize.x >= crate::coordinator::DESKTOP_WINDOW_MIN_WIDTH_LOGICAL as i32);
+                assert!(mmi.ptMinTrackSize.y >= crate::coordinator::DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL as i32);
+            }
+            appbar.stop();
+        }
 
         // Clean up thread-local test hook state
         let _ = HOOK_EVENT_SENDER.try_with(|slot| {

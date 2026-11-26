@@ -77,6 +77,7 @@ import {
   setSessionState,
   setTaskbarWidgets,
   snapWindow,
+  showShellWindow,
   surfaceCommitAck,
   surfaceExitAck,
   toggleWindowTopmost,
@@ -109,6 +110,8 @@ import {
   formatTelemetryGb,
   formatWeatherTempLabel,
   getTelemetryUsageTone,
+  OBSIDIAN_EXPLORER_GROUP_KEY,
+  OBSIDIAN_TASK_MANAGER_GROUP_KEY,
   PREVIEW_CARD_HEIGHT,
   PREVIEW_MAX_VISIBLE_CARDS,
   type AppContextPayload,
@@ -3211,8 +3214,17 @@ export const FlyoutView: React.FC = () => {
     const allPids = collectAppContextPids(p.windows);
     const primaryWin = p.windows.find((w) => w.isActive) ?? p.windows[0] ?? null;
     const launchTarget = p.target || (p.aumid ? `shell:AppsFolder\\${p.aumid}` : '');
-    const showAdmin = canRunAsAdmin(p.target);
-    const showLocation = canOpenFileLocation(p.target);
+    const launchTargetLow = launchTarget.trim().toLowerCase();
+    const isPrismBarExplorer =
+      launchTargetLow === OBSIDIAN_EXPLORER_GROUP_KEY ||
+      p.id === `run-${OBSIDIAN_EXPLORER_GROUP_KEY}`;
+    const isPrismBarTaskMgr =
+      launchTargetLow === OBSIDIAN_TASK_MANAGER_GROUP_KEY ||
+      p.id === `run-${OBSIDIAN_TASK_MANAGER_GROUP_KEY}`;
+    const isPrismBarShellWindow = isPrismBarExplorer || isPrismBarTaskMgr;
+    const isSecondaryMonitor = req.monitor === 'secondary';
+    const showAdmin = !isPrismBarShellWindow && canRunAsAdmin(p.target);
+    const showLocation = !isPrismBarShellWindow && canOpenFileLocation(p.target);
     const tasks = jumpList.filter((i) => i.kind === 'task');
     const recents = jumpList.filter((i) => i.kind === 'recent');
     const hasPinSection = Boolean((p.pinned && p.pinId) || launchTarget);
@@ -3280,21 +3292,27 @@ export const FlyoutView: React.FC = () => {
           runActionAndClose(
             primaryWin
               ? ipc('focus_window', { hwnd: primaryWin.hwnd, toggleMinimize: false })
-              : ipc('launch_item', {
-                  target: launchTarget,
-                  args: p.args ?? null,
-                  asAdmin: false,
-                  closeStart: false,
-                }),
+              : isPrismBarExplorer
+                ? showShellWindow('explorer')
+                : isPrismBarTaskMgr
+                  ? showShellWindow('task_manager')
+                  : ipc('launch_item', {
+                      target: launchTarget,
+                      args: p.args ?? null,
+                      asAdmin: false,
+                      closeStart: false,
+                    }),
           ),
       });
-      pushAction({
-        key: 'new-window',
-        label: 'Новое окно',
-        icon: <ExternalWindowIcon />,
-        onActivate: () =>
-          runActionAndClose(launchNewWindow(launchTarget, p.args ?? null, false)),
-      });
+      if (!isPrismBarShellWindow) {
+        pushAction({
+          key: 'new-window',
+          label: 'Новое окно',
+          icon: <ExternalWindowIcon />,
+          onActivate: () =>
+            runActionAndClose(launchNewWindow(launchTarget, p.args ?? null, false)),
+        });
+      }
     }
 
     if (showAdmin) {
@@ -3338,7 +3356,7 @@ export const FlyoutView: React.FC = () => {
     if (p.pinned && p.pinId) {
       pushAction({
         key: 'unpin',
-        label: 'Открепить с панели',
+        label: isSecondaryMonitor ? 'Открепить с основной панели' : 'Открепить с панели',
         icon: <UnpinIcon />,
         onActivate: () =>
           runActionAndClose(ipc('remove_pin', { space: 'taskbar', itemId: p.pinId })),
@@ -3346,7 +3364,7 @@ export const FlyoutView: React.FC = () => {
     } else if (launchTarget) {
       pushAction({
         key: 'pin',
-        label: 'Закрепить на панели',
+        label: isSecondaryMonitor ? 'Закрепить на основной панели' : 'Закрепить на панели',
         icon: <PinIcon />,
         onActivate: () =>
           runActionAndClose(

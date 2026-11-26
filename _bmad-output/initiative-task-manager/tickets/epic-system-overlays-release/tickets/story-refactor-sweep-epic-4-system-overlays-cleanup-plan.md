@@ -3,7 +3,7 @@ title: 'Refactor sweep — Epic 4 system overlays cleanup'
 type: 'refactor'
 ticket: '4'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '748fc2b37a9f42a63b1647a517ebfce630e54695'
 route: 'full'
 route_source: 'auto'

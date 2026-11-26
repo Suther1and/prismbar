@@ -3,7 +3,7 @@ title: 'Ecosystem Theme Profile (theme.json) core, migration, live watcher & bun
 type: 'feature'
 ticket: '1'
 created: '2026-11-24'
-status: 'built'
+status: done
 baseline_revision: 'b064681cfcd1ac14fdb4032cd72af5a771f5a0ac'
 route: 'full'
 route_source: 'auto'

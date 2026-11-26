@@ -18,6 +18,7 @@ import {
   type ExplorerContextMenuBuildContext,
 } from './explorerContextMenuLogic';
 import {
+  DEFAULT_EXPLORER_TAGS,
   getMockDirectoryListing,
   mockCompressToZip,
   mockExtractZip,
@@ -584,5 +585,70 @@ describe('Story 2.4: SSR Craft, Anti-Slop & CSS Invariants', () => {
     expect(css).toContain('.exp-ctx-menu');
     expect(css).toContain('.exp-ctx-track');
     expect(css).not.toContain('translateY(-');
+  });
+
+  it('includes Finder-style tags picker row only when opted in via supportsTags and renders clickable circles', () => {
+    const entry = getMockDirectoryListing('D:\\Projects\\PrismBar').entries[0];
+    const itemsWithoutTags = buildExplorerContextMenuItems({
+      targetKind: 'item',
+      dirPath: 'D:\\Projects\\PrismBar',
+      entries: [entry],
+      hasClipboardFiles: false,
+      dualPane: false,
+      isPinnedFolder: false,
+      showHidden: false,
+      sortBy: 'name',
+      sortDir: 'asc',
+      viewMode: 'list',
+      extras: null,
+      extrasLoading: false,
+      panel: 'root',
+    });
+    expect(itemsWithoutTags.some((it) => it.kind === 'tags')).toBe(false);
+
+    const itemsWithTags = buildExplorerContextMenuItems({
+      targetKind: 'item',
+      dirPath: 'D:\\Projects\\PrismBar',
+      entries: [entry],
+      hasClipboardFiles: false,
+      dualPane: false,
+      isPinnedFolder: false,
+      showHidden: false,
+      sortBy: 'name',
+      sortDir: 'asc',
+      viewMode: 'list',
+      extras: null,
+      extrasLoading: false,
+      panel: 'root',
+      supportsTags: true,
+    });
+    expect(itemsWithTags.some((it) => it.kind === 'tags' && it.id === 'tags-picker')).toBe(true);
+
+    const html = renderToStaticMarkup(
+      React.createElement(ExplorerContextMenu, {
+        anchorX: 200,
+        anchorY: 160,
+        targetKind: 'item',
+        dirPath: 'D:\\Projects\\PrismBar',
+        entries: [entry],
+        hasClipboardFiles: false,
+        dualPane: false,
+        isPinnedFolder: false,
+        showHidden: false,
+        sortBy: 'name',
+        sortDir: 'asc',
+        viewMode: 'list',
+        extras: null,
+        extrasLoading: false,
+        onAction: () => {},
+        onClose: () => {},
+        tagDefs: DEFAULT_EXPLORER_TAGS,
+        selectedTagIds: new Set(['red']),
+        onToggleTag: () => {},
+      }),
+    );
+    expect(html).toContain('data-ctx-action="tags-picker"');
+    expect(html).toContain('data-ctx-tag-id="red"');
+    expect(html).toContain('is-applied');
   });
 });

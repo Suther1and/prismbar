@@ -3,7 +3,7 @@ title: 'QuickLook (Space) 3D spring viewer & secure local Range-capable media st
 type: 'feature'
 ticket: '5'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '9d4414d3ecca46552e5d07e20c6f1cbc71d92b43'
 route: 'full'
 route_source: 'auto'

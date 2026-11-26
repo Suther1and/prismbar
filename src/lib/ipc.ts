@@ -383,6 +383,21 @@ export interface ExplorerFavorite {
   id: string;
   label: string;
   path: string;
+  icon?: string | null;
+  color?: string | null;
+  isFile?: boolean;
+}
+
+export interface FolderSortPref {
+  sortBy: 'name' | 'date' | 'size' | 'type';
+  sortDir: 'asc' | 'desc';
+  updatedAtMs?: number;
+}
+
+export interface ExplorerTagDef {
+  id: string;
+  label: string;
+  color: string;
 }
 
 export interface ExplorerTabSession {
@@ -409,6 +424,10 @@ export interface ExplorerSessionConfig {
   inspectorOpen?: boolean;
   showFolderSizes?: boolean;
   favorites: ExplorerFavorite[];
+  favoritesSeeded?: boolean;
+  folderSortPrefs?: Record<string, FolderSortPref>;
+  tagDefs?: ExplorerTagDef[];
+  fileTags?: Record<string, string[]>;
 }
 
 export interface ExplorerSessionPatch {
@@ -422,6 +441,10 @@ export interface ExplorerSessionPatch {
   inspectorOpen?: boolean;
   showFolderSizes?: boolean;
   favorites?: ExplorerFavorite[];
+  favoritesSeeded?: boolean;
+  folderSortPrefs?: Record<string, FolderSortPref>;
+  tagDefs?: ExplorerTagDef[];
+  fileTags?: Record<string, string[]>;
 }
 
 export type TaskManagerPollIntervalMs = 0 | 500 | 1000 | 2000;
@@ -2715,6 +2738,22 @@ export function listDirectory(
   });
 }
 
+export function listTaggedEntries(
+  paths: string[],
+  sortBy?: 'name' | 'date' | 'size' | 'type' | null,
+  sortDir?: 'asc' | 'desc' | null,
+  tagLabel?: string | null,
+  showHidden?: boolean | null,
+): Promise<DirectoryListing> {
+  return ipc<DirectoryListing>('list_tagged_entries', {
+    paths,
+    sortBy: sortBy ?? 'name',
+    sortDir: sortDir ?? 'asc',
+    tagLabel: tagLabel ?? 'Тег',
+    showHidden: showHidden ?? false,
+  });
+}
+
 export function getFileThumbnails(
   paths: string[],
   size?: number,
@@ -2727,6 +2766,11 @@ export function getFileThumbnails(
 
 export function fsOpenItem(path: string): Promise<void> {
   return ipc<void>('fs_open_item', { path });
+}
+
+export function openExternalUrl(url: string): Promise<void> {
+  if (!isTauri()) return Promise.resolve();
+  return ipc<void>('open_external_url', { url });
 }
 
 export function fsCreateFolder(parentPath: string, name: string): Promise<FileEntry> {

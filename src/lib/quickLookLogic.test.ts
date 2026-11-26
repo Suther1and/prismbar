@@ -12,6 +12,7 @@ import {
   QUICKLOOK_PDF_ZOOM_MIN,
   QUICKLOOK_ZOOM_MAX,
   QUICKLOOK_ZOOM_MIN,
+  shouldDefaultWordWrap,
   stepQuickLookNeighbor,
   stepQuickLookZoom,
   tokenizeCodeLines,
@@ -419,9 +420,59 @@ describe('Story 2.5 SSR rendering, live triggers & Architectural Obsidian anti-s
     expect(qlSrc).not.toContain('dangerouslySetInnerHTML');
     expect(explorerCss).not.toContain('translateY(-');
     expect(explorerCss).toContain('perspective(1100px) rotateX(-5deg)');
-    expect(explorerCss).toContain('680px');
-    expect(explorerCss).toContain('480px');
+    expect(explorerCss).toContain('960px');
+    expect(explorerCss).toContain('700px');
     expect(explorerCss).toContain('z-index: 125;');
     expect(themesCss).toContain('.exp-ql-card');
+
+    // QuickLook word-wrap defaults cleanly for prose/txt/md and stays off (virtualized) for source code
+    expect(shouldDefaultWordWrap('plaintext', 'txt')).toBe(true);
+    expect(shouldDefaultWordWrap('markdown', 'md')).toBe(true);
+    expect(shouldDefaultWordWrap(null, 'log')).toBe(true);
+    expect(shouldDefaultWordWrap('rust', 'rs')).toBe(false);
+    expect(shouldDefaultWordWrap('typescript', 'ts')).toBe(false);
+
+    const txtSession: QuickLookSession = {
+      token: 'tok-txt',
+      path: 'D:\\Projects\\PrismBar\\notes.txt',
+      parentPath: 'D:\\Projects\\PrismBar',
+      name: 'notes.txt',
+      kind: 'text',
+      mime: 'text/plain',
+      url: null,
+      extension: 'txt',
+      category: 'document',
+      sizeBytes: 240,
+      createdMs: 1_700_000_000_000,
+      modifiedMs: 1_700_000_000_000,
+      isDir: false,
+      isHidden: false,
+      isReadonly: false,
+      isVirtual: false,
+      directChildCount: null,
+      language: 'plaintext',
+      textContent: 'Very long paragraph '.repeat(30),
+      textTruncated: false,
+      textBytesRead: 600,
+      cachedSha256: null,
+      cachedFolderSize: null,
+    };
+    const txtHtml = renderModal(
+      {
+        name: 'notes.txt',
+        path: txtSession.path,
+        isDir: false,
+        isHidden: false,
+        sizeBytes: 240,
+        modifiedMs: 1_700_000_000_000,
+        extension: 'txt',
+        category: 'document',
+        hasPreview: false,
+      },
+      txtSession,
+    );
+    expect(txtHtml).toContain('data-ql-word-wrap="true"');
+    expect(txtHtml).toContain('exp-ql-code-table exp-mono is-wrapped');
+    expect(txtHtml).toContain('Перенос');
   });
 });

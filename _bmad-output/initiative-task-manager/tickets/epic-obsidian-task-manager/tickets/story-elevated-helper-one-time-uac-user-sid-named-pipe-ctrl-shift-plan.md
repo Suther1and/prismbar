@@ -3,7 +3,7 @@ title: 'Elevated Helper (one-time UAC, User-SID Named Pipe), Ctrl+Shift+Esc Task
 type: 'feature'
 ticket: '1'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '0d5b60d8cf0a9a3467bcce25aaddfde712323ac2'
 route: 'full'
 route_source: 'auto'

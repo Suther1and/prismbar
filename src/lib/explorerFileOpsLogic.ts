@@ -408,6 +408,7 @@ export type DragDropTargetKind =
   | 'pane'
   | 'miller-col'
   | 'sidebar'
+  | 'pin-favorites'
   | 'trash'
   | 'none';
 
@@ -416,7 +417,9 @@ export interface DragDropTargetResolution {
   targetPath: string | null;
   label: string;
   valid: boolean;
-  action: 'copy' | 'move' | 'trash' | 'none';
+  action: 'copy' | 'move' | 'trash' | 'pin' | 'none';
+  favInsertOverId?: string | null;
+  favInsertPosition?: 'before' | 'after' | 'end';
 }
 
 export interface RawHitTargetInput {
@@ -425,6 +428,7 @@ export interface RawHitTargetInput {
   panePath?: string | null;
   millerColPath?: string | null;
   sidebarPath?: string | null;
+  pinFavorites?: { overId?: string | null; position: 'before' | 'after' | 'end' } | null;
   isTrash?: boolean;
   label?: string | null;
 }
@@ -439,6 +443,22 @@ export function normalizeDragHitTarget(
 ): DragDropTargetResolution {
   if (!hit || sourcePaths.length === 0) {
     return { kind: 'none', targetPath: null, label: '', valid: false, action: 'none' };
+  }
+
+  if (hit.pinFavorites) {
+    const hasRealSource = sourcePaths.some((p) => {
+      const low = p.trim().toLowerCase();
+      return Boolean(low) && !low.startsWith('explorer://') && !low.startsWith('tag:');
+    });
+    return {
+      kind: 'pin-favorites',
+      targetPath: null,
+      label: 'Избранное',
+      valid: hasRealSource,
+      action: hasRealSource ? 'pin' : 'none',
+      favInsertOverId: hit.pinFavorites.overId ?? null,
+      favInsertPosition: hit.pinFavorites.position,
+    };
   }
 
   if (hit.isTrash) {

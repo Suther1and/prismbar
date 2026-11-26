@@ -219,6 +219,29 @@ describe('Story 2.3 — pure file ops, batch rename, DnD target resolution & for
         { ctrlKey: true, shiftKey: false },
       ),
     ).toMatchObject({ valid: true, action: 'copy' });
+
+    // Dragging real files or folders onto Favorites pins them at the hovered insertion slot
+    expect(
+      normalizeDragHitTarget(
+        { pinFavorites: { overId: 'fav-root-downloads', position: 'before' } },
+        ['D:\\Projects\\PrismBar\\README.md'],
+        { ctrlKey: false, shiftKey: false },
+      ),
+    ).toMatchObject({
+      kind: 'pin-favorites',
+      valid: true,
+      action: 'pin',
+      label: 'Избранное',
+      favInsertOverId: 'fav-root-downloads',
+      favInsertPosition: 'before',
+    });
+    expect(
+      normalizeDragHitTarget(
+        { pinFavorites: { overId: null, position: 'end' } },
+        ['explorer://recent'],
+        { ctrlKey: false, shiftKey: false },
+      ).valid,
+    ).toBe(false);
   });
 
   it('formats transfer speeds, ETA, and unique Russian copy/create names', () => {

@@ -20,6 +20,7 @@ import {
   DEFAULT_FOCUS_TIMER_SNAPSHOT,
   EDGE_CENTERED_MIN_WIDTH,
   filterGroupsForMonitor,
+  findExistingPinForBarItem,
   formatBatteryPillSummary,
   formatFocusTimerMmSs,
   formatMiniTelemetryLabel,
@@ -35,10 +36,16 @@ import {
   getTaskbarItemStateClass,
   getTaskbarRootClassName,
   getTelemetryUsageTone,
+  isExplorerPinTarget,
   isInteractiveFlyoutActive,
+  isObsidianExplorerBarItem,
+  isObsidianTaskManagerBarItem,
   isSoundFlyoutActive,
+  mergeObsidianExplorerWithPins,
   NETWORK_FLYOUT_HEIGHT,
   NETWORK_FLYOUT_WIDTH,
+  OBSIDIAN_EXPLORER_GROUP_KEY,
+  OBSIDIAN_TASK_MANAGER_GROUP_KEY,
   parseFocusTimerSnapshot,
   planSoundFeedbackAction,
   PREVIEW_CARD_HEIGHT,
@@ -1085,6 +1092,161 @@ describe('V3.2 Taskbar widgets zone, network/media/timer formatters & network/te
     expect(resolveHorizontalDropTarget(boxes, -20, 'c')).toEqual({
       targetId: 'a',
       side: 'before',
+    });
+  });
+
+  it('intercepts pinned Explorer for Obsidian Explorer icon, single-slot group merge, and click routing', () => {
+    expect(isExplorerPinTarget({ id: 'tb-explorer', target: 'C:\\Windows\\explorer.exe' })).toBe(true);
+    expect(isExplorerPinTarget({ id: 'explorer', target: '' })).toBe(true);
+    expect(isExplorerPinTarget({ id: 'custom-1', target: 'C:\\Windows\\System32\\cmd.exe' })).toBe(
+      false,
+    );
+
+    const explorerPin = {
+      id: 'tb-explorer',
+      kind: 'app' as const,
+      title: 'Проводник',
+      subtitle: '',
+      target: 'C:\\Windows\\explorer.exe',
+      altAction: '',
+      accentRgb: '',
+      iconKey: 'explorer',
+    };
+    const obsidianGroup: AppWindowGroup = {
+      key: OBSIDIAN_EXPLORER_GROUP_KEY,
+      name: 'Obsidian Explorer',
+      exePath: 'C:\\Program Files\\PrismBar\\prismbar.exe',
+      aumid: null,
+      iconKey: null,
+      iconData: null,
+      isActive: true,
+      windows: [
+        {
+          hwnd: 9090,
+          pid: 123,
+          title: 'Obsidian Explorer',
+          exePath: 'C:\\Program Files\\PrismBar\\prismbar.exe',
+          exeName: 'Obsidian Explorer',
+          aumid: null,
+          isActive: true,
+          isMinimized: false,
+          isTopmost: false,
+          monitor: 'primary',
+        },
+      ],
+    };
+
+    // Closed Obsidian Explorer -> left-click opens Obsidian Explorer; Shift+click launches native Explorer
+    const closedMerged = mergeObsidianExplorerWithPins(
+      mergeTaskbarItems([explorerPin], [], {}),
+      [],
+      [],
+      true,
+    );
+    expect(closedMerged).toHaveLength(1);
+    expect(closedMerged[0].group).toBeUndefined();
+    expect(resolveTaskbarItemClick(closedMerged[0], { winEEnabled: true })).toEqual({
+      type: 'open_obsidian_explorer',
+    });
+    expect(
+      resolveTaskbarItemClick(closedMerged[0], { winEEnabled: true, openNativeWindow: true }),
+    ).toEqual({
+      type: 'launch',
+      target: 'C:\\Windows\\explorer.exe',
+      args: null,
+    });
+    expect(resolveTaskbarItemClick(closedMerged[0], { winEEnabled: false })).toEqual({
+      type: 'launch',
+      target: 'C:\\Windows\\explorer.exe',
+      args: null,
+    });
+
+    // Running prismbar:explorer merges onto pinned slot cleanly without duplicate button
+    const openMerged = mergeObsidianExplorerWithPins(
+      mergeTaskbarItems([explorerPin], [obsidianGroup], {}),
+      [obsidianGroup],
+      [obsidianGroup],
+      true,
+    );
+    expect(openMerged).toHaveLength(1);
+    expect(openMerged[0].id).toBe('tb-explorer');
+    expect(openMerged[0].group?.windows[0].hwnd).toBe(9090);
+    expect(resolveTaskbarItemClick(openMerged[0], { winEEnabled: true })).toEqual({
+      type: 'focus',
+      hwnd: 9090,
+      toggleMinimize: true,
+    });
+
+    // When Win+E interception is off, separate unpinned group stays untouched
+    const passthrough = mergeObsidianExplorerWithPins(
+      mergeTaskbarItems([explorerPin], [obsidianGroup], {}),
+      [obsidianGroup],
+      [obsidianGroup],
+      false,
+    );
+    expect(passthrough).toHaveLength(2);
+    expect(taskbarViewSrc).toContain('ObsidianExplorerPinGlyph');
+    expect(taskbarViewSrc).toContain('ObsidianTaskManagerPinGlyph');
+    expect(taskbarViewSrc).toContain('size={30}');
+
+    // Moving Obsidian Explorer to Monitor 2 (unpinned) keeps Explorer glyph & detects existing primary pin
+    const secondaryGroup: AppWindowGroup = {
+      ...obsidianGroup,
+      windows: [{ ...obsidianGroup.windows[0], monitor: 'secondary' }],
+    };
+    const secItems = mergeObsidianExplorerWithPins(
+      mergeTaskbarItems([], [secondaryGroup], {}),
+      [secondaryGroup],
+      undefined,
+      true,
+    );
+    expect(secItems).toHaveLength(1);
+    expect(isObsidianExplorerBarItem(secItems[0], true)).toBe(true);
+    expect(findExistingPinForBarItem(secItems[0], [explorerPin], true)?.id).toBe('tb-explorer');
+    // Even when winEEnabled is off, running Obsidian Explorer resolves the canonical Explorer pin cleanly
+    expect(findExistingPinForBarItem(secItems[0], [explorerPin], false)?.id).toBe('tb-explorer');
+
+    // Canonicalizes accidental `prismbar:explorer` context-menu pin and collapses duplicate pins on Monitor 1
+    const builtPin = buildPinFromAppContext({
+      id: 'run-prismbar:explorer',
+      name: 'Obsidian Explorer',
+      target: OBSIDIAN_EXPLORER_GROUP_KEY,
+      iconKey: 'file:abc',
+      pinned: false,
+      windows: obsidianGroup.windows,
+    });
+    expect(builtPin.target).toBe('C:\\Windows\\explorer.exe');
+    expect(builtPin.matchExe).toBe('explorer.exe');
+    expect(builtPin.iconKey).toBe('explorer');
+
+    const dupLegacyPin = {
+      ...explorerPin,
+      id: 'tb-legacy-dup',
+      target: OBSIDIAN_EXPLORER_GROUP_KEY,
+      matchExe: null,
+    };
+    const dedupedPrimary = mergeObsidianExplorerWithPins(
+      mergeTaskbarItems([explorerPin, dupLegacyPin], [obsidianGroup], {}),
+      [obsidianGroup],
+      [obsidianGroup],
+      true,
+    );
+    expect(dedupedPrimary).toHaveLength(1);
+    expect(dedupedPrimary[0].id).toBe('tb-explorer');
+
+    // Task Manager bar item detection + click action when pinned & closed
+    const tmPin = {
+      ...explorerPin,
+      id: 'tb-tm',
+      title: 'Диспетчер задач',
+      target: OBSIDIAN_TASK_MANAGER_GROUP_KEY,
+      iconKey: 'taskmgr',
+      matchExe: null,
+    };
+    const tmClosed = mergeTaskbarItems([tmPin], [], {});
+    expect(isObsidianTaskManagerBarItem(tmClosed[0])).toBe(true);
+    expect(resolveTaskbarItemClick(tmClosed[0], { winEEnabled: true })).toEqual({
+      type: 'open_obsidian_task_manager',
     });
   });
 });

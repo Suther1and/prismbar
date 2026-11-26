@@ -34,6 +34,7 @@ import {
   reduceOsdHidden,
   reduceOsdHideStart,
   reduceOsdShow,
+  resolveOsdLayoutFlagId,
   resolveOsdMotionExitMs,
 } from './osdLogic';
 import type { OsdPayload } from './ipc';
@@ -263,7 +264,70 @@ describe('OsdView SSR across all 6+ states, Architectural Obsidian CSS & Setting
         expect(html).not.toContain('<img');
         expect(html).toContain('width="18" height="18"');
       }
+      if (demo.key === 'layout') {
+        expect(html).toContain('class="osd-flag-badge"');
+        expect(html).toContain('data-flag-id="ru"');
+        expect(html).toContain('width="24" height="16"');
+        expect(html).not.toContain('class="osd-keycap"');
+      }
     }
+
+    // All 15 mapped keyboard layouts resolve cleanly to crisp 24x16 inline SVG flags
+    const expectedFlags: Array<[string, string]> = [
+      ['RU', 'ru'],
+      ['EN', 'us'],
+      ['US', 'us'],
+      ['GB', 'gb'],
+      ['UK', 'gb'],
+      ['UA', 'ua'],
+      ['DE', 'de'],
+      ['FR', 'fr'],
+      ['ES', 'es'],
+      ['PL', 'pl'],
+      ['KZ', 'kz'],
+      ['KK', 'kz'],
+      ['BY', 'by'],
+      ['BE', 'by'],
+      ['IT', 'it'],
+      ['TR', 'tr'],
+      ['JP', 'jp'],
+      ['JA', 'jp'],
+      ['CN', 'cn'],
+      ['ZH', 'cn'],
+      ['KR', 'kr'],
+      ['KO', 'kr'],
+      ['en-GB', 'gb'],
+    ];
+    for (const [code, flagId] of expectedFlags) {
+      expect(resolveOsdLayoutFlagId(code)).toBe(flagId);
+      const html = renderToStaticMarkup(
+        createElement(OsdView, {
+          initialPayload: {
+            ...createBrowserPreviewOsdPayload('?view=osd&demo=layout'),
+            value: code,
+          },
+        }),
+      );
+      expect(html).toContain(`data-flag-id="${flagId}"`);
+      expect(html).toContain('class="osd-flag-badge"');
+      expect(html).not.toContain('class="osd-keycap"');
+      expect(html).toContain(`aria-label="Раскладка клавиатуры: ${code.toUpperCase()}"`);
+      expect(html).not.toMatch(EMOJI_RE);
+    }
+
+    // Unmapped language codes gracefully fall back to the clean .osd-keycap text badge
+    expect(resolveOsdLayoutFlagId('AR')).toBeNull();
+    const unmappedHtml = renderToStaticMarkup(
+      createElement(OsdView, {
+        initialPayload: {
+          ...createBrowserPreviewOsdPayload('?view=osd&demo=layout'),
+          value: 'AR',
+        },
+      }),
+    );
+    expect(unmappedHtml).toContain('class="osd-keycap"');
+    expect(unmappedHtml).toContain('>AR<');
+    expect(unmappedHtml).not.toContain('class="osd-flag-badge"');
 
     const zeroUnmutedHtml = renderToStaticMarkup(
       createElement(OsdView, {

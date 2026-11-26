@@ -144,6 +144,7 @@ export const AltTabView: React.FC<AltTabViewProps> = ({ initialSession }) => {
   const underPointerHwndRef = useRef<number | null>(null);
   const syncSeqRef = useRef(0);
   const measureRafRef = useRef<number | null>(null);
+  const measureTimerRef = useRef<number | null>(null);
   const errorTimerRef = useRef<number | null>(null);
   const activeSessionRef = useRef<{
     active: boolean;
@@ -166,9 +167,14 @@ export const AltTabView: React.FC<AltTabViewProps> = ({ initialSession }) => {
   const requestedIconKeysRef = useRef<Set<string>>(new Set());
 
   const cancelScheduledMeasure = useCallback(() => {
-    if (measureRafRef.current != null && typeof window !== 'undefined') {
+    if (typeof window === 'undefined') return;
+    if (measureRafRef.current != null) {
       window.cancelAnimationFrame(measureRafRef.current);
       measureRafRef.current = null;
+    }
+    if (measureTimerRef.current != null) {
+      window.clearTimeout(measureTimerRef.current);
+      measureTimerRef.current = null;
     }
   }, []);
 
@@ -468,15 +474,19 @@ export const AltTabView: React.FC<AltTabViewProps> = ({ initialSession }) => {
       });
   }, [session.active, session.compactMode, itemsLayoutKey, session.sessionId, tauriEnv]);
 
-  // Coalesce all layout/scroll/resize measurement triggers through one `requestAnimationFrame`.
+  // Coalesce measurement triggers via both `requestAnimationFrame` and a `0ms` macrotask
+  // fallback so DWM thumbnail pre-binding executes immediately even while hidden (`SW_HIDE`)
+  // during the 110ms Alt+Tab quick-switch reveal delay (`rAF` is throttled on hidden HWNDs).
   const scheduleMeasureAndSync = useCallback(() => {
     if (typeof window === 'undefined') return;
-    if (measureRafRef.current != null) return;
-    measureRafRef.current = window.requestAnimationFrame(() => {
-      measureRafRef.current = null;
+    if (measureRafRef.current != null || measureTimerRef.current != null) return;
+    const flush = () => {
+      cancelScheduledMeasure();
       measureAndSyncThumbnails();
-    });
-  }, [measureAndSyncThumbnails]);
+    };
+    measureRafRef.current = window.requestAnimationFrame(flush);
+    measureTimerRef.current = window.setTimeout(flush, 0);
+  }, [cancelScheduledMeasure, measureAndSyncThumbnails]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;

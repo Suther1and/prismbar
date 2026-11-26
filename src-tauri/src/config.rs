@@ -1313,6 +1313,29 @@ pub const EXPLORER_GRID_TILE_MAX_PX: u32 = 156;
 pub const EXPLORER_GRID_TILE_DEFAULT_PX: u32 = 124;
 pub const MAX_EXPLORER_TABS_PER_PANE: usize = 64;
 pub const MAX_EXPLORER_FAVORITES: usize = 64;
+pub const MAX_EXPLORER_FOLDER_SORT_PREFS: usize = 250;
+pub const MAX_EXPLORER_TAG_DEFS: usize = 32;
+pub const MAX_EXPLORER_FILE_TAGS: usize = 5_000;
+
+const ALLOWED_FAVORITE_ICONS: &[&str] = &[
+    "folder",
+    "desktop",
+    "download",
+    "doc",
+    "image",
+    "video",
+    "home",
+    "clock",
+    "star",
+    "code",
+    "briefcase",
+    "music",
+    "archive",
+    "terminal",
+    "bookmark",
+    "heart",
+    "cloud",
+];
 
 fn default_explorer_view_mode() -> String {
     "list".to_string()
@@ -1334,12 +1357,134 @@ fn default_explorer_grid_tile_size() -> u32 {
     EXPLORER_GRID_TILE_DEFAULT_PX
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub fn default_explorer_tag_defs() -> Vec<ExplorerTagDef> {
+    vec![
+        ExplorerTagDef {
+            id: "red".to_string(),
+            label: "Красный".to_string(),
+            color: "#e05252".to_string(),
+        },
+        ExplorerTagDef {
+            id: "orange".to_string(),
+            label: "Оранжевый".to_string(),
+            color: "#d95826".to_string(),
+        },
+        ExplorerTagDef {
+            id: "yellow".to_string(),
+            label: "Жёлтый".to_string(),
+            color: "#d9a42b".to_string(),
+        },
+        ExplorerTagDef {
+            id: "green".to_string(),
+            label: "Зелёный".to_string(),
+            color: "#2ea06b".to_string(),
+        },
+        ExplorerTagDef {
+            id: "blue".to_string(),
+            label: "Синий".to_string(),
+            color: "#38bdf8".to_string(),
+        },
+        ExplorerTagDef {
+            id: "purple".to_string(),
+            label: "Фиолетовый".to_string(),
+            color: "#9b7bf7".to_string(),
+        },
+        ExplorerTagDef {
+            id: "gray".to_string(),
+            label: "Серый".to_string(),
+            color: "#8b8b9b".to_string(),
+        },
+    ]
+}
+
+fn normalize_explorer_location_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("explorer://") || low.starts_with("tag:") {
+        return Some(low.trim_end_matches('/').to_string());
+    }
+    let mut norm = trimmed.replace('/', "\\").to_lowercase();
+    while norm.len() > 3 && norm.ends_with('\\') {
+        norm.pop();
+    }
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+fn sanitize_explorer_hex_color(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn sanitize_favorite_icon(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    if ALLOWED_FAVORITE_ICONS.contains(&trimmed.as_str()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn sanitize_sort_by(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "date" => "date".to_string(),
+        "size" => "size".to_string(),
+        "type" => "type".to_string(),
+        _ => "name".to_string(),
+    }
+}
+
+fn sanitize_sort_dir(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "desc" => "desc".to_string(),
+        _ => "asc".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplorerFavorite {
     pub id: String,
     pub label: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_file: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderSortPref {
+    #[serde(default = "default_explorer_sort_by")]
+    pub sort_by: String,
+    #[serde(default = "default_explorer_sort_dir")]
+    pub sort_dir: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerTagDef {
+    pub id: String,
+    pub label: String,
+    pub color: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1387,6 +1532,14 @@ pub struct ExplorerSessionConfig {
     pub show_folder_sizes: bool,
     #[serde(default)]
     pub favorites: Vec<ExplorerFavorite>,
+    #[serde(default)]
+    pub favorites_seeded: bool,
+    #[serde(default)]
+    pub folder_sort_prefs: HashMap<String, FolderSortPref>,
+    #[serde(default = "default_explorer_tag_defs")]
+    pub tag_defs: Vec<ExplorerTagDef>,
+    #[serde(default)]
+    pub file_tags: HashMap<String, Vec<String>>,
 }
 
 impl Default for ExplorerSessionConfig {
@@ -1402,6 +1555,10 @@ impl Default for ExplorerSessionConfig {
             inspector_open: false,
             show_folder_sizes: false,
             favorites: Vec::new(),
+            favorites_seeded: false,
+            folder_sort_prefs: HashMap::new(),
+            tag_defs: default_explorer_tag_defs(),
+            file_tags: HashMap::new(),
         }
     }
 }
@@ -1419,6 +1576,10 @@ pub struct ExplorerSessionPatch {
     pub inspector_open: Option<bool>,
     pub show_folder_sizes: Option<bool>,
     pub favorites: Option<Vec<ExplorerFavorite>>,
+    pub favorites_seeded: Option<bool>,
+    pub folder_sort_prefs: Option<HashMap<String, FolderSortPref>>,
+    pub tag_defs: Option<Vec<ExplorerTagDef>>,
+    pub file_tags: Option<HashMap<String, Vec<String>>>,
 }
 
 fn normalize_explorer_pane(pane: &mut ExplorerPaneSession) -> bool {
@@ -1501,23 +1662,26 @@ pub fn normalize_explorer_session(session: &mut ExplorerSessionConfig) -> bool {
     let mut cleaned_favs = Vec::with_capacity(session.favorites.len().min(MAX_EXPLORER_FAVORITES));
     for (idx, mut fav) in std::mem::take(&mut session.favorites).into_iter().enumerate() {
         fav.path = fav.path.trim().to_string();
-        if fav.path.is_empty() || fav.path.contains('\0') {
+        let Some(path_key) = normalize_explorer_location_key(&fav.path) else {
             continue;
-        }
-        let path_key = fav.path.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        };
         if !seen_paths.insert(path_key) {
             continue;
         }
         fav.label = fav.label.trim().to_string();
         if fav.label.is_empty() {
-            fav.label = fav
-                .path
-                .trim_end_matches(['\\', '/'])
-                .rsplit(['\\', '/'])
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&fav.path)
-                .to_string();
+            if fav.path.eq_ignore_ascii_case("explorer://recent") {
+                fav.label = "Недавние".to_string();
+            } else {
+                fav.label = fav
+                    .path
+                    .trim_end_matches(['\\', '/'])
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&fav.path)
+                    .to_string();
+            }
         }
         fav.id = fav.id.trim().to_string();
         if fav.id.is_empty() || !seen_ids.insert(fav.id.clone()) {
@@ -1529,6 +1693,8 @@ pub fn normalize_explorer_session(session: &mut ExplorerSessionConfig) -> bool {
             }
             fav.id = candidate;
         }
+        fav.icon = sanitize_favorite_icon(fav.icon.as_deref());
+        fav.color = sanitize_explorer_hex_color(fav.color.as_deref());
         cleaned_favs.push(fav);
         if cleaned_favs.len() >= MAX_EXPLORER_FAVORITES {
             break;
@@ -1538,6 +1704,102 @@ pub fn normalize_explorer_session(session: &mut ExplorerSessionConfig) -> bool {
         changed = true;
     }
     session.favorites = cleaned_favs;
+
+    let prev_sort_prefs = session.folder_sort_prefs.clone();
+    let mut cleaned_sort_items: Vec<(String, FolderSortPref)> = Vec::new();
+    let mut sort_map_tmp: HashMap<String, FolderSortPref> = HashMap::new();
+    for (raw_key, mut pref) in std::mem::take(&mut session.folder_sort_prefs) {
+        let Some(key) = normalize_explorer_location_key(&raw_key) else {
+            continue;
+        };
+        pref.sort_by = sanitize_sort_by(&pref.sort_by);
+        pref.sort_dir = sanitize_sort_dir(&pref.sort_dir);
+        match sort_map_tmp.get(&key) {
+            Some(existing) if existing.updated_at_ms > pref.updated_at_ms => {}
+            _ => {
+                sort_map_tmp.insert(key, pref);
+            }
+        }
+    }
+    cleaned_sort_items.extend(sort_map_tmp);
+    if cleaned_sort_items.len() > MAX_EXPLORER_FOLDER_SORT_PREFS {
+        cleaned_sort_items.sort_by(|(ka, a), (kb, b)| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| ka.cmp(kb))
+        });
+        cleaned_sort_items.truncate(MAX_EXPLORER_FOLDER_SORT_PREFS);
+    }
+    let cleaned_sort_prefs: HashMap<String, FolderSortPref> =
+        cleaned_sort_items.into_iter().collect();
+    if cleaned_sort_prefs != prev_sort_prefs {
+        changed = true;
+    }
+    session.folder_sort_prefs = cleaned_sort_prefs;
+
+    let prev_tag_defs = session.tag_defs.clone();
+    let mut seen_tag_ids = HashSet::new();
+    let mut cleaned_tags = Vec::with_capacity(session.tag_defs.len().min(MAX_EXPLORER_TAG_DEFS));
+    for mut tag in std::mem::take(&mut session.tag_defs) {
+        tag.id = tag.id.trim().to_ascii_lowercase();
+        if tag.id.is_empty()
+            || tag.id.contains('\0')
+            || tag.id.contains(':')
+            || !seen_tag_ids.insert(tag.id.clone())
+        {
+            continue;
+        }
+        tag.label = tag.label.trim().to_string();
+        if tag.label.is_empty() {
+            tag.label = tag.id.clone();
+        }
+        let Some(hex) = sanitize_explorer_hex_color(Some(&tag.color)) else {
+            continue;
+        };
+        tag.color = hex;
+        cleaned_tags.push(tag);
+        if cleaned_tags.len() >= MAX_EXPLORER_TAG_DEFS {
+            break;
+        }
+    }
+    if cleaned_tags.is_empty() {
+        cleaned_tags = default_explorer_tag_defs();
+    }
+    if cleaned_tags != prev_tag_defs {
+        changed = true;
+    }
+    session.tag_defs = cleaned_tags;
+
+    let valid_tag_id_set: HashSet<&str> = session.tag_defs.iter().map(|t| t.id.as_str()).collect();
+    let prev_file_tags = session.file_tags.clone();
+    let mut merged_file_tags: HashMap<String, Vec<String>> = HashMap::new();
+    for (raw_path, tag_ids) in std::mem::take(&mut session.file_tags) {
+        let Some(key) = normalize_explorer_location_key(&raw_path) else {
+            continue;
+        };
+        if key.starts_with("explorer://") || key.starts_with("tag:") {
+            continue;
+        }
+        let entry = merged_file_tags.entry(key).or_default();
+        for raw_tid in tag_ids {
+            let tid = raw_tid.trim().to_ascii_lowercase();
+            if valid_tag_id_set.contains(tid.as_str()) && !entry.contains(&tid) {
+                entry.push(tid);
+            }
+        }
+    }
+    merged_file_tags.retain(|_, list| !list.is_empty());
+    if merged_file_tags.len() > MAX_EXPLORER_FILE_TAGS {
+        let mut keys: Vec<String> = merged_file_tags.keys().cloned().collect();
+        keys.sort();
+        keys.truncate(MAX_EXPLORER_FILE_TAGS);
+        let keep: HashSet<String> = keys.into_iter().collect();
+        merged_file_tags.retain(|k, _| keep.contains(k));
+    }
+    if merged_file_tags != prev_file_tags {
+        changed = true;
+    }
+    session.file_tags = merged_file_tags;
     changed
 }
 
@@ -1572,6 +1834,18 @@ pub fn set_explorer_session(cfg: &mut TestBarConfig, patch: ExplorerSessionPatch
     }
     if let Some(favorites) = patch.favorites {
         cfg.explorer.favorites = favorites;
+    }
+    if let Some(seeded) = patch.favorites_seeded {
+        cfg.explorer.favorites_seeded = seeded;
+    }
+    if let Some(sort_prefs) = patch.folder_sort_prefs {
+        cfg.explorer.folder_sort_prefs = sort_prefs;
+    }
+    if let Some(tag_defs) = patch.tag_defs {
+        cfg.explorer.tag_defs = tag_defs;
+    }
+    if let Some(file_tags) = patch.file_tags {
+        cfg.explorer.file_tags = file_tags;
     }
     normalize_explorer_session(&mut cfg.explorer);
     cfg.explorer != before
@@ -3267,6 +3541,9 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
             }
         }
     }
+    if deduplicate_explorer_taskbar_pins(&mut cfg.taskbar_pins) {
+        changed = true;
+    }
 
     for combo in cfg.game_combos.iter_mut() {
         if normalize_pin(combo, true) {
@@ -4310,17 +4587,67 @@ fn legacy_parent_space_id(space: &str) -> Option<&'static str> {
     }
 }
 
+fn is_explorer_pin_item(p: &PinItem) -> bool {
+    let id = p.id.trim().to_ascii_lowercase();
+    if id == "explorer" || id == "tb-explorer" {
+        return true;
+    }
+    let target = p.target.trim().to_ascii_lowercase();
+    target == "prismbar:explorer"
+        || target == "explorer.exe"
+        || target.ends_with("\\explorer.exe")
+}
+
+fn canonicalize_explorer_pin(item: &mut PinItem) -> bool {
+    if !item.target.trim().eq_ignore_ascii_case("prismbar:explorer") {
+        return false;
+    }
+    item.target = r"C:\Windows\explorer.exe".to_string();
+    item.match_exe = Some("explorer.exe".to_string());
+    item.icon_key = "explorer".to_string();
+    if item.title.trim().is_empty() || item.title.trim().eq_ignore_ascii_case("Obsidian Explorer") {
+        item.title = "Проводник".to_string();
+    }
+    true
+}
+
+fn deduplicate_explorer_taskbar_pins(pins: &mut Vec<PinItem>) -> bool {
+    let mut changed = false;
+    let mut seen_explorer = false;
+    let mut out = Vec::with_capacity(pins.len());
+    for mut item in std::mem::take(pins) {
+        if canonicalize_explorer_pin(&mut item) {
+            changed = true;
+        }
+        if is_explorer_pin_item(&item) {
+            if seen_explorer {
+                changed = true;
+                continue;
+            }
+            seen_explorer = true;
+        }
+        out.push(item);
+    }
+    *pins = out;
+    changed
+}
+
 pub fn add_pin_to_space(cfg: &mut TestBarConfig, space: &str, mut item: PinItem) -> bool {
     let force_combo = should_force_combo(space, &item.kind);
+    if space == "taskbar" || space == "taskbar_pins" {
+        canonicalize_explorer_pin(&mut item);
+    }
     normalize_pin(&mut item, force_combo);
 
     match space {
         "taskbar" | "taskbar_pins" => {
-            let duplicate = (!item.target.is_empty()
-                && cfg
-                    .taskbar_pins
-                    .iter()
-                    .any(|p| p.target.eq_ignore_ascii_case(&item.target)))
+            let duplicate = (is_explorer_pin_item(&item)
+                && cfg.taskbar_pins.iter().any(is_explorer_pin_item))
+                || (!item.target.is_empty()
+                    && cfg
+                        .taskbar_pins
+                        .iter()
+                        .any(|p| p.target.eq_ignore_ascii_case(&item.target)))
                 || item.match_aumid.as_deref().is_some_and(|aumid| {
                     cfg.taskbar_pins.iter().any(|p| {
                         p.match_aumid
@@ -6893,13 +7220,28 @@ mod tests {
                         id: "f1".into(),
                         label: "Work".into(),
                         path: r"D:\Work".into(),
+                        icon: Some("BRIEFCASE".into()),
+                        color: Some("#38BDF8".into()),
+                        is_file: false,
                     },
                     ExplorerFavorite {
                         id: "f2".into(),
                         label: "Duplicate".into(),
                         path: r"d:/work/".into(), // deduplicated
+                        icon: None,
+                        color: None,
+                        is_file: false,
+                    },
+                    ExplorerFavorite {
+                        id: "f3".into(),
+                        label: "README.md".into(),
+                        path: r"D:\Work\README.md".into(),
+                        icon: Some("doc".into()),
+                        color: None,
+                        is_file: true,
                     },
                 ]),
+                ..Default::default()
             },
         );
         assert!(changed);
@@ -6912,7 +7254,13 @@ mod tests {
         assert_eq!(cfg.explorer.left_pane.active_tab_id, "t1");
         assert_eq!(cfg.explorer.active_pane, "right");
         assert_eq!(cfg.explorer.grid_tile_size, EXPLORER_GRID_TILE_MAX_PX);
-        assert_eq!(cfg.explorer.favorites.len(), 1);
+        assert_eq!(cfg.explorer.favorites.len(), 2);
+        assert_eq!(cfg.explorer.favorites[0].icon.as_deref(), Some("briefcase"));
+        assert_eq!(cfg.explorer.favorites[0].color.as_deref(), Some("#38bdf8"));
+        assert!(!cfg.explorer.favorites[0].is_file);
+        assert!(cfg.explorer.favorites[1].is_file);
+        assert_eq!(cfg.explorer.favorites[1].label, "README.md");
+        assert_eq!(cfg.explorer.tag_defs.len(), 7);
 
         // Exiting dual-pane resets active_pane back to "left"
         assert!(set_explorer_session(
@@ -9678,6 +10026,70 @@ mod tests {
     }
 
     #[test]
+    fn explorer_session_persists_folder_sort_prefs_and_finder_tags_with_caps() {
+        let mut cfg = TestBarConfig::default();
+        assert_eq!(cfg.explorer.tag_defs.len(), 7);
+        assert!(cfg.explorer.folder_sort_prefs.is_empty());
+        assert!(cfg.explorer.file_tags.is_empty());
+
+        let mut prefs = HashMap::new();
+        for i in 0..265u64 {
+            prefs.insert(
+                format!(r"D:\Folder_{i}\"),
+                FolderSortPref {
+                    sort_by: if i % 2 == 0 { "DATE".into() } else { "bogus".into() },
+                    sort_dir: "DESC".into(),
+                    updated_at_ms: i + 1,
+                },
+            );
+        }
+
+        let mut tags_map = HashMap::new();
+        tags_map.insert(
+            r"D:/Projects/PrismBar/notes.txt/".into(),
+            vec!["RED".into(), "red".into(), "blue".into(), "unknown_tag".into()],
+        );
+        tags_map.insert(r"C:\Temp\empty.txt".into(), vec!["nope".into()]);
+
+        assert!(set_explorer_session(
+            &mut cfg,
+            ExplorerSessionPatch {
+                favorites_seeded: Some(true),
+                folder_sort_prefs: Some(prefs),
+                file_tags: Some(tags_map),
+                ..Default::default()
+            }
+        ));
+
+        assert!(cfg.explorer.favorites_seeded);
+        assert_eq!(cfg.explorer.folder_sort_prefs.len(), MAX_EXPLORER_FOLDER_SORT_PREFS);
+        // Oldest entries (0..15) evicted, newest kept & normalized
+        assert!(!cfg.explorer.folder_sort_prefs.contains_key(r"d:\folder_0"));
+        let kept = cfg
+            .explorer
+            .folder_sort_prefs
+            .get(r"d:\folder_264")
+            .expect("newest folder pref kept");
+        assert_eq!(kept.sort_by, "date");
+        assert_eq!(kept.sort_dir, "desc");
+
+        let file_tag_list = cfg
+            .explorer
+            .file_tags
+            .get(r"d:\projects\prismbar\notes.txt")
+            .expect("normalized file tag key present");
+        assert_eq!(file_tag_list, &vec!["red".to_string(), "blue".to_string()]);
+        assert!(!cfg.explorer.file_tags.contains_key(r"c:\temp\empty.txt"));
+
+        // Backward compatibility: legacy JSON missing new fields deserializes cleanly
+        let legacy: ExplorerSessionConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.tag_defs.len(), 7);
+        assert!(legacy.folder_sort_prefs.is_empty());
+        assert!(legacy.file_tags.is_empty());
+        assert!(!legacy.favorites_seeded);
+    }
+
+    #[test]
     fn startup_baseline_first_run_new_ack_record_and_prune_lifecycle() {
         let mut baseline = StartupBaselineState::default();
         assert!(!baseline.initialized);
@@ -9744,5 +10156,67 @@ mod tests {
         let raw = serde_json::to_string(&cfg).expect("serialize config");
         let parsed: TestBarConfig = serde_json::from_str(&raw).expect("deserialize config");
         assert_eq!(parsed.task_manager.startup_baseline, baseline);
+    }
+
+    #[test]
+    fn taskbar_pins_deduplicate_and_canonicalize_prismbar_explorer_across_monitors() {
+        let mk_pin = |id: &str, title: &str, target: &str, icon_key: &str, match_exe: Option<&str>| {
+            let mut p: PinItem = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "kind": "app",
+                "title": title,
+                "subtitle": "Приложение",
+                "target": target,
+                "iconKey": icon_key,
+                "matchExe": match_exe,
+            }))
+            .expect("pin json");
+            p.accent_rgb = "217,88,38".into();
+            p
+        };
+
+        let mut cfg = TestBarConfig::default();
+        cfg.taskbar_pins = vec![
+            mk_pin(
+                "explorer",
+                "Проводник",
+                r"C:\Windows\explorer.exe",
+                "explorer",
+                Some("explorer.exe"),
+            ),
+            mk_pin(
+                "tb-dup-prismbar-explorer",
+                "Obsidian Explorer",
+                "prismbar:explorer",
+                "file:abc",
+                None,
+            ),
+        ];
+
+        assert!(normalize_and_migrate(&mut cfg));
+        assert_eq!(cfg.taskbar_pins.len(), 1);
+        assert_eq!(cfg.taskbar_pins[0].id, "explorer");
+
+        // Attempting to pin `prismbar:explorer` again while Explorer is pinned must be rejected
+        let added_dup = add_pin_to_space(
+            &mut cfg,
+            "taskbar",
+            mk_pin("tb-new-dup", "Obsidian Explorer", "prismbar:explorer", "file:def", None),
+        );
+        assert!(!added_dup);
+        assert_eq!(cfg.taskbar_pins.len(), 1);
+
+        // Pinning `prismbar:explorer` when no Explorer pin exists canonicalizes cleanly to explorer.exe
+        cfg.taskbar_pins.clear();
+        let added_clean = add_pin_to_space(
+            &mut cfg,
+            "taskbar",
+            mk_pin("tb-fresh", "Obsidian Explorer", "prismbar:explorer", "file:xyz", None),
+        );
+        assert!(added_clean);
+        assert_eq!(cfg.taskbar_pins.len(), 1);
+        assert_eq!(cfg.taskbar_pins[0].target, r"C:\Windows\explorer.exe");
+        assert_eq!(cfg.taskbar_pins[0].match_exe.as_deref(), Some("explorer.exe"));
+        assert_eq!(cfg.taskbar_pins[0].icon_key, "explorer");
     }
 }

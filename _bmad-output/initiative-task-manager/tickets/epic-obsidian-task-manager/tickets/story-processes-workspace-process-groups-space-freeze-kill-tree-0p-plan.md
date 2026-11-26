@@ -3,7 +3,7 @@ title: 'Processes workspace — Process Groups, Space Freeze, Kill Tree, 0px-ref
 type: 'feature'
 ticket: '2'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '475768d8c5a3b2b2b6416359c11d8a4f6f8c4e83'
 route: 'full'
 route_source: 'auto'

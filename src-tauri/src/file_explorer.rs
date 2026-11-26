@@ -577,7 +577,7 @@ pub fn classify_entry(is_dir: bool, ext: &str) -> (&'static str, bool) {
         "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" | "tgz" => {
             ("archive", false)
         }
-        "pdf" => ("document", true),
+        "pdf" => ("document", false),
         "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "rtf"
         | "txt" | "md" | "csv" | "epub" | "djvu" => ("document", false),
         "exe" | "msi" | "msix" | "appx" | "bat" | "cmd" | "lnk" | "url" | "ps1" | "vbs"
@@ -1242,6 +1242,114 @@ pub fn list_directory(
     })
 }
 
+fn resolve_on_disk_filename(norm: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let trimmed = norm.trim_end_matches('\\');
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        return None;
+    }
+    let wide: Vec<u16> = OsStr::new(trimmed)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }.ok()?;
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    let len = data
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(data.cFileName.len());
+    let name = String::from_utf16_lossy(&data.cFileName[..len]);
+    if name.is_empty() || name == "." || name == ".." {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Resolves a list of tagged file/folder paths into a sorted [`DirectoryListing`] without touching
+/// unrelated folders; missing, relative, or invalid paths are skipped gracefully.
+pub fn list_entries_by_paths(
+    paths: Vec<String>,
+    sort_by: &str,
+    sort_dir: &str,
+    tag_label: &str,
+    show_hidden: bool,
+) -> DirectoryListing {
+    let cap = paths.len().min(crate::config::MAX_EXPLORER_FILE_TAGS);
+    let mut seen = HashSet::with_capacity(cap);
+    let mut entries = Vec::with_capacity(cap);
+
+    for raw in paths.into_iter().take(crate::config::MAX_EXPLORER_FILE_TAGS) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+            continue;
+        }
+        let Ok(norm) = normalize_windows_path(trimmed) else {
+            continue;
+        };
+        if !Path::new(&norm).is_absolute() {
+            continue;
+        }
+        if !seen.insert(norm.to_lowercase()) {
+            continue;
+        }
+        let target = Path::new(&norm);
+        let Ok(meta) = fs::metadata(target).or_else(|_| fs::symlink_metadata(target)) else {
+            continue;
+        };
+        let name = resolve_on_disk_filename(&norm)
+            .or_else(|| {
+                target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| norm.clone());
+        let entry = build_file_entry(name, norm, Some(&meta), meta.is_dir());
+        if !show_hidden && entry.is_hidden {
+            continue;
+        }
+        entries.push(entry);
+    }
+
+    let sort_by_opt = if sort_by.trim().is_empty() {
+        None
+    } else {
+        Some(sort_by)
+    };
+    let sort_dir_opt = if sort_dir.trim().is_empty() {
+        None
+    } else {
+        Some(sort_dir)
+    };
+    sort_entries(&mut entries, sort_by_opt, sort_dir_opt);
+
+    let total_count = entries.len();
+    let title = if tag_label.trim().is_empty() {
+        "Тег".to_string()
+    } else {
+        tag_label.trim().to_string()
+    };
+
+    DirectoryListing {
+        current_path: title.clone(),
+        parent_path: None,
+        breadcrumbs: vec![BreadcrumbPart {
+            name: title,
+            path: String::new(),
+        }],
+        entries,
+        total_count,
+        drives: list_drives(),
+        quick_roots: list_quick_roots(),
+    }
+}
+
 /// Lists immediate child directories for breadcrumb segment dropdown navigation.
 /// Virtual locations (`explorer://...`) return an empty list immediately.
 pub fn list_subfolders(path: &str, show_hidden: bool) -> Result<Vec<BreadcrumbPart>, String> {
@@ -1594,11 +1702,10 @@ fn extract_shell_thumbnail(norm_path: &str, size: u32, try_thumbnail: bool) -> O
         };
 
         if try_thumbnail {
-            if let Ok(hbm) = factory.GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY) {
-                if let Some(uri) = hbitmap_to_png_data_url(hbm, true) {
-                    return Some(uri);
-                }
-            }
+            let hbm = factory
+                .GetImage(sz, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)
+                .ok()?;
+            return hbitmap_to_png_data_url(hbm, true);
         }
 
         let hbm = factory
@@ -1611,6 +1718,7 @@ fn extract_shell_thumbnail(norm_path: &str, size: u32, try_thumbnail: bool) -> O
 
 /// Fetches PNG data-URI thumbnails/icons for up to 48 paths (`size` clamped to `16..=128`),
 /// backed by a 256-entry LRU cache keyed by `(normalized_path, modified_ms, clamped_size)`.
+/// Skips folders and non-preview/non-app files so Obsidian vector icons never flicker into shell icons.
 pub fn get_file_thumbnails(paths: Vec<String>, size: u32) -> HashMap<String, String> {
     let clamped_size = size.clamp(MIN_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE);
     let mut out = HashMap::new();
@@ -1634,17 +1742,19 @@ pub fn get_file_thumbnails(paths: Vec<String>, size: u32) -> HashMap<String, Str
             continue;
         };
         let is_dir = meta.is_dir();
+        if is_dir {
+            continue;
+        }
         let modified_ms = metadata_modified_ms(&meta);
-        let ext = if is_dir {
-            String::new()
-        } else {
-            Path::new(&norm_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_default()
-        };
-        let (_, try_thumbnail) = classify_entry(is_dir, &ext);
+        let ext = Path::new(&norm_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let (category, try_thumbnail) = classify_entry(is_dir, &ext);
+        if !try_thumbnail && category != "app" {
+            continue;
+        }
         let key = ThumbCacheKey {
             norm_path: norm_path.to_lowercase(),
             modified_ms,
@@ -1781,6 +1891,49 @@ fn format_shell_execute_error(code: isize, target: &str) -> String {
         31 => format!("Нет связанного приложения для открытия: {target}"),
         _ => format!("Не удалось открыть «{target}» (код {code})"),
     }
+}
+
+/// Strictly validates an external URL for safe default-browser / mail client launch.
+/// Allows ONLY `http://`, `https://`, and `mailto:` and rejects control characters / quotes.
+pub fn validate_external_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("Некорректная ссылка".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return Err("Ссылка содержит недопустимые символы".to_string());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let allowed = low.starts_with("https://")
+        || low.starts_with("http://")
+        || low.starts_with("mailto:");
+    if !allowed {
+        return Err("Поддерживаются только ссылки http, https и mailto".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Opens a validated `http://`, `https://`, or `mailto:` URL via Win32 `ShellExecuteW` (`"open"`).
+pub fn open_external_url(raw_url: &str) -> Result<(), String> {
+    let url = validate_external_url(raw_url)?;
+    let _com = ExplorerComGuard::init_sta();
+    let verb = wide("open");
+    let target = wide(&url);
+    let code = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+        .0 as isize
+    };
+    if code <= 32 {
+        return Err(format_shell_execute_error(code, &url));
+    }
+    Ok(())
 }
 
 /// Opens a file or folder via Win32 `ShellExecuteW` (`"open"`).
@@ -10571,7 +10724,7 @@ pub fn classify_quicklook_kind_and_mime(
         // Text / Code / Config
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "jsonc" | "toml"
         | "yaml" | "yml" | "css" | "scss" | "sass" | "less" | "html" | "htm" | "xml" | "md"
-        | "markdown" | "txt" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" | "env"
+        | "markdown" | "mdx" | "mkd" | "txt" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" | "env"
         | "py" | "pyw" | "go" | "c" | "h" | "cpp" | "hpp" | "cc" | "cs" | "java" | "kt"
         | "kts" | "swift" | "rb" | "php" | "sql" | "sh" | "bash" | "zsh" | "ps1" | "bat"
         | "cmd" | "lua" | "vue" | "svelte" | "zig" | "dart" | "r" | "lock" | "gitignore"
@@ -10619,7 +10772,7 @@ pub fn detect_code_language(ext: &str, name: &str) -> &'static str {
         "yaml" | "yml" => "yaml",
         "css" | "scss" | "sass" | "less" => "css",
         "html" | "htm" | "xml" => "html",
-        "md" | "markdown" => "markdown",
+        "md" | "markdown" | "mdx" | "mkd" => "markdown",
         "py" | "pyw" => "python",
         "go" => "go",
         "c" | "h" | "cpp" | "hpp" | "cc" => "cpp",
@@ -11548,22 +11701,52 @@ mod tests {
             .unwrap();
         assert!(hidden_entry.is_hidden);
 
-        // Extract thumbnail for file + folder (and verify clamping + batch cap)
+        // Extract thumbnail for image file while skipping folders & generic text/doc/pdf files
         let vis_str = visible_png.to_string_lossy().to_string();
+        let txt_str = hidden_txt.to_string_lossy().to_string();
         let root_str = root.to_string_lossy().to_string();
-        let mut req = vec![vis_str.clone(), root_str.clone()];
+        let mut req = vec![vis_str.clone(), txt_str.clone(), root_str.clone()];
         for i in 0..60 {
             req.push(format!("{}\\missing_{i}.txt", root.to_string_lossy()));
         }
         let thumbs = get_file_thumbnails(req, 512);
         let uri = thumbs
             .get(&vis_str)
-            .expect("real PNG should return thumbnail or shell icon data URI");
+            .expect("real PNG should return thumbnail data URI");
         assert!(uri.starts_with("data:image/png;base64,"));
-        let folder_uri = thumbs
-            .get(&root_str)
-            .expect("folder should return shell icon data URI");
-        assert!(folder_uri.starts_with("data:image/png;base64,"));
+        assert!(
+            !thumbs.contains_key(&root_str),
+            "folders must be skipped by get_file_thumbnails so Obsidian FolderSvg never flickers"
+        );
+        assert!(
+            !thumbs.contains_key(&txt_str),
+            "plain text files must be skipped by get_file_thumbnails"
+        );
+
+        let tagged = list_entries_by_paths(
+            vec![
+                vis_str.to_lowercase(),
+                txt_str.clone(),
+                "relative\\escape.txt".to_string(),
+                root.join("nonexistent.txt").to_string_lossy().to_string(),
+            ],
+            "name",
+            "asc",
+            "Красный",
+            false,
+        );
+        assert_eq!(tagged.current_path, "Красный");
+        assert_eq!(tagged.entries.len(), 1);
+        assert_eq!(tagged.entries[0].name, "sample.png");
+        let tagged_with_hidden = list_entries_by_paths(
+            vec![vis_str.clone(), txt_str.clone()],
+            "name",
+            "asc",
+            "Красный",
+            true,
+        );
+        assert_eq!(tagged_with_hidden.entries.len(), 2);
+        assert_eq!(classify_entry(false, "pdf"), ("document", false));
 
         // Safety checks for trash/clipboard guards
         assert!(fs_trash_items(vec![]).is_err());
@@ -13439,5 +13622,31 @@ mod tests {
             compute_transfer_speed_eta(4096, 2048, Duration::from_secs(2)),
             (2048, Some(0))
         );
+    }
+
+    #[test]
+    fn external_url_validation_and_mdx_mkd_markdown_detection() {
+        assert_eq!(
+            validate_external_url("https://prismbar.dev/docs?a=1#top").unwrap(),
+            "https://prismbar.dev/docs?a=1#top"
+        );
+        assert_eq!(
+            validate_external_url("http://localhost:5173").unwrap(),
+            "http://localhost:5173"
+        );
+        assert_eq!(
+            validate_external_url("mailto:team@example.com").unwrap(),
+            "mailto:team@example.com"
+        );
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_external_url("https://example.com\n--evil").is_err());
+        assert!(validate_external_url("https://example.com\"foo").is_err());
+        assert!(validate_external_url("   ").is_err());
+
+        assert_eq!(classify_quicklook_kind_and_mime(false, "mdx", "guide.mdx").0, "text");
+        assert_eq!(classify_quicklook_kind_and_mime(false, "mkd", "guide.mkd").0, "text");
+        assert_eq!(detect_code_language("mdx", "guide.mdx"), "markdown");
+        assert_eq!(detect_code_language("mkd", "guide.mkd"), "markdown");
     }
 }

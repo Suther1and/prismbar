@@ -180,8 +180,25 @@ export interface CuratedAccentSwatch {
   rgb: string;
 }
 
-export const LOCKED_TASKBAR_HEIGHT_PX = 52;
+export const LOCKED_TASKBAR_HEIGHT_PX = 58;
+export const MIN_GLASS_OPACITY = 0.28;
 export const SCRIM_THRESHOLD_OPACITY = 0.7;
+export const DEFAULT_SCRIM_ALPHA = 0.22;
+export const MAX_SCRIM_ALPHA = 0.38;
+
+export function computeScrimAlpha(opacity: number): number {
+  const op = Number.isFinite(opacity)
+    ? Math.min(1.0, Math.max(MIN_GLASS_OPACITY, opacity))
+    : 1.0;
+  if (op >= SCRIM_THRESHOLD_OPACITY) {
+    return DEFAULT_SCRIM_ALPHA;
+  }
+  const t = Math.min(
+    1.0,
+    Math.max(0.0, (SCRIM_THRESHOLD_OPACITY - op) / (SCRIM_THRESHOLD_OPACITY - MIN_GLASS_OPACITY)),
+  );
+  return Math.round((DEFAULT_SCRIM_ALPHA + t * (MAX_SCRIM_ALPHA - DEFAULT_SCRIM_ALPHA)) * 1000) / 1000;
+}
 
 export const CURATED_DARK_BASES: readonly CuratedDarkBase[] = [
   {
@@ -259,7 +276,7 @@ export const DEFAULT_RESOLVED_TOKENS: ResolvedTokens = {
   bgSurface3: '#282831',
   bgElevated: 'rgba(24, 24, 30, 0.97)',
   surfaceScrim: '#09090c',
-  scrimAlpha: 0.76,
+  scrimAlpha: DEFAULT_SCRIM_ALPHA,
   scrimActive: false,
   surfaceRgbHi: '23, 23, 28',
   surfaceRgbLo: '14, 14, 17',
@@ -387,7 +404,7 @@ export function normalizeThemeProfile(input?: Partial<ThemeProfile> | null): The
   const opacityRaw = input.glass?.opacity;
   const opacity =
     typeof opacityRaw === 'number' && Number.isFinite(opacityRaw)
-      ? Math.min(1.0, Math.max(0.55, opacityRaw))
+      ? Math.min(1.0, Math.max(MIN_GLASS_OPACITY, opacityRaw))
       : DEFAULT_THEME_PROFILE.glass.opacity;
 
   const fontScaleRaw = input.geometry?.fontScale;
@@ -396,9 +413,16 @@ export function normalizeThemeProfile(input?: Partial<ThemeProfile> | null): The
       ? Math.min(1.15, Math.max(0.9, fontScaleRaw))
       : DEFAULT_THEME_PROFILE.geometry.fontScale;
 
+  const scrimAlpha =
+    typeof input.resolvedTokens?.scrimAlpha === 'number' &&
+    Number.isFinite(input.resolvedTokens.scrimAlpha)
+      ? Math.min(MAX_SCRIM_ALPHA, Math.max(DEFAULT_SCRIM_ALPHA, input.resolvedTokens.scrimAlpha))
+      : computeScrimAlpha(opacity);
+
   const mergedTokens: ResolvedTokens = {
     ...DEFAULT_RESOLVED_TOKENS,
     ...(input.resolvedTokens ?? {}),
+    scrimAlpha,
     scrimActive:
       typeof input.resolvedTokens?.scrimActive === 'boolean'
         ? input.resolvedTokens.scrimActive
@@ -470,8 +494,11 @@ export function applyThemeProfileToDocument(
 
   const rt = profile.resolvedTokens;
   const opacity = profile.glass.opacity;
-  const opacityLo = Math.max(0.5, Number((opacity - (opacity < 1 ? 0.04 : 0)).toFixed(3)));
+  const opacityLo = Math.max(0.24, Number((opacity - (opacity < 1 ? 0.04 : 0)).toFixed(3)));
   const isOpaque = opacity >= 0.999 || profile.glass.backdropMode === 'none';
+  // Lift secondary/muted inks when translucent glass lets desktop wallpapers bleed through
+  const effectiveInkSecondary = isOpaque ? rt.inkSecondary : '#e2e2ec';
+  const effectiveInkMuted = isOpaque ? rt.inkMuted : '#d2d2e0';
 
   // Dataset hooks for CSS selectors
   target.dataset.theme = profile.palette.basePreset;
@@ -507,8 +534,8 @@ export function applyThemeProfileToDocument(
   set('--border-strong', rt.borderStrong);
 
   set('--ink-primary', rt.inkPrimary);
-  set('--ink-secondary', rt.inkSecondary);
-  set('--ink-muted', rt.inkMuted);
+  set('--ink-secondary', effectiveInkSecondary);
+  set('--ink-muted', effectiveInkMuted);
   set('--ink-disabled', rt.inkDisabled);
 
   set('--accent-btn', rt.accentBtnHex);
@@ -528,8 +555,8 @@ export function applyThemeProfileToDocument(
   set('--k-border-hairline', rt.borderHairline);
   set('--k-border-strong', rt.borderStrong);
   set('--k-ink-primary', rt.inkPrimary);
-  set('--k-ink-secondary', rt.inkSecondary);
-  set('--k-ink-muted', rt.inkMuted);
+  set('--k-ink-secondary', effectiveInkSecondary);
+  set('--k-ink-muted', effectiveInkMuted);
   set('--k-ink-disabled', rt.inkDisabled);
   set('--k-accent', rt.accentHex);
   set('--k-accent-btn', rt.accentBtnHex);
@@ -553,7 +580,7 @@ export function applyThemeProfileToDocument(
   set('--info-rgb', hexToRgbTriplet(rt.infoHex, '56, 189, 248'));
   set('--info-ink', rt.infoInk);
 
-  // Geometry, density, typography scale, motion & locked 52px taskbar
+  // Geometry, density, typography scale, motion & locked 58px taskbar
   set('--radius-xs', `${rt.radiusXsPx}px`);
   set('--radius-sm', `${rt.radiusSmPx}px`);
   set('--radius-md', `${rt.radiusMdPx}px`);
@@ -586,8 +613,8 @@ export function applyThemeProfileToDocument(
   set('--glass-fly-hi', String(opacity));
   set('--glass-fly-lo', String(opacityLo));
   set('--t1', rt.inkPrimary);
-  set('--t2', rt.inkSecondary);
-  set('--t3', rt.inkMuted);
+  set('--t2', effectiveInkSecondary);
+  set('--t3', effectiveInkMuted);
   set('--t4', rt.inkDisabled);
   set('--stroke-subtle', rt.borderHairline);
   set('--stroke-hair', rt.borderHairline);

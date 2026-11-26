@@ -3,7 +3,7 @@ title: 'System OSD Overlays — dedicated non-activating overlay for Volume, Bri
 type: 'feature'
 ticket: '2'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: 'e1094df6a186815be7b5380e6816f25f2800703b'
 route: 'full'
 route_source: 'auto'

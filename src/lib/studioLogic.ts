@@ -1,8 +1,10 @@
 import {
+  computeScrimAlpha,
   CURATED_DARK_BASES,
   DEFAULT_RESOLVED_TOKENS,
   DEFAULT_THEME_PROFILE,
   LOCKED_TASKBAR_HEIGHT_PX,
+  MIN_GLASS_OPACITY,
   normalizeThemeProfile,
   SCRIM_THRESHOLD_OPACITY,
   type ResolvedTokens,
@@ -87,9 +89,9 @@ export const GLASS_DEPTH_PRESETS: ReadonlyArray<{
   defaultBackdrop: ThemeBackdropMode;
 }> = [
   { value: 'matte', label: 'Матовый', defaultOpacity: 1.0, defaultBackdrop: 'none' },
-  { value: 'light', label: 'Лёгкое', defaultOpacity: 0.88, defaultBackdrop: 'blur' },
-  { value: 'frosted', label: 'Матовое', defaultOpacity: 0.74, defaultBackdrop: 'blur' },
-  { value: 'liquid', label: 'Жидкое', defaultOpacity: 0.62, defaultBackdrop: 'blur' },
+  { value: 'light', label: 'Лёгкое', defaultOpacity: 0.78, defaultBackdrop: 'blur' },
+  { value: 'frosted', label: 'Стекло', defaultOpacity: 0.56, defaultBackdrop: 'blur' },
+  { value: 'liquid', label: 'Жидкое', defaultOpacity: 0.36, defaultBackdrop: 'blur' },
 ];
 
 export const NATIVE_BACKDROP_OPTIONS: ReadonlyArray<{
@@ -379,6 +381,24 @@ function formatAlpha3(alpha: number): string {
   return s.endsWith('.') ? `${s}0` : s;
 }
 
+function ensureMutedInkContrast(bgSurface3Hex: string, minRatio = 4.5): string {
+  const baseHex = DEFAULT_RESOLVED_TOKENS.inkMuted;
+  if (wcagContrastRatioHex(baseHex, bgSurface3Hex) >= minRatio) {
+    return baseHex;
+  }
+  const baseRgb = parseHexRgb(baseHex) ?? [148, 148, 163];
+  const [h, s, startL] = rgbToHsl(baseRgb[0], baseRgb[1], baseRgb[2]);
+  let candidate = baseHex;
+  for (let l = startL + 0.004; l <= 0.85; l += 0.004) {
+    const [r, g, b] = hslToRgb(h, s, l);
+    candidate = formatHex(r, g, b);
+    if (wcagContrastRatioHex(candidate, bgSurface3Hex) >= minRatio) {
+      return candidate;
+    }
+  }
+  return candidate;
+}
+
 /**
  * Pure TypeScript mirror of `theme_profile.rs::compute_resolved_tokens` for synchronous
  * `< 16 ms` live slider preview without waiting on disk I/O.
@@ -494,7 +514,9 @@ export function computeClientResolvedTokens(
         ? Math.round((0.65 / speedScale) * 100) / 100
         : Math.round((1.0 / speedScale) * 100) / 100;
 
-  const opacity = clampNum(profile.glass.opacity, 1.0, 0.55, 1.0);
+  const opacity = clampNum(profile.glass.opacity, 1.0, MIN_GLASS_OPACITY, 1.0);
+  const bgSurface3 = formatHex(s3Rgb[0], s3Rgb[1], s3Rgb[2]);
+  const inkMuted = ensureMutedInkContrast(bgSurface3);
 
   return {
     ...DEFAULT_RESOLVED_TOKENS,
@@ -502,15 +524,16 @@ export function computeClientResolvedTokens(
     bgRail: formatHex(railRgb[0], railRgb[1], railRgb[2]),
     bgSurface1: formatHex(s1Rgb[0], s1Rgb[1], s1Rgb[2]),
     bgSurface2: formatHex(s2Rgb[0], s2Rgb[1], s2Rgb[2]),
-    bgSurface3: formatHex(s3Rgb[0], s3Rgb[1], s3Rgb[2]),
+    bgSurface3,
     bgElevated: `rgba(${elevRgb[0]}, ${elevRgb[1]}, ${elevRgb[2]}, 0.97)`,
     surfaceScrim: scrimHex,
-    scrimAlpha: 0.76,
+    scrimAlpha: computeScrimAlpha(opacity),
     scrimActive: opacity < SCRIM_THRESHOLD_OPACITY,
     surfaceRgbHi: `${s1Rgb[0]}, ${s1Rgb[1]}, ${s1Rgb[2]}`,
     surfaceRgbLo: `${canvasRgb[0]}, ${canvasRgb[1]}, ${canvasRgb[2]}`,
     borderHairline: `rgba(244, 244, 246, ${formatAlpha3(hairlineAlpha)})`,
     borderStrong: `rgba(244, 244, 246, ${formatAlpha3(strongAlpha)})`,
+    inkMuted,
     accentHex,
     accentRgb,
     accentBtnHex,
@@ -561,7 +584,7 @@ export function applyPatchToProfileClient(
     ...base.glass,
     ...(patch.glass ?? {}),
   };
-  nextGlass.opacity = clampNum(nextGlass.opacity, 1.0, 0.55, 1.0);
+  nextGlass.opacity = clampNum(nextGlass.opacity, 1.0, MIN_GLASS_OPACITY, 1.0);
   nextGlass.specularBevel = clampNum(nextGlass.specularBevel, 0, 0, 1);
 
   const nextAccent = {

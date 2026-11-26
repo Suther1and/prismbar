@@ -105,12 +105,12 @@ use win_shell::{
 };
 use windows_tracker::{AppWindowGroup, JumpListItem};
 
-const DOCK_BAR_LOGICAL_HEIGHT: f64 = 52.0;
+const DOCK_BAR_LOGICAL_HEIGHT: f64 = 58.0;
 const DOCK_TOP_PAD_LOGICAL: f64 = 16.0;
 const DOCK_SIDE_PAD_LOGICAL: f64 = 16.0;
-const DOCK_BOTTOM_PAD_LOGICAL: f64 = 12.0;
+const DOCK_BOTTOM_PAD_LOGICAL: f64 = 9.0;
 const DOCK_WINDOW_LOGICAL_HEIGHT: f64 =
-    DOCK_TOP_PAD_LOGICAL + DOCK_BAR_LOGICAL_HEIGHT + DOCK_BOTTOM_PAD_LOGICAL; // 80px
+    DOCK_TOP_PAD_LOGICAL + DOCK_BAR_LOGICAL_HEIGHT + DOCK_BOTTOM_PAD_LOGICAL; // 83px
 const DOCK_HORIZONTAL_PADDING_LOGICAL: i32 = (2.0 * DOCK_SIDE_PAD_LOGICAL) as i32; // 32px (16px L + 16px R)
 const DOCK_MIN_CONTENT_WIDTH_LOGICAL: i32 = 110;
 const SECONDARY_DOCK_DEFAULT_CONTENT_WIDTH_LOGICAL: i32 = 160;
@@ -401,9 +401,11 @@ pub struct AppState {
     pub osd_layout_hint_ms: Arc<AtomicU64>,
     pub osd_last_layout: Mutex<(isize, String)>,
     pub osd_last_volume_push_ms: Arc<AtomicU64>,
+    pub osd_volume_step_seq: Arc<AtomicU64>,
     pub clipboard_prev_fg: Arc<AtomicIsize>,
     pub clipboard_open_seq: Arc<AtomicU64>,
     pub clipboard_opened_at_ms: Arc<AtomicU64>,
+    pub clipboard_dismissed_at_ms: Arc<AtomicU64>,
     pub clipboard_sent_sig: Mutex<Option<u64>>,
 }
 
@@ -605,7 +607,7 @@ fn taskbar_backdrop_insets_and_radius(
         let bottom = (DOCK_BOTTOM_PAD_LOGICAL * sf).round() as i32;
         (
             BackdropInsets::new(side, top, side, bottom),
-            (tokens.radius_xl_px as f64 * sf) as f32,
+            (tokens.radius_modal_px as f64 * sf) as f32,
         )
     }
 }
@@ -672,12 +674,12 @@ fn sync_backdrop_for_theme(app: &AppHandle, profile: &ThemeProfile) {
 
     let text_scale = win_shell::windows_text_scale_factor();
     for label in coordinator::DESKTOP_WINDOW_LABELS {
-        let is_max = lock_unpoisoned(&st.coordinator)
-            .shell_window_state(label)
-            .is_some_and(|ws| ws.maximized);
-        let sf = app
-            .get_webview_window(label)
-            .and_then(|w| win_hwnd(&w))
+        let hwnd_opt = app.get_webview_window(label).and_then(|w| win_hwnd(&w));
+        let is_max = hwnd_opt.is_some_and(win_shell::is_window_zoomed)
+            || lock_unpoisoned(&st.coordinator)
+                .shell_window_state(label)
+                .is_some_and(|ws| ws.maximized);
+        let sf = hwnd_opt
             .and_then(win_shell::monitor_work_area_for_hwnd)
             .map(|m| coordinator::compute_effective_scale(m.dpi, text_scale))
             .unwrap_or_else(|| scale_factor(app));
@@ -1290,6 +1292,14 @@ fn is_overlay_still_foreground(app: &AppHandle, label: &str) -> bool {
         .is_some_and(win_shell::is_foreground_window_or_child)
 }
 
+fn current_hotkey_and_osd_relay_mask() -> u32 {
+    let mut mask = win_shell::hotkey_router_mask();
+    if win_shell::osd_swallow_volume_keys() {
+        mask |= win_shell::HOTKEY_MASK_OSD_SWALLOW_VOLUME;
+    }
+    mask
+}
+
 fn teardown_alttab_helper_and_thumbs(st: &AppState, dispatch_helper_sync: bool) {
     dwm_thumbs::hide_and_clear();
     lock_unpoisoned(&st.alttab_session).close();
@@ -1299,7 +1309,7 @@ fn teardown_alttab_helper_and_thumbs(st: &AppState, dispatch_helper_sync: bool) 
         let relay_gen = st.helper.mark_alttab_relay_active(false);
         if dispatch_helper_sync {
             let helper_clone = Arc::clone(&st.helper);
-            let mask = win_shell::hotkey_router_mask();
+            let mask = current_hotkey_and_osd_relay_mask();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 helper_clone.sync_hotkey_relay_if_gen(mask, false, relay_gen);
             });
@@ -1755,9 +1765,9 @@ fn compute_start_bounds(mon: win_shell::MonitorRect, sf: f64) -> PixelRect {
     let max_h_px = (mon_h - 16).max(0);
     let w_px = ((logical_w * sf).round() as i32).clamp(0, max_w_px);
     let h_px = ((logical_h * sf).round() as i32).clamp(0, max_h_px);
-    // Keep outer HWND bottom strictly above the 40px taskbar button band (0px click overlap)
-    // while floating cleanly above the locked 52px + 12px Dock (64px).
-    let bar_gap = (58.0 * tb_sf).round() as i32;
+    // Keep outer HWND bottom strictly above the taskbar button band (0px click overlap)
+    // while floating cleanly above the 58px + 9px Dock (67px).
+    let bar_gap = (61.0 * tb_sf).round() as i32;
     let x_px = mon.left + (mon_w - w_px) / 2;
     let y_px = (mon.bottom - bar_gap - h_px).max(mon.top + 8);
     PixelRect::new(x_px, y_px, x_px + w_px, y_px + h_px)
@@ -3716,6 +3726,9 @@ fn sync_shell_window_backdrop(
     } else {
         (tokens.radius_lg_px as f64 * sf) as f32
     };
+    if is_desktop {
+        win_shell::set_desktop_window_corner_preference(hwnd, !maximized && radius >= 4.0);
+    }
     backdrop::attach_or_sync(label, hwnd, rect, insets, radius, style, visible);
 }
 
@@ -3762,7 +3775,7 @@ fn persist_desktop_window_bounds(app: &AppHandle, label: &str) {
         let coord = lock_unpoisoned(&st.coordinator);
         let ws = coord.shell_window_state(label);
         (
-            ws.as_ref().is_some_and(|s| s.maximized),
+            ws.as_ref().is_some_and(|s| s.maximized) || win_shell::is_window_zoomed(hwnd),
             ws.as_ref().is_some_and(|s| s.always_on_top),
             coord.shell_window_restore_rect(label),
         )
@@ -3873,6 +3886,7 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
             let _ = app.emit_to("task_manager", "config-updated", &cfg_snap);
             let _ = app.emit_to("task_manager", "helper-status-updated", &helper_snap);
         }
+        win_shell::restore_zoomed_window(hwnd);
         win_shell::set_window_bounds_atomic(
             hwnd,
             resolved.rect_px.left,
@@ -4009,12 +4023,17 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         },
     );
     let ws = emit_shell_window_state(app, &st, label);
+    if label == "clipboard" {
+        st.clipboard_dismissed_at_ms
+            .store(monotonic_ms(), Ordering::Release);
+    }
     if !backdrop::is_backdrop_excluded_label(label) {
         backdrop::set_visible(label, false);
     }
     if let Some(win) = app.get_webview_window(label) {
         if let Some(hwnd) = win_hwnd(&win) {
             if coordinator::is_desktop_window_label(label) {
+                windows_tracker::clear_last_desktop_foreground_if(hwnd);
                 win_shell::set_desktop_window_visible(hwnd, false, true);
             } else {
                 win_shell::set_window_visible(hwnd, false, true);
@@ -4102,6 +4121,7 @@ fn open_clipboard_hud_internal(app: &AppHandle) -> Result<ShellWindowState, Stri
     let open_seq = st.clipboard_open_seq.fetch_add(1, Ordering::AcqRel) + 1;
     st.clipboard_opened_at_ms
         .store(monotonic_ms(), Ordering::Release);
+    windows_tracker::clear_last_desktop_foreground();
     {
         let mut coord = lock_unpoisoned(&st.coordinator);
         let _ = coord.show_shell_window("clipboard");
@@ -4232,6 +4252,7 @@ fn relocate_visible_desktop_windows_on_display_change(app: &AppHandle) {
             let mut coord = lock_unpoisoned(&st.coordinator);
             let _ = coord.set_shell_window_maximized(label, resolved.maximized, Some(safe_restore));
         }
+        win_shell::restore_zoomed_window(hwnd);
         win_shell::set_window_bounds_atomic(
             hwnd,
             resolved.rect_px.left,
@@ -4274,6 +4295,10 @@ fn start_frameless_resize(
     let Some(hwnd) = win_hwnd(&win) else {
         return Err(format!("Window `{label}` has no HWND"));
     };
+    let native_zoomed = win_shell::is_window_zoomed(hwnd);
+    if native_zoomed {
+        win_shell::restore_zoomed_window(hwnd);
+    }
     let Some(start_rect) = win_shell::get_window_pixel_rect(hwnd) else {
         return Err("Unable to read window bounds".to_string());
     };
@@ -4284,22 +4309,26 @@ fn start_frameless_resize(
     let (is_aot, was_max) = {
         let mut coord = lock_unpoisoned(&state.coordinator);
         let ws = coord.shell_window_state(&label);
-        let was_max = ws.as_ref().is_some_and(|s| s.maximized);
+        let was_max = ws.as_ref().is_some_and(|s| s.maximized) || native_zoomed;
         let is_aot = ws.as_ref().is_some_and(|s| s.always_on_top);
         if was_max {
             let _ = coord.set_shell_window_maximized(&label, false, None);
         }
         (is_aot, was_max)
     };
-    if was_max {
-        let _ = emit_shell_window_state(&app, &state, &label);
-    }
-
     let monitors = current_monitors_for_host();
     let mon = win_shell::monitor_work_area_for_hwnd(hwnd)
         .unwrap_or_else(|| active_monitor_for_overlay(&monitors));
     let text_scale = win_shell::windows_text_scale_factor();
     let effective_scale = (mon.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25);
+
+    if was_max {
+        let (_, tokens) = state.current_backdrop_style_and_tokens();
+        let radius = (tokens.radius_chassis_px as f64 * effective_scale) as f32;
+        backdrop::update_surface_radius(&label, radius);
+        win_shell::set_desktop_window_corner_preference(hwnd, radius >= 4.0);
+        let _ = emit_shell_window_state(&app, &state, &label);
+    }
 
     let my_gen = state
         .frameless_resize_gen
@@ -4415,11 +4444,12 @@ fn apply_desktop_maximize_state(
     let text_scale = win_shell::windows_text_scale_factor();
     let sf = (mon.dpi.max(96) as f64 / 96.0) * text_scale.clamp(1.0, 2.25);
 
+    let native_zoomed = win_shell::is_window_zoomed(hwnd);
     let (was_max, is_aot, saved_restore) = {
         let coord = lock_unpoisoned(&state.coordinator);
         let ws = coord.shell_window_state(lbl);
         (
-            ws.as_ref().is_some_and(|s| s.maximized),
+            ws.as_ref().is_some_and(|s| s.maximized) || native_zoomed,
             ws.as_ref().is_some_and(|s| s.always_on_top),
             coord.shell_window_restore_rect(lbl),
         )
@@ -4443,6 +4473,9 @@ fn apply_desktop_maximize_state(
         sync_shell_window_backdrop(app, lbl, hwnd, target, sf, true, true);
         backdrop::sync_z_order(lbl, hwnd);
     } else if !want_maximized && was_max {
+        if native_zoomed {
+            win_shell::restore_zoomed_window(hwnd);
+        }
         let mut fallback_saved = lock_unpoisoned(&state.config).shell_windows.get(lbl).cloned();
         if let Some(ref mut sb) = fallback_saved {
             sb.maximized = false;
@@ -4485,9 +4518,14 @@ fn toggle_maximize_shell_window(
     label: String,
 ) -> Result<ShellWindowState, String> {
     let lbl = label.trim();
-    let was_max = lock_unpoisoned(&state.coordinator)
-        .shell_window_state(lbl)
-        .is_some_and(|s| s.maximized);
+    let native_zoomed = app
+        .get_webview_window(lbl)
+        .and_then(|w| win_hwnd(&w))
+        .is_some_and(win_shell::is_window_zoomed);
+    let was_max = native_zoomed
+        || lock_unpoisoned(&state.coordinator)
+            .shell_window_state(lbl)
+            .is_some_and(|s| s.maximized);
     apply_desktop_maximize_state(&app, lbl, !was_max)
 }
 
@@ -4561,10 +4599,11 @@ fn set_hotkey_settings(
     })?;
     let mask = win_shell::hotkey_mask_from_settings(&updated.hotkeys);
     win_shell::set_hotkey_router_mask(mask);
+    let relay_mask = current_hotkey_and_osd_relay_mask();
     let helper_clone = Arc::clone(&state.helper);
     let alttab_active = win_shell::is_alttab_helper_owns_session();
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        helper_clone.sync_hotkey_relay(mask, alttab_active);
+        helper_clone.sync_hotkey_relay(relay_mask, alttab_active);
     });
     Ok(updated)
 }
@@ -4603,6 +4642,50 @@ fn format_alttab_helper_error(err: HelperError) -> String {
     }
 }
 
+fn reveal_alttab_overlay_if_pending(app: &AppHandle, session_id: u64) {
+    let st = app.state::<AppState>();
+    let (revealed_now, rect_opt, compact_mode, has_live_window) = {
+        let mut sess = lock_unpoisoned(&st.alttab_session);
+        let ok = sess.mark_revealed(session_id, monotonic_ms());
+        let rect = sess.overlay_rect_px();
+        let compact = sess.compact_mode();
+        let has_live = sess.items().iter().any(|w| !w.is_minimized);
+        (ok, rect, compact, has_live)
+    };
+    if !revealed_now {
+        return;
+    }
+    let Some(win) = app.get_webview_window("alttab") else {
+        return;
+    };
+    let Some(hwnd) = win_hwnd(&win) else {
+        return;
+    };
+    {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        let _ = coord.show_shell_window("alttab");
+        st.sync_overlay_flag(&coord);
+    }
+    let _ = app.emit_to(
+        "alttab",
+        "window-visibility",
+        WindowVisibilityEvent {
+            label: "alttab".to_string(),
+            visible: true,
+        },
+    );
+    let _ = emit_shell_window_state(app, &st, "alttab");
+    win_shell::set_window_visible(hwnd, true, false);
+    if let Some(rect) = rect_opt {
+        if !compact_mode && has_live_window {
+            dwm_thumbs::show_behind(hwnd, rect);
+        } else {
+            dwm_thumbs::hide_and_clear();
+        }
+    }
+    let _ = win.set_focus();
+}
+
 fn handle_alttab_step(
     app: &AppHandle,
     source: HotkeyEventSource,
@@ -4620,22 +4703,19 @@ fn handle_alttab_step(
         return;
     }
 
-    let already_active = {
-        let coord_vis = lock_unpoisoned(&st.coordinator).is_window_visible("alttab");
-        let sess_active = lock_unpoisoned(&st.alttab_session).is_active();
-        coord_vis && sess_active
-    };
+    let already_active = lock_unpoisoned(&st.alttab_session).is_active();
 
     if already_active {
         let payload = lock_unpoisoned(&st.alttab_session).step(reverse);
+        // Pressing a 2nd Tab before the 110ms delay cancels quick-switch waiting and reveals immediately.
+        reveal_alttab_overlay_if_pending(app, payload.session_id);
         let _ = app.emit_to("alttab", "alttab-show", &payload);
         return;
     }
 
-    // Fresh Alt+Tab open: immediately hide Start/Flyout (zero exit animation lag), enumerate MRU
-    // windows with cache-only icons (<= 40ms open budget), size for DPI+TextScale, show `alttab`
-    // topmost and position `alttab-thumbs` directly underneath only when at least one non-minimized
-    // window exists (AD-12).
+    // Fresh Alt+Tab open: keep both `alttab` and `alttab-thumbs` hidden for `ALTTAB_REVEAL_DELAY_MS`
+    // (110ms) while WebView renders & pre-binds live DWM thumbnails in the background (`AD-12`).
+    // Quick switches committed before 110ms focus MRU#2 with zero visual flash!
     if source == HotkeyEventSource::ElevatedHelperRelay {
         win_shell::set_alttab_helper_owns_session(true);
         let _ = st.helper.mark_alttab_relay_active(true);
@@ -4685,11 +4765,6 @@ fn handle_alttab_step(
     };
 
     let latest_theme = st.current_theme_snapshot();
-    {
-        let mut coord = lock_unpoisoned(&st.coordinator);
-        let _ = coord.show_shell_window("alttab");
-        st.sync_overlay_flag(&coord);
-    }
     win_shell::set_window_bounds_atomic(
         hwnd,
         rect.left,
@@ -4699,26 +4774,25 @@ fn handle_alttab_step(
         true,
     );
     set_webview_memory_low(&win, false);
-    let _ = app.emit_to("alttab", "theme-updated", &latest_theme);
-    let _ = app.emit_to(
-        "alttab",
-        "window-visibility",
-        WindowVisibilityEvent {
-            label: "alttab".to_string(),
-            visible: true,
-        },
-    );
-    let _ = emit_shell_window_state(app, &st, "alttab");
-    let _ = app.emit_to("alttab", "alttab-show", &payload);
-
-    win_shell::set_window_visible(hwnd, true, false);
     let has_live_window = payload.items.iter().any(|w| !w.is_minimized);
-    if !settings.compact_mode && has_live_window {
-        dwm_thumbs::show_behind(hwnd, rect);
-    } else {
+    if settings.compact_mode || !has_live_window {
         dwm_thumbs::hide_and_clear();
     }
-    let _ = win.set_focus();
+    let _ = app.emit_to("alttab", "theme-updated", &latest_theme);
+    let _ = app.emit_to("alttab", "alttab-show", &payload);
+
+    let target_session_id = payload.session_id;
+    let h_reveal = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            coordinator::ALTTAB_REVEAL_DELAY_MS,
+        ))
+        .await;
+        let h_main = h_reveal.clone();
+        let _ = h_reveal.run_on_main_thread(move || {
+            reveal_alttab_overlay_if_pending(&h_main, target_session_id);
+        });
+    });
 }
 
 fn handle_alttab_navigate(
@@ -4739,6 +4813,7 @@ fn handle_alttab_navigate(
     }
     let payload = lock_unpoisoned(&st.alttab_session).navigate(direction);
     if let Some(payload) = payload {
+        reveal_alttab_overlay_if_pending(app, payload.session_id);
         let _ = app.emit_to("alttab", "alttab-show", &payload);
     }
 }
@@ -4792,10 +4867,10 @@ fn handle_alttab_commit(
             let always_on_top = lock_unpoisoned(&st.coordinator)
                 .shell_window_state(&own.label)
                 .is_some_and(|s| s.always_on_top);
-            // Synchronous restore (`ShowWindow(SW_RESTORE)`) ensures `get_window_pixel_rect`
+            // Synchronous restore (`ShowWindow(SW_RESTORE)`) ensures `get_desktop_visible_pixel_rect`
             // sees the restored non-iconic bounds immediately before syncing the backdrop.
             win_shell::set_desktop_window_visible(hwnd, true, always_on_top);
-            if let Some(rect) = win_shell::get_window_pixel_rect(hwnd) {
+            if let Some(rect) = win_shell::get_desktop_visible_pixel_rect(hwnd) {
                 backdrop::sync_bounds(&own.label, hwnd, rect);
             }
             backdrop::set_visible(&own.label, true);
@@ -4896,7 +4971,7 @@ async fn sync_alttab_thumbnails(
         return Ok(Vec::new());
     };
     tauri::async_runtime::spawn_blocking(move || {
-        dwm_thumbs::sync_slots(
+        dwm_thumbs::sync_slots_allow_hidden(
             alttab_hwnd,
             expected_epoch,
             viewport_width,
@@ -5482,6 +5557,88 @@ fn get_osd_state(state: State<AppState>) -> Option<OsdPayload> {
     lock_unpoisoned(&state.osd_session).current_visible_payload()
 }
 
+fn handle_start_hotkey_trigger(
+    app: &AppHandle,
+    source: HotkeyEventSource,
+    relay_event_id: Option<u64>,
+) {
+    let st = app.state::<AppState>();
+    let accepted = lock_unpoisoned(&st.coordinator).accept_hotkey_event(
+        source,
+        HotkeyRelayKind::ToggleStart,
+        relay_event_id,
+        monotonic_ms(),
+    );
+    if !accepted {
+        return;
+    }
+    dispatch_coordinator(app, None, |coord| {
+        coord.request_toggle_start(None, monotonic_ms())
+    });
+}
+
+fn handle_osd_volume_step(
+    app: &AppHandle,
+    source: HotkeyEventSource,
+    delta: i32,
+    relay_event_id: Option<u64>,
+) {
+    let st = app.state::<AppState>();
+    let accepted = lock_unpoisoned(&st.coordinator).accept_hotkey_event(
+        source,
+        HotkeyRelayKind::OsdVolumeStep,
+        relay_event_id,
+        monotonic_ms(),
+    );
+    if !accepted {
+        return;
+    }
+    let my_seq = st
+        .osd_volume_step_seq
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            let master = if delta == 0 {
+                audio::toggle_master_mute()?
+            } else {
+                audio::step_master_volume(delta)?
+            };
+            if !master.available {
+                return Ok::<Option<audio::AudioMasterState>, String>(None);
+            }
+            let h_main = h.clone();
+            let lvl = master.master_volume;
+            let is_muted = master.master_muted;
+            let st_ref = h.state::<AppState>();
+            st_ref
+                .osd_last_volume_push_ms
+                .store(monotonic_ms(), Ordering::Release);
+            let _ = h.run_on_main_thread(move || {
+                let st_main = h_main.state::<AppState>();
+                if st_main.osd_volume_step_seq.load(Ordering::Acquire) != my_seq {
+                    return;
+                }
+                if lock_unpoisoned(&st_main.coordinator).active_flyout() != Some(FlyoutKind::Sound)
+                {
+                    trigger_osd_internal(&h_main, build_volume_osd_payload(lvl, is_muted), true);
+                }
+            });
+            let needs_full_mixer = !lock_unpoisoned(&st_ref.coordinator)
+                .audio_mixer_targets()
+                .is_empty();
+            if needs_full_mixer {
+                let audio_st = sample_audio_state_with_icon_sources(&st_ref);
+                emit_audio_state_targeted(&h, &audio_st);
+            }
+            Ok(Some(master))
+        })
+        .await;
+        let _ = res;
+    });
+}
+
 #[tauri::command]
 fn set_osd_settings(
     app: AppHandle,
@@ -5491,6 +5648,13 @@ fn set_osd_settings(
     let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
         config::set_osd_settings(cfg, patch.clone())
     })?;
+    win_shell::set_osd_swallow_volume_keys(updated.osd.enabled && updated.osd.volume);
+    let relay_mask = current_hotkey_and_osd_relay_mask();
+    let helper_clone = Arc::clone(&state.helper);
+    let alttab_active = win_shell::is_alttab_helper_owns_session();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        helper_clone.sync_hotkey_relay(relay_mask, alttab_active);
+    });
     if !updated.osd.enabled {
         let h = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -7995,10 +8159,78 @@ async fn get_window_thumbnail(hwnd: isize) -> Result<Option<String>, String> {
 
 #[tauri::command]
 async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Result<(), String> {
-    let own_desktop = windows_tracker::lookup_own_desktop_window(hwnd);
+    // Clicking any taskbar app while Start Menu, an interactive Flyout, or the Clipboard HUD is
+    // open (or was just dismissed on WM_LBUTTONDOWN of this same click) must focus that app —
+    // NEVER falsely minimize the app underneath!
+    const MODAL_CLICK_DISMISS_GRACE_MS: u64 = 500;
+    let now_ms = monotonic_ms();
+    let shell_modal_blocking_minimize = {
+        let st = app.state::<AppState>();
+        let clip_dismissed_at = st.clipboard_dismissed_at_ms.load(Ordering::Acquire);
+        let clip_just_dismissed =
+            clip_dismissed_at > 0 && now_ms.saturating_sub(clip_dismissed_at) <= MODAL_CLICK_DISMISS_GRACE_MS;
+        let coord = lock_unpoisoned(&st.coordinator);
+        coord.is_start_open()
+            || coord
+                .active_flyout()
+                .is_some_and(|f| f != coordinator::FlyoutKind::Preview)
+            || coord.was_non_preview_modal_dismissed_within(now_ms, MODAL_CLICK_DISMISS_GRACE_MS)
+            || coord.is_window_visible("clipboard")
+            || clip_just_dismissed
+    };
+    let effective_toggle = toggle_minimize && !shell_modal_blocking_minimize;
+
+    if let Some(own) = windows_tracker::lookup_own_desktop_window(hwnd) {
+        // Own-process desktop windows (`explorer`, `task_manager`) live on the main GUI thread:
+        // execute minimize/restore synchronously on the main thread so `ShowWindow(SW_MINIMIZE)`
+        // and `backdrop::set_visible` never race with `ShowWindowAsync`, and same-thread taskbar
+        // clicks minimize the active PrismBar window identically to third-party apps.
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let should_min =
+                windows_tracker::should_minimize_on_taskbar_toggle(hwnd, effective_toggle);
+            if should_min {
+                windows_tracker::clear_last_desktop_foreground_if(hwnd);
+                win_shell::minimize_window(hwnd);
+                backdrop::set_visible(&own.label, false);
+            } else {
+                let (aot, coord_max) = {
+                    let st = h.state::<AppState>();
+                    let coord = lock_unpoisoned(&st.coordinator);
+                    let ws = coord.shell_window_state(&own.label);
+                    (
+                        ws.as_ref().is_some_and(|s| s.always_on_top),
+                        ws.as_ref().is_some_and(|s| s.maximized),
+                    )
+                };
+                win_shell::set_desktop_window_visible(hwnd, true, aot);
+                windows_tracker::record_window_mru(hwnd);
+                let maximized = coord_max || win_shell::is_window_zoomed(hwnd);
+                if let Some(rect) = win_shell::get_desktop_visible_pixel_rect(hwnd) {
+                    let sf = win_shell::monitor_work_area_for_hwnd(hwnd)
+                        .map(|m| {
+                            coordinator::compute_effective_scale(
+                                m.dpi,
+                                win_shell::windows_text_scale_factor(),
+                            )
+                        })
+                        .unwrap_or_else(|| scale_factor(&h));
+                    sync_shell_window_backdrop(&h, &own.label, hwnd, rect, sf, true, maximized);
+                    backdrop::sync_z_order(&own.label, hwnd);
+                } else {
+                    backdrop::set_visible(&own.label, true);
+                    backdrop::sync_z_order(&own.label, hwnd);
+                }
+            }
+            let _ = reevaluate_fullscreen(&h, None);
+            close_start_and_flyout(&h, true, true);
+        });
+        return Ok(());
+    }
+
     tauri::async_runtime::spawn_blocking(move || {
-        windows_tracker::focus_or_toggle_window(hwnd, toggle_minimize);
-        if !toggle_minimize {
+        windows_tracker::focus_or_toggle_window(hwnd, effective_toggle);
+        if !effective_toggle {
             windows_tracker::record_window_mru(hwnd);
         }
     })
@@ -8006,18 +8238,6 @@ async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Res
     .map_err(|e| format!("task join error: {e}"))?;
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Some(own) = own_desktop {
-            let iconic = win_shell::is_window_iconic(hwnd);
-            if iconic {
-                backdrop::set_visible(&own.label, false);
-            } else {
-                if let Some(rect) = win_shell::get_window_pixel_rect(hwnd) {
-                    backdrop::sync_bounds(&own.label, hwnd, rect);
-                }
-                backdrop::set_visible(&own.label, true);
-                backdrop::sync_z_order(&own.label, hwnd);
-            }
-        }
         let _ = reevaluate_fullscreen(&h, None);
         close_start_and_flyout(&h, true, true);
     });
@@ -10074,6 +10294,27 @@ async fn list_directory(
 }
 
 #[tauri::command]
+async fn list_tagged_entries(
+    paths: Vec<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
+    tag_label: Option<String>,
+    show_hidden: Option<bool>,
+) -> Result<file_explorer::DirectoryListing, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::list_entries_by_paths(
+            paths,
+            sort_by.as_deref().unwrap_or("name"),
+            sort_dir.as_deref().unwrap_or("asc"),
+            tag_label.as_deref().unwrap_or("Тег"),
+            show_hidden.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
 async fn get_file_thumbnails(
     paths: Vec<String>,
     size: Option<u32>,
@@ -10088,6 +10329,13 @@ async fn get_file_thumbnails(
 #[tauri::command]
 async fn fs_open_item(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || file_explorer::fs_open_item(&path))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || file_explorer::open_external_url(&url))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -10948,11 +11196,14 @@ pub fn run(hide_native: bool) {
     let initial_hotkeys = initial_cfg.hotkeys.clone();
     let initial_tm_poll_ms = initial_cfg.task_manager.poll_interval_ms;
     let initial_hotkey_mask = win_shell::hotkey_mask_from_settings(&initial_hotkeys);
+    let initial_osd_swallow = initial_cfg.osd.enabled && initial_cfg.osd.volume;
     win_shell::set_keep_native_secondary_taskbar(
         win_shell::secondary_native_taskbar_should_stay_visible(&initial_cfg.secondary_taskbar_mode),
     );
     win_shell::set_hotkey_router_mask(initial_hotkey_mask);
-    let helper_runtime = HelperRuntime::new(elevated_helper::HELPER_VERSION, initial_hotkey_mask);
+    win_shell::set_osd_swallow_volume_keys(initial_osd_swallow);
+    let initial_relay_mask = current_hotkey_and_osd_relay_mask();
+    let helper_runtime = HelperRuntime::new(elevated_helper::HELPER_VERSION, initial_relay_mask);
     let tm_poller = Arc::new(TaskManagerPollerControl::new(initial_tm_poll_ms));
 
     let overlay_open = Arc::new(AtomicBool::new(false));
@@ -11033,9 +11284,11 @@ pub fn run(hide_native: bool) {
         osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
         osd_last_layout: Mutex::new(system_widgets::get_keyboard_layout_with_hwnd()),
         osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
+        osd_volume_step_seq: Arc::new(AtomicU64::new(0)),
         clipboard_prev_fg: Arc::new(AtomicIsize::new(0)),
         clipboard_open_seq: Arc::new(AtomicU64::new(0)),
         clipboard_opened_at_ms: Arc::new(AtomicU64::new(0)),
+        clipboard_dismissed_at_ms: Arc::new(AtomicU64::new(0)),
         clipboard_sent_sig: Mutex::new(None),
     };
     let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
@@ -11265,8 +11518,10 @@ pub fn run(hide_native: bool) {
             get_peripheral_batteries,
             refresh_peripheral_batteries,
             list_directory,
+            list_tagged_entries,
             get_file_thumbnails,
             fs_open_item,
+            open_external_url,
             fs_create_folder,
             fs_create_file,
             fs_rename_item,
@@ -11366,6 +11621,7 @@ pub fn run(hide_native: bool) {
             // Style & subclass all 4 pre-warmed transparent borderless shell windows
             if let Some(tb) = app.get_webview_window("taskbar") {
                 if let Some(hwnd) = win_hwnd(&tb) {
+                    windows_tracker::register_taskbar_chrome_hwnd(hwnd);
                     win_shell::style_overlay_window(hwnd, true);
                     win_shell::install_overlay_borderless_subclass(hwnd);
                     ensure_taskbar_dpi_only_scale(
@@ -11466,6 +11722,7 @@ pub fn run(hide_native: bool) {
 
             if let Some(tb2) = app.get_webview_window("taskbar-secondary") {
                 if let Some(hwnd) = win_hwnd(&tb2) {
+                    windows_tracker::register_taskbar_chrome_hwnd(hwnd);
                     win_shell::style_overlay_window(hwnd, true);
                     win_shell::install_overlay_borderless_subclass(hwnd);
                     if let Some(sec_mon) = win_shell::secondary_monitor_rects().into_iter().next() {
@@ -11499,8 +11756,11 @@ pub fn run(hide_native: bool) {
                 }
                 set_webview_memory_low(&start_win, true);
                 let h_blur = handle.clone();
-                start_win.on_window_event(move |ev| {
-                    if let tauri::WindowEvent::Focused(false) = ev {
+                start_win.on_window_event(move |ev| match ev {
+                    tauri::WindowEvent::Focused(true) => {
+                        windows_tracker::clear_last_desktop_foreground();
+                    }
+                    tauri::WindowEvent::Focused(false) => {
                         let _ = win_shell::refresh_foreground_elevated_state();
                         let moved_to_shell =
                             is_focus_or_cursor_on_shell_surface(&h_blur, true, false);
@@ -11508,6 +11768,7 @@ pub fn run(hide_native: bool) {
                             coord.on_start_focus_lost_ex(monotonic_ms(), moved_to_shell)
                         });
                     }
+                    _ => {}
                 });
             }
 
@@ -11519,8 +11780,20 @@ pub fn run(hide_native: bool) {
                 }
                 set_webview_memory_low(&fly_win, true);
                 let h_blur = handle.clone();
-                fly_win.on_window_event(move |ev| {
-                    if let tauri::WindowEvent::Focused(false) = ev {
+                fly_win.on_window_event(move |ev| match ev {
+                    tauri::WindowEvent::Focused(true) => {
+                        let is_interactive = {
+                            let st = h_blur.state::<AppState>();
+                            let coord = lock_unpoisoned(&st.coordinator);
+                            coord
+                                .active_flyout()
+                                .is_some_and(|f| f != coordinator::FlyoutKind::Preview)
+                        };
+                        if is_interactive {
+                            windows_tracker::clear_last_desktop_foreground();
+                        }
+                    }
+                    tauri::WindowEvent::Focused(false) => {
                         let _ = win_shell::refresh_foreground_elevated_state();
                         let moved_to_taskbar =
                             is_focus_or_cursor_on_shell_surface(&h_blur, false, false);
@@ -11528,6 +11801,7 @@ pub fn run(hide_native: bool) {
                             coord.on_flyout_focus_lost_ex(monotonic_ms(), moved_to_taskbar)
                         });
                     }
+                    _ => {}
                 });
             }
 
@@ -11537,6 +11811,33 @@ pub fn run(hide_native: bool) {
                 let h = h_drag_commit.clone();
                 let _ = h_drag_commit.run_on_main_thread(move || {
                     persist_desktop_window_bounds(&h, label);
+                });
+            });
+            let h_zoom_sync = handle.clone();
+            win_shell::set_desktop_zoom_change_handler(move |label, hwnd, zoomed| {
+                let h = h_zoom_sync.clone();
+                let _ = h_zoom_sync.run_on_main_thread(move || {
+                    if win_shell::is_window_zoomed(hwnd) != zoomed {
+                        return;
+                    }
+                    let st = h.state::<AppState>();
+                    {
+                        let mut coord = lock_unpoisoned(&st.coordinator);
+                        let _ = coord.set_shell_window_maximized(label, zoomed, None);
+                    }
+                    let (_, tokens) = st.current_backdrop_style_and_tokens();
+                    let text_scale = win_shell::windows_text_scale_factor();
+                    let sf = win_shell::monitor_work_area_for_hwnd(hwnd)
+                        .map(|m| coordinator::compute_effective_scale(m.dpi, text_scale))
+                        .unwrap_or_else(|| scale_factor(&h));
+                    let radius = if zoomed {
+                        0.0
+                    } else {
+                        (tokens.radius_chassis_px as f64 * sf) as f32
+                    };
+                    backdrop::update_surface_radius(label, radius);
+                    win_shell::set_desktop_window_corner_preference(hwnd, !zoomed && radius >= 4.0);
+                    let _ = emit_shell_window_state(&h, &st, label);
                 });
             });
 
@@ -11688,9 +11989,7 @@ pub fn run(hide_native: bool) {
                 ShellHookEvent::ToggleStart => {
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
-                        dispatch_coordinator(&h, None, |coord| {
-                            coord.request_toggle_start(None, monotonic_ms())
-                        });
+                        handle_start_hotkey_trigger(&h, HotkeyEventSource::LocalMediumIl, None);
                     });
                 }
                 ShellHookEvent::OpenWinXMenu => {
@@ -11773,6 +12072,12 @@ pub fn run(hide_native: bool) {
                 }
                 ShellHookEvent::LockWorkstation => {
                     win_shell::lock_workstation();
+                }
+                ShellHookEvent::OsdVolumeStep(delta) => {
+                    let h = h_hook.clone();
+                    let _ = h_hook.run_on_main_thread(move || {
+                        handle_osd_volume_step(&h, HotkeyEventSource::LocalMediumIl, delta, None);
+                    });
                 }
                 ShellHookEvent::OsdVolumeKey => {
                     let h = h_hook.clone();
@@ -11944,10 +12249,25 @@ pub fn run(hide_native: bool) {
                     HelperPushEvent::HotkeyRelay { event_id, action } => {
                         let h = h_helper_push.clone();
                         let _ = h_helper_push.run_on_main_thread(move || match action {
+                            HelperRelayAction::ToggleStart => {
+                                handle_start_hotkey_trigger(
+                                    &h,
+                                    HotkeyEventSource::ElevatedHelperRelay,
+                                    Some(event_id),
+                                );
+                            }
                             HelperRelayAction::ToggleTaskManager => {
                                 handle_task_manager_hotkey_trigger(
                                     &h,
                                     HotkeyEventSource::ElevatedHelperRelay,
+                                    Some(event_id),
+                                );
+                            }
+                            HelperRelayAction::OsdVolumeStep { delta } => {
+                                handle_osd_volume_step(
+                                    &h,
+                                    HotkeyEventSource::ElevatedHelperRelay,
+                                    delta,
                                     Some(event_id),
                                 );
                             }
@@ -12549,9 +12869,11 @@ mod integration_tests {
             osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
             osd_last_layout: Mutex::new((0, String::new())),
             osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
+        osd_volume_step_seq: Arc::new(AtomicU64::new(0)),
             clipboard_prev_fg: Arc::new(AtomicIsize::new(0)),
             clipboard_open_seq: Arc::new(AtomicU64::new(0)),
             clipboard_opened_at_ms: Arc::new(AtomicU64::new(0)),
+            clipboard_dismissed_at_ms: Arc::new(AtomicU64::new(0)),
             clipboard_sent_sig: Mutex::new(None),
             icon_cache: Mutex::new(IconCache::default()),
             icon_sources: Mutex::new(HashMap::new()),
@@ -12620,11 +12942,11 @@ mod integration_tests {
         };
         let state = make_test_app_state("dock", 620);
 
-        // Normal desktop: bounds update allowed with initial Dock width 620 (+ 32px transparent margin = 652, 80px height = 16 + 52 + 12)
+        // Normal desktop: bounds update allowed with initial Dock width 620 (+ 32px transparent margin = 652, 83px height = 16 + 58 + 9)
         let initial_bounds = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
-            .expect("bounds should be allowed on normal desktop");
+            .expect("bounds should apply on normal desktop");
         assert_eq!(initial_bounds.width(), 652);
-        assert_eq!(initial_bounds.height(), 80);
+        assert_eq!(initial_bounds.height(), 83);
         assert_eq!(initial_bounds.bottom, 1080);
 
         // Enter fullscreen -> bounds updates must be suppressed (None)
@@ -12644,7 +12966,7 @@ mod integration_tests {
         state.config.lock().unwrap().bar_mode = "edge".to_string();
         assert_eq!(plan_taskbar_bounds_update(&state, mon, 1.0, 1.0), None);
 
-        // Exit fullscreen -> taskbar_visible == Some(true) and bounds reflect latest Edge mode (52px locked height)
+        // Exit fullscreen -> taskbar_visible == Some(true) and bounds reflect latest Edge mode (58px locked height)
         let desktop_snap = win_shell::FullscreenSnapshot {
             notification_state: coordinator::NotificationState::AcceptsNotifications,
             foreground: None,
@@ -12656,14 +12978,14 @@ mod integration_tests {
 
         let restored_edge = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
             .expect("bounds should apply on fullscreen exit");
-        assert_eq!(restored_edge, PixelRect::new(0, 1080 - 52, 1920, 1080));
+        assert_eq!(restored_edge, PixelRect::new(0, 1080 - 58, 1920, 1080));
 
-        // Switch back to dock -> reflects recorded logical width 840 (+ 32 shadow margin = 872, 80px height)
+        // Switch back to dock -> reflects recorded logical width 840 (+ 32 shadow margin = 872, 83px height)
         state.config.lock().unwrap().bar_mode = "dock".to_string();
         let restored_dock = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
             .expect("bounds should apply in dock mode");
         assert_eq!(restored_dock.width(), 872);
-        assert_eq!(restored_dock.height(), 80);
+        assert_eq!(restored_dock.height(), 83);
     }
 
     #[test]
@@ -12784,17 +13106,17 @@ mod integration_tests {
         );
         let restored = plan_taskbar_bounds_update(&state, mon, 1.0, 1.0)
             .expect("bounds should apply on fullscreen exit");
-        // (620 + 32) * 1.5 = 978, height = 80 * 1.5 = 120
+        // (620 + 32) * 1.5 = 978, height = 83 * 1.5 = 125 (124.5 -> 125)
         assert_eq!(restored.width(), 978);
-        assert_eq!(restored.height(), 120);
+        assert_eq!(restored.height(), 125);
 
         // DisplayChanged clears dpi_override so fallback scale_factor applies again
         state.clear_dpi_override();
         assert_eq!(state.current_dpi_override(), None);
         let after_display_change = plan_taskbar_bounds_update(&state, mon, 1.25, 1.0).unwrap();
-        // (620 + 32) * 1.25 = 815, height = 80 * 1.25 = 100
+        // (620 + 32) * 1.25 = 815, height = 83 * 1.25 = 104 (103.75 -> 104)
         assert_eq!(after_display_change.width(), 815);
-        assert_eq!(after_display_change.height(), 100);
+        assert_eq!(after_display_change.height(), 104);
 
         // Narrow monitors (< 16px) and non-finite/non-positive scale factors never invert bounds
         let narrow = win_shell::MonitorRect {
@@ -12818,13 +13140,14 @@ mod integration_tests {
             assert_eq!(edge.height(), 40);
         }
 
-        // Valid HiDPI 200% (sf = 2.0) and 225% (sf = 2.25) on normal monitor -> 52*2=104px, 52*2.25=117px Edge
+        // Valid HiDPI 200% (sf = 2.0) and 225% (sf = 2.25) on normal monitor -> 58*2=116px, 58*2.25=131px Edge
         let hidpi_edge = compute_taskbar_bounds(mon, 2.0, "edge", 620);
-        assert_eq!(hidpi_edge, PixelRect::new(0, 1440 - 104, 2560, 1440));
+        assert_eq!(hidpi_edge, PixelRect::new(0, 1440 - 116, 2560, 1440));
         let hidpi_225_edge = compute_taskbar_bounds(mon, 2.25, "edge", 620);
-        assert_eq!(hidpi_225_edge, PixelRect::new(0, 1440 - 117, 2560, 1440));
+        assert_eq!(hidpi_225_edge, PixelRect::new(0, 1440 - 131, 2560, 1440));
         let hidpi_225_dock = compute_taskbar_bounds(mon, 2.25, "dock", 620);
-        assert_eq!(hidpi_225_dock.height(), 180);
+        // 83 * 2.25 = 186.75 -> 187
+        assert_eq!(hidpi_225_dock.height(), 187);
     }
 
     #[test]
@@ -12849,10 +13172,10 @@ mod integration_tests {
             dpi: 96,
         };
         let state = make_test_app_state("dock", 620);
-        // Taskbar neutralizes TextScaleFactor=1.4 -> stays pure DPI 1.0x: (620 + 32) = 652, height = 80
+        // Taskbar neutralizes TextScaleFactor=1.4 -> stays pure DPI 1.0x: (620 + 32) = 652, height = 83
         let dock_140 = plan_taskbar_bounds_update(&state, mon_1440, 1.0, 1.4).unwrap();
         assert_eq!(dock_140.width(), 652);
-        assert_eq!(dock_140.height(), 80);
+        assert_eq!(dock_140.height(), 83);
 
         // Start bounds at 1.0x on 1920x1080 -> full 1188x728 logical (1140x680 + 24px shadow pad on all 4 sides)
         let mon_1080 = win_shell::MonitorRect {
@@ -12981,14 +13304,14 @@ mod integration_tests {
             dpi: 96,
         };
 
-        // 1. Compact Option A secondary dock width 160 (+ 32 padding = 192px at 1.0x DPI-only, 80px height)
+        // 1. Compact Option A secondary dock width 160 (+ 32 padding = 192px at 1.0x DPI-only, 83px height)
         let dock_compact = compute_secondary_taskbar_bounds(display2, 1.4, "dock", 160);
         assert_eq!(dock_compact.width(), 192);
-        assert_eq!(dock_compact.height(), 80);
+        assert_eq!(dock_compact.height(), 83);
         assert_eq!(dock_compact.left, 3840 + (1440 - 192) / 2);
         assert_eq!(dock_compact.right, dock_compact.left + 192);
         assert_eq!(dock_compact.bottom, 2560);
-        assert_eq!(dock_compact.top, 2560 - 80);
+        assert_eq!(dock_compact.top, 2560 - 83);
 
         // 2. Wide Dock (1600 logical -> 1632px) clamps cleanly to mon.width - 16 = 1424px
         let dock_clamped = compute_secondary_taskbar_bounds(display2, 1.4, "dock", 1600);
@@ -12997,9 +13320,9 @@ mod integration_tests {
         assert_eq!(dock_clamped.right, 5280 - 8);
         assert_eq!(dock_clamped.bottom, 2560);
 
-        // 3. Edge mode fills exact DISPLAY2 width and uses pure DPI 52px locked bar height (NOT 1.4x!)
+        // 3. Edge mode fills exact DISPLAY2 width and uses pure DPI 58px locked bar height (NOT 1.4x!)
         let edge_sec = compute_secondary_taskbar_bounds(display2, 1.4, "edge", 700);
-        assert_eq!(edge_sec, PixelRect::new(3840, 2560 - 52, 5280, 2560));
+        assert_eq!(edge_sec, PixelRect::new(3840, 2560 - 58, 5280, 2560));
 
         // 4. Secondary HiDPI monitor (144 DPI = 1.5x, TextScaleFactor=1.2 ignored!), left-of-primary negative coordinates
         let left_hidpi = win_shell::MonitorRect {
@@ -13012,9 +13335,9 @@ mod integration_tests {
             dpi: 144,
         };
         let left_dock = compute_secondary_taskbar_bounds(left_hidpi, 1.2, "dock", 620);
-        // (620 + 32) * 1.5 = 978; 80 * 1.5 = 120
+        // (620 + 32) * 1.5 = 978; 83 * 1.5 = 124.5 -> 125
         assert_eq!(left_dock.width(), 978);
-        assert_eq!(left_dock.height(), 120);
+        assert_eq!(left_dock.height(), 125);
         assert!(left_dock.left >= -2560 + 8 && left_dock.right <= -8);
         assert_eq!(left_dock.bottom, 1440);
     }
@@ -13909,15 +14232,15 @@ mod integration_tests {
 
         assert_eq!(
             taskbar_backdrop_insets_and_radius("dock", 1.0, &standard),
-            (BackdropInsets::new(16, 16, 16, 12), 14.0)
+            (BackdropInsets::new(16, 16, 16, 9), 16.0)
         );
         assert_eq!(
             taskbar_backdrop_insets_and_radius("dock", 1.0, &sharp),
-            (BackdropInsets::new(16, 16, 16, 12), 10.0)
+            (BackdropInsets::new(16, 16, 16, 9), 10.0)
         );
         assert_eq!(
             taskbar_backdrop_insets_and_radius("dock", 1.0, &soft),
-            (BackdropInsets::new(16, 16, 16, 12), 18.0)
+            (BackdropInsets::new(16, 16, 16, 9), 20.0)
         );
         assert_eq!(
             taskbar_backdrop_insets_and_radius("edge", 1.5, &soft),
@@ -14819,6 +15142,147 @@ mod integration_tests {
         assert!(
             vis_guard_pos < allow_fg_pos && swap_pos < allow_fg_pos && allow_fg_pos < hide_pos,
             "visibility guard, clipboard_prev_fg.swap(0), and focus restore must run before hiding clipboard HUD"
+        );
+    }
+
+    #[test]
+    fn story45_prismbar_2_0_release_verification_security_and_contract_gate() {
+        let tauri_conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json"))
+                .expect("tauri.conf.json must parse as valid JSON");
+        let cap_json: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("capabilities/default.json must parse as valid JSON");
+
+        // 1. AD-1: All 9 shell/suite windows declared and non-resizable
+        let expected_windows = [
+            "taskbar",
+            "taskbar-secondary",
+            "start",
+            "flyout",
+            "explorer",
+            "task_manager",
+            "alttab",
+            "osd",
+            "clipboard",
+        ];
+        let windows = tauri_conf["app"]["windows"]
+            .as_array()
+            .expect("tauri.conf.json app.windows array");
+        assert_eq!(windows.len(), expected_windows.len());
+        for label in expected_windows {
+            let entry = windows
+                .iter()
+                .find(|w| w["label"].as_str() == Some(label))
+                .unwrap_or_else(|| panic!("missing window `{label}` in tauri.conf.json"));
+            assert_eq!(
+                entry["resizable"].as_bool(),
+                Some(false),
+                "window `{label}` must stay resizable: false (AD-1)"
+            );
+        }
+
+        // 2. AD-10 §4: Strict local CSP (no unsafe-eval, no remote origins, exact prismql allowlist)
+        let csp = tauri_conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("app.security.csp string");
+        assert_eq!(
+            csp,
+            "default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'"
+        );
+        assert!(!csp.contains("unsafe-eval"));
+        assert!(!csp.contains("https://"));
+
+        // 3. Capabilities mirror all 9 windows and omit broad shell command execution
+        let cap_windows = cap_json["windows"]
+            .as_array()
+            .expect("capabilities windows array");
+        for label in expected_windows {
+            assert!(
+                cap_windows.iter().any(|v| v.as_str() == Some(label)),
+                "capabilities/default.json must authorize window `{label}`"
+            );
+        }
+        let perms = cap_json["permissions"]
+            .as_array()
+            .expect("capabilities permissions array");
+        for req in [
+            "core:default",
+            "core:event:default",
+            "core:window:default",
+            "core:window:allow-start-dragging",
+            "core:window:allow-set-always-on-top",
+            "core:webview:default",
+            "updater:default",
+        ] {
+            assert!(
+                perms.iter().any(|p| p.as_str() == Some(req)),
+                "capabilities/default.json missing `{req}`"
+            );
+        }
+        assert!(
+            !perms
+                .iter()
+                .filter_map(|p| p.as_str())
+                .any(|p| p.starts_with("shell:")),
+            "capabilities/default.json must not grant shell plugin permissions"
+        );
+
+        // 4. Critical Win11 hook & security invariants (`DeviceEventFilter::Always`, zero WinRing0)
+        let cargo_toml = include_str!("../Cargo.toml").to_ascii_lowercase();
+        assert!(!cargo_toml.contains("winring0"));
+
+        let lib_src = include_str!("lib.rs");
+        let prod_src = lib_src.split("mod integration_tests").next().unwrap_or(lib_src);
+        assert!(prod_src.contains(".device_event_filter(tauri::DeviceEventFilter::Always)"));
+        let handler_block = prod_src
+            .split("tauri::generate_handler![")
+            .nth(1)
+            .and_then(|rest| rest.split("])").next())
+            .expect("tauri::generate_handler![...] block must exist in prod_src");
+        let registered_commands: Vec<&str> = handler_block
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .flat_map(|line| line.split(','))
+            .map(|tok| tok.trim())
+            .filter(|tok| !tok.is_empty())
+            .map(|tok| tok.rsplit("::").next().unwrap_or(tok).trim())
+            .collect();
+        for cmd in [
+            "get_theme_profile",
+            "update_theme_profile",
+            "sync_theme_profile",
+            "list_directory",
+            "quicklook_open",
+            "open_task_manager",
+            "get_task_manager_processes",
+            "get_sensor_layer_status",
+            "install_tier3_sensor",
+            "get_alttab_state",
+            "alttab_commit",
+            "get_osd_state",
+            "trigger_osd_preview",
+            "get_clipboard_hud_state",
+            "paste_clipboard_item",
+        ] {
+            assert!(
+                registered_commands.contains(&cmd),
+                "PrismBar 2.0 release gate requires command `{cmd}` inside tauri::generate_handler!"
+            );
+        }
+
+        // 5. AD-2 recovery path migrated to PrismBar with TestBar read-fallback retained
+        let rec_path = win_shell::recovery_workarea_path();
+        assert!(
+            rec_path.ends_with(std::path::Path::new("PrismBar").join("recovery-workarea.json")),
+            "recovery path must use PrismBar folder, got {:?}",
+            rec_path
+        );
+        let legacy_path = win_shell::legacy_recovery_workarea_path();
+        assert!(
+            legacy_path.ends_with(std::path::Path::new("TestBar").join("recovery-workarea.json")),
+            "legacy fallback path must reference TestBar folder, got {:?}",
+            legacy_path
         );
     }
 }

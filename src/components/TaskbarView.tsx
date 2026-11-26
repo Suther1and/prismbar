@@ -12,11 +12,13 @@ import {
   iconCache,
   ipc,
   isCacheIconKey,
+  isTauri,
   launchNewWindow,
   mergeTaskbarItems,
   normalizeStartStatePayload,
   onEvent,
   openTaskManager,
+  showShellWindow,
   toggleStart,
   type AppWindowGroup,
   type AudioMasterState,
@@ -46,6 +48,7 @@ import {
   computeNextWheelVolume,
   createTaskbarOrderMemory,
   filterGroupsForMonitor,
+  findExistingPinForBarItem,
   formatBatteryPillSummary,
   formatFocusTimerMmSs,
   formatMiniTelemetryLabel,
@@ -58,6 +61,9 @@ import {
   getPreviewHoverDelayMs,
   getTaskbarItemStateClass,
   getTaskbarRootClassName,
+  isObsidianExplorerBarItem,
+  isObsidianTaskManagerBarItem,
+  mergeObsidianExplorerWithPins,
   NETWORK_FLYOUT_HEIGHT,
   NETWORK_FLYOUT_WIDTH,
   parseFocusTimerSnapshot,
@@ -118,6 +124,64 @@ function audioStateToMaster(st: AudioState): AudioMasterState {
 export interface TaskbarViewProps {
   monitorOverride?: TaskbarMonitor;
 }
+
+const ObsidianExplorerPinGlyph: React.FC<{ size?: number }> = ({ size = 30 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 32 32"
+    fill="none"
+    aria-hidden="true"
+  >
+    <rect
+      x="2"
+      y="2"
+      width="28"
+      height="28"
+      rx="7.5"
+      fill="#16171C"
+      stroke="rgba(255, 255, 255, 0.14)"
+      strokeWidth="1"
+    />
+    <path
+      d="M7.5 11.25C7.5 10.0074 8.50736 9 9.75 9H13.45C14.07 9 14.66 9.26 15.08 9.72L16.35 11.1H22.25C23.4926 11.1 24.5 12.1074 24.5 13.35V20.75C24.5 21.9926 23.4926 23 22.25 23H9.75C8.50736 23 7.5 21.9926 7.5 20.75V11.25Z"
+      fill="#D95826"
+    />
+    <path
+      d="M7.5 13.4H24.5V20.75C24.5 21.9926 23.4926 23 22.25 23H9.75C8.50736 23 7.5 21.9926 7.5 20.75V13.4Z"
+      fill="#E56A39"
+    />
+    <rect x="10" y="15.75" width="12" height="1.5" rx="0.75" fill="rgba(16, 17, 22, 0.42)" />
+  </svg>
+);
+
+const ObsidianTaskManagerPinGlyph: React.FC<{ size?: number }> = ({ size = 30 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 32 32"
+    fill="none"
+    aria-hidden="true"
+  >
+    <rect
+      x="2"
+      y="2"
+      width="28"
+      height="28"
+      rx="7.5"
+      fill="#16171C"
+      stroke="rgba(255, 255, 255, 0.14)"
+      strokeWidth="1"
+    />
+    <path
+      d="M7.5 18.2H11.4L13.8 11.4L17.1 21.2L19.9 14.8L21.7 18.2H24.5"
+      stroke="#D95826"
+      strokeWidth="2.15"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
 
 export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => {
   const monitor = useMemo<TaskbarMonitor>(
@@ -324,6 +388,146 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
   }, []);
 
   useEffect(() => {
+    if (
+      typeof window !== 'undefined' &&
+      !isTauri() &&
+      new URLSearchParams(window.location.search).get('mockTaskbar') === '1'
+    ) {
+      setConfig({
+        schemaVersion: 1,
+        revision: 1,
+        barMode: 'dock',
+        secondaryTaskbarMode: 'testbar',
+        autostart: false,
+        hotkeys: { winStart: true, winX: true, winE: true, ctrlShiftEsc: true, altTab: true, winV: true },
+        taskbarPins: [
+          {
+            id: 'tb-explorer',
+            kind: 'app',
+            title: 'Проводник',
+            subtitle: 'Файлы и диски',
+            target: 'C:\\Windows\\explorer.exe',
+            args: null,
+            altAction: 'Новое окно',
+            accentRgb: '217,88,38',
+            iconKey: 'explorer',
+            iconData: null,
+            matchExe: 'explorer.exe',
+            matchAumid: null,
+          },
+          {
+            id: 'tb-browser',
+            kind: 'app',
+            title: 'Браузер',
+            subtitle: 'Интернет',
+            target: 'C:\\Program Files\\Zen Browser\\zen.exe',
+            args: null,
+            altAction: 'Новое окно',
+            accentRgb: '96,165,250',
+            iconKey: 'browser',
+            iconData: null,
+            matchExe: 'zen.exe',
+            matchAumid: null,
+          },
+          {
+            id: 'tb-terminal',
+            kind: 'app',
+            title: 'Терминал',
+            subtitle: 'Консоль',
+            target: 'C:\\Windows\\System32\\wt.exe',
+            args: null,
+            altAction: 'Новое окно',
+            accentRgb: '148,163,184',
+            iconKey: 'terminal',
+            iconData: null,
+            matchExe: 'windowsterminal.exe',
+            matchAumid: null,
+          },
+          {
+            id: 'tb-code',
+            kind: 'app',
+            title: 'Редактор',
+            subtitle: 'Код',
+            target: 'C:\\Program Files\\VSCode\\Code.exe',
+            args: null,
+            altAction: 'Новое окно',
+            accentRgb: '56,189,248',
+            iconKey: 'code',
+            iconData: null,
+            matchExe: 'code.exe',
+            matchAumid: null,
+          },
+        ],
+        spaces: [],
+        personalPins: [],
+        personalLinks: [],
+        workFolders: [],
+        workApps: [],
+        studioPins: [],
+        studioTools: [],
+        gameLaunchers: [],
+        gameCombos: [],
+        customSpaces: [],
+        pinnedClipboard: [],
+      });
+      setGroups([
+        {
+          key: 'prismbar:explorer',
+          name: 'Obsidian Explorer',
+          exePath: 'prismbar:explorer',
+          aumid: null,
+          iconKey: null,
+          iconData: null,
+          isActive: true,
+          windows: [
+            {
+              hwnd: 1001,
+              pid: 4200,
+              title: 'Obsidian Explorer',
+              exePath: 'prismbar:explorer',
+              exeName: 'Obsidian Explorer',
+              aumid: null,
+              isActive: true,
+              isMinimized: false,
+              isTopmost: false,
+              monitor: 'primary',
+            },
+          ],
+        },
+        {
+          key: 'prismbar:task_manager',
+          name: 'Obsidian Task Manager',
+          exePath: 'prismbar:task_manager',
+          aumid: null,
+          iconKey: null,
+          iconData: null,
+          isActive: false,
+          windows: [
+            {
+              hwnd: 1002,
+              pid: 4200,
+              title: 'Obsidian Task Manager',
+              exePath: 'prismbar:task_manager',
+              exeName: 'Obsidian Task Manager',
+              aumid: null,
+              isActive: false,
+              isMinimized: false,
+              isTopmost: false,
+              monitor: 'primary',
+            },
+          ],
+        },
+      ]);
+      setAudioMaster({
+        available: true,
+        masterVolume: 64,
+        masterMuted: false,
+        micMuted: false,
+        defaultDeviceShortName: 'Headset',
+      });
+      return;
+    }
+
     ipc<TestBarConfig>('get_config')
       .then((next) => setConfig((prev) => applyConfigUpdate(prev, next)))
       .catch(() => {});
@@ -722,20 +926,27 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       .catch(() => {});
   }, [groups, visibleGroups, config, isSecondary]);
 
+  const winEEnabled = config?.hotkeys?.winE !== false;
+
   // Merge monitor-appropriate pins (Option A: none on secondary) + monitor-filtered open windows,
   // passing full `groups` on primary so cross-monitor pinned apps (e.g. Spark on Monitor 2) resolve icons & click-to-focus.
   const barItems = useMemo<MergedBarItem[]>(
     () =>
       stabilizeTaskbarItemsOrder(
-        mergeTaskbarItems(
-          selectTaskbarPinsForMonitor(config?.taskbarPins, monitor),
+        mergeObsidianExplorerWithPins(
+          mergeTaskbarItems(
+            selectTaskbarPinsForMonitor(config?.taskbarPins, monitor),
+            visibleGroups,
+            iconMap,
+            !isSecondary ? groups : undefined,
+          ),
           visibleGroups,
-          iconMap,
           !isSecondary ? groups : undefined,
+          winEEnabled,
         ),
         orderMemoryRef.current,
       ),
-    [config, visibleGroups, groups, iconMap, monitor, isSecondary, unpinnedOrderRev],
+    [config, visibleGroups, groups, iconMap, monitor, isSecondary, unpinnedOrderRev, winEEnabled],
   );
   barItemsRef.current = barItems;
 
@@ -972,7 +1183,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
     [reducedMotion],
   );
 
-  const handleAppClick = (item: MergedBarItem) => {
+  const handleAppClick = (e: React.MouseEvent<HTMLButtonElement>, item: MergedBarItem) => {
     if (typeof performance !== 'undefined' && performance.now() < suppressClickUntilRef.current) {
       return;
     }
@@ -980,13 +1191,26 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       window.clearTimeout(hoverTimer.current);
       hoverTimer.current = null;
     }
-    const action = resolveTaskbarItemClick(item);
+    const action = resolveTaskbarItemClick(item, {
+      winEEnabled,
+      openNativeWindow: e.shiftKey,
+    });
     if (!action) return;
     if (action.type === 'focus') {
       ipc('focus_window', {
         hwnd: action.hwnd,
         toggleMinimize: action.toggleMinimize,
       }).catch(() => {});
+    } else if (action.type === 'open_obsidian_explorer') {
+      triggerLaunchHop(item.id);
+      showShellWindow('explorer').catch(() => {
+        clearLaunchHop(item.id);
+      });
+    } else if (action.type === 'open_obsidian_task_manager') {
+      triggerLaunchHop(item.id);
+      showShellWindow('task_manager').catch(() => {
+        clearLaunchHop(item.id);
+      });
     } else if (action.target === 'cmd:settings') {
       ipc('open_start_settings').catch(() => {});
     } else {
@@ -1013,12 +1237,20 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       window.clearTimeout(hoverTimer.current);
       hoverTimer.current = null;
     }
+    if (isObsidianExplorerBarItem(item, winEEnabled)) {
+      showShellWindow('explorer').catch(() => {});
+      return;
+    }
+    if (isObsidianTaskManagerBarItem(item)) {
+      showShellWindow('task_manager').catch(() => {});
+      return;
+    }
     const launchTarget =
       item.target ||
       item.group?.exePath ||
       item.remoteGroup?.exePath ||
       (item.matchAumid ? `shell:AppsFolder\\${item.matchAumid}` : '');
-    if (!launchTarget) return;
+    if (!launchTarget || launchTarget.toLowerCase().startsWith('prismbar:')) return;
     if (launchTarget === 'cmd:settings') {
       ipc('open_start_settings').catch(() => {});
       return;
@@ -1092,7 +1324,12 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       window.clearTimeout(leaveTimer.current);
       leaveTimer.current = null;
     }
-    const req = buildAppContextMenuRequest(item, anchorX(e.currentTarget as HTMLElement), monitor);
+    const existingPrimaryPin =
+      !item.pinned ? findExistingPinForBarItem(item, config?.taskbarPins, winEEnabled) : null;
+    const ctxItem: MergedBarItem = existingPrimaryPin
+      ? { ...item, pinned: true, pinId: existingPrimaryPin.id }
+      : item;
+    const req = buildAppContextMenuRequest(ctxItem, anchorX(e.currentTarget as HTMLElement), monitor);
     ipc('open_flyout', { req }).catch(() => {});
   };
 
@@ -1613,17 +1850,21 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
                   data-bar-pinned={item.pinned ? '1' : '0'}
                   data-pin-id={item.pinned ? item.id : undefined}
                   onPointerDown={(e) => handlePinPointerDown(e, item)}
-                  onClick={() => handleAppClick(item)}
+                  onClick={(e) => handleAppClick(e, item)}
                   onAuxClick={(e) => handleAppAuxClick(e, item)}
                   onContextMenu={(e) => handleAppCtx(e, item)}
                   onMouseEnter={(e) => handleAppHover(item, e.currentTarget)}
                   onMouseLeave={handleAppLeave}
                 >
                   <span className="tb-ic">
-                    {item.iconData ? (
+                    {isObsidianExplorerBarItem(item, winEEnabled) ? (
+                      <ObsidianExplorerPinGlyph size={30} />
+                    ) : isObsidianTaskManagerBarItem(item) ? (
+                      <ObsidianTaskManagerPinGlyph size={30} />
+                    ) : item.iconData ? (
                       <img src={item.iconData} alt="" className="native-ic" draggable={false} />
                     ) : (
-                      <FallbackAppIcon iconKey={item.iconKey} target={item.target} size={26} />
+                      <FallbackAppIcon iconKey={item.iconKey} target={item.target} size={30} />
                     )}
                   </span>
                   <span

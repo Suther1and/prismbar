@@ -81,12 +81,12 @@ describe('Style Studio (Story 1.3) progressive-disclosure UI, live tokens, prese
       expect(html).toContain(`aria-label="${accent}"`);
     }
 
-    // Live 4-module preview: Explorer, flat telemetry strip, Alert + OSD, locked 52px PrismBar dock
+    // Live 4-module preview: Explorer, flat telemetry strip, Alert + OSD, locked 58px PrismBar dock
     expect(html).toContain('Предпросмотр Экосистемы');
     expect(html).toContain('Obsidian Explorer');
     expect(html).toContain('Adobe Premiere Pro · Не отвечает');
-    expect(html).toContain('Панель задач PrismBar 52px');
-    expect(html).toContain('Панель задач всегда 52px');
+    expect(html).toContain('Панель задач PrismBar 58px');
+    expect(html).toContain('Панель задач всегда 58px');
     expect(html).toContain('Применить ко всей экосистеме');
     expect(html).toContain('Экспорт / Импорт');
     expect(html).toContain('Сбросить');
@@ -130,7 +130,7 @@ describe('Style Studio (Story 1.3) progressive-disclosure UI, live tokens, prese
     expect(accentHueFromHex('#d95826')).toBe(17);
     expect(accentHexFromHue(215)).toMatch(/^#[0-9a-f]{6}$/);
 
-    // 3. Base fine-tuning modifies surfaces while clamping dark floor & keeping taskbarHeightPx=52
+    // 3. Base fine-tuning modifies surfaces while clamping dark floor & keeping taskbarHeightPx=58
     const tuned = applyPatchToProfileClient(DEFAULT_THEME_PROFILE, {
       palette: {
         basePreset: 'midnight',
@@ -150,7 +150,7 @@ describe('Style Studio (Story 1.3) progressive-disclosure UI, live tokens, prese
     expect(tuned.resolvedTokens.radiusMdPx).toBe(6);
     expect(tuned.resolvedTokens.rowHeightPx).toBe(30);
     expect(tuned.resolvedTokens.fontScale).toBe(1.15);
-    expect(tuned.resolvedTokens.taskbarHeightPx).toBe(52);
+    expect(tuned.resolvedTokens.taskbarHeightPx).toBe(58);
 
     // 4. Undo reset snapshot restores every modified field atomically
     const preReset = cloneProfileForUndo(tuned);
@@ -225,8 +225,10 @@ describe('Style Studio (Story 1.3) progressive-disclosure UI, live tokens, prese
     if (okJson.ok) {
       expect(okJson.profile.revision).toBe(10);
       expect(okJson.profile.palette.basePreset).toBe('pine');
-      expect(okJson.profile.glass.opacity).toBe(0.55);
+      expect(okJson.profile.glass.opacity).toBe(0.28);
       expect(okJson.profile.resolvedTokens.scrimActive).toBe(true);
+      expect(okJson.profile.resolvedTokens.scrimAlpha).toBeGreaterThanOrEqual(0.22);
+      expect(okJson.profile.resolvedTokens.scrimAlpha).toBeLessThanOrEqual(0.38);
     }
   });
 
@@ -259,10 +261,11 @@ describe('Style Studio (Story 1.3) progressive-disclosure UI, live tokens, prese
     expect(html).not.toContain('Градиенты и фоновая аура');
     expect(html).not.toContain('Подсветка при наведении и от курсора');
 
-    // Anti-slop: zero banned glyphs/emoji, locked 52px dock preview, 6px scrollbars
+    // Anti-slop: zero banned glyphs/emoji, locked 58px dock preview, 6px scrollbars & min={28} opacity floor
     expect(findBannedStartArtifacts(styleStudioSrc)).toEqual([]);
     expect(findBannedStartArtifacts(segmentedSrc)).toEqual([]);
-    expect(styleStudioCssSrc).toContain('height: 52px;');
+    expect(styleStudioCssSrc).toContain('height: 58px;');
+    expect(styleStudioSrc).toContain('min={28}');
     expect(styleStudioCssSrc).toContain('width: 6px;');
     expect(styleStudioCssSrc).not.toContain('radial-gradient(');
 

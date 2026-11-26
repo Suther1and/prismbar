@@ -25,8 +25,10 @@ import type {
   ExplorerSessionConfig,
   ExplorerSessionPatch,
   ExplorerTabSession,
+  ExplorerTagDef,
   FileClipboardState,
   FolderSizeUpdate,
+  FolderSortPref,
   ItemInspectorDetails,
   ItemPropertiesDetails,
   OpenWithApp,
@@ -52,6 +54,7 @@ import {
 export const VIRTUAL_RECENT_URI = 'explorer://recent';
 export const VIRTUAL_TRASH_URI = 'explorer://trash';
 export const VIRTUAL_NETWORK_URI = 'explorer://network';
+export const VIRTUAL_TAG_PREFIX = 'tag:';
 
 export const GRID_TILE_MIN_PX = 92;
 export const GRID_TILE_MAX_PX = 156;
@@ -60,6 +63,19 @@ export const GRID_TILE_STEP_PX = 8;
 export const MAX_CLOSED_TAB_STACK = 24;
 export const MAX_TABS_PER_PANE = 64;
 export const MAX_FAVORITES = 64;
+export const MAX_FOLDER_SORT_PREFS = 250;
+export const MAX_TAG_DEFS = 32;
+export const MAX_FILE_TAGS = 5_000;
+
+export const DEFAULT_EXPLORER_TAGS: readonly ExplorerTagDef[] = [
+  { id: 'red', label: 'Красный', color: '#e05252' },
+  { id: 'orange', label: 'Оранжевый', color: '#d95826' },
+  { id: 'yellow', label: 'Жёлтый', color: '#d9a42b' },
+  { id: 'green', label: 'Зелёный', color: '#2ea06b' },
+  { id: 'blue', label: 'Синий', color: '#38bdf8' },
+  { id: 'purple', label: 'Фиолетовый', color: '#9b7bf7' },
+  { id: 'gray', label: 'Серый', color: '#8b8b9b' },
+];
 
 export const MOCK_DEFAULT_PATH = 'D:\\Projects\\PrismBar';
 export const MOCK_STRESS_10K_PATH = 'D:\\Archive\\Stress10k';
@@ -102,6 +118,10 @@ export interface ExplorerWorkspaceState {
   inspectorOpen: boolean;
   showFolderSizes: boolean;
   favorites: ExplorerFavorite[];
+  favoritesSeeded: boolean;
+  folderSortPrefs: Record<string, FolderSortPref>;
+  tagDefs: ExplorerTagDef[];
+  fileTags: Record<string, string[]>;
   closedTabs: ClosedTabRecord[];
 }
 
@@ -125,22 +145,47 @@ function nextId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${tabIdCounter.toString(36)}`;
 }
 
+export function isTagLocation(path: string | null | undefined): boolean {
+  if (!path) return false;
+  return path.trim().toLowerCase().startsWith(VIRTUAL_TAG_PREFIX);
+}
+
+export function getTagIdFromLocation(path: string | null | undefined): string | null {
+  if (!isTagLocation(path)) return null;
+  const tagId = path!.trim().slice(VIRTUAL_TAG_PREFIX.length).trim().toLowerCase();
+  return tagId || null;
+}
+
+export function makeTagLocation(tagId: string): string {
+  return `${VIRTUAL_TAG_PREFIX}${tagId.trim().toLowerCase()}`;
+}
+
 export function isVirtualLocation(path: string | null | undefined): boolean {
   if (!path) return false;
-  return path.trim().toLowerCase().startsWith('explorer://');
+  const low = path.trim().toLowerCase();
+  return low.startsWith('explorer://') || low.startsWith(VIRTUAL_TAG_PREFIX);
 }
 
 export function normalizeLocationKey(path: string | null | undefined): string {
   const trimmed = path?.trim() ?? '';
   if (!trimmed) return '';
-  if (isVirtualLocation(trimmed)) {
+  if (isTagLocation(trimmed)) {
+    const tagId = getTagIdFromLocation(trimmed);
+    return tagId ? makeTagLocation(tagId) : '';
+  }
+  if (trimmed.toLowerCase().startsWith('explorer://')) {
     return trimmed.toLowerCase().replace(/\/+$/, '');
   }
   return normalizeHistoryPath(trimmed);
 }
 
-export function deriveTabLabel(path: string): string {
+export function deriveTabLabel(path: string, tagDefs?: readonly ExplorerTagDef[]): string {
   const trimmed = path.trim();
+  const tagId = getTagIdFromLocation(trimmed);
+  if (tagId) {
+    const found = (tagDefs ?? DEFAULT_EXPLORER_TAGS).find((t) => t.id === tagId);
+    return found ? `Тег: ${found.label}` : 'Тег';
+  }
   const low = trimmed.toLowerCase().replace(/\/+$/, '');
   if (low === VIRTUAL_RECENT_URI) return 'Недавние';
   if (low === VIRTUAL_TRASH_URI) return 'Корзина';
@@ -190,15 +235,148 @@ function sanitizeSortDir(raw: unknown): ExplorerSortDir {
   return raw === 'desc' ? 'desc' : 'asc';
 }
 
+export function sanitizeFolderSortPrefs(
+  raw: Record<string, FolderSortPref> | null | undefined,
+): Record<string, FolderSortPref> {
+  if (!raw || typeof raw !== 'object') return {};
+  const entries: Array<[string, FolderSortPref]> = [];
+  const seen = new Set<string>();
+  for (const [rawKey, pref] of Object.entries(raw)) {
+    const key = normalizeLocationKey(rawKey);
+    if (!key || seen.has(key) || !pref || typeof pref !== 'object') continue;
+    seen.add(key);
+    entries.push([
+      key,
+      {
+        sortBy: sanitizeSortBy(pref.sortBy),
+        sortDir: sanitizeSortDir(pref.sortDir),
+        updatedAtMs: Number.isFinite(pref.updatedAtMs) ? Number(pref.updatedAtMs) : 0,
+      },
+    ]);
+  }
+  entries.sort((a, b) => (b[1].updatedAtMs ?? 0) - (a[1].updatedAtMs ?? 0));
+  const out: Record<string, FolderSortPref> = {};
+  for (const [k, v] of entries.slice(0, MAX_FOLDER_SORT_PREFS)) {
+    out[k] = v;
+  }
+  return out;
+}
+
+export function resolveFolderSortPref(
+  prefs: Record<string, FolderSortPref> | null | undefined,
+  path: string | null | undefined,
+): { sortBy: ExplorerSortBy; sortDir: ExplorerSortDir } {
+  const key = normalizeLocationKey(path);
+  const found = key && prefs ? prefs[key] : undefined;
+  if (!found) {
+    return { sortBy: 'name', sortDir: 'asc' };
+  }
+  return {
+    sortBy: sanitizeSortBy(found.sortBy),
+    sortDir: sanitizeSortDir(found.sortDir),
+  };
+}
+
+export function upsertFolderSortPref(
+  prefs: Record<string, FolderSortPref>,
+  path: string,
+  sortBy: ExplorerSortBy,
+  sortDir: ExplorerSortDir,
+  nowMs = Date.now(),
+): Record<string, FolderSortPref> {
+  const key = normalizeLocationKey(path);
+  if (!key) return prefs;
+  const next: Record<string, FolderSortPref> = {
+    ...prefs,
+    [key]: {
+      sortBy: sanitizeSortBy(sortBy),
+      sortDir: sanitizeSortDir(sortDir),
+      updatedAtMs: nowMs,
+    },
+  };
+  const keys = Object.keys(next);
+  if (keys.length <= MAX_FOLDER_SORT_PREFS) return next;
+  return sanitizeFolderSortPrefs(next);
+}
+
+export function setTabSortAndPersist(
+  state: ExplorerWorkspaceState,
+  pane: ExplorerPaneId,
+  tabId: string,
+  sortBy: ExplorerSortBy,
+  sortDir: ExplorerSortDir,
+  nowMs = Date.now(),
+): ExplorerWorkspaceState {
+  const cleanSortBy = sanitizeSortBy(sortBy);
+  const cleanSortDir = sanitizeSortDir(sortDir);
+  const targetTab = getPaneState(state, pane).tabs.find((t) => t.id === tabId);
+  const nextWorkspace = updateTabInPane(state, pane, tabId, (tab) =>
+    tab.sortBy === cleanSortBy && tab.sortDir === cleanSortDir
+      ? tab
+      : { ...tab, sortBy: cleanSortBy, sortDir: cleanSortDir },
+  );
+  if (!targetTab?.path) return nextWorkspace;
+  return {
+    ...nextWorkspace,
+    folderSortPrefs: upsertFolderSortPref(
+      nextWorkspace.folderSortPrefs,
+      targetTab.path,
+      cleanSortBy,
+      cleanSortDir,
+      nowMs,
+    ),
+  };
+}
+
+export function sanitizeTagDefs(raw?: readonly ExplorerTagDef[] | null): ExplorerTagDef[] {
+  const out: ExplorerTagDef[] = [];
+  const seen = new Set<string>();
+  for (const item of raw ?? []) {
+    const id = item?.id?.trim().toLowerCase();
+    const label = item?.label?.trim();
+    const color = item?.color?.trim();
+    if (!id || !label || !color || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label, color });
+    if (out.length >= MAX_TAG_DEFS) break;
+  }
+  return out.length > 0 ? out : DEFAULT_EXPLORER_TAGS.map((t) => ({ ...t }));
+}
+
+export function sanitizeFileTags(
+  raw: Record<string, string[]> | null | undefined,
+  validTagIds: ReadonlySet<string>,
+): Record<string, string[]> {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, string[]> = {};
+  let count = 0;
+  for (const [rawPath, tagList] of Object.entries(raw)) {
+    const key = normalizeLocationKey(rawPath);
+    if (!key || !Array.isArray(tagList) || isVirtualLocation(key)) continue;
+    const cleanIds: string[] = [];
+    for (const rawId of tagList) {
+      const id = String(rawId ?? '').trim().toLowerCase();
+      if (!id || !validTagIds.has(id) || cleanIds.includes(id)) continue;
+      cleanIds.push(id);
+    }
+    if (cleanIds.length === 0) continue;
+    out[key] = cleanIds;
+    count += 1;
+    if (count >= MAX_FILE_TAGS) break;
+  }
+  return out;
+}
+
 export function createExplorerTab(
   path: string,
   opts?: Partial<Pick<ExplorerTabState, 'id' | 'viewMode' | 'sortBy' | 'sortDir'>>,
+  tagDefs?: readonly ExplorerTagDef[],
 ): ExplorerTabState {
   const cleanPath = path.trim();
   return {
     id: opts?.id?.trim() || nextId('tab'),
     path: cleanPath,
-    label: deriveTabLabel(cleanPath),
+    label: deriveTabLabel(cleanPath, tagDefs),
     history: createHistoryState(cleanPath),
     viewMode: sanitizeViewMode(opts?.viewMode),
     sortBy: sanitizeSortBy(opts?.sortBy),
@@ -213,6 +391,8 @@ function hydratePane(
   rawPane: ExplorerPaneSession | undefined,
   fallbackPath: string,
   ensureAtLeastOne: boolean,
+  folderSortPrefs: Record<string, FolderSortPref>,
+  tagDefs: readonly ExplorerTagDef[],
 ): ExplorerPaneState {
   const tabs: ExplorerTabState[] = [];
   const seenIds = new Set<string>();
@@ -225,18 +405,29 @@ function hydratePane(
     }
     seenIds.add(id);
     tabs.push(
-      createExplorerTab(cleanPath, {
-        id,
-        viewMode: sanitizeViewMode(raw.viewMode),
-        sortBy: sanitizeSortBy(raw.sortBy),
-        sortDir: sanitizeSortDir(raw.sortDir),
-      }),
+      createExplorerTab(
+        cleanPath,
+        {
+          id,
+          viewMode: sanitizeViewMode(raw.viewMode),
+          sortBy: sanitizeSortBy(raw.sortBy),
+          sortDir: sanitizeSortDir(raw.sortDir),
+        },
+        tagDefs,
+      ),
     );
     if (tabs.length >= MAX_TABS_PER_PANE) break;
   }
 
   if (tabs.length === 0 && ensureAtLeastOne) {
-    tabs.push(createExplorerTab(fallbackPath));
+    const pref = resolveFolderSortPref(folderSortPrefs, fallbackPath);
+    tabs.push(
+      createExplorerTab(
+        fallbackPath,
+        { sortBy: pref.sortBy, sortDir: pref.sortDir },
+        tagDefs,
+      ),
+    );
   }
 
   const wantedActive = rawPane?.activeTabId?.trim() ?? '';
@@ -253,11 +444,17 @@ export function hydrateWorkspaceFromConfig(
 ): ExplorerWorkspaceState {
   const fallbackPath = defaultPath.trim();
   const dualPane = Boolean(configSession?.dualPane);
-  const left = hydratePane(configSession?.leftPane, fallbackPath, true);
+  const folderSortPrefs = sanitizeFolderSortPrefs(configSession?.folderSortPrefs);
+  const tagDefs = sanitizeTagDefs(configSession?.tagDefs);
+  const validTagIds = new Set(tagDefs.map((t) => t.id));
+  const fileTags = sanitizeFileTags(configSession?.fileTags, validTagIds);
+  const left = hydratePane(configSession?.leftPane, fallbackPath, true, folderSortPrefs, tagDefs);
   const right = hydratePane(
     configSession?.rightPane,
     left.tabs[0]?.path ?? fallbackPath,
     dualPane,
+    folderSortPrefs,
+    tagDefs,
   );
   // Dual-pane and Miller Columns are mutually exclusive; sanitize any mixed hydrated config
   const normalizedLeft: ExplorerPaneState = dualPane
@@ -289,10 +486,16 @@ export function hydrateWorkspaceFromConfig(
       id = nextId('fav');
     }
     seenFavIds.add(id);
+    const icon = raw.icon?.trim() || undefined;
+    const color = raw.color?.trim() || undefined;
+    const isFile = Boolean(raw.isFile);
     favorites.push({
       id,
-      label: raw.label?.trim() || deriveTabLabel(cleanPath),
+      label: raw.label?.trim() || deriveTabLabel(cleanPath, tagDefs),
       path: cleanPath,
+      ...(icon ? { icon } : {}),
+      ...(color ? { color } : {}),
+      ...(isFile ? { isFile: true } : {}),
     });
     if (favorites.length >= MAX_FAVORITES) break;
   }
@@ -308,6 +511,10 @@ export function hydrateWorkspaceFromConfig(
     inspectorOpen: Boolean(configSession?.inspectorOpen),
     showFolderSizes: Boolean(configSession?.showFolderSizes),
     favorites,
+    favoritesSeeded: Boolean(configSession?.favoritesSeeded),
+    folderSortPrefs,
+    tagDefs,
+    fileTags,
     closedTabs: [],
   };
 }
@@ -341,7 +548,14 @@ export function serializeWorkspaceToPatch(state: ExplorerWorkspaceState): Explor
       id: f.id,
       label: f.label,
       path: f.path,
+      ...(f.icon ? { icon: f.icon } : {}),
+      ...(f.color ? { color: f.color } : {}),
+      ...(f.isFile ? { isFile: true } : {}),
     })),
+    favoritesSeeded: state.favoritesSeeded,
+    folderSortPrefs: state.folderSortPrefs,
+    tagDefs: state.tagDefs,
+    fileTags: state.fileTags,
   };
 }
 
@@ -383,11 +597,16 @@ export function openNewTab(
     return state;
   }
   const sourceTab = opts?.inheritFromActive !== false ? getActiveTab(state, pane) : undefined;
-  const newTab = createExplorerTab(path, {
-    viewMode: sourceTab?.viewMode ?? 'list',
-    sortBy: sourceTab?.sortBy ?? 'name',
-    sortDir: sourceTab?.sortDir ?? 'asc',
-  });
+  const folderSort = resolveFolderSortPref(state.folderSortPrefs, path);
+  const newTab = createExplorerTab(
+    path,
+    {
+      viewMode: sourceTab?.viewMode ?? 'list',
+      sortBy: folderSort.sortBy,
+      sortDir: folderSort.sortDir,
+    },
+    state.tagDefs,
+  );
   const activate = opts?.activate !== false;
   const nextPane: ExplorerPaneState = {
     tabs: [...currentPane.tabs, newTab],
@@ -579,11 +798,16 @@ export function toggleDualPane(
   let right = state.right;
   if (right.tabs.length === 0) {
     const seedPath = fallbackRightPath?.trim() || activeLeft.path;
-    const rightTab = createExplorerTab(seedPath, {
-      viewMode: activeLeft.viewMode === 'grid' ? 'grid' : 'list',
-      sortBy: activeLeft.sortBy,
-      sortDir: activeLeft.sortDir,
-    });
+    const rightSort = resolveFolderSortPref(state.folderSortPrefs, seedPath);
+    const rightTab = createExplorerTab(
+      seedPath,
+      {
+        viewMode: activeLeft.viewMode === 'grid' ? 'grid' : 'list',
+        sortBy: rightSort.sortBy,
+        sortDir: rightSort.sortDir,
+      },
+      state.tagDefs,
+    );
     right = { tabs: [rightTab], activeTabId: rightTab.id };
   } else {
     right = {
@@ -688,6 +912,7 @@ export function navigateTabInPane(
 ): ExplorerWorkspaceState {
   const clean = nextPath.trim();
   if (!clean) return state;
+  const resolvedSort = resolveFolderSortPref(state.folderSortPrefs, clean);
   return updateTabInPane(state, pane, tabId, (tab) => {
     const history = opts?.nextHistory
       ? opts.nextHistory
@@ -698,8 +923,10 @@ export function navigateTabInPane(
     return {
       ...tab,
       path: clean,
-      label: deriveTabLabel(clean),
+      label: deriveTabLabel(clean, state.tagDefs),
       history,
+      sortBy: resolvedSort.sortBy,
+      sortDir: resolvedSort.sortDir,
       scrollTop: 0,
       selectedPaths: nextSel,
       anchorPath: nextSel[0] ?? null,
@@ -810,10 +1037,83 @@ export function applySelectionClick(
   return { selectedPaths: [clickedPath], anchorPath: clickedPath };
 }
 
+export function defaultFavoriteIconForFile(path: string, category?: string | null): string {
+  const cat = (category ?? '').trim().toLowerCase();
+  if (cat === 'image') return 'image';
+  if (cat === 'video') return 'video';
+  if (cat === 'audio') return 'music';
+  if (cat === 'archive') return 'archive';
+  if (cat === 'code') return 'code';
+  if (cat === 'app' || cat === 'executable') return 'terminal';
+  if (cat === 'document' || cat === 'text') return 'doc';
+
+  const clean = path.trim().replace(/\//g, '\\');
+  const name = clean.split('\\').pop() ?? clean;
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : '';
+  switch (ext) {
+    case 'png':
+    case 'jpg':
+    case 'jpeg':
+    case 'gif':
+    case 'webp':
+    case 'bmp':
+    case 'svg':
+    case 'ico':
+    case 'avif':
+      return 'image';
+    case 'mp4':
+    case 'mkv':
+    case 'webm':
+    case 'mov':
+    case 'avi':
+      return 'video';
+    case 'mp3':
+    case 'wav':
+    case 'flac':
+    case 'ogg':
+    case 'm4a':
+    case 'aac':
+      return 'music';
+    case 'zip':
+    case '7z':
+    case 'rar':
+    case 'tar':
+    case 'gz':
+      return 'archive';
+    case 'ts':
+    case 'tsx':
+    case 'js':
+    case 'jsx':
+    case 'rs':
+    case 'py':
+    case 'go':
+    case 'json':
+    case 'toml':
+    case 'yaml':
+    case 'yml':
+    case 'css':
+    case 'html':
+    case 'xml':
+    case 'sql':
+      return 'code';
+    case 'exe':
+    case 'msi':
+    case 'bat':
+    case 'cmd':
+    case 'ps1':
+    case 'sh':
+      return 'terminal';
+    default:
+      return 'doc';
+  }
+}
+
 export function pinFavorite(
   favorites: readonly ExplorerFavorite[],
   path: string,
   label?: string,
+  opts?: { id?: string; icon?: string | null; color?: string | null; isFile?: boolean },
 ): ExplorerFavorite[] {
   const cleanPath = path.trim();
   if (!cleanPath || favorites.length >= MAX_FAVORITES) return [...favorites];
@@ -821,14 +1121,94 @@ export function pinFavorite(
   if (!key || favorites.some((f) => normalizeLocationKey(f.path) === key)) {
     return [...favorites];
   }
+  const isFile = Boolean(opts?.isFile);
+  const icon = opts?.icon?.trim() || (isFile ? defaultFavoriteIconForFile(cleanPath) : undefined);
+  const color = opts?.color?.trim() || undefined;
   return [
     ...favorites,
     {
-      id: nextId('fav'),
+      id: opts?.id?.trim() || nextId('fav'),
       label: label?.trim() || deriveTabLabel(cleanPath),
       path: cleanPath,
+      ...(icon ? { icon } : {}),
+      ...(color ? { color } : {}),
+      ...(isFile ? { isFile: true } : {}),
     },
   ];
+}
+
+export interface PinFavoriteItemInput {
+  path: string;
+  label?: string;
+  isFile?: boolean;
+  category?: string | null;
+  icon?: string | null;
+  color?: string | null;
+}
+
+export function pinFavoritesAt(
+  favorites: readonly ExplorerFavorite[],
+  items: readonly PinFavoriteItemInput[],
+  insertAt?: { targetId: string; position: 'before' | 'after' } | null,
+): {
+  favorites: ExplorerFavorite[];
+  addedItems: ExplorerFavorite[];
+  addedCount: number;
+  alreadyPinnedCount: number;
+} {
+  const existingKeys = new Set(favorites.map((f) => normalizeLocationKey(f.path)));
+  const toInsert: ExplorerFavorite[] = [];
+  let alreadyPinnedCount = 0;
+
+  for (const item of items) {
+    const cleanPath = item.path?.trim();
+    if (!cleanPath || isVirtualLocation(cleanPath)) continue;
+    const key = normalizeLocationKey(cleanPath);
+    if (!key) continue;
+    if (existingKeys.has(key)) {
+      alreadyPinnedCount += 1;
+      continue;
+    }
+    if (favorites.length + toInsert.length >= MAX_FAVORITES) break;
+    existingKeys.add(key);
+    const isFile = Boolean(item.isFile);
+    const icon =
+      item.icon?.trim() ||
+      (isFile ? defaultFavoriteIconForFile(cleanPath, item.category) : 'folder');
+    const color = item.color?.trim() || undefined;
+    toInsert.push({
+      id: nextId('fav'),
+      label: item.label?.trim() || deriveTabLabel(cleanPath),
+      path: cleanPath,
+      ...(icon ? { icon } : {}),
+      ...(color ? { color } : {}),
+      ...(isFile ? { isFile: true } : {}),
+    });
+  }
+
+  if (toInsert.length === 0) {
+    return { favorites: [...favorites], addedItems: [], addedCount: 0, alreadyPinnedCount };
+  }
+
+  if (insertAt?.targetId) {
+    const idx = favorites.findIndex((f) => f.id === insertAt.targetId);
+    if (idx >= 0) {
+      const pos = insertAt.position === 'after' ? idx + 1 : idx;
+      return {
+        favorites: [...favorites.slice(0, pos), ...toInsert, ...favorites.slice(pos)],
+        addedItems: toInsert,
+        addedCount: toInsert.length,
+        alreadyPinnedCount,
+      };
+    }
+  }
+
+  return {
+    favorites: [...favorites, ...toInsert],
+    addedItems: toInsert,
+    addedCount: toInsert.length,
+    alreadyPinnedCount,
+  };
 }
 
 export function unpinFavorite(
@@ -858,6 +1238,296 @@ export function reorderFavorites(
   if (targetIdx < 0) return [...favorites];
   const insertAt = position === 'after' ? targetIdx + 1 : targetIdx;
   return [...remaining.slice(0, insertAt), moved, ...remaining.slice(insertAt)];
+}
+
+export function defaultFavoriteIconForQuickRootKind(kind?: string | null): string {
+  switch (kind?.toLowerCase()) {
+    case 'recent':
+      return 'clock';
+    case 'desktop':
+      return 'desktop';
+    case 'downloads':
+      return 'download';
+    case 'documents':
+      return 'doc';
+    case 'pictures':
+      return 'image';
+    case 'videos':
+      return 'video';
+    case 'home':
+      return 'home';
+    default:
+      return 'folder';
+  }
+}
+
+export function buildDefaultFavorites(
+  quickRoots: readonly QuickRoot[],
+  existingFavorites: readonly ExplorerFavorite[] = [],
+): ExplorerFavorite[] {
+  const out: ExplorerFavorite[] = [];
+  const seen = new Set<string>();
+  const existingByKey = new Map<string, ExplorerFavorite>();
+  for (const fav of existingFavorites) {
+    const k = normalizeLocationKey(fav.path);
+    if (k && !existingByKey.has(k)) {
+      existingByKey.set(k, fav);
+    }
+  }
+
+  const pushUnique = (item: ExplorerFavorite) => {
+    const k = normalizeLocationKey(item.path);
+    if (!k || seen.has(k) || out.length >= MAX_FAVORITES) return;
+    seen.add(k);
+    const prev = existingByKey.get(k);
+    out.push(prev ? { ...item, id: prev.id, label: prev.label, icon: prev.icon ?? item.icon, color: prev.color ?? item.color } : item);
+  };
+
+  pushUnique({
+    id: 'fav-recent',
+    label: 'Недавние',
+    path: VIRTUAL_RECENT_URI,
+    icon: 'clock',
+  });
+
+  for (const qr of quickRoots) {
+    pushUnique({
+      id: `fav-root-${qr.id}`,
+      label: qr.label,
+      path: qr.path,
+      icon: defaultFavoriteIconForQuickRootKind(qr.kind),
+    });
+  }
+
+  for (const fav of existingFavorites) {
+    pushUnique(fav);
+  }
+  return out;
+}
+
+export function seedUnifiedFavorites(
+  state: ExplorerWorkspaceState,
+  quickRoots: readonly QuickRoot[],
+): ExplorerWorkspaceState {
+  if (state.favoritesSeeded) return state;
+  return {
+    ...state,
+    favorites: buildDefaultFavorites(quickRoots, state.favorites),
+    favoritesSeeded: true,
+  };
+}
+
+export function restoreDefaultFavorites(
+  state: ExplorerWorkspaceState,
+  quickRoots: readonly QuickRoot[],
+): ExplorerWorkspaceState {
+  return {
+    ...state,
+    favorites: buildDefaultFavorites(quickRoots, state.favorites),
+    favoritesSeeded: true,
+  };
+}
+
+export function updateFavoriteStyle(
+  favorites: readonly ExplorerFavorite[],
+  id: string,
+  patch: { icon?: string | null; color?: string | null },
+): ExplorerFavorite[] {
+  return favorites.map((fav) => {
+    if (fav.id !== id) return fav;
+    const nextIcon = patch.icon === undefined ? fav.icon : patch.icon?.trim() || undefined;
+    const nextColor = patch.color === undefined ? fav.color : patch.color?.trim() || undefined;
+    const { icon: _oldI, color: _oldC, ...base } = fav;
+    return {
+      ...base,
+      ...(nextIcon ? { icon: nextIcon } : {}),
+      ...(nextColor ? { color: nextColor } : {}),
+    };
+  });
+}
+
+export function getTagsForPath(
+  fileTags: Record<string, string[]> | null | undefined,
+  path: string | null | undefined,
+): string[] {
+  const key = normalizeLocationKey(path);
+  if (!key || !fileTags) return [];
+  return fileTags[key] ?? [];
+}
+
+export function resolveFolderTagColor(
+  tagIds: readonly string[] | null | undefined,
+  tagDefsMap: ReadonlyMap<string, ExplorerTagDef> | null | undefined,
+): string | undefined {
+  if (!tagIds || tagIds.length === 0 || !tagDefsMap) return undefined;
+  // Most recently applied valid tag drives the folder icon tint so tagging gives immediate visual feedback.
+  for (let i = tagIds.length - 1; i >= 0; i -= 1) {
+    const def = tagDefsMap.get(tagIds[i]);
+    if (def?.color) return def.color;
+  }
+  return undefined;
+}
+
+export function setTagsForPaths(
+  fileTags: Record<string, string[]>,
+  paths: readonly string[],
+  tagId: string,
+  apply: boolean,
+): Record<string, string[]> {
+  const cleanTag = tagId.trim().toLowerCase();
+  if (!cleanTag || paths.length === 0) return fileTags;
+  const next: Record<string, string[]> = { ...fileTags };
+  for (const p of paths) {
+    if (isVirtualLocation(p)) continue;
+    const key = normalizeLocationKey(p);
+    if (!key) continue;
+    const cur = next[key] ?? [];
+    if (apply) {
+      if (!cur.includes(cleanTag)) {
+        next[key] = [...cur, cleanTag];
+      }
+    } else if (cur.includes(cleanTag)) {
+      const filtered = cur.filter((id) => id !== cleanTag);
+      if (filtered.length > 0) {
+        next[key] = filtered;
+      } else {
+        delete next[key];
+      }
+    }
+  }
+  return next;
+}
+
+export function toggleTagForPaths(
+  fileTags: Record<string, string[]>,
+  paths: readonly string[],
+  tagId: string,
+): { fileTags: Record<string, string[]>; applied: boolean } {
+  const realPaths = paths.filter((p) => Boolean(normalizeLocationKey(p)) && !isVirtualLocation(p));
+  if (realPaths.length === 0) return { fileTags, applied: false };
+  const cleanTag = tagId.trim().toLowerCase();
+  const allHave = realPaths.every((p) => getTagsForPath(fileTags, p).includes(cleanTag));
+  const apply = !allHave;
+  return {
+    fileTags: setTagsForPaths(fileTags, realPaths, cleanTag, apply),
+    applied: apply,
+  };
+}
+
+export function rewriteFileTagsForRenames(
+  fileTags: Record<string, string[]>,
+  pairs: ReadonlyArray<{ oldPath: string; newPath: string }>,
+): Record<string, string[]> {
+  if (pairs.length === 0 || Object.keys(fileTags).length === 0) return fileTags;
+  let next: Record<string, string[]> | null = null;
+  for (const { oldPath, newPath } of pairs) {
+    const oldKey = normalizeLocationKey(oldPath);
+    const newKey = normalizeLocationKey(newPath);
+    if (!oldKey || !newKey || oldKey === newKey) continue;
+    const oldPrefix = `${oldKey}\\`;
+    const sourceMap = next ?? fileTags;
+    const updates: Array<[string, string, string[]]> = [];
+    for (const [k, tags] of Object.entries(sourceMap)) {
+      if (k === oldKey) {
+        updates.push([k, newKey, tags]);
+      } else if (k.startsWith(oldPrefix)) {
+        updates.push([k, `${newKey}${k.slice(oldKey.length)}`, tags]);
+      }
+    }
+    if (updates.length > 0) {
+      if (!next) next = { ...fileTags };
+      for (const [fromK] of updates) {
+        delete next[fromK];
+      }
+      for (const [, toK, tags] of updates) {
+        next[toK] = tags;
+      }
+    }
+  }
+  return next ?? fileTags;
+}
+
+export function removeFileTagsForPaths(
+  fileTags: Record<string, string[]>,
+  deletedPaths: readonly string[],
+): Record<string, string[]> {
+  if (deletedPaths.length === 0 || Object.keys(fileTags).length === 0) return fileTags;
+  const deletedKeys = deletedPaths.map((p) => normalizeLocationKey(p)).filter(Boolean);
+  if (deletedKeys.length === 0) return fileTags;
+  let changed = false;
+  const next: Record<string, string[]> = {};
+  for (const [k, tags] of Object.entries(fileTags)) {
+    const isRemoved = deletedKeys.some((dk) => k === dk || k.startsWith(`${dk}\\`));
+    if (isRemoved) {
+      changed = true;
+    } else {
+      next[k] = tags;
+    }
+  }
+  return changed ? next : fileTags;
+}
+
+export function buildTagCountsMap(
+  fileTags: Record<string, string[]> | null | undefined,
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  if (!fileTags) return counts;
+  for (const tags of Object.values(fileTags)) {
+    for (const id of tags) {
+      counts[id] = (counts[id] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+export function getMockTaggedDirectoryListing(
+  tagId: string,
+  fileTags: Record<string, string[]>,
+  opts?: {
+    sortBy?: ExplorerSortBy;
+    sortDir?: ExplorerSortDir;
+    showHidden?: boolean;
+    tagDefs?: readonly ExplorerTagDef[];
+  },
+): DirectoryListing {
+  const cleanId = tagId.trim().toLowerCase();
+  const tagUri = makeTagLocation(cleanId);
+  const tagDef = (opts?.tagDefs ?? DEFAULT_EXPLORER_TAGS).find((t) => t.id === cleanId);
+  const tagLabel = tagDef ? `Тег: ${tagDef.label}` : 'Тег';
+  const sortBy = opts?.sortBy ?? 'name';
+  const sortDir = opts?.sortDir ?? 'asc';
+  const showHidden = opts?.showHidden ?? false;
+  const overlay = ensureMockOverlay();
+
+  const matchingPaths = new Set<string>();
+  for (const [pathKey, tags] of Object.entries(fileTags)) {
+    if (tags.includes(cleanId)) {
+      matchingPaths.add(pathKey);
+    }
+  }
+
+  const found: FileEntry[] = [];
+  const seen = new Set<string>();
+  for (const list of overlay.values()) {
+    for (const entry of list) {
+      const k = normalizeLocationKey(entry.path);
+      if (!matchingPaths.has(k) || seen.has(k)) continue;
+      if (!showHidden && entry.isHidden) continue;
+      seen.add(k);
+      found.push({ ...entry });
+    }
+  }
+
+  const entries = sortMockEntries(found, sortBy, sortDir);
+  return {
+    currentPath: tagUri,
+    parentPath: null,
+    breadcrumbs: [{ name: tagLabel, path: tagUri }],
+    entries,
+    totalCount: entries.length,
+    drives: MOCK_DRIVES,
+    quickRoots: MOCK_QUICK_ROOTS,
+  };
 }
 
 // ======================= DETERMINISTIC BROWSER-PREVIEW MOCK FS =======================
@@ -965,7 +1635,7 @@ const MOCK_FOLDERS: Record<string, FileEntry[]> = {
     mkMockEntry('D:\\Projects\\PrismBar', 'theme.json', { category: 'code', extension: 'json', sizeBytes: 3_840, modifiedMs: MOCK_NOW_MS - 1_200_000 }),
     mkMockEntry('D:\\Projects\\PrismBar', 'obsidian-preview.png', { category: 'image', extension: 'png', sizeBytes: 1_845_200, hasPreview: true, modifiedMs: MOCK_NOW_MS - 2_800_000 }),
     mkMockEntry('D:\\Projects\\PrismBar', 'release-demo.mp4', { category: 'video', extension: 'mp4', sizeBytes: 48_234_496, hasPreview: true, modifiedMs: MOCK_NOW_MS - 86_400_000 }),
-    mkMockEntry('D:\\Projects\\PrismBar', 'PrismBar-2.0-spec.pdf', { category: 'document', extension: 'pdf', sizeBytes: 2_614_000, hasPreview: true, modifiedMs: MOCK_NOW_MS - 95_000_000 }),
+    mkMockEntry('D:\\Projects\\PrismBar', 'PrismBar-2.0-spec.pdf', { category: 'document', extension: 'pdf', sizeBytes: 2_614_000, hasPreview: false, modifiedMs: MOCK_NOW_MS - 95_000_000 }),
     mkMockEntry('D:\\Projects\\PrismBar', 'PrismBar-portable.zip', { category: 'archive', extension: 'zip', sizeBytes: 19_480_100, modifiedMs: MOCK_NOW_MS - 180_000_000 }),
     mkMockEntry('D:\\Projects\\PrismBar', 'PrismBar.exe', { category: 'app', extension: 'exe', sizeBytes: 14_200_000, modifiedMs: MOCK_NOW_MS - 240_000_000 }),
   ],
@@ -1036,7 +1706,7 @@ const MOCK_FOLDERS: Record<string, FileEntry[]> = {
     mkMockEntry('C:\\Users\\Artyom\\Downloads', 'Installers', { isDir: true }),
     mkMockEntry('C:\\Users\\Artyom\\Downloads', 'Manrope-Cyrillic.woff2', { category: 'file', extension: 'woff2', sizeBytes: 94_200, modifiedMs: MOCK_NOW_MS - 700_000 }),
     mkMockEntry('C:\\Users\\Artyom\\Downloads', 'wall-obsidian-4k.webp', { category: 'image', extension: 'webp', sizeBytes: 3_420_000, hasPreview: true, modifiedMs: MOCK_NOW_MS - 3_200_000 }),
-    mkMockEntry('C:\\Users\\Artyom\\Downloads', 'report-q4.pdf', { category: 'document', extension: 'pdf', sizeBytes: 1_240_500, hasPreview: true, modifiedMs: MOCK_NOW_MS - 86_400_000 }),
+    mkMockEntry('C:\\Users\\Artyom\\Downloads', 'report-q4.pdf', { category: 'document', extension: 'pdf', sizeBytes: 1_240_500, hasPreview: false, modifiedMs: MOCK_NOW_MS - 86_400_000 }),
     mkMockEntry('C:\\Users\\Artyom\\Downloads', 'ambient-synth.flac', { category: 'audio', extension: 'flac', sizeBytes: 34_800_000, modifiedMs: MOCK_NOW_MS - 190_000_000 }),
   ],
   'c:\\users\\artyom\\desktop': [
@@ -1202,7 +1872,7 @@ function classifyMockExt(ext: string): { category: string; hasPreview: boolean }
   if (['zip', 'rar', '7z', 'tar', 'gz'].includes(e)) {
     return { category: 'archive', hasPreview: false };
   }
-  if (e === 'pdf') return { category: 'document', hasPreview: true };
+  if (e === 'pdf') return { category: 'document', hasPreview: false };
   if (['txt', 'md', 'doc', 'docx', 'csv', 'rtf'].includes(e)) {
     return { category: 'document', hasPreview: false };
   }
@@ -2275,7 +2945,28 @@ export function mockStartTransfer(
   return jobId;
 }
 
+const MOCK_NOTES_SPRINT_MD = [
+  '# PrismBar 2.0 — QuickLook Verification',
+  '',
+  '> [!NOTE]',
+  '> Быстрый просмотр и инспектор рендерят Markdown по умолчанию, без raw-разметки.',
+  '',
+  '- [x] `Space` открывает 3D-окно просмотра (`<= 60 ms`)',
+  '- [x] `ArrowLeft` / `ArrowRight` листает соседние файлы без закрытия',
+  '- [ ] Проверка `http://prismql.localhost/<token>` на Range `<= 2 MiB`',
+  '',
+  '| Модуль | Режим | Статус |',
+  '| --- | --- | --- |',
+  '| Explorer | Список / Сетка / Колонки | Готово |',
+  '| QuickLook | Markdown / Код / Медиа | Готово |',
+  '',
+  '```json',
+  '{ "protocol": "prismql", "maxTokens": 8, "maxRangeChunk": 2097152 }',
+  '```',
+].join('\n');
+
 const MOCK_TEXT_SNIPPETS: Record<string, string> = {
+  'notes-sprint.md': MOCK_NOTES_SPRINT_MD,
   'explorerview.tsx': [
     "import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';",
     "import { MillerColumnsView } from './MillerColumnsView';",
@@ -2496,9 +3187,11 @@ export function getMockItemInspectorDetails(path: string): ItemInspectorDetails 
   const cachedSha = mockShaCache.get(shaKey) ?? null;
   const snippet =
     MOCK_TEXT_SNIPPETS[entry.name.toLowerCase()] ??
-    (entry.category === 'code' || entry.extension === 'md' || entry.extension === 'txt'
-      ? `// ${entry.name}\n// Architectural Obsidian preview snippet\nexport const modulePath = "${entry.path.replace(/\\/g, '\\\\')}";\n`
-      : null);
+    (entry.extension === 'md' || entry.extension === 'markdown'
+      ? `# ${entry.name.replace(/\.(md|markdown)$/i, '')}\n\n- **Статус:** готово к проверке\n- Быстрый просмотр и инспектор рендерят \`Markdown\` в читаемом виде\n`
+      : entry.category === 'code' || entry.extension === 'txt'
+        ? `// ${entry.name}\n// Architectural Obsidian preview snippet\nexport const modulePath = "${entry.path.replace(/\\/g, '\\\\')}";\n`
+        : null);
   const isBinary = snippet === null;
 
   return {
@@ -3452,17 +4145,7 @@ const MOCK_QUICKLOOK_CODE_SAMPLES: Record<string, string> = {
     '    Ok((start, raw_end.min(start + max_chunk - 1).min(total_len - 1)))',
     '}',
   ].join('\n'),
-  'notes-sprint.md': [
-    '# PrismBar 2.0 — QuickLook Verification',
-    '',
-    '- `Space` toggles floating `680x480px` 3D spring viewer (`<= 60 ms`)',
-    '- `ArrowLeft` / `ArrowRight` cycles neighbors smoothly without closing',
-    '- Token-gated `http://prismql.localhost/<token>` enforces `<= 2 MiB` 206 Range cap',
-    '',
-    '```json',
-    '{ "protocol": "prismql", "maxTokens": 8, "maxRangeChunk": 2097152 }',
-    '```',
-  ].join('\n'),
+  'notes-sprint.md': MOCK_NOTES_SPRINT_MD,
 };
 
 function classifyMockQuickLook(
@@ -3747,4 +4430,215 @@ export function mockQuickLookOpen(path: string): QuickLookSession {
     cachedSha256: cachedSha ? { ...cachedSha, cached: true } : null,
     cachedFolderSize: null,
   };
+}
+
+// ======================== EXPLORER LIST COLUMN RESIZING ========================
+
+export type ExplorerListColumnKey = 'name' | 'date' | 'type' | 'size';
+export type ExplorerListDividerKey = 'name' | 'date' | 'type';
+
+export interface ExplorerListColumnWidths {
+  /** `null` means auto-fill remaining pane width (`minmax(150px, 1fr)`). */
+  name: number | null;
+  date: number;
+  type: number;
+  size: number;
+}
+
+export interface ExplorerRenderedColumnWidths {
+  name: number;
+  date: number;
+  type: number;
+  size: number;
+}
+
+export const EXPLORER_COL_WIDTHS_STORAGE_KEY = 'prismbar:explorer:col-widths:v1';
+
+export const DEFAULT_EXPLORER_COL_WIDTHS: ExplorerListColumnWidths = {
+  name: null,
+  date: 132,
+  type: 118,
+  size: 84,
+};
+
+export const EXPLORER_COL_BOUNDS: Record<ExplorerListColumnKey, { min: number; max: number }> = {
+  name: { min: 130, max: 3200 },
+  date: { min: 92, max: 240 },
+  type: { min: 76, max: 280 },
+  size: { min: 64, max: 180 },
+};
+
+function clampColPx(val: number, col: ExplorerListColumnKey): number {
+  const { min, max } = EXPLORER_COL_BOUNDS[col];
+  return Math.round(Math.max(min, Math.min(max, val)));
+}
+
+export function areExplorerColWidthsEqual(
+  a: ExplorerListColumnWidths,
+  b: ExplorerListColumnWidths,
+): boolean {
+  return a.name === b.name && a.date === b.date && a.type === b.type && a.size === b.size;
+}
+
+export function normalizeExplorerColWidths(raw: unknown): ExplorerListColumnWidths {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_EXPLORER_COL_WIDTHS };
+  }
+  const obj = raw as Record<string, unknown>;
+  const nameRaw = obj.name;
+  const name =
+    typeof nameRaw === 'number' && Number.isFinite(nameRaw)
+      ? clampColPx(nameRaw, 'name')
+      : null;
+  const date =
+    typeof obj.date === 'number' && Number.isFinite(obj.date)
+      ? clampColPx(obj.date, 'date')
+      : DEFAULT_EXPLORER_COL_WIDTHS.date;
+  const type =
+    typeof obj.type === 'number' && Number.isFinite(obj.type)
+      ? clampColPx(obj.type, 'type')
+      : DEFAULT_EXPLORER_COL_WIDTHS.type;
+  const size =
+    typeof obj.size === 'number' && Number.isFinite(obj.size)
+      ? clampColPx(obj.size, 'size')
+      : DEFAULT_EXPLORER_COL_WIDTHS.size;
+  return { name, date, type, size };
+}
+
+export function buildExplorerListGridTemplate(widths: ExplorerListColumnWidths): string {
+  const nameTrack =
+    widths.name === null
+      ? 'minmax(150px, 1fr)'
+      : `minmax(${EXPLORER_COL_BOUNDS.name.min}px, ${clampColPx(widths.name, 'name')}px)`;
+  const dateTrack = `minmax(${EXPLORER_COL_BOUNDS.date.min}px, ${clampColPx(widths.date, 'date')}px)`;
+  const typeTrack = `minmax(${EXPLORER_COL_BOUNDS.type.min}px, ${clampColPx(widths.type, 'type')}px)`;
+  const sizeTrack = `minmax(${EXPLORER_COL_BOUNDS.size.min}px, ${clampColPx(widths.size, 'size')}px)`;
+  return `${nameTrack} ${dateTrack} ${typeTrack} ${sizeTrack}`;
+}
+
+export function resizeExplorerColumn(
+  current: ExplorerListColumnWidths,
+  divider: ExplorerListDividerKey,
+  rendered: ExplorerRenderedColumnWidths,
+  deltaX: number,
+  paneInnerWidthPx?: number,
+): ExplorerListColumnWidths {
+  const dRaw = Math.round(deltaX);
+  const startName = clampColPx(rendered.name, 'name');
+  const startDate = clampColPx(rendered.date, 'date');
+  const startType = clampColPx(rendered.type, 'type');
+  const startSize = clampColPx(rendered.size, 'size');
+  const innerW =
+    typeof paneInnerWidthPx === 'number' && Number.isFinite(paneInnerWidthPx) && paneInnerWidthPx > 0
+      ? Math.floor(paneInnerWidthPx)
+      : null;
+
+  if (divider === 'name') {
+    const maxForPane =
+      innerW !== null
+        ? Math.max(
+            EXPLORER_COL_BOUNDS.name.min,
+            Math.min(EXPLORER_COL_BOUNDS.name.max, innerW - startDate - startType - startSize),
+          )
+        : EXPLORER_COL_BOUNDS.name.max;
+    const rawNext = startName + dRaw;
+    if (innerW !== null && dRaw > 0 && rawNext >= maxForPane - 4) {
+      return { name: null, date: startDate, type: startType, size: startSize };
+    }
+    return {
+      name: Math.max(EXPLORER_COL_BOUNDS.name.min, Math.min(maxForPane, rawNext)),
+      date: startDate,
+      type: startType,
+      size: startSize,
+    };
+  }
+
+  if (divider === 'date') {
+    if (current.name === null) {
+      // Right-anchored auto-fill mode: trade width 1:1 between date and type so divider tracks pointer
+      const minDelta = Math.max(
+        EXPLORER_COL_BOUNDS.date.min - startDate,
+        startType - EXPLORER_COL_BOUNDS.type.max,
+      );
+      const maxDelta = Math.min(
+        EXPLORER_COL_BOUNDS.date.max - startDate,
+        startType - EXPLORER_COL_BOUNDS.type.min,
+      );
+      const d = Math.max(minDelta, Math.min(maxDelta, dRaw));
+      return {
+        name: null,
+        date: startDate + d,
+        type: startType - d,
+        size: startSize,
+      };
+    }
+
+    // Fixed-name (pulled-left) mode: resize date 1:1 into available slack, then trade overflow with type
+    const slack =
+      innerW !== null ? Math.max(0, innerW - (startName + startDate + startType + startSize)) : Number.POSITIVE_INFINITY;
+    if (dRaw <= slack) {
+      const nextDate = clampColPx(startDate + dRaw, 'date');
+      return {
+        name: startName,
+        date: nextDate,
+        type: startType,
+        size: startSize,
+      };
+    }
+    const maxExtraFromType = Math.max(0, startType - EXPLORER_COL_BOUNDS.type.min);
+    const maxDateDelta = Math.min(
+      EXPLORER_COL_BOUNDS.date.max - startDate,
+      slack + maxExtraFromType,
+    );
+    const d = Math.max(0, Math.min(dRaw, maxDateDelta));
+    const overflow = Math.max(0, d - slack);
+    return {
+      name: startName,
+      date: startDate + d,
+      type: startType - overflow,
+      size: startSize,
+    };
+  }
+
+  // divider === 'type' (Тип | Размер): trade 1:1 between type and size in both modes
+  const minDelta = Math.max(
+    EXPLORER_COL_BOUNDS.type.min - startType,
+    startSize - EXPLORER_COL_BOUNDS.size.max,
+  );
+  const maxDelta = Math.min(
+    EXPLORER_COL_BOUNDS.type.max - startType,
+    startSize - EXPLORER_COL_BOUNDS.size.min,
+  );
+  const d = Math.max(minDelta, Math.min(maxDelta, dRaw));
+  return {
+    name: current.name === null ? null : startName,
+    date: startDate,
+    type: startType + d,
+    size: startSize - d,
+  };
+}
+
+export function loadExplorerColWidths(): ExplorerListColumnWidths {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return { ...DEFAULT_EXPLORER_COL_WIDTHS };
+    }
+    const raw = window.localStorage.getItem(EXPLORER_COL_WIDTHS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_EXPLORER_COL_WIDTHS };
+    return normalizeExplorerColWidths(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_EXPLORER_COL_WIDTHS };
+  }
+}
+
+export function saveExplorerColWidths(widths: ExplorerListColumnWidths): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(
+      EXPLORER_COL_WIDTHS_STORAGE_KEY,
+      JSON.stringify(normalizeExplorerColWidths(widths)),
+    );
+  } catch {
+    // Ignore storage quota or restricted-context failures
+  }
 }

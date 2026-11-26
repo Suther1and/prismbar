@@ -31,6 +31,7 @@ import {
   fsTrashItems,
   getFileThumbnails,
   ipc,
+  isTauri,
   listDirectory,
   LruIconCache,
   type DirectoryListing,
@@ -96,7 +97,7 @@ const VIEWPORT_PADDING_PX = 12;
 
 const THUMB_CACHE_MAX = 400;
 const THUMB_BATCH_LIMIT = 40;
-const THUMB_DEBOUNCE_MS = 40;
+const THUMB_DEBOUNCE_MS = 16;
 const FAILED_THUMB_MAX = 800;
 
 const SORT_OPTIONS: ReadonlyArray<{ value: ExplorerSortBy; label: string }> = [
@@ -283,6 +284,8 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
   const failedThumbKeysRef = useRef<Set<string>>(new Set());
   const inFlightThumbKeysRef = useRef<Set<string>>(new Set());
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
+  const [failedThumbKeys, setFailedThumbKeys] = useState<Set<string>>(() => new Set());
+  const tauriEnv = isTauri();
 
   // Refs for lifecycle & stale async guards
   const mountedRef = useRef(true);
@@ -642,17 +645,17 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
     [filteredEntries, activeRange.startIndex, activeRange.endIndex],
   );
 
-  // Lazy debounced (~40ms) batched thumbnail & native shell icon loader
+  // Lazy debounced (~16ms) batched thumbnail & native app icon loader
   useEffect(() => {
     const dirPath = listing?.currentPath;
-    if (!dirPath || visibleEntries.length === 0) return;
+    if (!tauriEnv || !dirPath || visibleEntries.length === 0) return;
 
     const missing: FileEntry[] = [];
     const seenKeys = new Set<string>();
     const cache = thumbLruRef.current;
 
     for (const entry of visibleEntries) {
-      if (isMac && !entry.hasPreview && entry.category !== 'app') {
+      if (entry.isDir || (!entry.hasPreview && entry.category !== 'app')) {
         continue;
       }
       const key = makeThumbCacheKey(entry, thumbSize);
@@ -711,6 +714,7 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
           }
 
           let updatedCount = 0;
+          let failedAdded = false;
           for (const entry of chunk) {
             const key = makeThumbCacheKey(entry, reqSize);
             const uri = batch[entry.path];
@@ -721,19 +725,25 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
               if (failedThumbKeysRef.current.size >= FAILED_THUMB_MAX) {
                 failedThumbKeysRef.current.clear();
               }
-              failedThumbKeysRef.current.add(key);
+              if (!failedThumbKeysRef.current.has(key)) {
+                failedThumbKeysRef.current.add(key);
+                failedAdded = true;
+              }
             }
           }
 
           if (updatedCount > 0 && thumbSizeRef.current === reqSize) {
             setThumbMap(Object.fromEntries(thumbLruRef.current.entries()));
           }
+          if (failedAdded && thumbSizeRef.current === reqSize) {
+            setFailedThumbKeys(new Set(failedThumbKeysRef.current));
+          }
         }
       })();
     }, THUMB_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timerId);
-  }, [listing?.currentPath, visibleEntries, thumbSize]);
+  }, [tauriEnv, listing?.currentPath, visibleEntries, thumbSize]);
 
   const ensureIndexVisible = useCallback(
     (idx: number) => {
@@ -1929,6 +1939,8 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
                                   draggable={false}
                                   decoding="async"
                                 />
+                              ) : tauriEnv && !entry.isDir && entry.hasPreview && !failedThumbKeys.has(thumbKey) ? (
+                                <span className="fx-item-thumb-sm exp-thumb-pending" aria-hidden="true" />
                               ) : (
                                 renderEntryFallbackIcon(entry, 'ic16')
                               )}
@@ -2039,6 +2051,8 @@ export const StartFileExplorer: React.FC<StartFileExplorerProps> = ({
                                   draggable={false}
                                   decoding="async"
                                 />
+                              ) : tauriEnv && !entry.isDir && entry.hasPreview && !failedThumbKeys.has(thumbKey) ? (
+                                <div className="fx-grid-thumb-img exp-thumb-pending" aria-hidden="true" />
                               ) : (
                                 renderEntryFallbackIcon(entry, 'fx-grid-fallback-ic')
                               )}

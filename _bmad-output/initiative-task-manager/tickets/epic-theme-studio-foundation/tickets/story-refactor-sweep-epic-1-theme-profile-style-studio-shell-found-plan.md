@@ -3,7 +3,7 @@ title: 'Refactor sweep — Epic 1 theme profile, Style Studio & shell foundation
 type: 'refactor'
 ticket: '5'
 created: '2026-11-24'
-status: 'built'
+status: done
 baseline_revision: '204243bc885f283f24dac29392b84abc40623927'
 route: 'full'
 route_source: 'auto'

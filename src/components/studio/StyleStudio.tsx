@@ -198,6 +198,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
   const debounceTimerRef = useRef<number | null>(null);
   const patchSeqRef = useRef(0);
   const inFlightCountRef = useRef(0);
+  const bevelManuallyEditedRef = useRef(false);
   const draftRef = useRef<ThemeProfile>(draft);
   draftRef.current = draft;
 
@@ -378,11 +379,13 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
           return;
         }
         commitResolvedProfile(next);
+        bevelManuallyEditedRef.current = false;
         showStudioToast('Пресет стиля применён');
         return;
       }
       const updated = await applyThemePreset(presetId);
       commitResolvedProfile(updated);
+      bevelManuallyEditedRef.current = false;
       showStudioToast('Пресет стиля применён');
     } catch (err) {
       setPresetError(formatIpcError(err));
@@ -493,6 +496,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
 
   const handleResetToDefault = async () => {
     const prevSnapshot = cloneProfileForUndo(draftRef.current);
+    bevelManuallyEditedRef.current = false;
     cancelPendingDebouncedPatch();
     setBusyAction('reset');
     try {
@@ -523,6 +527,8 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
     setBusyAction('undo');
     try {
       const restorePatch = profileToFullPatch(snap);
+      bevelManuallyEditedRef.current =
+        snap.glass.specularBevel > 0.001 && snap.glass.depthPreset !== 'liquid';
       if (!isTauri()) {
         const restored = applyPatchToProfileClient(draftRef.current, restorePatch);
         commitResolvedProfile({
@@ -588,6 +594,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
         const updated = await importThemeProfileJson(jsonText);
         commitResolvedProfile(updated);
       }
+      bevelManuallyEditedRef.current = false;
       setJsonModalOpen(false);
       showStudioToast('Профиль темы импортирован');
     } catch (err) {
@@ -637,6 +644,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
       const updated = await importThemeProfileDialog();
       if (updated) {
         commitResolvedProfile(updated);
+        bevelManuallyEditedRef.current = false;
         setJsonText(JSON.stringify(updated, null, 2));
         setJsonModalOpen(false);
         showStudioToast('Профиль темы импортирован из файла');
@@ -661,6 +669,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
         return;
       }
       commitResolvedProfile(res.profile);
+      bevelManuallyEditedRef.current = false;
       setJsonModalOpen(false);
       showStudioToast('Профиль темы импортирован из файла');
     } catch {
@@ -733,7 +742,10 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
     : pvCanvasBase;
   const pvRailBg = pvOpaque
     ? rt.bgRail
-    : rgbaFromHex(rt.bgRail, Math.min(1, draft.glass.opacity + 0.06));
+    : rgbaFromHex(rt.bgRail, Math.min(0.92, Math.max(0.24, draft.glass.opacity * 0.78 + 0.06)));
+  const pvCardAlpha = Math.min(0.88, Math.max(0.22, draft.glass.opacity * 0.62 + 0.08));
+  const pvSurface1Bg = pvOpaque ? rt.bgSurface1 : rgbaFromHex(rt.bgSurface1, pvCardAlpha);
+  const pvSurface2Bg = pvOpaque ? rt.bgSurface2 : rgbaFromHex(rt.bgSurface2, pvCardAlpha);
   const pvBlurPx = pvOpaque
     ? '0px'
     : draft.glass.backdropMode === 'mica'
@@ -743,10 +755,11 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
   const previewStyle = {
     '--pv-canvas-bg': pvCanvasBg,
     '--pv-rail-bg': pvRailBg,
-    '--pv-surface-1': rt.bgSurface1,
-    '--pv-surface-2': rt.bgSurface2,
+    '--pv-surface-1': pvSurface1Bg,
+    '--pv-surface-2': pvSurface2Bg,
     '--pv-surface-3': rt.bgSurface3,
     '--pv-scrim': rt.surfaceScrim,
+    '--pv-scrim-alpha': String(rt.scrimAlpha),
     '--pv-border-hairline': rt.borderHairline,
     '--pv-border-strong': rt.borderStrong,
     '--pv-accent': rt.accentHex,
@@ -782,22 +795,24 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
 
   const handleSelectGlassDepth = (depth: ThemeDepthPreset) => {
     const meta = GLASS_DEPTH_PRESETS.find((g) => g.value === depth) ?? GLASS_DEPTH_PRESETS[0];
+    const currentGlass = draftRef.current.glass;
     const nextBackdrop: ThemeBackdropMode =
       depth === 'matte'
         ? 'none'
-        : draft.glass.backdropMode !== 'none'
-          ? draft.glass.backdropMode
+        : currentGlass.backdropMode !== 'none'
+          ? currentGlass.backdropMode
           : meta.defaultBackdrop;
-    applyLivePatch(
-      {
-        glass: {
-          depthPreset: depth,
-          opacity: meta.defaultOpacity,
-          backdropMode: nextBackdrop,
-        },
-      },
-      true,
-    );
+    const glassPatch: Partial<ThemeProfile['glass']> = {
+      depthPreset: depth,
+      opacity: meta.defaultOpacity,
+      backdropMode: nextBackdrop,
+    };
+    if (depth === 'liquid' && currentGlass.specularBevel <= 0.001) {
+      glassPatch.specularBevel = 0.6;
+    } else if (depth === 'matte' && !bevelManuallyEditedRef.current) {
+      glassPatch.specularBevel = 0;
+    }
+    applyLivePatch({ glass: glassPatch }, true);
   };
 
   const handleOpacitySlider = (pct: number, commit: boolean) => {
@@ -1260,12 +1275,12 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
               <ObsidianSlider
                 className="ss-studio-slider"
                 ariaLabel="Непрозрачность окон"
-                min={55}
+                min={28}
                 max={100}
                 step={1}
                 wheelStep={2}
                 defaultValue={Math.round(defaultOpacityPctForDepth)}
-                magneticDetents={[70, 100]}
+                magneticDetents={[36, 56, 70, 100]}
                 value={opacityPct}
                 onDragStateChange={handleDragStateChange}
                 onChange={(v) => handleOpacitySlider(v, false)}
@@ -1445,7 +1460,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
           <div className="ss-card" data-studio-group="geometry">
             <div className="ss-card-head">
               <h3 className="ss-card-title">Геометрия и плотность</h3>
-              <span className="ss-card-meta">Панель задач всегда 52px</span>
+              <span className="ss-card-meta">Панель задач всегда 58px</span>
             </div>
 
             <div className="ss-setting-row">
@@ -1623,8 +1638,14 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
                   magneticDetents={[0, 50]}
                   value={Math.round(draft.glass.specularBevel * 100)}
                   onDragStateChange={handleDragStateChange}
-                  onChange={(v) => applyLivePatch({ glass: { specularBevel: v / 100 } }, false)}
-                  onCommit={(v) => applyLivePatch({ glass: { specularBevel: v / 100 } }, true)}
+                  onChange={(v) => {
+                    bevelManuallyEditedRef.current = v > 0;
+                    applyLivePatch({ glass: { specularBevel: v / 100 } }, false);
+                  }}
+                  onCommit={(v) => {
+                    bevelManuallyEditedRef.current = v > 0;
+                    applyLivePatch({ glass: { specularBevel: v / 100 } }, true);
+                  }}
                 />
               </div>
 
@@ -1837,8 +1858,8 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
               </div>
             </div>
 
-            {/* 4. Locked 52px PrismBar Dock */}
-            <div className="ss-pv-dock" aria-label="Панель задач PrismBar 52px">
+            {/* 4. Locked 58px PrismBar Dock */}
+            <div className="ss-pv-dock" aria-label="Панель задач PrismBar 58px">
               <div className="ss-pv-dock-apps">
                 <div className="ss-pv-dock-app active">Студия</div>
                 <div className="ss-pv-dock-app">Explorer</div>

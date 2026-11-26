@@ -3,7 +3,7 @@ title: 'Lock & Port Inspector (files, folders, :ports) + live Obsidian Explorer 
 type: 'feature'
 ticket: '4'
 created: '2026-11-25'
-status: 'built'
+status: done
 baseline_revision: '70b9e05fcfffaa4fab772745cb842675b9499419'
 route: 'full'
 route_source: 'auto'

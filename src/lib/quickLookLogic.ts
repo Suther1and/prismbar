@@ -12,6 +12,25 @@ export const QUICKLOOK_PDF_ZOOM_STEP = 0.25;
 /** Above this character budget, tail lines stay plain so even 2 MiB code files render in < 16 ms. */
 export const QUICKLOOK_HIGHLIGHT_MAX_CHARS = 180_000;
 export const QUICKLOOK_HIGHLIGHT_MAX_LINES = 2_500;
+/** Above this line count, wrapped mode caps DOM nodes cleanly to keep prose previews instant. */
+export const QUICKLOOK_WRAPPED_MAX_LINES = 2_000;
+
+export function shouldDefaultWordWrap(
+  language: string | null | undefined,
+  extension?: string | null,
+): boolean {
+  const lang = (language ?? '').trim().toLowerCase();
+  const ext = (extension ?? '').trim().toLowerCase().replace(/^\./, '');
+  return (
+    lang === 'plaintext' ||
+    lang === 'text' ||
+    lang === 'markdown' ||
+    ext === 'txt' ||
+    ext === 'md' ||
+    ext === 'markdown' ||
+    ext === 'log'
+  );
+}
 
 export type CodeTokenKind =
   | 'plain'

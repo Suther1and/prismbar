@@ -362,6 +362,9 @@ const StartupContextMenu: React.FC<StartupContextMenuProps> = ({
           if (item.kind === 'separator') {
             return <div key={item.id} className="tm-ctx-sep" role="separator" />;
           }
+          if (item.kind !== 'action') {
+            return null;
+          }
           const isDanger = item.tone === 'danger';
           const isHighlighted = highlightIndex === idx;
           return (
