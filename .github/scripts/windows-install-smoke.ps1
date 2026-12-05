@@ -118,6 +118,8 @@ function Enable-OptionalHooks {
     $action = New-ScheduledTaskAction -Execute $exe
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     Register-ScheduledTask -TaskName "PrismBar_Autorun_$env:USERNAME" -Action $action -Trigger $trigger -Force | Out-Null
+    # A fresh account may not have the Run key yet; -Force would wipe an existing one.
+    if (-not (Test-Path $runKey)) { New-Item -Path $runKey | Out-Null }
     New-ItemProperty -Path $runKey -Name 'PrismBar' -Value "`"$exe`"" -Force | Out-Null
 
     $code = Invoke-Bounded $exe @('--register-helper') 90
