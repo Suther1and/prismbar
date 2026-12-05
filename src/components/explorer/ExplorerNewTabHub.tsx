@@ -56,14 +56,24 @@ interface HubJumpCandidate {
   fileEntry?: FileEntry;
 }
 
-function formatGigabytesCompact(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 ГБ';
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1024) {
-    const tb = gb / 1024;
-    return `${tb >= 10 ? Math.round(tb) : tb.toFixed(1)} ТБ`;
-  }
-  return `${gb >= 100 ? Math.round(gb) : gb.toFixed(1)} ГБ`;
+type RecentCategoryFilter = 'all' | 'document' | 'image' | 'code' | 'archive' | 'media';
+
+const RECENT_FILTER_LABELS: Record<RecentCategoryFilter, string> = {
+  all: 'Все',
+  document: 'Документы',
+  image: 'Изображения',
+  code: 'Код',
+  archive: 'Архивы',
+  media: 'Медиа',
+};
+
+function mapFileToRecentFilter(category: FileEntry['category']): RecentCategoryFilter {
+  if (category === 'document') return 'document';
+  if (category === 'image') return 'image';
+  if (category === 'code') return 'code';
+  if (category === 'archive') return 'archive';
+  if (category === 'video' || category === 'audio') return 'media';
+  return 'all';
 }
 
 function formatShortFolderPath(rawPath: string): string {
@@ -117,7 +127,6 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
   favorites,
   tagDefs,
   tagDefsMap,
-  tagCountsMap,
   fileTags,
   onNavigate,
   onOpenFile,
@@ -127,8 +136,9 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
   const jumpInputRef = useRef<HTMLInputElement>(null);
   const [jumpQuery, setJumpQuery] = useState('');
   const [activeJumpIdx, setActiveJumpIdx] = useState(0);
+  const [recentFilter, setRecentFilter] = useState<RecentCategoryFilter>('all');
 
-  // Focus quick-jump input cleanly when hub opens in the active pane (without hijacking modals/inputs)
+  // Focus command omnibar cleanly when hub opens in the active pane (without hijacking modals/inputs)
   useEffect(() => {
     if (!isActivePane || typeof document === 'undefined') return;
     const active = document.activeElement as HTMLElement | null;
@@ -151,7 +161,7 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
         visits: visitedFolders,
         favorites,
         quickRoots,
-        limit: 6,
+        limit: 8,
       }),
     [visitedFolders, favorites, quickRoots],
   );
@@ -161,12 +171,33 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
     [visitedFolders],
   );
 
-  const activeTags = useMemo(
-    () => tagDefs.filter((t) => (tagCountsMap[t.id] ?? 0) > 0),
-    [tagDefs, tagCountsMap],
-  );
+  const availableRecentCategories = useMemo<RecentCategoryFilter[]>(() => {
+    const present = new Set<RecentCategoryFilter>();
+    for (const f of recentFiles) {
+      const cat = mapFileToRecentFilter(f.category);
+      if (cat !== 'all') present.add(cat);
+    }
+    if (present.size < 2) return [];
+    const ordered: RecentCategoryFilter[] = ['all', 'document', 'image', 'code', 'media', 'archive'];
+    return ordered.filter((c) => c === 'all' || present.has(c));
+  }, [recentFiles]);
 
-  const visibleRecentFiles = useMemo(() => recentFiles.slice(0, 6), [recentFiles]);
+  useEffect(() => {
+    if (
+      recentFilter !== 'all' &&
+      !availableRecentCategories.includes(recentFilter)
+    ) {
+      setRecentFilter('all');
+    }
+  }, [recentFilter, availableRecentCategories]);
+
+  const visibleRecentFiles = useMemo(() => {
+    const filtered =
+      recentFilter === 'all'
+        ? recentFiles
+        : recentFiles.filter((f) => mapFileToRecentFilter(f.category) === recentFilter);
+    return filtered.slice(0, 8);
+  }, [recentFiles, recentFilter]);
 
   const jumpResults = useMemo<HubJumpCandidate[]>(() => {
     const q = jumpQuery.trim();
@@ -306,12 +337,8 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
       data-hub-has-history={hasVisitedHistory ? 'true' : 'false'}
     >
       <div className="exp-hub-container">
-        {/* Quick Jump & Path Command Bar */}
-        <section className="exp-hub-hero" aria-label="Быстрый переход">
-          <div className="exp-hub-head">
-            <h2 className="exp-hub-title">Быстрый переход</h2>
-          </div>
-
+        {/* Focused Command Omnibar (Zero Redundant Title, Zero Sidebar Duplication) */}
+        <section className="exp-hub-command" aria-label="Быстрый переход">
           <div className="exp-hub-jump-wrap">
             <div className={`exp-hub-jump-box${jumpQuery.trim() ? ' has-query' : ''}`}>
               <span className="exp-hub-jump-icon" aria-hidden="true">
@@ -321,8 +348,8 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                 ref={jumpInputRef}
                 type="text"
                 className="exp-hub-jump-input"
-                aria-label="Быстрый переход к папке, диску, файлу или тегу"
-                placeholder="Путь к папке, имя, диск или тег…"
+                aria-label="Быстрый переход к папке, пути, диску, файлу или тегу"
+                placeholder="Перейти к папке, вставить путь или найти недавний файл…"
                 value={jumpQuery}
                 onChange={(e) => setJumpQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -404,7 +431,12 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                       >
                         <span className="exp-hub-result-icon" aria-hidden="true">
                           {cand.kind === 'file' && cand.fileEntry
-                            ? renderFileCategoryIcon(cand.fileEntry.category, false, 'ic14')
+                            ? renderFileCategoryIcon(
+                                cand.fileEntry.category,
+                                false,
+                                'ic14',
+                                cand.fileEntry.extension || cand.fileEntry.name,
+                              )
                             : renderExplorerTabIcon(
                                 cand.iconKind ?? 'folder',
                                 'ic14',
@@ -425,17 +457,19 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
           </div>
         </section>
 
-        {/* Continue Working / Quick Start Frecency Grid */}
+        {/* Frequently Visited / Workspace Folders (Clean Architectural 2-Column List, Zero Heavy Boxes) */}
         {suggestions.length > 0 && (
-          <section className="exp-hub-section" aria-label={hasVisitedHistory ? 'Продолжить работу' : 'Быстрый старт'}>
+          <section
+            className="exp-hub-section"
+            aria-label={hasVisitedHistory ? 'Частые папки' : 'Быстрый доступ'}
+          >
             <div className="exp-hub-section-head">
               <h3 className="exp-hub-section-title">
-                {hasVisitedHistory ? 'Продолжить работу' : 'Быстрый старт'}
+                {hasVisitedHistory ? 'Частые папки' : 'Быстрый доступ'}
               </h3>
-              <span className="exp-hub-section-meta exp-mono">{suggestions.length}</span>
             </div>
 
-            <div className="exp-hub-folder-grid">
+            <div className="exp-hub-workspaces">
               {suggestions.map((sug) => {
                 const display = resolveExplorerTabDisplay({
                   path: sug.path,
@@ -450,7 +484,7 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                 return (
                   <div
                     key={normalizeLocationKey(sug.path)}
-                    className={`exp-hub-folder-wrap${display.tagColor ? ' has-tag-color' : ''}`}
+                    className={`exp-hub-ws-item${display.tagColor ? ' has-tag-color' : ''}`}
                     style={
                       display.tagColor
                         ? ({ '--exp-hub-tag': display.tagColor } as React.CSSProperties)
@@ -459,7 +493,7 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                   >
                     <button
                       type="button"
-                      className="exp-hub-folder-card"
+                      className="exp-hub-ws-btn"
                       title={display.tooltip}
                       onClick={(e) => onNavigate(sug.path, e.ctrlKey || e.metaKey)}
                       onMouseDown={(e) => {
@@ -472,7 +506,7 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                         }
                       }}
                     >
-                      <span className="exp-hub-folder-icon" aria-hidden="true">
+                      <span className="exp-hub-ws-icon" aria-hidden="true">
                         {renderExplorerTabIcon(
                           display.iconKind,
                           'ic16',
@@ -480,25 +514,27 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                           display.customIconId,
                         )}
                       </span>
-                      <span className="exp-hub-folder-body">
-                        <span className="exp-hub-folder-name">{display.label}</span>
-                        <span className="exp-hub-folder-path exp-mono">
+                      <span className="exp-hub-ws-text">
+                        <span className="exp-hub-ws-name">
+                          {display.label}
+                          {display.tagColor && (
+                            <span
+                              className="exp-hub-ws-tag-dot"
+                              style={{ background: display.tagColor }}
+                              aria-hidden="true"
+                            />
+                          )}
+                        </span>
+                        <span className="exp-hub-ws-path exp-mono">
                           {formatShortFolderPath(sug.path)}
                         </span>
                       </span>
-                      {display.tagColor && (
-                        <span
-                          className="exp-hub-folder-tag-dot"
-                          style={{ background: display.tagColor }}
-                          aria-hidden="true"
-                        />
-                      )}
                     </button>
 
                     {isVisited && (
                       <button
                         type="button"
-                        className="exp-hub-folder-dismiss"
+                        className="exp-hub-ws-dismiss"
                         aria-label={`Скрыть папку «${display.label}» из истории`}
                         title="Скрыть из истории"
                         onClick={(e) => {
@@ -516,62 +552,86 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
           </section>
         )}
 
-        {/* Two-column Lower Split: Recent Files + Drives */}
-        <div className="exp-hub-lower-grid">
-          <section className="exp-hub-section" aria-label="Недавние файлы">
-            <div className="exp-hub-section-head">
-              <h3 className="exp-hub-section-title">Недавние файлы</h3>
-              {visibleRecentFiles.length > 0 && (
-                <span className="exp-hub-section-meta exp-mono">{visibleRecentFiles.length}</span>
+        {/* Recent Files — Clean Hairline Tabular Rows */}
+        <section className="exp-hub-section" aria-label="Недавние файлы">
+          <div className="exp-hub-section-head">
+            <h3 className="exp-hub-section-title">Недавние файлы</h3>
+
+            <div className="exp-hub-section-controls">
+              {availableRecentCategories.length > 0 && (
+                <div className="exp-hub-filter-pills" role="tablist" aria-label="Фильтр недавних файлов">
+                  {availableRecentCategories.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      role="tab"
+                      aria-selected={recentFilter === cat}
+                      className={`exp-hub-filter-pill${recentFilter === cat ? ' is-active' : ''}`}
+                      onClick={() => setRecentFilter(cat)}
+                    >
+                      {RECENT_FILTER_LABELS[cat]}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {recentFiles.length > 0 && (
+                <button
+                  type="button"
+                  className="exp-hub-more-link"
+                  onClick={(e) => onNavigate(VIRTUAL_RECENT_URI, e.ctrlKey || e.metaKey)}
+                >
+                  Все недавние
+                </button>
               )}
             </div>
+          </div>
 
-            {visibleRecentFiles.length === 0 ? (
-              <div className="exp-hub-empty-card">Нет недавних файлов</div>
-            ) : (
-              <div className="exp-hub-recent-list">
-                {visibleRecentFiles.map((file) => {
-                  const parentName = extractParentName(file.path);
-                  return (
-                    <div key={file.path} className="exp-hub-recent-row">
+          {visibleRecentFiles.length === 0 ? (
+            <div className="exp-hub-empty-line">Нет недавних файлов</div>
+          ) : (
+            <div className="exp-hub-recent-table">
+              {visibleRecentFiles.map((file) => {
+                const parentName = extractParentName(file.path);
+                return (
+                  <div key={file.path} className="exp-hub-recent-row">
+                    <button
+                      type="button"
+                      className="exp-hub-recent-main"
+                      title={file.path}
+                      onClick={(e) => {
+                        if (e.ctrlKey || e.metaKey) {
+                          onRevealFileFolder(file, true);
+                        } else {
+                          onOpenFile(file);
+                        }
+                      }}
+                      onMouseDown={(e) => {
+                        if (e.button === 1) e.preventDefault();
+                      }}
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          onRevealFileFolder(file, true);
+                        }
+                      }}
+                    >
+                      <span className="exp-hub-recent-icon" aria-hidden="true">
+                        {renderFileCategoryIcon(
+                          file.category,
+                          file.isDir,
+                          'ic14',
+                          file.extension || file.name,
+                        )}
+                      </span>
+                      <span className="exp-hub-recent-name">{file.name}</span>
+                    </button>
+
+                    {parentName && (
                       <button
                         type="button"
-                        className="exp-hub-recent-main"
-                        title={file.path}
-                        onClick={(e) => {
-                          if (e.ctrlKey || e.metaKey) {
-                            onRevealFileFolder(file, true);
-                          } else {
-                            onOpenFile(file);
-                          }
-                        }}
-                        onMouseDown={(e) => {
-                          if (e.button === 1) e.preventDefault();
-                        }}
-                        onAuxClick={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            onRevealFileFolder(file, true);
-                          }
-                        }}
-                      >
-                        <span className="exp-hub-recent-icon" aria-hidden="true">
-                          {renderFileCategoryIcon(file.category, file.isDir, 'ic16')}
-                        </span>
-                        <span className="exp-hub-recent-info">
-                          <span className="exp-hub-recent-name">{file.name}</span>
-                          <span className="exp-hub-recent-meta exp-mono">
-                            {parentName ? `${parentName} · ` : ''}
-                            {formatFileSize(file.sizeBytes, file.isDir)}
-                            {file.modifiedMs > 0 ? ` · ${formatFileDate(file.modifiedMs)}` : ''}
-                          </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="exp-hub-recent-reveal"
-                        aria-label={`Показать «${file.name}» в папке`}
-                        title="Показать в папке"
+                        className="exp-hub-recent-parent"
+                        title={`Открыть папку «${parentName}»`}
                         onClick={(e) => onRevealFileFolder(file, e.ctrlKey || e.metaKey)}
                         onMouseDown={(e) => {
                           if (e.button === 1) e.preventDefault();
@@ -583,133 +643,26 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                           }
                         }}
                       >
-                        <FolderSvg className="ic14" />
+                        <FolderSvg className="ic12" />
+                        <span>{parentName}</span>
                       </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                    )}
 
-          <section className="exp-hub-section" aria-label="Диски">
-            <div className="exp-hub-section-head">
-              <h3 className="exp-hub-section-title">Диски</h3>
-              {drives.length > 0 && (
-                <span className="exp-hub-section-meta exp-mono">{drives.length}</span>
-              )}
-            </div>
+                    <span className="exp-hub-recent-size exp-mono">
+                      {formatFileSize(file.sizeBytes, file.isDir)}
+                    </span>
 
-            {drives.length === 0 ? (
-              <div className="exp-hub-empty-card">Загрузка дисков…</div>
-            ) : (
-              <div className="exp-hub-drive-list">
-                {drives.map((drive) => {
-                  const usedBytes = Math.max(0, drive.totalBytes - drive.freeBytes);
-                  const ratio =
-                    drive.totalBytes > 0 ? Math.min(1, Math.max(0, usedBytes / drive.totalBytes)) : 0;
-                  const usedPct = Math.round(ratio * 100);
-                  const levelCls = ratio >= 0.92 ? ' is-danger' : ratio >= 0.8 ? ' is-warn' : '';
-                  const display = resolveExplorerTabDisplay({
-                    path: drive.path,
-                    drives,
-                    tagDefs,
-                    tagDefsMap,
-                    fileTags,
-                  });
-                  return (
-                    <button
-                      key={drive.path}
-                      type="button"
-                      className="exp-hub-drive-card"
-                      title={`${display.tooltip} — свободно ${formatGigabytesCompact(drive.freeBytes)} из ${formatGigabytesCompact(drive.totalBytes)}`}
-                      onClick={(e) => onNavigate(drive.path, e.ctrlKey || e.metaKey)}
-                      onMouseDown={(e) => {
-                        if (e.button === 1) e.preventDefault();
-                      }}
-                      onAuxClick={(e) => {
-                        if (e.button === 1) {
-                          e.preventDefault();
-                          onNavigate(drive.path, true);
-                        }
-                      }}
-                    >
-                      <div className="exp-hub-drive-top">
-                        <span className="exp-hub-drive-title-group">
-                          <span className="exp-hub-drive-icon" aria-hidden="true">
-                            {renderExplorerTabIcon('drive', 'ic14')}
-                          </span>
-                          <span className="exp-hub-drive-name">{display.label}</span>
-                        </span>
-                        <span className="exp-hub-drive-free exp-mono">
-                          {formatGigabytesCompact(drive.freeBytes)} свободно
-                        </span>
-                      </div>
-
-                      <div className="exp-drive-bar" aria-hidden="true">
-                        <div
-                          className={`exp-drive-fill${levelCls}`}
-                          style={{ transform: `scaleX(${ratio.toFixed(4)})` }}
-                        />
-                      </div>
-
-                      <div className="exp-hub-drive-foot exp-mono">
-                        <span>
-                          {formatGigabytesCompact(usedBytes)} / {formatGigabytesCompact(drive.totalBytes)}
-                        </span>
-                        <span>{usedPct}%</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        </div>
-
-        {/* Conditional Active Tag Collections */}
-        {activeTags.length > 0 && (
-          <section className="exp-hub-section" aria-label="Теги и коллекции" data-hub-tags="true">
-            <div className="exp-hub-section-head">
-              <h3 className="exp-hub-section-title">Теги и коллекции</h3>
-              <span className="exp-hub-section-meta exp-mono">{activeTags.length}</span>
-            </div>
-
-            <div className="exp-hub-tag-row">
-              {activeTags.map((tag) => {
-                const count = tagCountsMap[tag.id] ?? 0;
-                const tagUri = makeTagLocation(tag.id);
-                return (
-                  <button
-                    key={tag.id}
-                    type="button"
-                    className="exp-hub-tag-pill"
-                    style={{ '--exp-hub-tag': tag.color } as React.CSSProperties}
-                    title={`Открыть коллекцию «${tag.label}»`}
-                    onClick={(e) => onNavigate(tagUri, e.ctrlKey || e.metaKey)}
-                    onMouseDown={(e) => {
-                      if (e.button === 1) e.preventDefault();
-                    }}
-                    onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        onNavigate(tagUri, true);
-                      }
-                    }}
-                  >
-                    <span
-                      className="exp-hub-tag-dot"
-                      style={{ background: tag.color }}
-                      aria-hidden="true"
-                    />
-                    <span className="exp-hub-tag-name">{tag.label}</span>
-                    <span className="exp-hub-tag-count exp-mono">{count}</span>
-                  </button>
+                    {file.modifiedMs > 0 && (
+                      <span className="exp-hub-recent-date exp-mono">
+                        {formatFileDate(file.modifiedMs)}
+                      </span>
+                    )}
+                  </div>
                 );
               })}
             </div>
-          </section>
-        )}
+          )}
+        </section>
       </div>
     </div>
   );

@@ -10,6 +10,8 @@ pub mod config;
 #[cfg(target_os = "windows")]
 pub mod coordinator;
 #[cfg(target_os = "windows")]
+pub mod default_explorer;
+#[cfg(target_os = "windows")]
 pub mod dwm_thumbs;
 #[cfg(target_os = "windows")]
 pub mod elevated_helper;
@@ -32,6 +34,8 @@ pub mod system_widgets;
 #[cfg(target_os = "windows")]
 pub mod telemetry;
 pub mod theme_profile;
+#[cfg(target_os = "windows")]
+pub mod tray_spy;
 pub mod updater;
 #[cfg(target_os = "windows")]
 pub mod weather;
@@ -398,6 +402,7 @@ pub struct AppState {
     pub lock_scans: Arc<locks_startup::LockScanCoordinator>,
     pub alttab_session: Mutex<AltTabSession>,
     pub osd_session: Mutex<OsdSessionState>,
+    pub osd_monitor_is_primary: Arc<AtomicBool>,
     pub osd_layout_hint_ms: Arc<AtomicU64>,
     pub osd_last_layout: Mutex<(isize, String)>,
     pub osd_last_volume_push_ms: Arc<AtomicU64>,
@@ -407,6 +412,8 @@ pub struct AppState {
     pub clipboard_opened_at_ms: Arc<AtomicU64>,
     pub clipboard_dismissed_at_ms: Arc<AtomicU64>,
     pub clipboard_sent_sig: Mutex<Option<u64>>,
+    pub explorer_handoff_acks: Mutex<HashMap<String, std::sync::mpsc::SyncSender<bool>>>,
+    pub explorer_handoff_seq: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -689,6 +696,9 @@ fn sync_backdrop_for_theme(app: &AppHandle, profile: &ThemeProfile) {
             (tokens.radius_chassis_px as f64 * sf) as f32
         };
         backdrop::update_surface_radius(label, radius);
+        if let Some(hwnd) = hwnd_opt {
+            win_shell::sync_desktop_window_rounded_region(hwnd, radius);
+        }
     }
 
     for label in coordinator::OVERLAY_WINDOW_LABELS {
@@ -751,6 +761,15 @@ fn set_webview_memory_low(win: &WebviewWindow, low: bool) {
                 let _ = core19.SetMemoryUsageTargetLevel(level);
             }
         }
+    });
+}
+
+/// Synchronizes `ICoreWebView2Controller::SetIsVisible` with Win32 `SW_HIDE` / `SW_SHOWNOACTIVATE`
+/// so hidden `osd` and fullscreen-suppressed taskbars stop submitting `msedgewebview2.exe`
+/// DirectComposition visuals into DWM (preventing `DISPLAYSURFACE_REJECTCANDIDATE` over games).
+fn set_webview_controller_visible(win: &WebviewWindow, visible: bool) {
+    let _ = win.with_webview(move |wv| unsafe {
+        let _ = wv.controller().SetIsVisible(visible);
     });
 }
 
@@ -1337,6 +1356,9 @@ fn shutdown_shell_subsystems(app: &AppHandle, wait_helper: bool) {
     system_widgets::stop_brightness_watcher();
     dwm_thumbs::shutdown();
     backdrop::shutdown();
+    default_explorer::stop_open_folder_pipe_server();
+    default_explorer::unregister_default_file_manager();
+    tray_spy::stop_tray_spy();
     win_shell::stop_shell_hook_thread();
     if st.hide_native {
         win_shell::restore_native_taskbar();
@@ -1586,6 +1608,11 @@ fn reevaluate_fullscreen(app: &AppHandle, _hint_entering: Option<bool>) -> Coord
         act
     };
     apply_coordinator_actions(app, &actions, None);
+    reconcile_idle_osd_and_fullscreen_surfaces(
+        app,
+        actions.taskbar_visible.is_none(),
+        actions.secondary_taskbar_visible.is_none(),
+    );
     actions
 }
 
@@ -1841,7 +1868,7 @@ fn position_taskbar_window(app: &AppHandle) {
     apply_webview_bounds(&tb, hwnd, rect.left, rect.top, rect.width(), rect.height());
     let (insets, radius) =
         taskbar_backdrop_insets_and_radius(&input.bar_mode, sf, &input.resolved_tokens);
-    let visible_now = win_shell::get_window_pixel_rect(hwnd).is_some();
+    let visible_now = win_shell::is_window_visible(hwnd);
     backdrop::attach_or_sync(
         "taskbar",
         hwnd,
@@ -1884,7 +1911,7 @@ fn position_secondary_taskbar_window(app: &AppHandle) {
     let rect = compute_secondary_taskbar_bounds(sec_mon, 1.0, &bar_mode, logical_w);
     apply_webview_bounds(&tb2, hwnd, rect.left, rect.top, rect.width(), rect.height());
     let (insets, radius) = taskbar_backdrop_insets_and_radius(&bar_mode, sf, &resolved_tokens);
-    let visible_now = win_shell::get_window_pixel_rect(hwnd).is_some();
+    let visible_now = win_shell::is_window_visible(hwnd);
     backdrop::attach_or_sync(
         "taskbar-secondary",
         hwnd,
@@ -1934,6 +1961,7 @@ fn sync_secondary_taskbar(app: &AppHandle) {
             if !was_visible {
                 set_webview_memory_low(&tb2, false);
             }
+            set_webview_controller_visible(&tb2, true);
             win_shell::set_window_visible(hwnd, true, true);
             let (insets, radius) =
                 taskbar_backdrop_insets_and_radius(&bar_mode, sf, &theme_snapshot.resolved_tokens);
@@ -1979,6 +2007,7 @@ fn sync_secondary_taskbar(app: &AppHandle) {
 
     let was_vis = st.secondary_taskbar_visible.swap(false, Ordering::AcqRel);
     backdrop::set_visible("taskbar-secondary", false);
+    set_webview_controller_visible(&tb2, false);
     win_shell::set_window_visible(hwnd, false, true);
     if was_vis {
         set_webview_memory_low(&tb2, true);
@@ -2592,6 +2621,8 @@ fn apply_coordinator_actions(
             let gen = st.taskbar_anim_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
             if tb_vis {
                 if let Some(tb) = app.get_webview_window("taskbar") {
+                    set_webview_memory_low(&tb, false);
+                    set_webview_controller_visible(&tb, true);
                     if let Some(hwnd) = win_hwnd(&tb) {
                         win_shell::set_window_hit_transparent(hwnd, false);
                         win_shell::set_window_visible(hwnd, true, true);
@@ -2610,6 +2641,8 @@ fn apply_coordinator_actions(
                     TaskbarVisibilityEvent { visible: true, gen },
                 );
             } else {
+                hide_osd_if_on_suppressed_monitor(app);
+                hide_clipboard_if_on_suppressed_monitor(app, true);
                 if let Some(tb) = app.get_webview_window("taskbar") {
                     if let Some(hwnd) = win_hwnd(&tb) {
                         win_shell::set_window_hit_transparent(hwnd, true);
@@ -2623,10 +2656,12 @@ fn apply_coordinator_actions(
                 if tb_hide_ms == 0 {
                     backdrop::set_visible("taskbar", false);
                     if let Some(tb) = app.get_webview_window("taskbar") {
+                        set_webview_controller_visible(&tb, false);
                         if let Some(hwnd) = win_hwnd(&tb) {
                             win_shell::set_window_visible(hwnd, false, true);
                             win_shell::set_window_hit_transparent(hwnd, false);
                         }
+                        set_webview_memory_low(&tb, true);
                     }
                 } else {
                     backdrop::animate_out(
@@ -2650,10 +2685,12 @@ fn apply_coordinator_actions(
                             }
                             backdrop::set_visible("taskbar", false);
                             if let Some(tb) = h.get_webview_window("taskbar") {
+                                set_webview_controller_visible(&tb, false);
                                 if let Some(hwnd) = win_hwnd(&tb) {
                                     win_shell::set_window_visible(hwnd, false, true);
                                     win_shell::set_window_hit_transparent(hwnd, false);
                                 }
+                                set_webview_memory_low(&tb, true);
                             }
                         });
                     });
@@ -2669,6 +2706,8 @@ fn apply_coordinator_actions(
             .wrapping_add(1);
         if sec_vis {
             if let Some(tb2) = app.get_webview_window("taskbar-secondary") {
+                set_webview_memory_low(&tb2, false);
+                set_webview_controller_visible(&tb2, true);
                 if let Some(hwnd) = win_hwnd(&tb2) {
                     win_shell::set_window_hit_transparent(hwnd, false);
                 }
@@ -2688,6 +2727,8 @@ fn apply_coordinator_actions(
                 );
             }
         } else {
+            hide_osd_if_on_suppressed_monitor(app);
+            hide_clipboard_if_on_suppressed_monitor(app, false);
             let was_vis = st.secondary_taskbar_visible.swap(false, Ordering::AcqRel);
             if let Some(tb2) = app.get_webview_window("taskbar-secondary") {
                 if let Some(hwnd) = win_hwnd(&tb2) {
@@ -2702,6 +2743,7 @@ fn apply_coordinator_actions(
             if tb_hide_ms == 0 {
                 backdrop::set_visible("taskbar-secondary", false);
                 if let Some(tb2) = app.get_webview_window("taskbar-secondary") {
+                    set_webview_controller_visible(&tb2, false);
                     if let Some(hwnd) = win_hwnd(&tb2) {
                         win_shell::set_window_visible(hwnd, false, true);
                         win_shell::set_window_hit_transparent(hwnd, false);
@@ -2732,6 +2774,7 @@ fn apply_coordinator_actions(
                         }
                         backdrop::set_visible("taskbar-secondary", false);
                         if let Some(tb2) = h.get_webview_window("taskbar-secondary") {
+                            set_webview_controller_visible(&tb2, false);
                             if let Some(hwnd) = win_hwnd(&tb2) {
                                 win_shell::set_window_visible(hwnd, false, true);
                                 win_shell::set_window_hit_transparent(hwnd, false);
@@ -3371,6 +3414,14 @@ fn emit_media_to_visible_surfaces(app: &AppHandle, st: &MediaState) {
     if sound_vis {
         emit_flyout_media_if_dirty(app, &app_state, st);
     }
+    let taskbar_media_enabled = lock_unpoisoned(&app_state.config)
+        .taskbar_widgets
+        .left_widgets
+        .iter()
+        .any(|id| id == "media");
+    if taskbar_media_enabled {
+        let _ = app.emit_to("taskbar", "media-updated", st);
+    }
 }
 
 // ======================= CONFIG TRANSACTION AUTHORITY =======================
@@ -3646,28 +3697,72 @@ fn consume_pending_handoff(state: State<AppState>, label: String) -> Option<Pend
     lock_unpoisoned(&state.coordinator).consume_pending_handoff(label.trim())
 }
 
+#[tauri::command]
+fn ack_explorer_handoff(state: State<AppState>, request_id: String, ok: bool) {
+    let key = request_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(tx) = lock_unpoisoned(&state.explorer_handoff_acks).remove(key) {
+        let _ = tx.send(ok);
+    }
+}
+
 fn desktop_window_display_name(label: &str) -> &'static str {
-    match label {
-        "explorer" => "Obsidian Explorer",
-        "task_manager" => "Obsidian Task Manager",
-        _ => "PrismBar",
+    if coordinator::is_explorer_window_label(label) {
+        "Obsidian Explorer"
+    } else if label == "task_manager" {
+        "Obsidian Task Manager"
+    } else {
+        "PrismBar"
     }
 }
 
 fn desktop_window_group_key(label: &str) -> &'static str {
-    match label {
-        "explorer" => "prismbar:explorer",
-        "task_manager" => "prismbar:task_manager",
-        _ => "prismbar:window",
+    if coordinator::is_explorer_window_label(label) {
+        "prismbar:explorer"
+    } else if label == "task_manager" {
+        "prismbar:task_manager"
+    } else {
+        "prismbar:window"
     }
 }
 
 fn desktop_window_default_size(label: &str) -> (f64, f64) {
-    match label {
-        "explorer" => (1180.0, 760.0),
-        "task_manager" => (1120.0, 720.0),
-        _ => (980.0, 680.0),
+    if coordinator::is_explorer_window_label(label) {
+        (1180.0, 760.0)
+    } else if label == "task_manager" {
+        (1120.0, 720.0)
+    } else {
+        (980.0, 680.0)
     }
+}
+
+fn emit_to_all_explorer_windows<S: serde::Serialize + Clone>(
+    app: &AppHandle,
+    event: &str,
+    payload: &S,
+) {
+    let _ = app.emit_to("explorer", event, payload);
+    for &lbl in coordinator::SECONDARY_EXPLORER_WINDOW_LABELS {
+        if app.get_webview_window(lbl).is_some() {
+            let _ = app.emit_to(lbl, event, payload);
+        }
+    }
+}
+
+fn resolve_active_explorer_label(app: &AppHandle) -> &'static str {
+    let fg = win_shell::foreground_window_hwnd();
+    if fg != 0 {
+        for &lbl in coordinator::SECONDARY_EXPLORER_WINDOW_LABELS {
+            if let Some(win) = app.get_webview_window(lbl) {
+                if win_hwnd(&win) == Some(fg) {
+                    return lbl;
+                }
+            }
+        }
+    }
+    "explorer"
 }
 
 fn current_monitors_for_host() -> Vec<coordinator::MonitorWorkArea> {
@@ -3773,6 +3868,7 @@ fn sync_shell_window_backdrop(
     };
     if is_desktop {
         win_shell::set_desktop_window_corner_preference(hwnd, !maximized && radius >= 4.0);
+        win_shell::sync_desktop_window_rounded_region(hwnd, radius);
     }
     backdrop::attach_or_sync(label, hwnd, rect, insets, radius, style, visible);
 }
@@ -3803,7 +3899,9 @@ fn emit_shell_window_state(app: &AppHandle, state: &AppState, label: &str) -> Sh
 }
 
 fn persist_desktop_window_bounds(app: &AppHandle, label: &str) {
-    if !coordinator::is_desktop_window_label(label) {
+    if !coordinator::is_desktop_window_label(label)
+        || coordinator::is_secondary_explorer_window_label(label)
+    {
         return;
     }
     let Some(win) = app.get_webview_window(label) else {
@@ -3874,6 +3972,15 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
     if label == "clipboard" {
         return open_clipboard_hud_internal(app);
     }
+    // `osd` is strictly driven by `trigger_osd_internal` with an auto-hide timer and fullscreen
+    // suppression — never show an empty persistent `PrismBar OSD` topmost window via generic show.
+    if label == "osd" {
+        let st = app.state::<AppState>();
+        if !lock_unpoisoned(&st.osd_session).is_visible() {
+            force_hide_osd(app);
+        }
+        return Ok(emit_shell_window_state(app, &st, "osd"));
+    }
     let Some(win) = app.get_webview_window(label) else {
         return Err(format!("Shell window `{label}` is not registered"));
     };
@@ -3921,7 +4028,7 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
                 Some(restore_rect),
             );
         }
-        if label == "explorer" {
+        if coordinator::is_explorer_window_label(label) {
             st.explorer_services.resume();
         } else if label == "task_manager" {
             st.tm_poller.set_active(true);
@@ -3962,7 +4069,7 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
             },
         );
         let ws = emit_shell_window_state(app, &st, label);
-        if label == "task_manager" {
+        if label == "task_manager" || coordinator::is_explorer_window_label(label) {
             win_shell::bring_desktop_window_over_fullscreen(hwnd, saved_aot);
         } else {
             win_shell::set_desktop_window_visible(hwnd, true, saved_aot);
@@ -4035,16 +4142,28 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         *lock_unpoisoned(&st.clipboard_sent_sig) = None;
         let _ = app.emit_to("clipboard", "clipboard-hide", ());
     }
-    {
+    let any_explorer_still_vis = {
         let mut coord = lock_unpoisoned(&st.coordinator);
         if label == "alttab" {
             coord.clear_alttab_step_dedup();
         }
         let _ = coord.hide_shell_window(label);
         st.sync_overlay_flag(&coord);
-    }
-    if label == "explorer" {
-        st.explorer_services.suspend_all();
+        coord.any_explorer_window_visible()
+    };
+    if coordinator::is_explorer_window_label(label) {
+        if !any_explorer_still_vis {
+            st.explorer_services.suspend_all();
+        } else {
+            let services = Arc::clone(&st.explorer_services);
+            let win_lbl = label.to_string();
+            let h = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                services.release_window_services(&win_lbl, move |ev| {
+                    emit_to_all_explorer_windows(&h, "explorer-fs-changed", &ev);
+                });
+            });
+        }
     } else if label == "task_manager" {
         st.tm_poller.set_active(false);
         telemetry::clear_performance_history();
@@ -4076,7 +4195,11 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
         backdrop::set_visible(label, false);
     }
     if let Some(win) = app.get_webview_window(label) {
-        if let Some(hwnd) = win_hwnd(&win) {
+        if label == "osd" {
+            set_webview_controller_visible(&win, false);
+        }
+        let closed_hwnd = win_hwnd(&win);
+        if let Some(hwnd) = closed_hwnd {
             if coordinator::is_desktop_window_label(label) {
                 windows_tracker::clear_last_desktop_foreground_if(hwnd);
                 win_shell::set_desktop_window_visible(hwnd, false, true);
@@ -4084,7 +4207,15 @@ fn hide_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
                 win_shell::set_window_visible(hwnd, false, true);
             }
         }
-        set_webview_memory_low(&win, true);
+        if coordinator::is_secondary_explorer_window_label(label) {
+            if let Some(hwnd) = closed_hwnd {
+                windows_tracker::unregister_own_desktop_window(hwnd);
+            }
+            lock_unpoisoned(&st.coordinator).remove_dynamic_shell_window(label);
+            let _ = win.destroy();
+        } else {
+            set_webview_memory_low(&win, true);
+        }
     }
     Ok(ws)
 }
@@ -4372,6 +4503,7 @@ fn start_frameless_resize(
         let radius = (tokens.radius_chassis_px as f64 * effective_scale) as f32;
         backdrop::update_surface_radius(&label, radius);
         win_shell::set_desktop_window_corner_preference(hwnd, radius >= 4.0);
+        win_shell::sync_desktop_window_rounded_region(hwnd, radius);
         let _ = emit_shell_window_state(&app, &state, &label);
     }
 
@@ -5403,7 +5535,8 @@ fn build_media_osd_payload(media_st: &MediaState) -> OsdPayload {
 }
 
 /// Shows or updates the dedicated non-activating click-through `osd` overlay (`AD-13`).
-/// MUST be invoked on the main GUI thread; strictly uses `SW_SHOWNOACTIVATE` (never `set_focus`).
+/// MUST be invoked on the main GUI thread; strictly uses `SW_SHOWNOACTIVATE` (never `set_focus`)
+/// and never reveals any `WS_EX_TOPMOST` OSD/backdrop surface on a fullscreen-suppressed monitor.
 fn trigger_osd_internal(app: &AppHandle, mut payload: OsdPayload, respect_config: bool) {
     let st = app.state::<AppState>();
     let osd_cfg = lock_unpoisoned(&st.config).osd.clone();
@@ -5412,23 +5545,23 @@ fn trigger_osd_internal(app: &AppHandle, mut payload: OsdPayload, respect_config
     }
     payload.position = OsdPosition::from_config_str(&osd_cfg.position);
 
-    let (was_visible, was_exiting, committed, duration_ms) = {
-        let mut sess = lock_unpoisoned(&st.osd_session);
-        let was_vis = sess.is_visible();
-        let was_exit = sess.is_exiting();
-        let (c, dur) = sess.show(payload);
-        (was_vis, was_exit, c, dur)
-    };
-    let is_media = committed.category == OsdCategory::Media;
-    let is_top = matches!(
-        committed.position,
-        OsdPosition::TopCenter | OsdPosition::TopRight
-    );
-
     let monitors = current_monitors_for_host();
     let mon = active_monitor_for_overlay(&monitors);
-    let text_scale = win_shell::windows_text_scale_factor();
-    let (rect, sf) = coordinator::compute_osd_window_rect(committed.position, is_media, &mon, text_scale);
+
+    let suppressed_on_mon = lock_unpoisoned(&st.coordinator)
+        .is_monitor_fullscreen_suppressed(mon.is_primary);
+    if suppressed_on_mon {
+        // Never show OSD over a fullscreen / borderless-fullscreen game (breaks DirectFlip / MPO).
+        let osd_currently_visible = lock_unpoisoned(&st.osd_session).is_visible()
+            || app
+                .get_webview_window("osd")
+                .and_then(|w| win_hwnd(&w))
+                .is_some_and(win_shell::is_window_visible);
+        if osd_currently_visible {
+            force_hide_osd(app);
+        }
+        return;
+    }
 
     let Some(win) = app.get_webview_window("osd") else {
         return;
@@ -5437,16 +5570,51 @@ fn trigger_osd_internal(app: &AppHandle, mut payload: OsdPayload, respect_config
         return;
     };
 
+    let is_media = payload.category == OsdCategory::Media;
+    let is_top = matches!(
+        payload.position,
+        OsdPosition::TopCenter | OsdPosition::TopRight
+    );
+    let text_scale = win_shell::windows_text_scale_factor();
+    let (rect, sf) = coordinator::compute_osd_window_rect(payload.position, is_media, &mon, text_scale);
+    let latest_theme = st.current_theme_snapshot();
+    let reduced = !win_shell::client_area_animations_enabled();
+    let (est_exit_ms, _, _) = compute_osd_exit_motion(&latest_theme, reduced, is_top, sf);
+
+    let (was_visible, was_exiting, committed, duration_ms) = {
+        let mut sess = lock_unpoisoned(&st.osd_session);
+        let was_vis = sess.is_visible();
+        let was_exit = sess.is_exiting();
+        let (c, dur) = sess.show(payload);
+        let deadline = monotonic_ms()
+            .saturating_add(dur)
+            .saturating_add(est_exit_ms)
+            .saturating_add(500);
+        sess.set_hide_deadline_ms(c.gen, deadline);
+        (was_vis, was_exit, c, dur)
+    };
+    st.osd_monitor_is_primary
+        .store(mon.is_primary, Ordering::Release);
+
     {
         let mut coord = lock_unpoisoned(&st.coordinator);
         let _ = coord.show_shell_window("osd");
     }
 
+    let hwnd_visible_now = win_shell::is_window_visible(hwnd);
     win_shell::set_window_bounds_atomic(hwnd, rect.left, rect.top, rect.width(), rect.height(), true);
-    sync_shell_window_backdrop(app, "osd", hwnd, rect, sf, was_visible && !was_exiting, false);
+    sync_shell_window_backdrop(
+        app,
+        "osd",
+        hwnd,
+        rect,
+        sf,
+        was_visible && !was_exiting && hwnd_visible_now,
+        false,
+    );
     set_webview_memory_low(&win, false);
+    set_webview_controller_visible(&win, true);
 
-    let latest_theme = st.current_theme_snapshot();
     let _ = app.emit_to("osd", "theme-updated", &latest_theme);
     let _ = app.emit_to(
         "osd",
@@ -5459,9 +5627,8 @@ fn trigger_osd_internal(app: &AppHandle, mut payload: OsdPayload, respect_config
     let _ = app.emit_to("osd", "osd-show", &committed);
 
     // Strictly SW_SHOWNOACTIVATE — never call win.set_focus() or SetForegroundWindow (AD-13).
-    if !was_visible || was_exiting {
+    if !was_visible || was_exiting || !hwnd_visible_now {
         win_shell::set_window_visible(hwnd, true, true);
-        let reduced = !win_shell::client_area_animations_enabled();
         let (enter_ms, enter_offset_y, enter_from_scale) =
             compute_osd_enter_motion(&latest_theme, reduced, is_top, sf);
         backdrop::animate_in("osd", enter_ms, enter_offset_y, enter_from_scale);
@@ -5534,6 +5701,7 @@ fn finish_osd_window_hide(app: &AppHandle, gen: u64) {
     );
     backdrop::set_visible("osd", false);
     if let Some(win) = app.get_webview_window("osd") {
+        set_webview_controller_visible(&win, false);
         if let Some(hwnd) = win_hwnd(&win) {
             win_shell::set_window_visible(hwnd, false, true);
         }
@@ -5553,6 +5721,167 @@ fn force_hide_osd(app: &AppHandle) {
     let st = app.state::<AppState>();
     let gen = lock_unpoisoned(&st.osd_session).force_hide();
     finish_osd_window_hide(app, gen);
+}
+
+fn osd_overlaps_suppressed_monitor(app: &AppHandle, st: &AppState) -> bool {
+    let (pri_sup, sec_sup) = {
+        let coord = lock_unpoisoned(&st.coordinator);
+        (
+            coord.is_monitor_fullscreen_suppressed(true),
+            coord.is_monitor_fullscreen_suppressed(false),
+        )
+    };
+    if !pri_sup && !sec_sup {
+        return false;
+    }
+    if let Some(osd_rect) = app
+        .get_webview_window("osd")
+        .and_then(|w| win_hwnd(&w))
+        .and_then(win_shell::get_window_pixel_rect)
+    {
+        if pri_sup && osd_rect.intersects(win_shell::primary_monitor_rect().to_pixel_rect()) {
+            return true;
+        }
+        if sec_sup
+            && win_shell::secondary_monitor_rects()
+                .into_iter()
+                .any(|m| osd_rect.intersects(m.to_pixel_rect()))
+        {
+            return true;
+        }
+        return false;
+    }
+    let on_primary = st.osd_monitor_is_primary.load(Ordering::Acquire);
+    (on_primary && pri_sup) || (!on_primary && sec_sup)
+}
+
+fn hide_osd_if_on_suppressed_monitor(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let osd_active_or_visible = {
+        let sess = lock_unpoisoned(&st.osd_session);
+        sess.is_visible() || sess.is_exiting()
+    } || app
+        .get_webview_window("osd")
+        .and_then(|w| win_hwnd(&w))
+        .is_some_and(win_shell::is_window_visible);
+    if osd_active_or_visible && osd_overlaps_suppressed_monitor(app, &st) {
+        force_hide_osd(app);
+    }
+}
+
+fn hide_clipboard_if_on_suppressed_monitor(app: &AppHandle, primary_monitor: bool) {
+    let st = app.state::<AppState>();
+    if !lock_unpoisoned(&st.coordinator).is_window_visible("clipboard") {
+        return;
+    }
+    let Some(clip_rect) = app
+        .get_webview_window("clipboard")
+        .and_then(|w| win_hwnd(&w))
+        .and_then(win_shell::get_window_pixel_rect)
+    else {
+        return;
+    };
+    let intersects = if primary_monitor {
+        clip_rect.intersects(win_shell::primary_monitor_rect().to_pixel_rect())
+    } else {
+        win_shell::secondary_monitor_rects()
+            .into_iter()
+            .any(|m| clip_rect.intersects(m.to_pixel_rect()))
+    };
+    if intersects {
+        let _ = close_clipboard_hud_internal(app, false);
+    }
+}
+
+/// Fast lock-light probe run by background watchers to detect a stray idle OSD HWND or expired
+/// OSD timer without unnecessary main-thread wakeups.
+fn osd_needs_idle_or_fullscreen_reconcile(app: &AppHandle) -> bool {
+    let st = app.state::<AppState>();
+    let now = monotonic_ms();
+    let (sess_active, sess_stale) = {
+        let sess = lock_unpoisoned(&st.osd_session);
+        (sess.is_visible() || sess.is_exiting(), sess.is_stale_at(now))
+    };
+    if sess_stale {
+        return true;
+    }
+    let hwnd_vis = app
+        .get_webview_window("osd")
+        .and_then(|w| win_hwnd(&w))
+        .is_some_and(win_shell::is_window_visible);
+    if !sess_active && hwnd_vis {
+        return true;
+    }
+    (sess_active || hwnd_vis) && osd_overlaps_suppressed_monitor(app, &st)
+}
+
+/// Main-thread reconciliation guaranteeing:
+/// 1. Idle `PrismBar OSD` + its `TestBarDCompBackdrop` always stay `SW_HIDE` (`IsWindowVisible == false`).
+/// 2. No `WS_EX_TOPMOST` PrismBar surface (`taskbar`, `taskbar-secondary`, `osd`) remains visible
+///    on a fullscreen-suppressed monitor.
+fn reconcile_idle_osd_and_fullscreen_surfaces(
+    app: &AppHandle,
+    enforce_primary_taskbar_hidden: bool,
+    enforce_secondary_taskbar_hidden: bool,
+) {
+    let st = app.state::<AppState>();
+    let now = monotonic_ms();
+    let (sess_active, sess_stale, cur_gen) = {
+        let sess = lock_unpoisoned(&st.osd_session);
+        (
+            sess.is_visible() || sess.is_exiting(),
+            sess.is_stale_at(now),
+            sess.current_gen(),
+        )
+    };
+    if sess_stale {
+        force_hide_osd(app);
+    } else if !sess_active {
+        let hwnd_vis = app
+            .get_webview_window("osd")
+            .and_then(|w| win_hwnd(&w))
+            .is_some_and(win_shell::is_window_visible);
+        if hwnd_vis {
+            finish_osd_window_hide(app, cur_gen);
+        }
+    } else if osd_overlaps_suppressed_monitor(app, &st) {
+        force_hide_osd(app);
+    }
+
+    let (pri_sup, sec_sup) = {
+        let coord = lock_unpoisoned(&st.coordinator);
+        (
+            coord.is_monitor_fullscreen_suppressed(true),
+            coord.is_monitor_fullscreen_suppressed(false),
+        )
+    };
+    if enforce_primary_taskbar_hidden && pri_sup {
+        if let Some(tb) = app.get_webview_window("taskbar") {
+            if let Some(hwnd) = win_hwnd(&tb) {
+                if win_shell::is_window_visible(hwnd) {
+                    backdrop::set_visible("taskbar", false);
+                    set_webview_controller_visible(&tb, false);
+                    win_shell::set_window_visible(hwnd, false, true);
+                    win_shell::set_window_hit_transparent(hwnd, false);
+                    set_webview_memory_low(&tb, true);
+                }
+            }
+        }
+    }
+    if enforce_secondary_taskbar_hidden && sec_sup {
+        if let Some(tb2) = app.get_webview_window("taskbar-secondary") {
+            if let Some(hwnd) = win_hwnd(&tb2) {
+                if win_shell::is_window_visible(hwnd) {
+                    st.secondary_taskbar_visible.store(false, Ordering::Release);
+                    backdrop::set_visible("taskbar-secondary", false);
+                    set_webview_controller_visible(&tb2, false);
+                    win_shell::set_window_visible(hwnd, false, true);
+                    win_shell::set_window_hit_transparent(hwnd, false);
+                    set_webview_memory_low(&tb2, true);
+                }
+            }
+        }
+    }
 }
 
 fn check_keyboard_layout_and_maybe_osd(app: &AppHandle, force_osd: bool) {
@@ -8444,6 +8773,13 @@ async fn launch_item(
     close_start: bool,
 ) -> Result<(), String> {
     win_shell::allow_set_foreground_any();
+    let low_target = target.trim().to_ascii_lowercase();
+    if low_target == "explorer.exe"
+        || low_target.ends_with("\\explorer.exe")
+        || low_target.ends_with("/explorer.exe")
+    {
+        win_shell::mark_native_explorer_bypass();
+    }
     let launch_res = tauri::async_runtime::spawn_blocking(move || {
         windows_tracker::launch_target_with_args(&target, args.as_deref(), as_admin)
     })
@@ -8466,6 +8802,19 @@ async fn launch_new_window(
     args: Option<String>,
     close_start: Option<bool>,
 ) -> Result<(), String> {
+    let low_exe = exe_path.trim().to_ascii_lowercase();
+    let is_explorer_exe = low_exe == "explorer.exe"
+        || low_exe == "prismbar:explorer"
+        || low_exe.ends_with("\\explorer.exe")
+        || low_exe.ends_with("/explorer.exe");
+    if is_explorer_exe {
+        let win_e_on = lock_unpoisoned(&app.state::<AppState>().config).hotkeys.win_e;
+        if win_e_on {
+            open_new_explorer_window(app, None, None).await?;
+            return Ok(());
+        }
+        win_shell::mark_native_explorer_bypass();
+    }
     win_shell::allow_set_foreground_any();
     let launch_res = tauri::async_runtime::spawn_blocking(move || {
         windows_tracker::launch_new_window_instance(&exe_path, args.as_deref())
@@ -8495,36 +8844,272 @@ async fn launch_combo(app: AppHandle, targets: Vec<String>) -> Result<(), String
         .map_err(|e| format!("task join error: {e}"))?
 }
 
+fn open_location_in_explorer_main_thread_verified(
+    h: &AppHandle,
+    handoff: PendingHandoff,
+    close_shell_overlays: bool,
+) -> Result<(isize, bool, bool), String> {
+    if close_shell_overlays {
+        close_start_and_flyout(h, true, true);
+    }
+    let target_label = resolve_active_explorer_label(h);
+    {
+        let st = h.state::<AppState>();
+        lock_unpoisoned(&st.coordinator).queue_pending_handoff(target_label, handoff.clone());
+    }
+    let ws = show_shell_window_internal(h, target_label)?;
+    let _ = h.emit_to(target_label, "explorer-open-location", &handoff);
+    let hwnd = h
+        .get_webview_window(target_label)
+        .and_then(|w| win_hwnd(&w))
+        .ok_or_else(|| "Окно Obsidian Explorer не имеет Win32 HWND".to_string())?;
+    let fg_verified = if win_shell::is_desktop_window_visible_and_foreground(hwnd) {
+        true
+    } else {
+        win_shell::bring_desktop_window_to_foreground_verified(hwnd, ws.always_on_top)
+    };
+    Ok((hwnd, ws.always_on_top, fg_verified))
+}
+
+fn open_location_in_explorer_main_thread(
+    h: &AppHandle,
+    handoff: PendingHandoff,
+    close_shell_overlays: bool,
+) -> Result<(), String> {
+    open_location_in_explorer_main_thread_verified(h, handoff, close_shell_overlays).map(|_| ())
+}
+
+fn open_new_explorer_window_main_thread(
+    app: &AppHandle,
+    handoff: Option<PendingHandoff>,
+) -> Result<String, String> {
+    close_start_and_flyout(app, true, true);
+    let st = app.state::<AppState>();
+    let primary_visible = lock_unpoisoned(&st.coordinator).is_window_visible("explorer");
+    if !primary_visible {
+        if let Some(ref ho) = handoff {
+            lock_unpoisoned(&st.coordinator).queue_pending_handoff("explorer", ho.clone());
+        }
+        show_shell_window_internal(app, "explorer")?;
+        if let Some(ref ho) = handoff {
+            let _ = app.emit_to("explorer", "explorer-open-location", ho);
+        }
+        return Ok("explorer".to_string());
+    }
+
+    let Some(slot) = coordinator::SECONDARY_EXPLORER_WINDOW_LABELS
+        .iter()
+        .copied()
+        .find(|&lbl| app.get_webview_window(lbl).is_none())
+    else {
+        // All 8 slots active -> bring primary Explorer to front and open path as a tab there
+        if let Some(ho) = handoff {
+            open_location_in_explorer_main_thread(app, ho, false)?;
+        } else {
+            let _ = show_shell_window_internal(app, "explorer");
+        }
+        return Ok("explorer".to_string());
+    };
+
+    let url = format!("index.html?view=explorer&label={slot}");
+    let win = tauri::WebviewWindowBuilder::new(app, slot, tauri::WebviewUrl::App(url.into()))
+        .title("Obsidian Explorer")
+        .inner_size(1180.0, 760.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(false)
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(false)
+        .build()
+        .map_err(|e| format!("Не удалось создать новое окно Obsidian Explorer: {e}"))?;
+
+    let Some(hwnd) = win_hwnd(&win) else {
+        let _ = win.destroy();
+        return Err("Новое окно Obsidian Explorer не имеет Win32 HWND".to_string());
+    };
+
+    let monitors = current_monitors_for_host();
+    let text_scale = win_shell::windows_text_scale_factor();
+    let saved_primary = lock_unpoisoned(&st.config)
+        .shell_windows
+        .get("explorer")
+        .cloned();
+    let base_resolved = coordinator::resolve_desktop_window_bounds(
+        saved_primary.as_ref(),
+        desktop_window_default_size(slot),
+        &monitors,
+        text_scale,
+    );
+    let slot_idx = coordinator::SECONDARY_EXPLORER_WINDOW_LABELS
+        .iter()
+        .position(|&s| s == slot)
+        .unwrap_or(0) as i32
+        + 1;
+    let step = (30.0 * base_resolved.effective_scale).round() as i32;
+    let mut rect = base_resolved.rect_px;
+    let mon = win_shell::monitor_work_area_for_hwnd(hwnd)
+        .unwrap_or_else(|| active_monitor_for_overlay(&monitors));
+    let wa = mon.work_area;
+    let w = rect.width().min(wa.width().max(320));
+    let h_px = rect.height().min(wa.height().max(240));
+    let max_left = (wa.right - w).max(wa.left);
+    let max_top = (wa.bottom - h_px).max(wa.top);
+    let offset_left = (rect.left + step * slot_idx).clamp(wa.left, max_left);
+    let offset_top = (rect.top + step * slot_idx).clamp(wa.top, max_top);
+    rect = PixelRect::new(offset_left, offset_top, offset_left + w, offset_top + h_px);
+
+    win_shell::style_desktop_window(hwnd, slot, false);
+    windows_tracker::register_own_desktop_window(
+        hwnd,
+        slot,
+        desktop_window_group_key(slot),
+        desktop_window_display_name(slot),
+    );
+    win_shell::set_window_bounds_atomic(hwnd, rect.left, rect.top, rect.width(), rect.height(), false);
+    win_shell::set_desktop_window_topmost(hwnd, false);
+
+    {
+        let mut coord = lock_unpoisoned(&st.coordinator);
+        let _ = coord.show_shell_window(slot);
+        let _ = coord.set_shell_window_always_on_top(slot, false);
+        let _ = coord.set_shell_window_maximized(slot, false, Some(rect));
+        if let Some(ho) = handoff {
+            coord.queue_pending_handoff(slot, ho);
+        }
+    }
+    st.explorer_services.resume();
+
+    sync_shell_window_backdrop(app, slot, hwnd, rect, base_resolved.effective_scale, false, false);
+    backdrop::set_topmost(slot, hwnd, false);
+    set_webview_memory_low(&win, false);
+    let latest_theme = st.current_theme_snapshot();
+    let _ = app.emit_to(slot, "theme-updated", &latest_theme);
+    let _ = app.emit_to(
+        slot,
+        "window-visibility",
+        WindowVisibilityEvent {
+            label: slot.to_string(),
+            visible: true,
+        },
+    );
+    let _ = emit_shell_window_state(app, &st, slot);
+
+    let h_close = app.clone();
+    win.on_window_event(move |ev| match ev {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let h = h_close.clone();
+            let _ = h_close.run_on_main_thread(move || {
+                let _ = hide_shell_window_internal(&h, slot);
+            });
+        }
+        tauri::WindowEvent::Focused(true) => {
+            windows_tracker::record_window_mru(hwnd);
+        }
+        _ => {}
+    });
+
+    win_shell::set_desktop_window_visible(hwnd, true, false);
+    backdrop::set_visible(slot, true);
+    backdrop::sync_z_order(slot, hwnd);
+    let _ = win.set_focus();
+    windows_tracker::record_window_mru(hwnd);
+    Ok(slot.to_string())
+}
+
+#[tauri::command]
+async fn open_new_explorer_window(
+    app: AppHandle,
+    path: Option<String>,
+    select_file: Option<String>,
+) -> Result<String, String> {
+    let open_req_id = {
+        let st = app.state::<AppState>();
+        let seq = st.explorer_handoff_seq.fetch_add(1, Ordering::Relaxed);
+        format!("open-{seq}")
+    };
+    let handoff = if let Some(raw_path) = path.filter(|p| !p.trim().is_empty()) {
+        let trimmed = raw_path.trim().to_string();
+        if trimmed.to_ascii_lowercase().starts_with("explorer://")
+            || trimmed.to_ascii_lowercase().starts_with("tag:")
+        {
+            Some(PendingHandoff::OpenLocation {
+                path: trimmed,
+                select_file: None,
+                request_id: Some(open_req_id),
+            })
+        } else {
+            let (resolved_dir, resolved_select) = tauri::async_runtime::spawn_blocking(move || {
+                file_explorer::resolve_open_location_target(&trimmed, select_file.as_deref())
+            })
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
+            Some(PendingHandoff::OpenLocation {
+                path: resolved_dir,
+                select_file: resolved_select,
+                request_id: Some(open_req_id),
+            })
+        }
+    } else {
+        None
+    };
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let res = open_new_explorer_window_main_thread(&h, handoff);
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("Не удалось переключиться в главный поток: {e}"))?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(4))
+            .map_err(|_| "Не удалось открыть новое окно Obsidian Explorer".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
 #[tauri::command]
 async fn open_location(
     app: AppHandle,
     path: String,
     select_file: Option<String>,
 ) -> Result<(), String> {
-    let (resolved_dir, resolved_select) = tauri::async_runtime::spawn_blocking(move || {
-        file_explorer::resolve_open_location_target(&path, select_file.as_deref())
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))??;
-
-    let handoff = PendingHandoff::OpenLocation {
-        path: resolved_dir,
-        select_file: resolved_select,
-    };
-    {
+    let open_req_id = {
         let st = app.state::<AppState>();
-        lock_unpoisoned(&st.coordinator).queue_pending_handoff("explorer", handoff.clone());
-    }
+        let seq = st.explorer_handoff_seq.fetch_add(1, Ordering::Relaxed);
+        format!("open-{seq}")
+    };
+    let trimmed = path.trim().to_string();
+    let handoff = if trimmed.to_ascii_lowercase().starts_with("explorer://")
+        || trimmed.to_ascii_lowercase().starts_with("tag:")
+    {
+        PendingHandoff::OpenLocation {
+            path: trimmed,
+            select_file: None,
+            request_id: Some(open_req_id),
+        }
+    } else {
+        let (resolved_dir, resolved_select) = tauri::async_runtime::spawn_blocking(move || {
+            file_explorer::resolve_open_location_target(&trimmed, select_file.as_deref())
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))??;
+
+        PendingHandoff::OpenLocation {
+            path: resolved_dir,
+            select_file: resolved_select,
+            request_id: Some(open_req_id),
+        }
+    };
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let h = app.clone();
-    let handoff_emit = handoff.clone();
     app.run_on_main_thread(move || {
-        close_start_and_flyout(&h, true, true);
-        let res = show_shell_window_internal(&h, "explorer").map(|_| ());
-        if res.is_ok() {
-            let _ = h.emit_to("explorer", "explorer-open-location", &handoff_emit);
-        }
+        let res = open_location_in_explorer_main_thread(&h, handoff, true);
         let _ = tx.send(res);
     })
     .map_err(|e| format!("Не удалось переключиться в главный поток: {e}"))?;
@@ -10164,6 +10749,33 @@ async fn select_media_session(app: AppHandle, session_id: String) -> Result<Medi
 }
 
 #[tauri::command]
+async fn dismiss_media_session(
+    app: AppHandle,
+    session_id: Option<String>,
+) -> Result<MediaState, String> {
+    let app_for_hide = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let st = media::dismiss_media_session(session_id)?;
+        emit_media_to_visible_surfaces(&app, &st);
+        Ok::<MediaState, String>(st)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))??;
+
+    // Immediately clear any visible Media OSD if this session was showing there
+    let h = app_for_hide.clone();
+    let _ = app_for_hide.run_on_main_thread(move || {
+        let is_media_osd = lock_unpoisoned(&h.state::<AppState>().osd_session)
+            .current_visible_payload()
+            .is_some_and(|p| p.category == OsdCategory::Media);
+        if is_media_osd {
+            force_hide_osd(&h);
+        }
+    });
+    Ok(res)
+}
+
+#[tauri::command]
 async fn get_telemetry(app: AppHandle) -> Result<TelemetryState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -10733,7 +11345,7 @@ fn fs_start_transfer(
         .explorer_services
         .transfers
         .start_transfer(request, move |ev| {
-            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+            emit_to_all_explorer_windows(&h, "explorer-transfer-progress", &ev);
         })
 }
 
@@ -10857,7 +11469,7 @@ fn fs_compress_to_zip(
         .explorer_services
         .transfers
         .start_zip_compress(request, move |ev| {
-            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+            emit_to_all_explorer_windows(&h, "explorer-transfer-progress", &ev);
         })
 }
 
@@ -10872,7 +11484,7 @@ fn fs_extract_zip(
         .explorer_services
         .transfers
         .start_zip_extract(request, move |ev| {
-            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+            emit_to_all_explorer_windows(&h, "explorer-transfer-progress", &ev);
         })
 }
 
@@ -11001,6 +11613,18 @@ fn save_explorer_session(
 }
 
 #[tauri::command]
+fn mutate_explorer_shared_state(
+    app: AppHandle,
+    state: State<AppState>,
+    mutation: config::ExplorerSharedMutation,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::apply_explorer_shared_mutation(cfg, mutation.clone())
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
 async fn fs_compute_sha256(
     state: State<'_, AppState>,
     path: String,
@@ -11015,10 +11639,14 @@ async fn fs_compute_sha256(
 }
 
 #[tauri::command]
-fn fs_cancel_sha256(state: State<AppState>, request_id: Option<String>) -> Result<(), String> {
+fn fs_cancel_sha256(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    request_id: Option<String>,
+) -> Result<(), String> {
     state
         .explorer_services
-        .cancel_sha256_request(request_id.as_deref());
+        .cancel_sha256_for_owner(window.label(), request_id.as_deref());
     Ok(())
 }
 
@@ -11053,15 +11681,20 @@ fn quicklook_close(state: State<AppState>, token: Option<String>) -> Result<(), 
 #[tauri::command]
 async fn explorer_set_watched_paths(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<usize, String> {
-    let explorer_visible = lock_unpoisoned(&state.coordinator)
-        .shell_window_state("explorer")
-        .map(|s| s.visible)
-        .unwrap_or(false);
+    let win_label = window.label().to_string();
+    let (any_visible, this_visible) = {
+        let coord = lock_unpoisoned(&state.coordinator);
+        (
+            coord.any_explorer_window_visible(),
+            coord.is_window_visible(&win_label),
+        )
+    };
     let services = Arc::clone(&state.explorer_services);
-    if !explorer_visible {
+    if !any_visible {
         tauri::async_runtime::spawn_blocking(move || {
             services.watcher.clear();
             Ok(0)
@@ -11070,9 +11703,10 @@ async fn explorer_set_watched_paths(
         .map_err(|e| format!("task join error: {e}"))?
     } else {
         let h = app.clone();
+        let effective_paths = if this_visible { paths } else { Vec::new() };
         tauri::async_runtime::spawn_blocking(move || {
-            services.set_watched_paths(paths, move |ev| {
-                let _ = h.emit_to("explorer", "explorer-fs-changed", &ev);
+            services.set_watched_paths_for_window(&win_label, effective_paths, move |ev| {
+                emit_to_all_explorer_windows(&h, "explorer-fs-changed", &ev);
             })
         })
         .await
@@ -11083,23 +11717,36 @@ async fn explorer_set_watched_paths(
 #[tauri::command]
 fn explorer_start_search(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<AppState>,
     root_path: String,
     filter: file_explorer::ExplorerSearchFilter,
     search_id: Option<String>,
 ) -> Result<String, String> {
     let h = app.clone();
-    state
-        .explorer_services
-        .search
-        .start_search(&root_path, filter, search_id, move |batch| {
-            let _ = h.emit_to("explorer", "explorer-search-batch", &batch);
-        })
+    let target_label = window.label().to_string();
+    let emit_label = target_label.clone();
+    state.explorer_services.search.start_search_for_owner(
+        &target_label,
+        &root_path,
+        filter,
+        search_id,
+        move |batch| {
+            let _ = h.emit_to(&emit_label, "explorer-search-batch", &batch);
+        },
+    )
 }
 
 #[tauri::command]
-fn explorer_cancel_search(state: State<AppState>, search_id: Option<String>) -> Result<(), String> {
-    state.explorer_services.search.cancel(search_id.as_deref());
+fn explorer_cancel_search(
+    window: tauri::WebviewWindow,
+    state: State<AppState>,
+    search_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .explorer_services
+        .search
+        .cancel_for_owner(window.label(), search_id.as_deref());
     Ok(())
 }
 
@@ -11115,19 +11762,20 @@ fn explorer_compute_folder_sizes(
         .explorer_services
         .folder_sizes
         .start_compute(paths, request_id, move |update| {
-            let _ = h.emit_to("explorer", "explorer-folder-size", &update);
+            emit_to_all_explorer_windows(&h, "explorer-folder-size", &update);
         })
 }
 
 #[tauri::command]
 fn explorer_cancel_folder_sizes(
+    window: tauri::WebviewWindow,
     state: State<AppState>,
     request_id: Option<String>,
 ) -> Result<(), String> {
     state
         .explorer_services
         .folder_sizes
-        .cancel(request_id.as_deref());
+        .cancel_for_owner(window.label(), request_id.as_deref());
     Ok(())
 }
 
@@ -11208,14 +11856,107 @@ async fn activate_tray_app(
     app: AppHandle,
     hwnd: Option<isize>,
     exe_path: String,
+    tray_icon_id: Option<String>,
+    pid: Option<u32>,
+    name: Option<String>,
+    double_click: Option<bool>,
 ) -> Result<(), String> {
+    let cursor = unsafe {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    };
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
         close_start_and_flyout(&h, false, true);
+        let _ = close_tx.send(());
     });
-    tauri::async_runtime::spawn_blocking(move || system_widgets::activate_tray_app(hwnd, &exe_path))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+    let _ = close_rx.await;
+
+    let app_for_helper = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let action = if double_click.unwrap_or(false) {
+            tray_spy::TrayClickAction::LeftDoubleClick
+        } else {
+            tray_spy::TrayClickAction::LeftClick
+        };
+        let target_pid = pid.unwrap_or(0);
+        let own_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        let fg_before = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+        let mut dispatched = false;
+        if tray_icon_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            match tray_spy::dispatch_live_tray_action(
+                tray_icon_id.as_deref(),
+                target_pid,
+                &exe_path,
+                name.as_deref().unwrap_or(""),
+                action,
+                cursor,
+            ) {
+                tray_spy::TrayActionDispatchResult::Delivered => {
+                    dispatched = true;
+                }
+                tray_spy::TrayActionDispatchResult::NeedsElevatedHelper {
+                    hwnd: target_hwnd,
+                    expected_pid,
+                    callback_msg,
+                    uid,
+                    version,
+                    cursor_x,
+                    cursor_y,
+                    action,
+                } => {
+                    let helper = Arc::clone(&app_for_helper.state::<AppState>().helper);
+                    if helper
+                        .invoke_tray_callback(
+                            target_hwnd,
+                            expected_pid,
+                            callback_msg,
+                            uid,
+                            version,
+                            cursor_x,
+                            cursor_y,
+                            action,
+                        )
+                        .is_ok()
+                    {
+                        dispatched = true;
+                    }
+                }
+                tray_spy::TrayActionDispatchResult::Failed(_)
+                | tray_spy::TrayActionDispatchResult::NotFound => {}
+            }
+        }
+        if dispatched {
+            if double_click.unwrap_or(false) {
+                return Ok(());
+            }
+            // Give apps that react to single-click (popups/panels like Wispr Flow, VPNs, Telegram)
+            // a brief moment to claim foreground; if the app ignores single-click (like Discord/Steam),
+            // gracefully restore/activate its main window so single-clicking in PrismBar always works.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let (fg_after, fg_pid) = unsafe {
+                let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                let mut fpid = 0u32;
+                if !fg.0.is_null() {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut fpid));
+                }
+                (fg.0 as isize, fpid)
+            };
+            let target_claimed_focus = (target_pid != 0 && fg_pid == target_pid)
+                || (fg_after != 0 && fg_after != fg_before && fg_pid != 0 && fg_pid != own_pid);
+            if target_claimed_focus {
+                return Ok(());
+            }
+        }
+        system_widgets::activate_tray_app(hwnd, &exe_path)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -11243,78 +11984,117 @@ async fn open_tray_app_native_menu(
     initial_tooltip: Option<String>,
     exe_path: String,
     pid: u32,
+    tray_icon_id: Option<String>,
 ) -> Result<bool, String> {
-    struct NativeTrayProbeGuard;
-    impl Drop for NativeTrayProbeGuard {
-        fn drop(&mut self) {
-            system_widgets::set_native_tray_probe_in_progress(false);
+    let _ = initial_tooltip;
+    // Capture cursor position immediately while still on the right-clicked tray icon.
+    let cursor = unsafe {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
         }
-    }
-    system_widgets::set_native_tray_probe_in_progress(true);
-    let probe_guard = NativeTrayProbeGuard;
+    };
 
-    // Temporarily withdraw ONLY the raw Win32 flyout surface (keeping coordinator + React tray
-    // menu state intact) so PrismBar does not cover the native overflow or steal right-clicks,
-    // while still able to pop back immediately with error feedback if native lookup fails.
-    let (hide_tx, hide_rx) = tokio::sync::oneshot::channel::<bool>();
-    let h_hide = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let st = h_hide.state::<AppState>();
-        let was_tray =
-            lock_unpoisoned(&st.coordinator).active_flyout() == Some(coordinator::FlyoutKind::Tray);
-        if was_tray {
-            backdrop::set_visible("flyout", false);
-            if let Some(fly) = h_hide.get_webview_window("flyout") {
-                if let Some(hwnd) = win_hwnd(&fly) {
-                    win_shell::set_window_visible(hwnd, false, true);
-                }
+    // Hide PrismBar's flyout right before sending the direct Win32 tray callback so the app's own
+    // native menu opens unobstructed right under the cursor with ZERO Windows tray flash.
+    let app_for_dispatch = app.clone();
+    let tray_id_clone = tray_icon_id.clone();
+    let exe_clone = exe_path.clone();
+    let name_clone = name.clone();
+
+    // First verify if TraySpy has a live callback for this app BEFORE hiding flyout so non-live
+    // apps fall back to PrismBar's menu with zero flicker!
+    let has_live = tauri::async_runtime::spawn_blocking(move || {
+        let live = tray_spy::snapshot_live_tray_icons();
+        if let Some(id) = tray_id_clone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if live.iter().any(|i| i.stable_id == id) {
+                return true;
             }
         }
-        let _ = hide_tx.send(was_tray);
-    });
-    let was_tray = hide_rx.await.unwrap_or(false);
-
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        system_widgets::open_tray_app_native_menu(&name, initial_tooltip.as_deref(), &exe_path, pid)
+        if pid != 0 && live.iter().any(|i| i.owner_pid == pid) {
+            return true;
+        }
+        let target_base = std::path::Path::new(exe_clone.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !target_base.is_empty()
+            && live.iter().any(|i| {
+                std::path::Path::new(i.exe_path.trim())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(&target_base))
+            })
+        {
+            return true;
+        }
+        let low_name = name_clone.trim().to_lowercase();
+        low_name.len() >= 3
+            && live
+                .iter()
+                .any(|i| i.tooltip.trim().to_lowercase().contains(&low_name))
     })
     .await
-    .map_err(|e| format!("task join error: {e}"))?;
+    .unwrap_or(false);
 
-    match res {
-        Ok(matched) => {
-            drop(probe_guard);
-            let h_close = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                close_start_and_flyout(&h_close, false, true);
-            });
-            Ok(matched)
-        }
-        Err(err) => {
-            if was_tray {
-                let (show_tx, show_rx) = tokio::sync::oneshot::channel::<()>();
-                let h_show = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    let st = h_show.state::<AppState>();
-                    if lock_unpoisoned(&st.coordinator).active_flyout()
-                        == Some(coordinator::FlyoutKind::Tray)
-                    {
-                        if let Some(fly) = h_show.get_webview_window("flyout") {
-                            if let Some(hwnd) = win_hwnd(&fly) {
-                                win_shell::set_window_visible(hwnd, true, false);
-                                backdrop::set_visible("flyout", true);
-                                backdrop::sync_z_order("flyout", hwnd);
-                                let _ = fly.set_focus();
-                            }
-                        }
-                    }
-                    let _ = show_tx.send(());
-                });
-                let _ = show_rx.await;
-            }
-            drop(probe_guard);
-            Err(err)
-        }
+    if !has_live {
+        return Ok(false);
     }
+
+    // Keep PrismBar's `^` tray panel visibly open while the app's native context menu pops up right
+    // on top of the clicked icon (matching native Windows 11 tray overflow UX).
+    tray_spy::arm_native_tray_menu_open();
+
+    let dispatched = tauri::async_runtime::spawn_blocking(move || {
+        match tray_spy::dispatch_live_tray_action(
+            tray_icon_id.as_deref(),
+            pid,
+            &exe_path,
+            &name,
+            tray_spy::TrayClickAction::RightClick,
+            cursor,
+        ) {
+            tray_spy::TrayActionDispatchResult::Delivered => Ok(true),
+            tray_spy::TrayActionDispatchResult::NeedsElevatedHelper {
+                hwnd,
+                expected_pid,
+                callback_msg,
+                uid,
+                version,
+                cursor_x,
+                cursor_y,
+                action,
+            } => {
+                let helper = Arc::clone(&app_for_dispatch.state::<AppState>().helper);
+                match helper.invoke_tray_callback(
+                    hwnd,
+                    expected_pid,
+                    callback_msg,
+                    uid,
+                    version,
+                    cursor_x,
+                    cursor_y,
+                    action,
+                ) {
+                    Ok(()) => Ok(true),
+                    Err(_) => Ok(false),
+                }
+            }
+            tray_spy::TrayActionDispatchResult::Failed(_)
+            | tray_spy::TrayActionDispatchResult::NotFound => Ok(false),
+        }
+    })
+    .await
+    .unwrap_or(Ok(false));
+
+    if !matches!(dispatched, Ok(true)) {
+        tray_spy::clear_native_tray_menu_open();
+    }
+
+    dispatched
 }
 
 #[tauri::command]
@@ -11492,6 +12272,97 @@ pub fn run_helper_cli_mode(cli: elevated_helper::HelperCli) -> i32 {
     elevated_helper::run_helper_cli(cli)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceCli {
+    NotMaintenance,
+    PrepareUpdate,
+    UninstallCleanup,
+}
+
+/// Parses installer/uninstaller maintenance flags (`--prepare-update`, `--uninstall-cleanup`)
+/// before WebView2 initialization so NSIS hooks execute cleanly in milliseconds.
+pub fn parse_maintenance_cli_args(args: &[String]) -> MaintenanceCli {
+    for arg in args.iter().skip(1) {
+        if arg == "--uninstall-cleanup" {
+            return MaintenanceCli::UninstallCleanup;
+        }
+        if arg == "--prepare-update" {
+            return MaintenanceCli::PrepareUpdate;
+        }
+    }
+    MaintenanceCli::NotMaintenance
+}
+
+fn stop_running_prismbar_and_helper() {
+    if default_explorer::request_graceful_exit_running_prismbar() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Some(guard)) = win_shell::SingleInstanceGuard::acquire() {
+                drop(guard);
+                // Give companion --watchdog time to observe the clean-exit event and exit.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let _ = elevated_helper::shutdown_helper_and_wait(std::time::Duration::from_secs(2));
+}
+
+/// Terminates every other process running from this exact executable (hung UI, companion
+/// watchdog). Used on full uninstall so nothing can re-hide the taskbar after restoration.
+fn terminate_other_instances_of_current_exe() {
+    let Ok(self_exe) = std::env::current_exe() else {
+        return;
+    };
+    let want = elevated_helper::normalize_canonical_exe_path(&self_exe.to_string_lossy());
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    for (pid, process) in system.processes() {
+        let same_exe = process.exe().is_some_and(|exe| {
+            elevated_helper::normalize_canonical_exe_path(&exe.to_string_lossy()) == want
+        });
+        if same_exe && pid.as_u32() != std::process::id() && process.kill() {
+            let _ = process.wait();
+        }
+    }
+}
+
+/// `--uninstall-cleanup` exit code: the elevated helper task survived (UAC was declined).
+/// `nsis/hooks.nsh` offers a retry on this value.
+pub const UNINSTALL_EXIT_HELPER_STILL_REGISTERED: i32 = 2;
+
+pub fn run_maintenance_cli_mode(mode: MaintenanceCli) -> i32 {
+    match mode {
+        MaintenanceCli::NotMaintenance => 0,
+        MaintenanceCli::PrepareUpdate => {
+            stop_running_prismbar_and_helper();
+            0
+        }
+        MaintenanceCli::UninstallCleanup => {
+            stop_running_prismbar_and_helper();
+            // A hung instance that ignored the graceful exit must die BEFORE restoration,
+            // otherwise it can re-hide the taskbar and then be killed by NSIS with its watchdog.
+            terminate_other_instances_of_current_exe();
+            default_explorer::unregister_default_file_manager();
+            let _ = config::set_windows_autostart(false);
+            let helper_registered = || {
+                elevated_helper::query_helper_task_state()
+                    != elevated_helper::HelperTaskRegistrationState::Absent
+            };
+            let mut code = 0;
+            if helper_registered() {
+                let _ = elevated_helper::launch_self_elevated("--unregister-helper", true);
+                if helper_registered() {
+                    code = UNINSTALL_EXIT_HELPER_STILL_REGISTERED;
+                }
+            }
+            win_shell::restore_native_taskbar_if_hidden();
+            code
+        }
+    }
+}
+
 pub fn run(hide_native: bool) {
     // Acquire single-instance mutex BEFORE any shell mutation, work-area capture,
     // panic hook installation, or watchdog spawning (AD-2).
@@ -11614,6 +12485,7 @@ pub fn run(hide_native: bool) {
         lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
         alttab_session: Mutex::new(AltTabSession::new()),
         osd_session: Mutex::new(OsdSessionState::new()),
+        osd_monitor_is_primary: Arc::new(AtomicBool::new(true)),
         osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
         osd_last_layout: Mutex::new(system_widgets::get_keyboard_layout_with_hwnd()),
         osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
@@ -11623,6 +12495,8 @@ pub fn run(hide_native: bool) {
         clipboard_opened_at_ms: Arc::new(AtomicU64::new(0)),
         clipboard_dismissed_at_ms: Arc::new(AtomicU64::new(0)),
         clipboard_sent_sig: Mutex::new(None),
+        explorer_handoff_acks: Mutex::new(HashMap::new()),
+        explorer_handoff_seq: AtomicU64::new(1),
     };
     let explorer_for_prismql = Arc::clone(&app_state.explorer_services);
 
@@ -11693,6 +12567,7 @@ pub fn run(hide_native: bool) {
             open_start_settings,
             open_style_studio,
             consume_pending_handoff,
+            ack_explorer_handoff,
             start_frameless_resize,
             show_shell_window,
             hide_shell_window,
@@ -11774,6 +12649,7 @@ pub fn run(hide_native: bool) {
             kill_process_group,
             launch_item,
             launch_new_window,
+            open_new_explorer_window,
             launch_combo,
             open_location,
             open_terminal_at,
@@ -11835,6 +12711,7 @@ pub fn run(hide_native: bool) {
             media_action,
             seek_media,
             select_media_session,
+            dismiss_media_session,
             get_telemetry,
             get_clipboard_history,
             get_clipboard_hud_state,
@@ -11892,6 +12769,7 @@ pub fn run(hide_native: bool) {
             list_subfolders,
             eject_drive,
             save_explorer_session,
+            mutate_explorer_shared_state,
             fs_compute_sha256,
             fs_cancel_sha256,
             fs_get_item_inspector,
@@ -11980,6 +12858,25 @@ pub fn run(hide_native: bool) {
                                     ShellAppBarEvent::FullscreenHint(entering) => {
                                         let _ = reevaluate_fullscreen(&h, Some(entering));
                                     }
+                                    ShellAppBarEvent::DwmCompositionChanged => {
+                                        for label in [
+                                            "taskbar",
+                                            "taskbar-secondary",
+                                            "start",
+                                            "flyout",
+                                            "alttab",
+                                            "osd",
+                                            "clipboard",
+                                        ] {
+                                            if let Some(win) = h.get_webview_window(label) {
+                                                if let Some(w_hwnd) = win_hwnd(&win) {
+                                                    win_shell::reapply_overlay_dwm_attributes(w_hwnd);
+                                                }
+                                            }
+                                        }
+                                        backdrop::recover_after_dwm_reset();
+                                        let _ = reevaluate_fullscreen(&h, None);
+                                    }
                                     ShellAppBarEvent::PositionChanged
                                     | ShellAppBarEvent::TaskbarCreated
                                     | ShellAppBarEvent::DisplayChanged
@@ -12011,6 +12908,10 @@ pub fn run(hide_native: bool) {
                                                     Some("Панель PrismBar и рабочая область восстановлены".to_string()),
                                                 );
                                                 emit_session_alerts_if_calendar_open(&h);
+                                                std::thread::spawn(|| {
+                                                    std::thread::sleep(std::time::Duration::from_millis(850));
+                                                    tray_spy::start_tray_spy_with_existing_callback();
+                                                });
                                             }
                                             _ => {}
                                         }
@@ -12051,13 +12952,23 @@ pub fn run(hide_native: bool) {
                             shutdown_shell_subsystems(&handle, false);
                             return Err(err.into());
                         }
+                        let h_tray_spy = handle.clone();
+                        tray_spy::start_tray_spy(move || {
+                            let _ = refresh_cached_tray_apps(&h_tray_spy, true);
+                        });
                     }
                     let _ = reevaluate_fullscreen(&handle, None);
                     position_taskbar_window(&handle);
                     if lock_unpoisoned(&app.state::<AppState>().coordinator).should_show_taskbar() {
+                        set_webview_controller_visible(&tb, true);
                         win_shell::set_window_visible(hwnd, true, true);
                         backdrop::set_visible("taskbar", true);
                         backdrop::sync_z_order("taskbar", hwnd);
+                    } else {
+                        backdrop::set_visible("taskbar", false);
+                        set_webview_controller_visible(&tb, false);
+                        win_shell::set_window_visible(hwnd, false, true);
+                        set_webview_memory_low(&tb, true);
                     }
                 }
                 let h_blur = handle.clone();
@@ -12135,6 +13046,11 @@ pub fn run(hide_native: bool) {
                 let h_blur = handle.clone();
                 fly_win.on_window_event(move |ev| match ev {
                     tauri::WindowEvent::Focused(true) => {
+                        if tray_spy::is_native_tray_menu_open()
+                            && tray_spy::native_tray_menu_age_ms() > 150
+                        {
+                            tray_spy::clear_native_tray_menu_open();
+                        }
                         let is_interactive = {
                             let st = h_blur.state::<AppState>();
                             let coord = lock_unpoisoned(&st.coordinator);
@@ -12147,7 +13063,9 @@ pub fn run(hide_native: bool) {
                         }
                     }
                     tauri::WindowEvent::Focused(false) => {
-                        if system_widgets::is_native_tray_probe_in_progress() {
+                        if system_widgets::is_native_tray_probe_in_progress()
+                            || tray_spy::is_native_tray_menu_open()
+                        {
                             return;
                         }
                         let _ = win_shell::refresh_foreground_elevated_state();
@@ -12193,6 +13111,7 @@ pub fn run(hide_native: bool) {
                     };
                     backdrop::update_surface_radius(label, radius);
                     win_shell::set_desktop_window_corner_preference(hwnd, !zoomed && radius >= 4.0);
+                    win_shell::sync_desktop_window_rounded_region(hwnd, radius);
                     let _ = emit_shell_window_state(&h, &st, label);
                 });
             });
@@ -12283,6 +13202,15 @@ pub fn run(hide_native: bool) {
                             true,
                         );
                         sync_shell_window_backdrop(&handle, overlay_label, hwnd, rect, sf, false, false);
+                        // Explicitly guarantee pre-warmed overlays (`osd`, `alttab`, `clipboard`) start
+                        // truly hidden (`SW_HIDE`, `IsWindowVisible == false`) with detached DComp brush.
+                        if !backdrop::is_backdrop_excluded_label(overlay_label) {
+                            backdrop::set_visible(overlay_label, false);
+                        }
+                        if overlay_label == "osd" {
+                            set_webview_controller_visible(&win, false);
+                        }
+                        win_shell::set_window_visible(hwnd, false, true);
                     }
                     set_webview_memory_low(&win, true);
                     let h_close = handle.clone();
@@ -12337,6 +13265,55 @@ pub fn run(hide_native: bool) {
                 }
             }
 
+            // Zero-flash default file manager Named Pipe receiver + HKCU registration sync
+            let h_open_pipe = handle.clone();
+            default_explorer::start_open_folder_pipe_server(move |req| {
+                if req.graceful_exit {
+                    let h = h_open_pipe.clone();
+                    h_open_pipe
+                        .run_on_main_thread(move || {
+                            shutdown_shell_subsystems(&h, true);
+                            h.exit(0);
+                        })
+                        .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
+                    return Ok(());
+                }
+                let trimmed = req.path.trim().to_string();
+                let resolved = if trimmed.to_ascii_lowercase().starts_with("explorer://")
+                    || trimmed.to_ascii_lowercase().starts_with("tag:")
+                {
+                    Ok((trimmed, None))
+                } else {
+                    file_explorer::resolve_open_location_target(
+                        &trimmed,
+                        req.select_file.as_deref(),
+                    )
+                };
+                let (dir, select_file) = resolved?;
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+                let h = h_open_pipe.clone();
+                let handoff = PendingHandoff::OpenLocation {
+                    path: dir,
+                    select_file,
+                    request_id: None,
+                };
+                h_open_pipe
+                    .run_on_main_thread(move || {
+                        let res = open_location_in_explorer_main_thread(&h, handoff, false)
+                            .map(|_| ());
+                        let _ = tx.send(res);
+                    })
+                    .map_err(|e| format!("run_on_main_thread failed: {e}"))?;
+                rx.recv_timeout(std::time::Duration::from_millis(900))
+                    .map_err(|_| "Timed out waiting for Explorer open".to_string())?
+            });
+            {
+                let win_e_enabled = lock_unpoisoned(&app.state::<AppState>().config)
+                    .hotkeys
+                    .win_e;
+                default_explorer::sync_default_file_manager_registration(win_e_enabled);
+            }
+
             // Centralized non-blocking global hotkey router (AD-11), click-outside & Ctrl+Alt+Shift+Esc emergency restore.
             // Dispatch off the low-level hook thread onto the main GUI thread.
             let h_hook = handle.clone();
@@ -12384,6 +13361,319 @@ pub fn run(hide_native: bool) {
                     let _ = h_hook.run_on_main_thread(move || {
                         let _ = show_shell_window_internal(&h, "explorer");
                     });
+                }
+                ShellHookEvent::NativeExplorerChildProcess(child_pid) => {
+                    let h = h_hook.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("prismbar-explorer-fastselect".to_string())
+                        .spawn(move || {
+                            let Some((parent_dir, exact_target)) =
+                                win_shell::inspect_child_explorer_select_pid(child_pid)
+                            else {
+                                return;
+                            };
+                            let Ok((resolved_dir, resolved_select)) =
+                                file_explorer::resolve_open_location_target(
+                                    &parent_dir,
+                                    Some(&exact_target),
+                                )
+                            else {
+                                return;
+                            };
+                            let handoff = PendingHandoff::OpenLocation {
+                                path: resolved_dir.clone(),
+                                select_file: resolved_select,
+                                request_id: None,
+                            };
+                            let (ui_tx, ui_rx) =
+                                std::sync::mpsc::sync_channel::<Result<(isize, bool, bool), String>>(
+                                    1,
+                                );
+                            let h_ui = h.clone();
+                            if h.run_on_main_thread(move || {
+                                let res = open_location_in_explorer_main_thread_verified(
+                                    &h_ui, handoff, false,
+                                );
+                                let _ = ui_tx.send(res);
+                            })
+                            .is_err()
+                            {
+                                return;
+                            }
+                            if let Ok(Ok((explorer_hwnd, saved_aot, _))) =
+                                ui_rx.recv_timeout(std::time::Duration::from_secs(2))
+                            {
+                                win_shell::record_recent_fast_select(
+                                    &resolved_dir,
+                                    explorer_hwnd,
+                                    saved_aot,
+                                );
+                            }
+                        });
+                }
+                ShellHookEvent::NativeExplorerOpened(hwnd_raw) => {
+                    static IN_FLIGHT_NATIVE_EXPLORERS: std::sync::OnceLock<
+                        Mutex<std::collections::HashSet<isize>>,
+                    > = std::sync::OnceLock::new();
+                    let inflight = IN_FLIGHT_NATIVE_EXPLORERS
+                        .get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+                    {
+                        let mut g = lock_unpoisoned(inflight);
+                        if !g.insert(hwnd_raw) {
+                            return;
+                        }
+                    }
+                    let h = h_hook.clone();
+                    let spawn_res = std::thread::Builder::new()
+                        .name("prismbar-explorer-intercept".to_string())
+                        .spawn(move || {
+                            struct InFlightGuard {
+                                set: &'static Mutex<std::collections::HashSet<isize>>,
+                                hwnd: isize,
+                            }
+                            impl Drop for InFlightGuard {
+                                fn drop(&mut self) {
+                                    lock_unpoisoned(self.set).remove(&self.hwnd);
+                                }
+                            }
+                            struct AckSlotGuard {
+                                app: AppHandle,
+                                req_id: String,
+                            }
+                            impl Drop for AckSlotGuard {
+                                fn drop(&mut self) {
+                                    let st = self.app.state::<AppState>();
+                                    lock_unpoisoned(&st.explorer_handoff_acks).remove(&self.req_id);
+                                }
+                            }
+
+                            struct UnveilGuard {
+                                hwnd: isize,
+                                keep_veiled: bool,
+                            }
+                            impl Drop for UnveilGuard {
+                                fn drop(&mut self) {
+                                    if !self.keep_veiled {
+                                        win_shell::unveil_native_explorer_hwnd(self.hwnd);
+                                    }
+                                }
+                            }
+
+                            let _inflight_guard = InFlightGuard {
+                                set: inflight,
+                                hwnd: hwnd_raw,
+                            };
+                            let mut unveil_guard = UnveilGuard {
+                                hwnd: hwnd_raw,
+                                keep_veiled: false,
+                            };
+
+                            let Some(target) = win_shell::inspect_native_explorer_hwnd(hwnd_raw) else {
+                                return;
+                            };
+                            let expected_location = target.location_class.clone();
+
+                            // Validate and normalize intercepted paths through the exact same
+                            // resolver used by `open_location` before attempting handoff.
+                            let trimmed_path = target.path.trim().to_string();
+                            let (resolved_dir, resolved_select) = if trimmed_path
+                                .to_ascii_lowercase()
+                                .starts_with("explorer://")
+                                || trimmed_path.to_ascii_lowercase().starts_with("tag:")
+                            {
+                                (trimmed_path, None)
+                            } else {
+                                match file_explorer::resolve_open_location_target(
+                                    &trimmed_path,
+                                    target.select_file.as_deref(),
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(_) => {
+                                        win_shell::mark_native_explorer_hwnd_allowed(hwnd_raw);
+                                        return;
+                                    }
+                                }
+                            };
+
+                            // Fast-select deduplication: if the child `explorer.exe /select`
+                            // launcher ALREADY opened and highlighted this exact location in
+                            // Obsidian Explorer ~600ms ago, simply keep Obsidian Explorer in
+                            // front and close the trailing invisible `CabinetWClass` without
+                            // opening a duplicate tab or reloading the directory!
+                            if let Some((fast_hwnd, fast_aot)) =
+                                win_shell::consume_recent_fast_select(&resolved_dir)
+                            {
+                                let mut fg_ok =
+                                    win_shell::is_desktop_window_visible_and_foreground(fast_hwnd);
+                                if !fg_ok {
+                                    let (fg_tx, fg_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                                    if h.run_on_main_thread(move || {
+                                        let ok = win_shell::bring_desktop_window_to_foreground_verified(
+                                            fast_hwnd, fast_aot,
+                                        );
+                                        let _ = fg_tx.send(ok);
+                                    })
+                                    .is_ok()
+                                    {
+                                        fg_ok = fg_rx
+                                            .recv_timeout(std::time::Duration::from_millis(600))
+                                            .unwrap_or(false);
+                                    }
+                                }
+                                if fg_ok
+                                    && win_shell::close_native_explorer_hwnd_if_matching(
+                                        hwnd_raw,
+                                        &expected_location,
+                                        fast_hwnd,
+                                    )
+                                {
+                                    unveil_guard.keep_veiled = true;
+                                    let _ = h.run_on_main_thread(move || {
+                                        if !win_shell::is_desktop_window_visible_and_foreground(
+                                            fast_hwnd,
+                                        ) {
+                                            let _ = win_shell::bring_desktop_window_to_foreground_verified(
+                                                fast_hwnd, fast_aot,
+                                            );
+                                        }
+                                    });
+                                    return;
+                                }
+                            }
+
+                            let req_id = {
+                                let st = h.state::<AppState>();
+                                let seq = st.explorer_handoff_seq.fetch_add(1, Ordering::Relaxed);
+                                format!("intercept-{seq}")
+                            };
+                            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                            {
+                                let st = h.state::<AppState>();
+                                lock_unpoisoned(&st.explorer_handoff_acks)
+                                    .insert(req_id.clone(), ack_tx);
+                            }
+                            let _ack_guard = AckSlotGuard {
+                                app: h.clone(),
+                                req_id: req_id.clone(),
+                            };
+
+                            let handoff = PendingHandoff::OpenLocation {
+                                path: resolved_dir,
+                                select_file: resolved_select,
+                                request_id: Some(req_id),
+                            };
+
+                            let ui_cancelled = Arc::new(AtomicBool::new(false));
+                            let ui_cancelled_main = Arc::clone(&ui_cancelled);
+                            let (ui_tx, ui_rx) =
+                                std::sync::mpsc::sync_channel::<Result<(isize, bool, bool), String>>(1);
+                            let h_ui = h.clone();
+                            let dispatched = h.run_on_main_thread(move || {
+                                if ui_cancelled_main.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let res = open_location_in_explorer_main_thread_verified(
+                                    &h_ui, handoff, false,
+                                );
+                                let _ = ui_tx.send(res);
+                            });
+
+                            let ui_res = if dispatched.is_ok() {
+                                match ui_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                                    Ok(Ok(val)) => Some(val),
+                                    Ok(Err(_)) => None,
+                                    Err(_) => {
+                                        // Prevent late-running main-thread closure from opening a tab after timeout (M4).
+                                        ui_cancelled.store(true, Ordering::Release);
+                                        None
+                                    }
+                                }
+                            } else {
+                                ui_cancelled.store(true, Ordering::Release);
+                                None
+                            };
+
+                            let Some((explorer_hwnd, saved_aot, initial_fg_ok)) = ui_res else {
+                                win_shell::mark_native_explorer_hwnd_allowed(hwnd_raw);
+                                return;
+                            };
+
+                            // Transactional gate 1: wait for Obsidian Explorer frontend to confirm
+                            // committed active tab, fresh listing, and requested selection (H1-H3).
+                            let frontend_acked = ack_rx
+                                .recv_timeout(std::time::Duration::from_millis(2500))
+                                .unwrap_or(false);
+                            if !frontend_acked {
+                                win_shell::mark_native_explorer_hwnd_allowed(hwnd_raw);
+                                return;
+                            }
+
+                            // Transactional gate 2: confirm Obsidian Explorer HWND is genuinely
+                            // visible, uncloaked, restored, and foreground (retrying once on main
+                            // thread if native Explorer momentarily raced for foreground).
+                            let mut fg_verified = initial_fg_ok
+                                && win_shell::is_desktop_window_visible_and_foreground(explorer_hwnd);
+                            if !fg_verified {
+                                let fg_cancelled = Arc::new(AtomicBool::new(false));
+                                let fg_cancelled_main = Arc::clone(&fg_cancelled);
+                                let (fg_tx, fg_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                                let fg_dispatched = h.run_on_main_thread(move || {
+                                    if fg_cancelled_main.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    let ok = win_shell::bring_desktop_window_to_foreground_verified(
+                                        explorer_hwnd,
+                                        saved_aot,
+                                    );
+                                    let _ = fg_tx.send(ok);
+                                });
+                                fg_verified = if fg_dispatched.is_ok() {
+                                    match fg_rx.recv_timeout(std::time::Duration::from_millis(800)) {
+                                        Ok(ok) => ok,
+                                        Err(_) => {
+                                            fg_cancelled.store(true, Ordering::Release);
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    fg_cancelled.store(true, Ordering::Release);
+                                    false
+                                };
+                            }
+
+                            // Transactional gate 3 (H4/H5/M4): revalidate source location, single-tab
+                            // state, AND replacement foreground readiness immediately before closing.
+                            // On ANY refusal or close failure, mark HWND allowed terminally so the
+                            // reconciler never loops or steals focus again!
+                            if fg_verified {
+                                let closed = win_shell::close_native_explorer_hwnd_if_matching(
+                                    hwnd_raw,
+                                    &expected_location,
+                                    explorer_hwnd,
+                                );
+                                if closed {
+                                    unveil_guard.keep_veiled = true;
+                                    let _ = h.run_on_main_thread(move || {
+                                        if !win_shell::is_desktop_window_visible_and_foreground(
+                                            explorer_hwnd,
+                                        ) {
+                                            let _ = win_shell::bring_desktop_window_to_foreground_verified(
+                                                explorer_hwnd,
+                                                saved_aot,
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    win_shell::mark_native_explorer_hwnd_allowed(hwnd_raw);
+                                }
+                            } else {
+                                win_shell::mark_native_explorer_hwnd_allowed(hwnd_raw);
+                            }
+                        });
+                    if spawn_res.is_err() {
+                        // Clean up immediately if worker thread creation failed (L1).
+                        lock_unpoisoned(inflight).remove(&hwnd_raw);
+                    }
                 }
                 ShellHookEvent::ToggleTaskManager => {
                     let h = h_hook.clone();
@@ -12603,6 +13893,48 @@ pub fn run(hide_native: bool) {
                     {
                         return;
                     }
+                    if tray_spy::is_native_tray_menu_open() {
+                        if tray_spy::native_tray_menu_age_ms() <= 140 {
+                            return;
+                        }
+                        let h = h_hook.clone();
+                        let _ = h_hook.run_on_main_thread(move || {
+                            let fly_hwnd = h
+                                .get_webview_window("flyout")
+                                .and_then(|w| win_hwnd(&w))
+                                .unwrap_or(0);
+                            let clicked_flyout = unsafe {
+                                let hit = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
+                                    windows::Win32::Foundation::POINT { x, y },
+                                );
+                                if hit.0.is_null() || fly_hwnd == 0 {
+                                    false
+                                } else {
+                                    let root = windows::Win32::UI::WindowsAndMessaging::GetAncestor(
+                                        hit,
+                                        windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
+                                    );
+                                    hit.0 as isize == fly_hwnd || root.0 as isize == fly_hwnd
+                                }
+                            };
+                            tray_spy::clear_native_tray_menu_open();
+                            if !clicked_flyout {
+                                // User clicked a native menu item or outside: give the native menu
+                                // 180ms to execute the selected action before closing `^` cleanly.
+                                let h_close = h.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                                    if !tray_spy::is_native_tray_menu_open() {
+                                        let h_inner = h_close.clone();
+                                        let _ = h_close.run_on_main_thread(move || {
+                                            close_start_and_flyout(&h_inner, false, true);
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                        return;
+                    }
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
                         if system_widgets::is_native_tray_probe_in_progress() {
@@ -12621,6 +13953,7 @@ pub fn run(hide_native: bool) {
                     });
                 }
                 ShellHookEvent::EmergencyRestore => {
+                    default_explorer::unregister_default_file_manager();
                     let h = h_hook.clone();
                     let _ = h_hook.run_on_main_thread(move || {
                         shutdown_shell_subsystems(&h, false);
@@ -13012,13 +14345,18 @@ pub fn run(hide_native: bool) {
                             fs_seq = win_shell::current_fullscreen_activity_seq();
                         }
                         let (fs, fg_is_own) = win_shell::detect_fullscreen_per_monitor_with_fg();
-                        if !fg_is_own
+                        let fs_changed = !fg_is_own
                             && (fs.primary != fs_watch_primary.load(Ordering::Acquire)
-                                || fs.secondary != fs_watch_secondary.load(Ordering::Acquire))
-                        {
+                                || fs.secondary != fs_watch_secondary.load(Ordering::Acquire));
+                        if fs_changed {
                             let h = h_fs.clone();
                             let _ = h_fs.run_on_main_thread(move || {
                                 let _ = reevaluate_fullscreen(&h, None);
+                            });
+                        } else if osd_needs_idle_or_fullscreen_reconcile(&h_fs) {
+                            let h = h_fs.clone();
+                            let _ = h_fs.run_on_main_thread(move || {
+                                reconcile_idle_osd_and_fullscreen_surfaces(&h, false, false);
                             });
                         }
                     }
@@ -13306,6 +14644,7 @@ mod integration_tests {
             lock_scans: Arc::new(locks_startup::LockScanCoordinator::new()),
             alttab_session: Mutex::new(AltTabSession::new()),
             osd_session: Mutex::new(OsdSessionState::new()),
+            osd_monitor_is_primary: Arc::new(AtomicBool::new(true)),
             osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
             osd_last_layout: Mutex::new((0, String::new())),
             osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
@@ -13358,6 +14697,8 @@ mod integration_tests {
             suppress_native_start_auto_open_until_ms: Arc::new(AtomicU64::new(0)),
             index_refresh_running: Arc::new(AtomicBool::new(false)),
             start_hydration_running: Arc::new(AtomicBool::new(false)),
+            explorer_handoff_acks: Mutex::new(HashMap::new()),
+            explorer_handoff_seq: AtomicU64::new(1),
         }
     }
 
@@ -14726,6 +16067,7 @@ mod integration_tests {
             icon_key: Some("tray:abc".into()),
             icon_data: None,
             initial_tooltip: Some("Steam".into()),
+            tray_icon_id: None,
         }];
         let mut obj_payload = serde_json::json!({ "source": "taskbar" });
         embed_tray_apps_into_payload(&mut obj_payload, &sample_tray);
@@ -15373,9 +16715,10 @@ mod integration_tests {
             );
         }
 
-        // All 5 production teardown paths (`restore_windows_taskbar_and_exit`, `install_update`,
-        // AppBar init failure, `EmergencyRestore`, and `RunEvent::Exit`) funnel through
-        // `shutdown_shell_subsystems()`, which tears down both `backdrop` and `dwm_thumbs` (AD-12).
+        // All 6 production teardown paths (`restore_windows_taskbar_and_exit`, `install_update`,
+        // AppBar init failure, `graceful_exit` maintenance pipe, `EmergencyRestore`, and
+        // `RunEvent::Exit`) funnel through `shutdown_shell_subsystems()`, which tears down
+        // `backdrop`, `dwm_thumbs`, and default Explorer registration (`AD-12`).
         let prod_src = src.split("mod integration_tests").next().unwrap_or(src);
         let teardown_body = prod_src
             .split("fn shutdown_shell_subsystems(")
@@ -15385,9 +16728,10 @@ mod integration_tests {
         assert!(teardown_body.contains("SHELL_SHUTDOWN_DONE.swap(true"));
         assert!(teardown_body.contains("backdrop::shutdown();"));
         assert!(teardown_body.contains("dwm_thumbs::shutdown();"));
+        assert!(teardown_body.contains("default_explorer::unregister_default_file_manager();"));
         assert_eq!(
             prod_src.matches("shutdown_shell_subsystems(").count(),
-            6,
+            7,
             "every production teardown site must call shutdown_shell_subsystems()"
         );
         assert!(
@@ -15452,7 +16796,7 @@ mod integration_tests {
         assert!(teardown_body.contains("dwm_thumbs::shutdown();"));
         assert_eq!(
             prod_src.matches("shutdown_shell_subsystems(").count(),
-            6,
+            7,
             "every production teardown site must call shutdown_shell_subsystems()"
         );
 
@@ -15726,12 +17070,119 @@ mod integration_tests {
             legacy_path
         );
     }
+
+    #[test]
+    fn osd_idle_hiding_fullscreen_suppression_and_dwm_recovery_invariants() {
+        let src = include_str!("lib.rs");
+        let prod_src = src.split("mod integration_tests").next().unwrap_or(src);
+
+        // 1. OSD & fullscreen taskbars synchronize ICoreWebView2Controller::SetIsVisible alongside SW_HIDE
+        assert!(prod_src.contains("fn set_webview_controller_visible("));
+        assert!(prod_src.contains("wv.controller().SetIsVisible(visible)"));
+
+        // 2. trigger_osd_internal suppresses topmost OSD on fullscreen-suppressed monitors
+        let osd_body = prod_src
+            .split("fn trigger_osd_internal(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn update_media_osd_thumbnail_in_place(").next())
+            .expect("trigger_osd_internal must exist");
+        assert!(
+            osd_body.contains("is_monitor_fullscreen_suppressed("),
+            "trigger_osd_internal must suppress OSD on fullscreen-suppressed monitors"
+        );
+        assert!(
+            osd_body.contains("set_hide_deadline_ms("),
+            "trigger_osd_internal must record a monotonic auto-hide deadline for watchdog reconciliation"
+        );
+        assert!(
+            osd_body.contains("set_webview_controller_visible(&win, true)"),
+            "trigger_osd_internal must enable WebView2 controller visibility before showing OSD"
+        );
+
+        // 3. finish_osd_window_hide detaches DComp brush, hides WebView2 controller, and SW_HIDE's HWND
+        let hide_body = prod_src
+            .split("fn finish_osd_window_hide(")
+            .nth(1)
+            .and_then(|rest| rest.split("fn hide_osd_if_gen(").next())
+            .expect("finish_osd_window_hide must exist");
+        assert!(hide_body.contains("backdrop::set_visible(\"osd\", false)"));
+        assert!(hide_body.contains("set_webview_controller_visible(&win, false)"));
+        assert!(hide_body.contains("win_shell::set_window_visible(hwnd, false, true)"));
+
+        // 4. DWM composition reset recovers DComp backdrops and re-applies overlay DWM attributes
+        assert!(prod_src.contains("ShellAppBarEvent::DwmCompositionChanged"));
+        assert!(prod_src.contains("backdrop::recover_after_dwm_reset()"));
+        assert!(prod_src.contains("win_shell::reapply_overlay_dwm_attributes("));
+        assert!(prod_src.contains("reconcile_idle_osd_and_fullscreen_surfaces("));
+    }
+
+    #[test]
+    fn clean_exit_and_nsis_uninstall_cleanup_invariants() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_maintenance_cli_args(&to_vec(&["prismbar.exe"])),
+            MaintenanceCli::NotMaintenance
+        );
+        assert_eq!(
+            parse_maintenance_cli_args(&to_vec(&["prismbar.exe", "--prepare-update"])),
+            MaintenanceCli::PrepareUpdate
+        );
+        assert_eq!(
+            parse_maintenance_cli_args(&to_vec(&["prismbar.exe", "--uninstall-cleanup"])),
+            MaintenanceCli::UninstallCleanup
+        );
+
+        let win_shell_src = include_str!("win_shell.rs");
+        let watchdog_body = win_shell_src
+            .split("pub fn run_watchdog(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("run_watchdog must exist");
+        assert!(
+            watchdog_body.contains("crate::default_explorer::unregister_default_file_manager();"),
+            "watchdog recovery must unregister default file manager on abnormal exit"
+        );
+
+        let hooks_src = include_str!("../nsis/hooks.nsh");
+        assert!(hooks_src.contains("!macro NSIS_HOOK_PREINSTALL"));
+        assert!(hooks_src.contains("!macro NSIS_HOOK_PREUNINSTALL"));
+        assert!(hooks_src.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
+        assert!(hooks_src.contains("--prepare-update"));
+        assert!(hooks_src.contains("--uninstall-cleanup"));
+        assert!(hooks_src.contains("$UpdateMode"));
+        assert!(hooks_src.contains("$APPDATA\\PrismBar"));
+        let preinstall = hooks_src
+            .split("!macro NSIS_HOOK_PREINSTALL")
+            .nth(1)
+            .and_then(|rest| rest.split("!macroend").next())
+            .expect("preinstall hook must exist");
+        assert!(
+            preinstall.contains("SemverCompare \"$R0\" \"3.4.0\""),
+            "preinstall must never run an old exe that would ignore --prepare-update and hang setup"
+        );
+        assert!(
+            hooks_src.contains("Software\\Classes\\Folder\\shell\\open"),
+            "uninstall must drop PrismBar folder commands even when prismbar.exe is missing"
+        );
+        assert!(hooks_src.contains("IDRETRY prismbar_cleanup"));
+        assert!(
+            !hooks_src.contains("ObsidianShell"),
+            "theme.json is shared with companion apps and must survive uninstall"
+        );
+
+        let tauri_conf = include_str!("../tauri.conf.json");
+        assert!(
+            tauri_conf.contains("\"installerHooks\": \"nsis/hooks.nsh\""),
+            "tauri.conf.json must wire nsis/hooks.nsh"
+        );
+    }
 }
 }
 
 #[cfg(target_os = "windows")]
 pub use windows_desktop::{
-    compute_secondary_taskbar_bounds, run, run_helper_cli_mode, run_watchdog_mode,
-    ActiveSurfaceMetrics, AppState, FlyoutHideEvent, FlyoutRequest, PatchArg, PendingSurfaceExit,
-    StartSentSnapshot, StartShownEvent, StartStateEvent,
+    compute_secondary_taskbar_bounds, parse_maintenance_cli_args, run, run_helper_cli_mode,
+    run_maintenance_cli_mode, run_watchdog_mode, ActiveSurfaceMetrics, AppState, FlyoutHideEvent,
+    FlyoutRequest, MaintenanceCli, PatchArg, PendingSurfaceExit, StartSentSnapshot,
+    StartShownEvent, StartStateEvent,
 };

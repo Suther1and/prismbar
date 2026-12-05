@@ -1,6 +1,6 @@
 [package]
 name = "prismbar"
-version = "3.3.2"
+version = "3.4.0"
 description = "PrismBar — Custom Shell & Start Launcher"
 authors = ["PrismBar"]
 edition = "2021"

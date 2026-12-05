@@ -51,10 +51,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
-    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_HOSTBACKDROPBRUSH,
+    DwmIsCompositionEnabled, DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMNCRP_DISABLED,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_HOSTBACKDROPBRUSH,
     DWMWA_WINDOW_CORNER_PREFERENCE,
 };
+use windows::Win32::System::Com::{CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -69,12 +70,13 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, IsWindow, KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassExW,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_NOREMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
-    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PeekMessageW,
+    PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    UnregisterClassW, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_NOREMOVE, PM_REMOVE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DWMCOMPOSITIONCHANGED, WM_QUIT, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::coordinator::PixelRect;
@@ -89,8 +91,25 @@ const D2D1_BORDER_MODE_HARD: u32 = 1;
 /// Custom Win32 thread message used to wake the dedicated DComp STA loop immediately.
 const WM_APP_BACKDROP_CMD: u32 = WM_APP + 0x42;
 
+/// Custom Win32 thread message posted from `backdrop_wnd_proc` on `WM_DWMCOMPOSITIONCHANGED`
+/// so all underlay HWNDs coalesce into a single safe DComp Compositor recovery pass.
+const WM_APP_BACKDROP_DWM_RECOVER: u32 = WM_APP + 0x43;
+
 /// Per-underlay timer ID used to hide the HWND cleanly after an exit animation completes.
 const TIMER_HIDE_AFTER_EXIT: usize = 0xB4C0;
+
+/// Coalescing / retry timer ID on the hidden STA recovery HWND for DWM restart & TDR recovery.
+const TIMER_DWM_RECOVER: usize = 0xB4C1;
+
+/// Debounce delay (ms) after `WM_DWMCOMPOSITIONCHANGED` so burst broadcasts across all underlay
+/// HWNDs collapse into one clean `Compositor` + `DesktopWindowTarget` rebuild.
+const DWM_RECOVERY_COALESCE_MS: u32 = 60;
+
+/// Retry interval (ms) while DWM is mid-restart or recovering from a GPU driver reset (TDR).
+const DWM_RECOVERY_RETRY_MS: u32 = 250;
+
+/// Maximum automatic retry attempts before waiting for the next `WM_DWMCOMPOSITIONCHANGED` or command.
+const DWM_RECOVERY_MAX_RETRIES: u8 = 20;
 
 /// Subpixel inset applied when `corner_radius > 0` so DComp's anti-aliased clip sits squarely
 /// underneath the WebView2 `1px` glass rim border with zero bright corner fringe.
@@ -118,7 +137,8 @@ pub fn is_backdrop_excluded_label(label: &str) -> bool {
 /// Always-on-Top is toggled, while shell/overlay surfaces (`taskbar`, `start`, `flyout`, `osd`,
 /// `clipboard`) reside in the topmost band.
 pub fn default_backdrop_topmost_for_label(label: &str) -> bool {
-    !matches!(label.trim(), "explorer" | "task_manager")
+    let trimmed = label.trim();
+    !matches!(trimmed, "explorer" | "task_manager") && !trimmed.starts_with("explorer-")
 }
 
 /// Upper bound on cached D2D1 effect brush entries so live opacity slider drags never leak COM factories.
@@ -501,6 +521,18 @@ fn duration_to_timespan(ms: u32) -> TimeSpan {
     }
 }
 
+/// Keeps WinRT/COM process-wide activation factory caches (`Compositor`, `PropertyValue`,
+/// `CoreMessaging`) alive across STA thread teardowns so `RoUninitialize` on a worker STA thread
+/// never drops the process apartment count to 0 and invalidates `windows-rs` `FactoryCache`.
+fn pin_process_mta_usage() {
+    static MTA_PIN: OnceLock<usize> = OnceLock::new();
+    let _ = MTA_PIN.get_or_init(|| unsafe {
+        CoIncrementMTAUsage()
+            .map(|c: CO_MTA_USAGE_COOKIE| c.0 as usize)
+            .unwrap_or(0)
+    });
+}
+
 /// RAII WinRT apartment guard obeying AD-5 (`RoUninitialize` only on `S_OK` / `S_FALSE`).
 struct WinRtGuard {
     should_uninit: bool,
@@ -509,6 +541,7 @@ struct WinRtGuard {
 
 impl WinRtGuard {
     fn init_sta() -> Self {
+        pin_process_mta_usage();
         let hr = match unsafe { RoInitialize(RO_INIT_SINGLETHREADED) } {
             Ok(()) => S_OK,
             Err(e) => e.code(),
@@ -761,6 +794,7 @@ enum BackdropCmd {
         label: String,
         corner_radius_px: f32,
     },
+    RecoverDwm,
     Detach {
         label: String,
     },
@@ -812,6 +846,16 @@ impl AnimResources {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SavedSurfaceSpec {
+    owner_hwnd: isize,
+    outer_rect: PixelRect,
+    insets: BackdropInsets,
+    corner_radius_px: f32,
+    topmost: bool,
+    logical_visible: bool,
+}
+
 struct SurfaceState {
     hwnd: HWND,
     owner_hwnd: isize,
@@ -830,28 +874,73 @@ struct SurfaceState {
     applied_transparency: bool,
     anim_gen: u64,
     pending_hide_gen: Option<u64>,
-    target: DesktopWindowTarget,
-    _root: ContainerVisual,
-    sprite: SpriteVisual,
-    rrect: CompositionRoundedRectangleGeometry,
+    // Drop visual tree before DesktopWindowTarget.
     _clip: CompositionGeometricClip,
+    rrect: CompositionRoundedRectangleGeometry,
+    sprite: SpriteVisual,
+    _root: ContainerVisual,
+    target: DesktopWindowTarget,
+}
+
+impl SurfaceState {
+    fn to_spec(&self) -> SavedSurfaceSpec {
+        SavedSurfaceSpec {
+            owner_hwnd: self.owner_hwnd,
+            outer_rect: self.outer_rect,
+            insets: self.insets,
+            corner_radius_px: self.corner_radius_px,
+            topmost: self.topmost,
+            logical_visible: self.logical_visible,
+        }
+    }
+}
+
+/// Pure classifier for DWM / DirectComposition / DXGI device-lost HRESULTs that require hiding
+/// stale underlays immediately and rebuilding the `Compositor` + `DesktopWindowTarget` tree.
+pub fn is_dwm_device_lost_hresult(hr: HRESULT) -> bool {
+    let code = hr.0 as u32;
+    matches!(
+        code,
+        0x8026_3001 // DWM_E_COMPOSITIONDISABLED
+            | 0x887A_0005 // DXGI_ERROR_DEVICE_REMOVED
+            | 0x887A_0006 // DXGI_ERROR_DEVICE_HUNG
+            | 0x887A_0007 // DXGI_ERROR_DEVICE_RESET
+            | 0x887A_0020 // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+            | 0x8000_0013 // RO_E_CLOSED
+            | 0x8000_4004 // E_ABORT
+            | 0x8001_0108 // RPC_E_DISCONNECTED
+            | 0x8007_06BA // RPC_S_SERVER_UNAVAILABLE
+            | 0x8898_0800..=0x8898_08FF // DCOMPOSITION_ERROR_*
+    )
+}
+
+fn is_dwm_composition_enabled() -> bool {
+    unsafe { DwmIsCompositionEnabled().map(|b| b.as_bool()).unwrap_or(false) }
 }
 
 struct StaEngine {
-    _dq: DispatcherQueueController,
-    compositor: Compositor,
-    interop: ICompositorDesktopInterop,
+    // Drop order is critical on Windows 11 WinRT Composition:
+    // surfaces -> brushes -> anim_res -> interop -> compositor -> _dq (LAST!).
+    surfaces: HashMap<String, SurfaceState>,
+    recovery_specs: HashMap<String, SavedSurfaceSpec>,
+    effect_brushes: HashMap<EffectCacheKey, CachedEffectBrush>,
+    mica_brush: Option<CompositionBrush>,
+    mica_attempted: bool,
+    solid_brush: Option<CompositionColorBrush>,
+    solid_brush_rgb: (u8, u8, u8),
+    anim_res: Option<AnimResources>,
+    interop: Option<ICompositorDesktopInterop>,
+    compositor: Option<Compositor>,
+    recovery_hwnd: HWND,
+    dwm_recovery_scheduled: bool,
+    dwm_recovery_retries: u8,
     class_name_wide: Vec<u16>,
     style: BackdropStyle,
     transparency_enabled: bool,
     last_transparency_check: Instant,
-    solid_brush: CompositionColorBrush,
-    solid_brush_rgb: (u8, u8, u8),
-    mica_brush: Option<CompositionBrush>,
-    mica_attempted: bool,
-    effect_brushes: HashMap<EffectCacheKey, CachedEffectBrush>,
-    anim_res: AnimResources,
-    surfaces: HashMap<String, SurfaceState>,
+    /// MUST stay the final field so every DComp object drops strictly BEFORE the STA
+    /// `DispatcherQueueController` shuts down (prevents teardown access violations).
+    _dq: DispatcherQueueController,
 }
 
 unsafe extern "system" fn backdrop_wnd_proc(
@@ -860,7 +949,37 @@ unsafe extern "system" fn backdrop_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_DWMCOMPOSITIONCHANGED {
+        let _ = PostThreadMessageW(
+            GetCurrentThreadId(),
+            WM_APP_BACKDROP_DWM_RECOVER,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn create_compositor_bundle(
+    solid_rgb: (u8, u8, u8),
+) -> windows::core::Result<(
+    Compositor,
+    ICompositorDesktopInterop,
+    CompositionColorBrush,
+    AnimResources,
+)> {
+    let compositor = Compositor::new()?;
+    let interop: ICompositorDesktopInterop = compositor.cast()?;
+    // Probe HostBackdropBrush availability so unsupported/mid-restart DWM states cleanly degrade.
+    let _probe = compositor.CreateHostBackdropBrush()?;
+    let solid_brush = compositor.CreateColorBrushWithColor(Color {
+        A: 255,
+        R: solid_rgb.0,
+        G: solid_rgb.1,
+        B: solid_rgb.2,
+    })?;
+    let anim_res = AnimResources::new(&compositor);
+    Ok((compositor, interop, solid_brush, anim_res))
 }
 
 impl StaEngine {
@@ -871,14 +990,9 @@ impl StaEngine {
             apartmentType: DQTAT_COM_STA,
         };
         let dq = unsafe { CreateDispatcherQueueController(dq_opts)? };
-        let compositor = Compositor::new()?;
-        let interop: ICompositorDesktopInterop = compositor.cast()?;
-
-        // Probe HostBackdropBrush availability early so unsupported environments cleanly degrade.
-        let _probe = compositor.CreateHostBackdropBrush()?;
-
         let default_style = BackdropStyle::matte_default();
-        let solid_brush = compositor.CreateColorBrushWithColor(default_style.solid_color())?;
+        let (compositor, interop, solid_brush, anim_res) =
+            create_compositor_bundle(default_style.solid_rgb)?;
 
         let class_name_wide = wide_null(class_name);
         let hinst = unsafe { GetModuleHandleW(None)? };
@@ -895,41 +1009,72 @@ impl StaEngine {
             // CreateWindowExW will confirm whether the class is usable.
         }
 
+        // Hidden top-level helper HWND that always receives broadcast `WM_DWMCOMPOSITIONCHANGED`
+        // and hosts `TIMER_DWM_RECOVER` even while all surface underlays are torn down during reset.
+        let recovery_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                PCWSTR(class_name_wide.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )?
+        };
+
         let transparency_enabled = read_windows_transparency_enabled();
-        let anim_res = AnimResources::new(&compositor);
         Ok(Self {
-            _dq: dq,
-            compositor,
-            interop,
+            surfaces: HashMap::new(),
+            recovery_specs: HashMap::new(),
+            effect_brushes: HashMap::new(),
+            mica_brush: None,
+            mica_attempted: false,
+            solid_brush: Some(solid_brush),
+            solid_brush_rgb: default_style.solid_rgb,
+            anim_res: Some(anim_res),
+            interop: Some(interop),
+            compositor: Some(compositor),
+            recovery_hwnd,
+            dwm_recovery_scheduled: false,
+            dwm_recovery_retries: 0,
             class_name_wide,
             style: default_style,
             transparency_enabled,
             last_transparency_check: Instant::now(),
-            solid_brush,
-            solid_brush_rgb: default_style.solid_rgb,
-            mica_brush: None,
-            mica_attempted: false,
-            effect_brushes: HashMap::new(),
-            anim_res,
-            surfaces: HashMap::new(),
+            _dq: dq,
         })
     }
 
     fn sync_solid_brush_color(&mut self, rgb: (u8, u8, u8)) {
         if self.solid_brush_rgb != rgb {
-            let color = Color {
-                A: 255,
-                R: rgb.0,
-                G: rgb.1,
-                B: rgb.2,
-            };
-            let _ = self.solid_brush.SetColor(color);
+            if let Some(ref solid) = self.solid_brush {
+                let color = Color {
+                    A: 255,
+                    R: rgb.0,
+                    G: rgb.1,
+                    B: rgb.2,
+                };
+                let _ = solid.SetColor(color);
+            }
             self.solid_brush_rgb = rgb;
         }
     }
 
-    fn build_effect_brush(&self, params: GlassEffectParams) -> windows::core::Result<CachedEffectBrush> {
-        let host_brush = self.compositor.CreateHostBackdropBrush()?;
+    fn build_effect_brush(
+        &self,
+        params: GlassEffectParams,
+    ) -> windows::core::Result<CachedEffectBrush> {
+        let compositor = self
+            .compositor
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(HRESULT(0x8026_3001u32 as i32)))?;
+        let host_brush = compositor.CreateHostBackdropBrush()?;
         let source_name = HSTRING::from("backdrop");
         let src_param = CompositionEffectSourceParameter::Create(&source_name)?;
 
@@ -948,10 +1093,9 @@ impl StaEngine {
         }
         .into();
 
-        let factory = self
-            .compositor
+        let factory = compositor
             .CreateEffectFactory(&sat_eff)
-            .or_else(|_| self.compositor.CreateEffectFactory(&blur_eff))?;
+            .or_else(|_| compositor.CreateEffectFactory(&blur_eff))?;
 
         let brush = factory.CreateBrush()?;
         brush.SetSourceParameter(&source_name, &host_brush)?;
@@ -967,8 +1111,15 @@ impl StaEngine {
             if self.effect_brushes.len() >= MAX_EFFECT_BRUSH_CACHE {
                 self.effect_brushes.clear();
             }
-            if let Ok(built) = self.build_effect_brush(params) {
-                self.effect_brushes.insert(key, built);
+            match self.build_effect_brush(params) {
+                Ok(built) => {
+                    self.effect_brushes.insert(key, built);
+                }
+                Err(err) if is_dwm_device_lost_hresult(err.code()) => {
+                    self.handle_dwm_device_lost_signal();
+                    return None;
+                }
+                Err(_) => {}
             }
         }
         self.effect_brushes
@@ -979,39 +1130,168 @@ impl StaEngine {
     fn get_or_build_mica_brush(&mut self) -> Option<CompositionBrush> {
         if !self.mica_attempted {
             self.mica_attempted = true;
-            if let Ok(wallpaper_brush) = self.compositor.TryCreateBlurredWallpaperBackdropBrush() {
-                if let Ok(casted) = wallpaper_brush.cast::<CompositionBrush>() {
-                    self.mica_brush = Some(casted);
+            if let Some(ref compositor) = self.compositor {
+                match compositor.TryCreateBlurredWallpaperBackdropBrush() {
+                    Ok(wallpaper_brush) => {
+                        if let Ok(casted) = wallpaper_brush.cast::<CompositionBrush>() {
+                            self.mica_brush = Some(casted);
+                        }
+                    }
+                    Err(err) if is_dwm_device_lost_hresult(err.code()) => {
+                        self.handle_dwm_device_lost_signal();
+                        return None;
+                    }
+                    Err(_) => {}
                 }
             }
         }
         self.mica_brush.clone()
     }
 
-    fn active_brush(&mut self, style: BackdropStyle) -> CompositionBrush {
+    fn active_brush(&mut self, style: BackdropStyle) -> Option<CompositionBrush> {
+        self.compositor.as_ref()?;
         self.sync_solid_brush_color(style.solid_rgb);
 
         if !self.transparency_enabled || !style.requires_underlay() {
-            if let Ok(b) = self.solid_brush.cast::<CompositionBrush>() {
-                return b;
+            if let Some(ref solid) = self.solid_brush {
+                if let Ok(b) = solid.cast::<CompositionBrush>() {
+                    return Some(b);
+                }
             }
         }
 
         if style.mode == NativeBackdropMode::Mica {
             if let Some(mica) = self.get_or_build_mica_brush() {
-                return mica;
+                return Some(mica);
             }
+            self.compositor.as_ref()?;
         }
 
         if let Some(params) = style.effect_params() {
             if let Some(effect) = self.get_or_build_effect_brush(params) {
-                return effect;
+                return Some(effect);
             }
+            self.compositor.as_ref()?;
         }
 
         self.solid_brush
-            .cast::<CompositionBrush>()
-            .expect("CompositionColorBrush always casts to CompositionBrush")
+            .as_ref()
+            .and_then(|solid| solid.cast::<CompositionBrush>().ok())
+    }
+
+    /// Immediately hides every live underlay HWND (zero black rectangles) and schedules a
+    /// coalesced compositor rebuild on `TIMER_DWM_RECOVER`.
+    fn handle_dwm_device_lost_signal(&mut self) {
+        if let Some(ref anim_res) = self.anim_res {
+            for surface in self.surfaces.values_mut() {
+                cancel_pending_hide(surface);
+                hide_underlay_only(surface, anim_res);
+            }
+        } else {
+            for surface in self.surfaces.values_mut() {
+                cancel_pending_hide(surface);
+                unsafe {
+                    let _ = ShowWindow(surface.hwnd, SW_HIDE);
+                }
+                surface.underlay_shown = false;
+                surface.brush_attached = false;
+            }
+        }
+        self.schedule_dwm_recovery(DWM_RECOVERY_COALESCE_MS);
+    }
+
+    fn schedule_dwm_recovery(&mut self, delay_ms: u32) {
+        if !unsafe { IsWindow(self.recovery_hwnd).as_bool() } {
+            return;
+        }
+        self.dwm_recovery_scheduled = true;
+        unsafe {
+            let _ = SetTimer(self.recovery_hwnd, TIMER_DWM_RECOVER, delay_ms.max(16), None);
+        }
+    }
+
+    fn cancel_dwm_recovery_timer(&mut self) {
+        self.dwm_recovery_scheduled = false;
+        if unsafe { IsWindow(self.recovery_hwnd).as_bool() } {
+            unsafe {
+                let _ = KillTimer(self.recovery_hwnd, TIMER_DWM_RECOVER);
+            }
+        }
+    }
+
+    /// Tears down all stale DComp surfaces/brushes/Compositor (leaving 0 visible or black HWNDs),
+    /// then rebuilds a fresh `Compositor` + `DesktopWindowTarget` for every surviving surface.
+    /// Surfaces whose owner is currently hidden or whose `logical_visible == false` stay strictly
+    /// hidden (`SW_HIDE`, brush detached).
+    fn recover_from_dwm_reset(&mut self) {
+        self.cancel_dwm_recovery_timer();
+
+        // Preserve latest logical state of every live surface before tearing down stale targets.
+        for (label, surface) in self.surfaces.drain() {
+            let spec = surface.to_spec();
+            destroy_surface(surface);
+            if is_valid_owner(spec.owner_hwnd) {
+                self.recovery_specs.insert(label, spec);
+            }
+        }
+        self.recovery_specs
+            .retain(|_, spec| is_valid_owner(spec.owner_hwnd));
+
+        // Release old compositor & GPU resources in strict reverse dependency order.
+        self.effect_brushes.clear();
+        self.mica_brush = None;
+        self.mica_attempted = false;
+        self.anim_res = None;
+        self.solid_brush = None;
+        self.interop = None;
+        self.compositor = None;
+
+        if !is_dwm_composition_enabled() {
+            if self.dwm_recovery_retries < DWM_RECOVERY_MAX_RETRIES {
+                self.dwm_recovery_retries = self.dwm_recovery_retries.saturating_add(1);
+                self.schedule_dwm_recovery(DWM_RECOVERY_RETRY_MS);
+            }
+            return;
+        }
+
+        let solid_rgb = self.style.solid_rgb;
+        match create_compositor_bundle(solid_rgb) {
+            Ok((compositor, interop, solid_brush, anim_res)) => {
+                self.compositor = Some(compositor);
+                self.interop = Some(interop);
+                self.solid_brush = Some(solid_brush);
+                self.solid_brush_rgb = solid_rgb;
+                self.anim_res = Some(anim_res);
+                self.dwm_recovery_retries = 0;
+                self.last_transparency_check = Instant::now();
+                self.transparency_enabled = read_windows_transparency_enabled();
+
+                let specs: Vec<(String, SavedSurfaceSpec)> = self.recovery_specs.drain().collect();
+                for (label, spec) in specs {
+                    if is_backdrop_excluded_label(&label) || !is_valid_owner(spec.owner_hwnd) {
+                        continue;
+                    }
+                    let Ok(mut surface) = self.create_surface(
+                        spec.owner_hwnd,
+                        spec.outer_rect,
+                        spec.insets,
+                        spec.corner_radius_px,
+                        spec.topmost,
+                    ) else {
+                        continue;
+                    };
+                    surface.logical_visible = spec.logical_visible;
+                    self.surfaces.insert(label, surface);
+                }
+                self.reapply_style_to_surfaces();
+            }
+            Err(_) => {
+                if self.dwm_recovery_retries < DWM_RECOVERY_MAX_RETRIES {
+                    self.dwm_recovery_retries = self.dwm_recovery_retries.saturating_add(1);
+                    self.schedule_dwm_recovery(DWM_RECOVERY_RETRY_MS);
+                }
+            }
+        }
     }
 
     fn refresh_transparency_setting(&mut self, force: bool) {
@@ -1032,47 +1312,73 @@ impl StaEngine {
 
         if !style.requires_underlay() {
             self.sync_solid_brush_color(style.solid_rgb);
-            let anim_res = &self.anim_res;
-            for surface in self.surfaces.values_mut() {
-                cancel_pending_hide(surface);
-                if surface.underlay_shown || surface.brush_attached {
-                    hide_underlay_only(surface, anim_res);
+            if let Some(ref anim_res) = self.anim_res {
+                for surface in self.surfaces.values_mut() {
+                    cancel_pending_hide(surface);
+                    if surface.underlay_shown
+                        || surface.brush_attached
+                        || is_hwnd_visible(surface.hwnd)
+                    {
+                        hide_underlay_only(surface, anim_res);
+                    }
+                    surface.applied_style = Some(style);
+                    surface.applied_transparency = transparency;
                 }
-                surface.applied_style = Some(style);
-                surface.applied_transparency = transparency;
             }
             return;
         }
 
-        let brush = self.active_brush(style);
-        let anim_res = &self.anim_res;
-        for surface in self.surfaces.values_mut() {
-            if surface.logical_visible && surface_can_show(surface) {
-                cancel_pending_hide(surface);
-                let _ = surface.sprite.SetBrush(&brush);
-                surface.brush_attached = true;
-                surface.applied_style = Some(style);
-                surface.applied_transparency = transparency;
-                if !surface.underlay_shown {
-                    stop_surface_animations(&surface.sprite, anim_res);
-                    apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
-                    let _ = surface.sprite.SetIsVisible(true);
-                    position_underlay_behind_owner(
-                        surface.hwnd,
-                        surface.owner_hwnd,
-                        surface.outer_rect,
-                        true,
-                    );
-                    surface.underlay_shown = true;
+        let Some(brush) = self.active_brush(style) else {
+            return;
+        };
+        let mut device_lost = false;
+        if let Some(ref anim_res) = self.anim_res {
+            for surface in self.surfaces.values_mut() {
+                if surface.logical_visible && surface_can_show(surface) {
+                    cancel_pending_hide(surface);
+                    if let Err(err) = surface.sprite.SetBrush(&brush) {
+                        if is_dwm_device_lost_hresult(err.code()) {
+                            device_lost = true;
+                        }
+                        hide_underlay_only(surface, anim_res);
+                        continue;
+                    }
+                    surface.brush_attached = true;
+                    surface.applied_style = Some(style);
+                    surface.applied_transparency = transparency;
+                    if !surface.underlay_shown || !is_hwnd_visible(surface.hwnd) {
+                        stop_surface_animations(&surface.sprite, anim_res);
+                        apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
+                        if let Err(err) = surface.sprite.SetIsVisible(true) {
+                            if is_dwm_device_lost_hresult(err.code()) {
+                                device_lost = true;
+                            }
+                            hide_underlay_only(surface, anim_res);
+                            continue;
+                        }
+                        position_underlay_behind_owner(
+                            surface.hwnd,
+                            surface.owner_hwnd,
+                            surface.outer_rect,
+                            true,
+                        );
+                        surface.underlay_shown = true;
+                    }
+                } else if surface.underlay_shown
+                    || surface.brush_attached
+                    || is_hwnd_visible(surface.hwnd)
+                {
+                    cancel_pending_hide(surface);
+                    hide_underlay_only(surface, anim_res);
                 }
-            } else if surface.underlay_shown || surface.brush_attached {
-                cancel_pending_hide(surface);
-                hide_underlay_only(surface, anim_res);
             }
+        }
+        if device_lost {
+            self.handle_dwm_device_lost_signal();
         }
     }
 
-    fn ensure_surface_brush(&mut self, label: &str, style: BackdropStyle) {
+    fn ensure_surface_brush(&mut self, label: &str, style: BackdropStyle) -> bool {
         let transparency = self.transparency_enabled;
         let needs_update = match self.surfaces.get(label) {
             Some(s) => {
@@ -1080,18 +1386,40 @@ impl StaEngine {
                     || s.applied_style != Some(style)
                     || s.applied_transparency != transparency
             }
-            None => false,
+            None => return false,
         };
         if !needs_update {
-            return;
+            return true;
         }
-        let brush = self.active_brush(style);
-        if let Some(surface) = self.surfaces.get_mut(label) {
-            let _ = surface.sprite.SetBrush(&brush);
-            surface.brush_attached = true;
-            surface.applied_style = Some(style);
-            surface.applied_transparency = transparency;
+        let Some(brush) = self.active_brush(style) else {
+            return false;
+        };
+        let mut device_lost = false;
+        let ok = if let Some(surface) = self.surfaces.get_mut(label) {
+            match surface.sprite.SetBrush(&brush) {
+                Ok(()) => {
+                    surface.brush_attached = true;
+                    surface.applied_style = Some(style);
+                    surface.applied_transparency = transparency;
+                    true
+                }
+                Err(err) => {
+                    if is_dwm_device_lost_hresult(err.code()) {
+                        device_lost = true;
+                    }
+                    if let Some(ref anim_res) = self.anim_res {
+                        hide_underlay_only(surface, anim_res);
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if device_lost {
+            self.handle_dwm_device_lost_signal();
         }
+        ok
     }
 
     fn create_surface(
@@ -1102,6 +1430,15 @@ impl StaEngine {
         corner_radius_px: f32,
         topmost: bool,
     ) -> windows::core::Result<SurfaceState> {
+        let compositor = self
+            .compositor
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(HRESULT(0x8026_3001u32 as i32)))?;
+        let interop = self
+            .interop
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(HRESULT(0x8026_3001u32 as i32)))?;
+
         let hinst = unsafe { GetModuleHandleW(None)? };
         let mut ex_style = WS_EX_NOREDIRECTIONBITMAP
             | WS_EX_TRANSPARENT
@@ -1158,7 +1495,7 @@ impl StaEngine {
             );
         }
 
-        let target = unsafe { self.interop.CreateDesktopWindowTarget(hwnd, false) };
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false) };
         let target = match target {
             Ok(t) => t,
             Err(e) => {
@@ -1169,15 +1506,15 @@ impl StaEngine {
             }
         };
 
-        let root = self.compositor.CreateContainerVisual()?;
-        let sprite = self.compositor.CreateSpriteVisual()?;
+        let root = compositor.CreateContainerVisual()?;
+        let sprite = compositor.CreateSpriteVisual()?;
         // Start detached & hidden so pre-warmed/Matte surfaces consume 0 DWM GPU blur work.
         let _ = sprite.SetIsVisible(false);
 
         let corner_radius_px = sanitize_corner_radius(corner_radius_px);
         let card = compute_card_geometry(outer_rect, insets, corner_radius_px);
-        let rrect = self.compositor.CreateRoundedRectangleGeometry()?;
-        let clip = self.compositor.CreateGeometricClipWithGeometry(&rrect)?;
+        let rrect = compositor.CreateRoundedRectangleGeometry()?;
+        let clip = compositor.CreateGeometricClipWithGeometry(&rrect)?;
         sprite.SetClip(&clip)?;
         apply_card_geometry(&sprite, &rrect, card);
 
@@ -1199,15 +1536,35 @@ impl StaEngine {
             applied_transparency: self.transparency_enabled,
             anim_gen: 0,
             pending_hide_gen: None,
-            target,
-            _root: root,
-            sprite,
-            rrect,
             _clip: clip,
+            rrect,
+            sprite,
+            _root: root,
+            target,
         })
     }
 
     fn handle_cmd(&mut self, cmd: BackdropCmd) -> bool {
+        if matches!(cmd, BackdropCmd::Shutdown) {
+            return false;
+        }
+        if matches!(cmd, BackdropCmd::RecoverDwm) {
+            self.recover_from_dwm_reset();
+            return true;
+        }
+
+        // While the compositor is temporarily torn down during a DWM/GPU reset, keep recovery
+        // specs up to date and attempt an opportunistic rebuild if DWM is already back.
+        if self.compositor.is_none() {
+            if is_dwm_composition_enabled() {
+                self.recover_from_dwm_reset();
+            }
+            if self.compositor.is_none() {
+                self.update_recovery_spec_while_lost(cmd);
+                return true;
+            }
+        }
+
         match cmd {
             BackdropCmd::AttachOrSync {
                 label,
@@ -1227,6 +1584,9 @@ impl StaEngine {
                 self.refresh_transparency_setting(false);
                 if style_changed {
                     self.reapply_style_to_surfaces();
+                    if self.compositor.is_none() {
+                        return true;
+                    }
                 }
 
                 let mut just_created = false;
@@ -1236,45 +1596,67 @@ impl StaEngine {
                     } else {
                         default_backdrop_topmost_for_label(&label)
                     };
-                    if let Ok(surface) = self.create_surface(
+                    match self.create_surface(
                         owner_hwnd,
                         outer_rect_px,
                         card_inset_px,
                         corner_radius_px,
                         initial_topmost,
                     ) {
-                        self.surfaces.insert(label.clone(), surface);
-                        just_created = true;
-                    } else {
-                        return true;
+                        Ok(surface) => {
+                            self.surfaces.insert(label.clone(), surface);
+                            just_created = true;
+                        }
+                        Err(err) => {
+                            if is_dwm_device_lost_hresult(err.code()) {
+                                self.recovery_specs.insert(
+                                    label,
+                                    SavedSurfaceSpec {
+                                        owner_hwnd,
+                                        outer_rect: outer_rect_px,
+                                        insets: card_inset_px,
+                                        corner_radius_px,
+                                        topmost: initial_topmost,
+                                        logical_visible: visible,
+                                    },
+                                );
+                                self.handle_dwm_device_lost_signal();
+                            }
+                            return true;
+                        }
                     }
                 }
 
                 let next_card =
                     compute_card_geometry(outer_rect_px, card_inset_px, corner_radius_px);
-                let can_show = !next_card.is_empty() && is_valid_owner(owner_hwnd);
-                let want_underlay = visible && style.requires_underlay() && can_show;
-                if want_underlay {
-                    self.ensure_surface_brush(&label, style);
+                let can_show = !next_card.is_empty() && is_owner_visible_for_underlay(owner_hwnd);
+                let mut want_underlay = visible && style.requires_underlay() && can_show;
+                if want_underlay && !self.ensure_surface_brush(&label, style) {
+                    want_underlay = false;
                 }
 
-                let anim_res = &self.anim_res;
-                if let Some(surface) = self.surfaces.get_mut(&label) {
+                let mut device_lost = false;
+                if let (Some(anim_res), Some(surface)) =
+                    (self.anim_res.as_ref(), self.surfaces.get_mut(&label))
+                {
                     let geom_changed = just_created
                         || surface.outer_rect != outer_rect_px
                         || surface.insets != card_inset_px
                         || (surface.corner_radius_px - corner_radius_px).abs() > 0.01;
                     let owner_changed = surface.owner_hwnd != owner_hwnd;
                     let logical_vis_changed = surface.logical_visible != visible;
-                    let underlay_vis_changed = surface.underlay_shown != want_underlay;
+                    let hwnd_vis = is_hwnd_visible(surface.hwnd);
+                    let underlay_vis_changed =
+                        surface.underlay_shown != want_underlay || hwnd_vis != want_underlay;
 
                     surface.logical_visible = visible;
 
-                    // Short-circuit pure no-op sync calls (zero Win32 / DComp traffic).
+                    // Short-circuit pure no-op sync calls only when real HWND visibility matches.
                     if !geom_changed
                         && !owner_changed
                         && !logical_vis_changed
                         && !underlay_vis_changed
+                        && (want_underlay || !surface.brush_attached)
                     {
                         return true;
                     }
@@ -1296,19 +1678,28 @@ impl StaEngine {
                             stop_surface_animations(&surface.sprite, anim_res);
                             apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
                         }
-                        let _ = surface.sprite.SetIsVisible(true);
-                        if geom_changed || owner_changed || underlay_vis_changed {
-                            position_underlay_behind_owner(
-                                surface.hwnd,
-                                owner_hwnd,
-                                outer_rect_px,
-                                true,
-                            );
+                        if let Err(err) = surface.sprite.SetIsVisible(true) {
+                            if is_dwm_device_lost_hresult(err.code()) {
+                                device_lost = true;
+                            }
+                            hide_underlay_only(surface, anim_res);
+                        } else {
+                            if geom_changed || owner_changed || underlay_vis_changed {
+                                position_underlay_behind_owner(
+                                    surface.hwnd,
+                                    owner_hwnd,
+                                    outer_rect_px,
+                                    true,
+                                );
+                            }
+                            surface.underlay_shown = true;
                         }
-                        surface.underlay_shown = true;
                     } else {
                         cancel_pending_hide(surface);
-                        if surface.underlay_shown || underlay_vis_changed || surface.brush_attached
+                        if surface.underlay_shown
+                            || underlay_vis_changed
+                            || surface.brush_attached
+                            || hwnd_vis
                         {
                             hide_underlay_only(surface, anim_res);
                         }
@@ -1316,6 +1707,9 @@ impl StaEngine {
                             position_underlay_hidden(surface.hwnd, outer_rect_px);
                         }
                     }
+                }
+                if device_lost {
+                    self.handle_dwm_device_lost_signal();
                 }
                 true
             }
@@ -1338,9 +1732,17 @@ impl StaEngine {
                     if owner_hwnd != 0 {
                         surface.owner_hwnd = owner_hwnd;
                     }
-                    if surface.underlay_shown {
+                    if surface.underlay_shown && surface_can_show(surface) {
                         move_underlay_behind_owner(surface.hwnd, surface.owner_hwnd, x, y);
                     } else {
+                        if let Some(ref anim_res) = self.anim_res {
+                            if surface.underlay_shown
+                                || surface.brush_attached
+                                || is_hwnd_visible(surface.hwnd)
+                            {
+                                hide_underlay_only(surface, anim_res);
+                            }
+                        }
                         position_underlay_hidden(surface.hwnd, surface.outer_rect);
                     }
                 }
@@ -1354,8 +1756,9 @@ impl StaEngine {
                 if is_backdrop_excluded_label(&label) {
                     return true;
                 }
-                let anim_res = &self.anim_res;
-                if let Some(surface) = self.surfaces.get_mut(&label) {
+                if let (Some(anim_res), Some(surface)) =
+                    (self.anim_res.as_ref(), self.surfaces.get_mut(&label))
+                {
                     if owner_hwnd != 0 {
                         surface.owner_hwnd = owner_hwnd;
                     }
@@ -1406,49 +1809,68 @@ impl StaEngine {
                         surface.topmost = topmost;
                         apply_underlay_topmost_band(surface.hwnd, topmost);
                     }
-                    if surface.underlay_shown {
+                    if surface.underlay_shown && surface_can_show(surface) {
                         anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
                     }
                 }
                 true
             }
             BackdropCmd::SyncZOrder { label, owner_hwnd } => {
-                if let Some(surface) = self.surfaces.get_mut(&label) {
+                if let (Some(anim_res), Some(surface)) =
+                    (self.anim_res.as_ref(), self.surfaces.get_mut(&label))
+                {
                     if owner_hwnd != 0 {
                         surface.owner_hwnd = owner_hwnd;
                     }
                     if surface.underlay_shown {
-                        anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
+                        if surface_can_show(surface) {
+                            anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
+                        } else {
+                            hide_underlay_only(surface, anim_res);
+                        }
                     }
                 }
                 true
             }
             BackdropCmd::SetVisible { label, visible } => {
                 let can_show = self.surfaces.get(&label).is_some_and(surface_can_show);
-                let want_underlay = visible && self.style.requires_underlay() && can_show;
+                let mut want_underlay = visible && self.style.requires_underlay() && can_show;
                 if want_underlay {
                     self.refresh_transparency_setting(false);
                     let style = self.style;
-                    self.ensure_surface_brush(&label, style);
+                    if !self.ensure_surface_brush(&label, style) {
+                        want_underlay = false;
+                    }
                 }
-                let anim_res = &self.anim_res;
-                if let Some(surface) = self.surfaces.get_mut(&label) {
+                let mut device_lost = false;
+                if let (Some(anim_res), Some(surface)) =
+                    (self.anim_res.as_ref(), self.surfaces.get_mut(&label))
+                {
                     surface.logical_visible = visible;
                     cancel_pending_hide(surface);
                     if want_underlay {
                         stop_surface_animations(&surface.sprite, anim_res);
                         apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
-                        let _ = surface.sprite.SetIsVisible(true);
-                        position_underlay_behind_owner(
-                            surface.hwnd,
-                            surface.owner_hwnd,
-                            surface.outer_rect,
-                            true,
-                        );
-                        surface.underlay_shown = true;
+                        if let Err(err) = surface.sprite.SetIsVisible(true) {
+                            if is_dwm_device_lost_hresult(err.code()) {
+                                device_lost = true;
+                            }
+                            hide_underlay_only(surface, anim_res);
+                        } else {
+                            position_underlay_behind_owner(
+                                surface.hwnd,
+                                surface.owner_hwnd,
+                                surface.outer_rect,
+                                true,
+                            );
+                            surface.underlay_shown = true;
+                        }
                     } else {
                         hide_underlay_only(surface, anim_res);
                     }
+                }
+                if device_lost {
+                    self.handle_dwm_device_lost_signal();
                 }
                 true
             }
@@ -1459,26 +1881,35 @@ impl StaEngine {
                 from_scale,
             } => {
                 if !self.style.requires_underlay() {
-                    let anim_res = &self.anim_res;
-                    if let Some(surface) = self.surfaces.get_mut(&label) {
+                    if let (Some(anim_res), Some(surface)) =
+                        (self.anim_res.as_ref(), self.surfaces.get_mut(&label))
+                    {
                         surface.logical_visible = true;
                         cancel_pending_hide(surface);
-                        if surface.underlay_shown || surface.brush_attached {
+                        if surface.underlay_shown
+                            || surface.brush_attached
+                            || is_hwnd_visible(surface.hwnd)
+                        {
                             hide_underlay_only(surface, anim_res);
                         }
                     }
                     return true;
                 }
 
-                let can_show = self.surfaces.get(&label).is_some_and(surface_can_show);
+                let mut can_show = self.surfaces.get(&label).is_some_and(surface_can_show);
                 if can_show {
                     self.refresh_transparency_setting(false);
                     let style = self.style;
-                    self.ensure_surface_brush(&label, style);
+                    if !self.ensure_surface_brush(&label, style) {
+                        can_show = false;
+                    }
                 }
-                let anim_res = &self.anim_res;
-                let compositor = &self.compositor;
-                if let Some(surface) = self.surfaces.get_mut(&label) {
+                let mut device_lost = false;
+                if let (Some(anim_res), Some(compositor), Some(surface)) = (
+                    self.anim_res.as_ref(),
+                    self.compositor.as_ref(),
+                    self.surfaces.get_mut(&label),
+                ) {
                     surface.logical_visible = true;
                     cancel_pending_hide(surface);
                     if !can_show {
@@ -1487,30 +1918,38 @@ impl StaEngine {
                     }
 
                     apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
-                    let _ = surface.sprite.SetIsVisible(true);
-
-                    if duration_ms == 0 {
-                        stop_surface_animations(&surface.sprite, anim_res);
-                        let _ = surface.sprite.SetOpacity(1.0);
+                    if let Err(err) = surface.sprite.SetIsVisible(true) {
+                        if is_dwm_device_lost_hresult(err.code()) {
+                            device_lost = true;
+                        }
+                        hide_underlay_only(surface, anim_res);
                     } else {
-                        start_entrance_animations(
-                            compositor,
-                            anim_res,
-                            &surface.sprite,
-                            surface.card,
-                            duration_ms,
-                            offset_y_px,
-                            from_scale,
-                        );
-                    }
+                        if duration_ms == 0 {
+                            stop_surface_animations(&surface.sprite, anim_res);
+                            let _ = surface.sprite.SetOpacity(1.0);
+                        } else {
+                            start_entrance_animations(
+                                compositor,
+                                anim_res,
+                                &surface.sprite,
+                                surface.card,
+                                duration_ms,
+                                offset_y_px,
+                                from_scale,
+                            );
+                        }
 
-                    position_underlay_behind_owner(
-                        surface.hwnd,
-                        surface.owner_hwnd,
-                        surface.outer_rect,
-                        true,
-                    );
-                    surface.underlay_shown = true;
+                        position_underlay_behind_owner(
+                            surface.hwnd,
+                            surface.owner_hwnd,
+                            surface.outer_rect,
+                            true,
+                        );
+                        surface.underlay_shown = true;
+                    }
+                }
+                if device_lost {
+                    self.handle_dwm_device_lost_signal();
                 }
                 true
             }
@@ -1520,12 +1959,17 @@ impl StaEngine {
                 offset_y_px,
                 to_scale,
             } => {
-                let anim_res = &self.anim_res;
-                let compositor = &self.compositor;
-                if let Some(surface) = self.surfaces.get_mut(&label) {
+                if let (Some(anim_res), Some(compositor), Some(surface)) = (
+                    self.anim_res.as_ref(),
+                    self.compositor.as_ref(),
+                    self.surfaces.get_mut(&label),
+                ) {
                     surface.logical_visible = false;
                     if !surface.underlay_shown {
                         cancel_pending_hide(surface);
+                        if surface.brush_attached || is_hwnd_visible(surface.hwnd) {
+                            hide_underlay_only(surface, anim_res);
+                        }
                         return true;
                     }
                     if duration_ms == 0 {
@@ -1575,7 +2019,8 @@ impl StaEngine {
                 let radius_update = match self.surfaces.get(&label) {
                     Some(s) if (s.corner_radius_px - clean_r).abs() > 0.01 => {
                         let next_card = compute_card_geometry(s.outer_rect, s.insets, clean_r);
-                        let can_show = !next_card.is_empty() && is_valid_owner(s.owner_hwnd);
+                        let can_show =
+                            !next_card.is_empty() && is_owner_visible_for_underlay(s.owner_hwnd);
                         let needs_reveal = can_show
                             && s.logical_visible
                             && style.requires_underlay()
@@ -1584,34 +2029,52 @@ impl StaEngine {
                     }
                     _ => None,
                 };
-                let Some((next_card, can_show, needs_reveal)) = radius_update else {
+                let Some((next_card, can_show, mut needs_reveal)) = radius_update else {
                     return true;
                 };
                 if needs_reveal {
                     self.refresh_transparency_setting(false);
-                    self.ensure_surface_brush(&label, style);
+                    if !self.ensure_surface_brush(&label, style) {
+                        needs_reveal = false;
+                    }
                 }
-                let anim_res = &self.anim_res;
-                if let Some(surface) = self.surfaces.get_mut(&label) {
+                let mut device_lost = false;
+                if let (Some(anim_res), Some(surface)) =
+                    (self.anim_res.as_ref(), self.surfaces.get_mut(&label))
+                {
                     surface.corner_radius_px = clean_r;
                     surface.card = next_card;
                     update_card_clip_geometry(&surface.sprite, &surface.rrect, surface.card);
-                    if !can_show && (surface.underlay_shown || surface.brush_attached) {
+                    if !can_show
+                        && (surface.underlay_shown
+                            || surface.brush_attached
+                            || is_hwnd_visible(surface.hwnd))
+                    {
                         hide_underlay_only(surface, anim_res);
                     } else if needs_reveal {
-                        let _ = surface.sprite.SetIsVisible(true);
-                        position_underlay_behind_owner(
-                            surface.hwnd,
-                            surface.owner_hwnd,
-                            surface.outer_rect,
-                            true,
-                        );
-                        surface.underlay_shown = true;
+                        if let Err(err) = surface.sprite.SetIsVisible(true) {
+                            if is_dwm_device_lost_hresult(err.code()) {
+                                device_lost = true;
+                            }
+                            hide_underlay_only(surface, anim_res);
+                        } else {
+                            position_underlay_behind_owner(
+                                surface.hwnd,
+                                surface.owner_hwnd,
+                                surface.outer_rect,
+                                true,
+                            );
+                            surface.underlay_shown = true;
+                        }
                     }
+                }
+                if device_lost {
+                    self.handle_dwm_device_lost_signal();
                 }
                 true
             }
             BackdropCmd::Detach { label } => {
+                self.recovery_specs.remove(&label);
                 if let Some(surface) = self.surfaces.remove(&label) {
                     destroy_surface(surface);
                 }
@@ -1642,37 +2105,180 @@ impl StaEngine {
                 let _ = reply.send(info);
                 true
             }
-            BackdropCmd::Shutdown => false,
+            BackdropCmd::RecoverDwm | BackdropCmd::Shutdown => unreachable!(),
+        }
+    }
+
+    fn update_recovery_spec_while_lost(&mut self, cmd: BackdropCmd) {
+        match cmd {
+            BackdropCmd::AttachOrSync {
+                label,
+                owner_hwnd,
+                outer_rect_px,
+                card_inset_px,
+                corner_radius_px,
+                style,
+                visible,
+            } => {
+                if is_backdrop_excluded_label(&label) {
+                    return;
+                }
+                self.style = style;
+                let topmost = if is_valid_owner(owner_hwnd) {
+                    owner_is_topmost(owner_hwnd)
+                } else {
+                    default_backdrop_topmost_for_label(&label)
+                };
+                self.recovery_specs.insert(
+                    label,
+                    SavedSurfaceSpec {
+                        owner_hwnd,
+                        outer_rect: outer_rect_px,
+                        insets: card_inset_px,
+                        corner_radius_px: sanitize_corner_radius(corner_radius_px),
+                        topmost,
+                        logical_visible: visible,
+                    },
+                );
+            }
+            BackdropCmd::SyncPosition {
+                label,
+                owner_hwnd,
+                x,
+                y,
+            } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    let w = spec.outer_rect.width().max(1);
+                    let h = spec.outer_rect.height().max(1);
+                    spec.outer_rect = PixelRect::new(x, y, x + w, y + h);
+                    if owner_hwnd != 0 {
+                        spec.owner_hwnd = owner_hwnd;
+                    }
+                }
+            }
+            BackdropCmd::SyncBounds {
+                label,
+                owner_hwnd,
+                outer_rect_px,
+            } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    spec.outer_rect = outer_rect_px;
+                    if owner_hwnd != 0 {
+                        spec.owner_hwnd = owner_hwnd;
+                    }
+                }
+            }
+            BackdropCmd::SetTopmost {
+                label,
+                owner_hwnd,
+                topmost,
+            } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    spec.topmost = topmost;
+                    if owner_hwnd != 0 {
+                        spec.owner_hwnd = owner_hwnd;
+                    }
+                }
+            }
+            BackdropCmd::SetVisible { label, visible } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    spec.logical_visible = visible;
+                }
+            }
+            BackdropCmd::AnimateIn { label, .. } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    spec.logical_visible = true;
+                }
+            }
+            BackdropCmd::AnimateOut { label, .. } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    spec.logical_visible = false;
+                }
+            }
+            BackdropCmd::SetBackdropStyle { style } => {
+                self.style = style;
+            }
+            BackdropCmd::UpdateSurfaceRadius {
+                label,
+                corner_radius_px,
+            } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    spec.corner_radius_px = sanitize_corner_radius(corner_radius_px);
+                }
+            }
+            BackdropCmd::Detach { label } => {
+                self.recovery_specs.remove(&label);
+            }
+            #[cfg(test)]
+            BackdropCmd::QueryState { reply, .. } => {
+                let _ = reply.send(None);
+            }
+            #[cfg(test)]
+            BackdropCmd::QueryDetailedState { reply, .. } => {
+                let _ = reply.send(None);
+            }
+            BackdropCmd::SyncZOrder { .. } | BackdropCmd::RecoverDwm | BackdropCmd::Shutdown => {}
         }
     }
 
     fn handle_hide_timer(&mut self, hwnd: HWND) {
-        let anim_res = &self.anim_res;
-        for surface in self.surfaces.values_mut() {
-            if surface.hwnd == hwnd {
-                unsafe {
-                    let _ = KillTimer(hwnd, TIMER_HIDE_AFTER_EXIT);
+        if let Some(ref anim_res) = self.anim_res {
+            for surface in self.surfaces.values_mut() {
+                if surface.hwnd == hwnd {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIMER_HIDE_AFTER_EXIT);
+                    }
+                    if surface.pending_hide_gen == Some(surface.anim_gen) {
+                        surface.pending_hide_gen = None;
+                        hide_underlay_only(surface, anim_res);
+                    }
+                    break;
                 }
-                if surface.pending_hide_gen == Some(surface.anim_gen) {
-                    surface.pending_hide_gen = None;
-                    hide_underlay_only(surface, anim_res);
-                }
-                break;
             }
         }
     }
 
     fn shutdown_all(mut self) {
+        self.cancel_dwm_recovery_timer();
         for (_, surface) in self.surfaces.drain() {
             destroy_surface(surface);
         }
+        self.recovery_specs.clear();
         self.effect_brushes.clear();
         self.mica_brush = None;
+        self.anim_res = None;
+        self.solid_brush = None;
+        self.interop = None;
+        self.compositor = None;
         unsafe {
+            if IsWindow(self.recovery_hwnd).as_bool() {
+                let _ = DestroyWindow(self.recovery_hwnd);
+            }
             if let Ok(hinst) = GetModuleHandleW(None) {
                 let _ = UnregisterClassW(PCWSTR(self.class_name_wide.as_ptr()), hinst);
             }
         }
+        // Gracefully shut down the WinRT CoreMessaging DispatcherQueue and pump any remaining
+        // shutdown messages before thread exit + `RoUninitialize`, preventing CoreMessaging AVs
+        // when multiple STA instances cycle in the same process.
+        if let Ok(async_op) = self._dq.ShutdownQueueAsync() {
+            let mut msg = MSG::default();
+            for _ in 0..64 {
+                let mut drained = false;
+                unsafe {
+                    while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        drained = true;
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if async_op.Status().is_ok_and(|s| s.0 != 0) && !drained {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // `_dq` drops here, strictly AFTER every DComp object and HWND has been released.
     }
 }
 
@@ -1868,10 +2474,17 @@ fn hide_underlay_only(surface: &mut SurfaceState, res: &AnimResources) {
 
 fn destroy_surface(mut surface: SurfaceState) {
     cancel_pending_hide(&mut surface);
+    let _ = surface.sprite.SetIsVisible(false);
+    let _ = surface.sprite.SetBrush(None);
     let _ = surface.target.SetRoot(None);
+    let hwnd = surface.hwnd;
+    // Release DComp DesktopWindowTarget and Visuals strictly before destroying the Win32 HWND.
+    drop(surface);
     unsafe {
-        let _ = ShowWindow(surface.hwnd, SW_HIDE);
-        let _ = DestroyWindow(surface.hwnd);
+        if IsWindow(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -1883,8 +2496,12 @@ fn sanitize_corner_radius(corner_radius_px: f32) -> f32 {
     }
 }
 
+fn is_hwnd_visible(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() }
+}
+
 fn surface_can_show(surface: &SurfaceState) -> bool {
-    !surface.card.is_empty() && is_valid_owner(surface.owner_hwnd)
+    !surface.card.is_empty() && is_owner_visible_for_underlay(surface.owner_hwnd)
 }
 
 fn is_valid_owner(owner_hwnd: isize) -> bool {
@@ -1892,6 +2509,19 @@ fn is_valid_owner(owner_hwnd: isize) -> bool {
         return false;
     }
     unsafe { IsWindow(HWND(owner_hwnd as *mut c_void)).as_bool() }
+}
+
+/// Returns `true` ONLY when the owner WebView2 HWND exists, is visible (`IsWindowVisible`),
+/// and is not minimized (`!IsIconic`). Guarantees a `TestBarDCompBackdrop` underlay can never
+/// stay visible behind a hidden OSD, hidden dock, or minimized desktop window.
+fn is_owner_visible_for_underlay(owner_hwnd: isize) -> bool {
+    if owner_hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(owner_hwnd as *mut c_void);
+        IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    }
 }
 
 fn owner_is_topmost(owner_hwnd: isize) -> bool {
@@ -1929,7 +2559,7 @@ fn position_underlay_behind_owner(
     outer_rect: PixelRect,
     show: bool,
 ) {
-    if !show || !is_valid_owner(owner_hwnd) {
+    if !show || !is_owner_visible_for_underlay(owner_hwnd) {
         unsafe {
             let _ = SetWindowPos(
                 underlay,
@@ -2023,7 +2653,9 @@ fn cmd_label(cmd: &BackdropCmd) -> Option<&str> {
         #[cfg(test)]
         BackdropCmd::QueryState { label, .. }
         | BackdropCmd::QueryDetailedState { label, .. } => Some(label.as_str()),
-        BackdropCmd::SetBackdropStyle { .. } | BackdropCmd::Shutdown => None,
+        BackdropCmd::SetBackdropStyle { .. }
+        | BackdropCmd::RecoverDwm
+        | BackdropCmd::Shutdown => None,
     }
 }
 
@@ -2037,9 +2669,35 @@ fn coalesce_backdrop_cmds(raw: Vec<BackdropCmd>) -> Vec<BackdropCmd> {
     }
     let mut keep = vec![true; raw.len()];
     for i in 0..raw.len() {
+        if matches!(&raw[i], BackdropCmd::RecoverDwm) {
+            for later in &raw[(i + 1)..] {
+                if matches!(later, BackdropCmd::Shutdown) {
+                    break;
+                }
+                #[cfg(test)]
+                if matches!(
+                    later,
+                    BackdropCmd::QueryState { .. } | BackdropCmd::QueryDetailedState { .. }
+                ) {
+                    break;
+                }
+                if matches!(later, BackdropCmd::RecoverDwm) {
+                    keep[i] = false;
+                    break;
+                }
+                // Any state-mutating command after RecoverDwm acts as an ordering barrier.
+                break;
+            }
+            continue;
+        }
         if matches!(&raw[i], BackdropCmd::SetBackdropStyle { .. }) {
             for later in &raw[(i + 1)..] {
-                if matches!(later, BackdropCmd::Shutdown | BackdropCmd::AttachOrSync { .. }) {
+                if matches!(
+                    later,
+                    BackdropCmd::Shutdown
+                        | BackdropCmd::RecoverDwm
+                        | BackdropCmd::AttachOrSync { .. }
+                ) {
                     break;
                 }
                 #[cfg(test)]
@@ -2061,7 +2719,7 @@ fn coalesce_backdrop_cmds(raw: Vec<BackdropCmd>) -> Vec<BackdropCmd> {
             continue;
         };
         for later in &raw[(i + 1)..] {
-            if matches!(later, BackdropCmd::Shutdown) {
+            if matches!(later, BackdropCmd::Shutdown | BackdropCmd::RecoverDwm) {
                 break;
             }
             #[cfg(test)]
@@ -2185,8 +2843,20 @@ fn run_sta_loop(
             continue;
         }
 
+        if msg.message == WM_APP_BACKDROP_DWM_RECOVER {
+            if !engine.dwm_recovery_scheduled {
+                engine.handle_dwm_device_lost_signal();
+            }
+            continue;
+        }
+
         if msg.message == WM_TIMER && msg.wParam.0 == TIMER_HIDE_AFTER_EXIT {
             engine.handle_hide_timer(msg.hwnd);
+            continue;
+        }
+
+        if msg.message == WM_TIMER && msg.wParam.0 == TIMER_DWM_RECOVER {
+            engine.recover_from_dwm_reset();
             continue;
         }
 
@@ -2416,6 +3086,13 @@ impl BackdropManager {
         self.set_backdrop_style(BackdropStyle::from_legacy_depth(depth));
     }
 
+    /// Tears down stale DComp visuals/targets immediately (hiding every underlay so no black
+    /// rectangle can persist) and rebuilds the `Compositor` + surfaces after a DWM restart or
+    /// GPU driver reset (`WM_DWMCOMPOSITIONCHANGED` / TDR).
+    pub fn recover_after_dwm_reset(&self) {
+        self.post(BackdropCmd::RecoverDwm);
+    }
+
     /// Destroys a single surface's underlay HWND and releases its visual tree.
     pub fn detach(&self, label: &str) {
         self.post(BackdropCmd::Detach {
@@ -2431,10 +3108,12 @@ impl BackdropManager {
             guard.take()
         };
         if let Some(mut ch) = taken {
-            let _ = ch.tx.send(BackdropCmd::Shutdown);
+            let sent = ch.tx.send(BackdropCmd::Shutdown).is_ok();
             unsafe {
                 let _ = PostThreadMessageW(ch.sta_tid, WM_APP_BACKDROP_CMD, WPARAM(0), LPARAM(0));
-                let _ = PostThreadMessageW(ch.sta_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                if !sent {
+                    let _ = PostThreadMessageW(ch.sta_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
             }
             if let Some(handle) = ch.join_handle.take() {
                 let _ = handle.join();
@@ -2524,6 +3203,12 @@ pub fn update_surface_radius(label: &str, corner_radius_px: f32) {
 
 pub fn set_glass_depth(depth: &str) {
     global().set_glass_depth(depth);
+}
+
+pub fn recover_after_dwm_reset() {
+    if let Some(mgr) = GLOBAL_BACKDROP.get() {
+        mgr.recover_after_dwm_reset();
+    }
 }
 
 pub fn detach(label: &str) {
@@ -2805,6 +3490,9 @@ mod tests {
 
     #[test]
     fn backdrop_manager_live_lifecycle_and_clean_shutdown() {
+        let _z_lock = crate::WIN32_TOPMOST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mgr = BackdropManager::with_class_name("TestBarDCompBackdropUnitTest");
         // On Windows 11 Build 26200, DComp HostBackdropBrush should initialize cleanly.
         assert!(mgr.is_active(), "Expected DComp backdrop STA to initialize on Win11");
@@ -3213,6 +3901,144 @@ mod tests {
         mgr.shutdown();
         unsafe {
             let _ = DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn hidden_owner_keeps_underlay_hidden_and_dwm_reset_rebuilds_cleanly() {
+        use std::time::Duration;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOWNOACTIVATE};
+        let _z_lock = crate::WIN32_TOPMOST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        assert!(is_dwm_device_lost_hresult(HRESULT(0x8026_3001u32 as i32)));
+        assert!(is_dwm_device_lost_hresult(HRESULT(0x887A_0005u32 as i32)));
+        assert!(is_dwm_device_lost_hresult(HRESULT(0x887A_0007u32 as i32)));
+        assert!(is_dwm_device_lost_hresult(HRESULT(0x8898_0802u32 as i32)));
+        assert!(!is_dwm_device_lost_hresult(S_OK));
+        assert!(!is_dwm_device_lost_hresult(E_INVALIDARG));
+
+        let mgr = BackdropManager::with_class_name("TestBarDCompDwmRecoveryTest");
+        assert!(mgr.is_active());
+
+        let cls = wide_null("STATIC");
+        let visible_owner = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                80,
+                80,
+                320,
+                100,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .expect("create visible owner")
+        };
+        let hidden_owner = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                1724,
+                17,
+                392,
+                112,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden OSD owner")
+        };
+        unsafe {
+            let _ = ShowWindow(visible_owner, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hidden_owner, SW_HIDE);
+        }
+
+        let query = |m: &BackdropManager, label: &str| -> Option<DetailedSurfaceState> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            m.post(BackdropCmd::QueryDetailedState {
+                label: label.to_string(),
+                reply: tx,
+            });
+            rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+        };
+
+        let blur_style = BackdropStyle::new(
+            GlassDepth::Frosted,
+            NativeBackdropMode::Blur,
+            0.82,
+            (14, 14, 17),
+        );
+
+        // 1. Visible dock owner reveals its underlay
+        mgr.attach_or_sync(
+            "taskbar",
+            visible_owner.0 as isize,
+            PixelRect::new(80, 80, 400, 180),
+            BackdropInsets::uniform(16),
+            16.0,
+            blur_style,
+            true,
+        );
+        // 2. Hidden OSD owner MUST keep underlay hidden even if SetVisible(true)/AnimateIn arrives
+        mgr.attach_or_sync(
+            "osd",
+            hidden_owner.0 as isize,
+            PixelRect::new(1724, 17, 2116, 129),
+            BackdropInsets::uniform(16),
+            16.0,
+            blur_style,
+            true,
+        );
+        mgr.animate_in("osd", 80, 0.0, 1.0);
+
+        let tb_before = query(&mgr, "taskbar").expect("taskbar surface exists");
+        let osd_before = query(&mgr, "osd").expect("osd surface exists");
+        assert!(tb_before.underlay_shown);
+        assert!(unsafe { IsWindowVisible(HWND(tb_before.hwnd as *mut c_void)).as_bool() });
+        assert!(
+            !osd_before.underlay_shown,
+            "underlay must never show when its owner HWND is SW_HIDE"
+        );
+        assert!(
+            !unsafe { IsWindowVisible(HWND(osd_before.hwnd as *mut c_void)).as_bool() },
+            "hidden OSD underlay HWND must have IsWindowVisible == false"
+        );
+
+        // 3. Simulate DWM composition reset / GPU TDR recovery
+        mgr.recover_after_dwm_reset();
+        let tb_after = query(&mgr, "taskbar").expect("taskbar rebuilt after DWM reset");
+        let osd_after = query(&mgr, "osd").expect("osd rebuilt hidden after DWM reset");
+        assert_ne!(
+            tb_after.hwnd, tb_before.hwnd,
+            "DWM reset must rebuild a fresh DesktopWindowTarget + underlay HWND"
+        );
+        assert!(tb_after.underlay_shown);
+        assert!(unsafe { IsWindowVisible(HWND(tb_after.hwnd as *mut c_void)).as_bool() });
+        assert!(!osd_after.underlay_shown);
+        assert!(!unsafe { IsWindowVisible(HWND(osd_after.hwnd as *mut c_void)).as_bool() });
+
+        // 4. Hiding visible owner + SetBackdropStyle must immediately hide underlay too
+        unsafe {
+            let _ = ShowWindow(visible_owner, SW_HIDE);
+        }
+        mgr.set_backdrop_style(blur_style);
+        let tb_hidden = query(&mgr, "taskbar").expect("taskbar surface exists");
+        assert!(!tb_hidden.underlay_shown);
+        assert!(!unsafe { IsWindowVisible(HWND(tb_hidden.hwnd as *mut c_void)).as_bool() });
+
+        mgr.shutdown();
+        unsafe {
+            let _ = DestroyWindow(visible_owner);
+            let _ = DestroyWindow(hidden_owner);
         }
     }
 }

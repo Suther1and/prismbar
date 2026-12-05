@@ -8,6 +8,7 @@ import {
   copyClipboardItem,
   deleteClipboardEntry,
   deleteGameCombo,
+  dismissMediaSession,
   getAudioPeaks,
   getClipboardPaused,
   hideBatteryDevice,
@@ -1371,6 +1372,26 @@ function useSpaceWidgetCards({
             >
               <NextTrackIcon className="ic14" />
             </button>
+            {hasSession && (
+              <button
+                type="button"
+                className="m-btn m-dismiss-btn"
+                title="Закрыть и остановить плеер"
+                aria-label="Закрыть и остановить плеер"
+                onClick={() =>
+                  dismissMediaSession(media?.activeSessionId)
+                    .then((next) => {
+                      onSetMedia(next);
+                      setScrubOverrideSec(null);
+                    })
+                    .catch((err) => {
+                      if (typeof err === 'string' && err.trim()) onShowToast(err);
+                    })
+                }
+              >
+                <CloseWindowIcon className="ic12" />
+              </button>
+            )}
           </div>
         </div>
 

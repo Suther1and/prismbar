@@ -114,6 +114,7 @@ import {
   normalizeTaskManagerSettings,
   normalizeTaskManagerSubsystem,
   parseLockTargetInput,
+  PROCESS_CATEGORY_META,
   PROCESS_FILTER_CHIPS,
   reconcileFrozenProcessRows,
   reduceTaskManagerHandoff,
@@ -226,6 +227,7 @@ function readBrowserPreviewParams(): BrowserPreviewParams {
     rawHelper === 'admin_scheduled' ||
     rawHelper === 'admin_once' ||
     rawHelper === 'version_mismatch' ||
+    rawHelper === 'task_path_mismatch' ||
     rawHelper === 'disconnected_registered' ||
     rawHelper === 'non_admin'
       ? rawHelper
@@ -563,6 +565,7 @@ export const TaskManagerView: React.FC = () => {
   const [filterChip, setFilterChip] = useState<ProcessFilterChip>('all');
   const [sortBy, setSortBy] = useState<ProcessSortColumn>('cpu');
   const [sortDir, setSortDir] = useState<ProcessSortDir>('desc');
+  const [systemCollapsed, setSystemCollapsed] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => {
     const s = new Set<string>();
     if (!tauriEnv && previewDefaults.expandGroup) {
@@ -1466,6 +1469,7 @@ export const TaskManagerView: React.FC = () => {
         sortDir,
         expandedGroups,
         backgroundCollapsed: tmSettings.backgroundCollapsed,
+        systemCollapsed,
       }),
     [
       expandedGroups,
@@ -1474,6 +1478,7 @@ export const TaskManagerView: React.FC = () => {
       nav.searchQuery,
       sortBy,
       sortDir,
+      systemCollapsed,
       tmSettings.backgroundCollapsed,
       viewMode,
     ],
@@ -1514,6 +1519,7 @@ export const TaskManagerView: React.FC = () => {
     sortDir,
     expandedGroups,
     tmSettings.backgroundCollapsed,
+    systemCollapsed,
   ]);
 
   const displayedRows = useMemo<ProcessVirtualRow[]>(() => {
@@ -1610,6 +1616,10 @@ export const TaskManagerView: React.FC = () => {
       void updateTmSettings({ backgroundCollapsed: false });
       return;
     }
+    if (res.category === 'system' && systemCollapsed) {
+      setSystemCollapsed(false);
+      return;
+    }
     if (res.expandGroupKey && !expandedGroups.has(res.expandGroupKey)) {
       setExpandedGroups((prev) => {
         const next = new Set(prev);
@@ -1668,6 +1678,7 @@ export const TaskManagerView: React.FC = () => {
     scrollTop,
     showToast,
     tauriEnv,
+    systemCollapsed,
     tmSettings.backgroundCollapsed,
     updateTmSettings,
     viewMode,
@@ -3569,15 +3580,20 @@ export const TaskManagerView: React.FC = () => {
       return (
         <div
           key={row.id}
-          className={`tm-proc-section${row.collapsible ? ' is-collapsible' : ''}`}
+          className={`tm-proc-section is-cat-${row.section}${row.collapsible ? ' is-collapsible' : ''}`}
           role="row"
           style={{ height: `${rowHeight}px` }}
           onClick={
             row.collapsible
-              ? () =>
-                  void updateTmSettings({
-                    backgroundCollapsed: !tmSettings.backgroundCollapsed,
-                  })
+              ? () => {
+                  if (row.section === 'system') {
+                    setSystemCollapsed((v) => !v);
+                  } else {
+                    void updateTmSettings({
+                      backgroundCollapsed: !tmSettings.backgroundCollapsed,
+                    });
+                  }
+                }
               : undefined
           }
         >
@@ -3589,6 +3605,7 @@ export const TaskManagerView: React.FC = () => {
               <ChevronRightSmall />
             </span>
           )}
+          {row.section === 'games' && <span className="tm-section-cat-dot" aria-hidden="true" />}
           <span>
             {row.label} ({row.count})
           </span>
@@ -3711,6 +3728,16 @@ export const TaskManagerView: React.FC = () => {
             {subtitle && <span className="tm-proc-sub">{subtitle}</span>}
           </span>
 
+          {!exited &&
+            !isChild &&
+            (viewMode === 'flat' || sortBy === 'category') &&
+            (row.category === 'games' || row.category === 'system') && (
+              <span
+                className={`tm-badge ${row.category === 'games' ? 'is-game' : 'is-neutral'}`}
+              >
+                {PROCESS_CATEGORY_META[row.category].label}
+              </span>
+            )}
           {exited && <span className="tm-badge is-neutral">Завершён</span>}
           {!exited && isSuspended && <span className="tm-badge is-warn">Пауза</span>}
           {!exited && isPpl && <span className="tm-badge is-neutral">PPL</span>}
@@ -3867,7 +3894,7 @@ export const TaskManagerView: React.FC = () => {
                 >
                   <span className={`tm-dot is-${helperVm.roleTone}`} />
                 </button>
-                {helperVm.showReconnectButton && (
+                {helperVm.showReconnectButton ? (
                   <button
                     type="button"
                     className="tm-helper-collapsed-reconnect"
@@ -3884,12 +3911,31 @@ export const TaskManagerView: React.FC = () => {
                   >
                     <RefreshGlyph size={14} />
                   </button>
-                )}
+                ) : helperVm.showRefreshVersionButton ? (
+                  <button
+                    type="button"
+                    className="tm-helper-collapsed-reconnect"
+                    disabled={helperBusy}
+                    title="Обновить задачу помощника (UAC)"
+                    aria-label="Обновить задачу помощника (UAC)"
+                    data-helper-inline-refresh="true"
+                    onClick={() =>
+                      void runHelperAction(
+                        'register',
+                        'Задача помощника обновлена и подключена',
+                      )
+                    }
+                  >
+                    <RefreshGlyph size={14} />
+                  </button>
+                ) : null}
               </>
             ) : (
               <div
                 className={`tm-helper-card-shell${helperPanelOpen ? ' is-open' : ''}${
-                  helperVm.showReconnectButton ? ' has-inline-action' : ''
+                  helperVm.showReconnectButton || helperVm.showRefreshVersionButton
+                    ? ' has-inline-action'
+                    : ''
                 }`}
               >
                 <button
@@ -3905,24 +3951,46 @@ export const TaskManagerView: React.FC = () => {
                   <span className="tm-helper-sub">{helperVm.sidebarSubtitle}</span>
                 </button>
 
-                {helperVm.showReconnectButton && (
+                {(helperVm.showReconnectButton || helperVm.showRefreshVersionButton) && (
                   <div className="tm-helper-card-actions">
-                    <button
-                      type="button"
-                      className="tm-btn tm-btn-primary tm-btn-xs tm-helper-reconnect-btn"
-                      disabled={helperBusy}
-                      data-helper-inline-reconnect="true"
-                      onClick={() =>
-                        void runHelperAction(
-                          'reconnect',
-                          'Привилегированный помощник подключён',
-                        )
-                      }
-                    >
-                      <span className="tm-btn-text">
-                        {helperBusy ? 'Подключение…' : 'Переподключить'}
-                      </span>
-                    </button>
+                    {helperVm.showReconnectButton && (
+                      <button
+                        type="button"
+                        className="tm-btn tm-btn-primary tm-btn-xs tm-helper-reconnect-btn"
+                        disabled={helperBusy}
+                        data-helper-inline-reconnect="true"
+                        onClick={() =>
+                          void runHelperAction(
+                            'reconnect',
+                            'Привилегированный помощник подключён',
+                          )
+                        }
+                      >
+                        <span className="tm-btn-text">
+                          {helperBusy ? 'Подключение…' : 'Переподключить'}
+                        </span>
+                      </button>
+                    )}
+                    {helperVm.showRefreshVersionButton && (
+                      <button
+                        type="button"
+                        className={`tm-btn ${
+                          helperVm.showReconnectButton ? '' : 'tm-btn-primary '
+                        }tm-btn-xs tm-helper-reconnect-btn`}
+                        disabled={helperBusy}
+                        data-helper-inline-refresh="true"
+                        onClick={() =>
+                          void runHelperAction(
+                            'register',
+                            'Задача помощника обновлена и подключена',
+                          )
+                        }
+                      >
+                        <span className="tm-btn-text">
+                          {helperBusy ? 'Обновление…' : 'Обновить задачу (UAC)'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -4155,7 +4223,7 @@ export const TaskManagerView: React.FC = () => {
                           aria-selected={active}
                           className={`tm-chip${active ? ' is-active' : ''}${
                             chip.id === 'hung' && count > 0 ? ' is-hung-alert' : ''
-                          }`}
+                          }${chip.id === 'games' && count > 0 ? ' is-games-live' : ''}`}
                           onClick={() => setFilterChip(chip.id)}
                         >
                           <span>{chip.label}</span>
@@ -4166,6 +4234,16 @@ export const TaskManagerView: React.FC = () => {
                   </div>
 
                   <div className="tm-subbar-controls">
+                    <button
+                      type="button"
+                      className={`tm-btn tm-btn-xs tm-cat-sort-btn${sortBy === 'category' ? ' is-active' : ''}`}
+                      aria-pressed={sortBy === 'category'}
+                      title="Сортировка по категориям: Игры → Приложения → Фоновые → Системные"
+                      onClick={() => handleSortClick('category')}
+                    >
+                      <span>По категориям{sortIndicator('category')}</span>
+                    </button>
+
                     <div className="tm-seg" role="group" aria-label="Режим списка процессов">
                       <button
                         type="button"

@@ -107,7 +107,7 @@ pub const VIRTUAL_NETWORK_URI: &str = "explorer://network";
 pub const THUMBNAIL_CACHE_CAPACITY: usize = 256;
 pub const MAX_THUMBNAIL_BATCH: usize = 48;
 pub const MIN_THUMBNAIL_SIZE: u32 = 16;
-pub const MAX_THUMBNAIL_SIZE: u32 = 128;
+pub const MAX_THUMBNAIL_SIZE: u32 = 256;
 const MAX_SUBFOLDER_DROPDOWN_ITEMS: usize = 256;
 const MAX_RECENT_ITEMS: usize = 120;
 const MAX_TRASH_ITEMS: usize = 512;
@@ -2948,6 +2948,7 @@ pub fn format_explorer_open_raw_arg(path: &str, is_dir: bool) -> Result<String, 
 
 /// Reveals a file or opens a folder in native Windows Explorer using `CommandExt::raw_arg` (AD-7).
 pub fn fs_open_in_explorer(path: &str) -> Result<(), String> {
+    crate::win_shell::mark_native_explorer_bypass();
     if let Some(virtual_uri) = normalize_virtual_location(path) {
         let shell_arg = match virtual_uri {
             VIRTUAL_TRASH_URI => "shell:RecycleBinFolder",
@@ -3621,6 +3622,25 @@ impl ExplorerFolderSizeManager {
         }
     }
 
+    pub fn cancel_for_owner(&self, owner: &str, request_id: Option<&str>) {
+        let guard = lock_unpoisoned(&self.active);
+        match request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if let Some(flag) = guard.get(id) {
+                    flag.store(true, AtomicOrdering::Release);
+                }
+            }
+            None => {
+                let prefix = format!("{owner}:");
+                for (k, flag) in guard.iter() {
+                    if k.starts_with(&prefix) {
+                        flag.store(true, AtomicOrdering::Release);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn cancel_all(&self) {
         self.cancel(None);
     }
@@ -3654,10 +3674,22 @@ impl ExplorerFolderSizeManager {
             if self.suspended.load(AtomicOrdering::Acquire) {
                 return Err("Подсчёт размера папок отменён: окно скрыто".to_string());
             }
-            // Cancel older batch jobs in the same scope ("list:*" or "inspector:*") or exact ID
-            let scope_prefix = req_id.split(':').next().filter(|p| matches!(*p, "list" | "inspector"));
+            // Cancel older batch jobs in the same window + scope ("explorer-2:list:*" or legacy "list:*")
+            let parts: Vec<&str> = req_id.split(':').collect();
+            let scope_prefix: Option<String> = match parts.as_slice() {
+                [win, scope, ..]
+                    if !win.is_empty()
+                        && matches!(*scope, "list" | "inspector" | "sel" | "props") =>
+                {
+                    Some(format!("{win}:{scope}:"))
+                }
+                [scope, ..] if matches!(*scope, "list" | "inspector" | "sel" | "props") => {
+                    Some(format!("{scope}:"))
+                }
+                _ => None,
+            };
             for (k, existing) in active.iter() {
-                if k == &req_id || scope_prefix.is_some_and(|p| k.starts_with(&format!("{p}:"))) {
+                if k == &req_id || scope_prefix.as_deref().is_some_and(|p| k.starts_with(p)) {
                     existing.store(true, AtomicOrdering::Release);
                 }
             }
@@ -3872,8 +3904,26 @@ impl ExplorerFolderSizeManager {
     }
 }
 
+struct SearchFlagCleanup {
+    map: Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>,
+    key: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for SearchFlagCleanup {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(&self.map);
+        if guard
+            .get(&self.key)
+            .is_some_and(|(_, existing)| Arc::ptr_eq(existing, &self.flag))
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 pub struct ExplorerSearchManager {
-    active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active: Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>,
     seq: AtomicU64,
     suspended: Arc<AtomicBool>,
 }
@@ -3901,13 +3951,31 @@ impl ExplorerSearchManager {
         let guard = lock_unpoisoned(&self.active);
         match search_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => {
-                if let Some(flag) = guard.get(id) {
+                if let Some((_, flag)) = guard.get(id) {
                     flag.store(true, AtomicOrdering::Release);
                 }
             }
             None => {
-                for flag in guard.values() {
+                for (_, flag) in guard.values() {
                     flag.store(true, AtomicOrdering::Release);
+                }
+            }
+        }
+    }
+
+    pub fn cancel_for_owner(&self, owner: &str, search_id: Option<&str>) {
+        let guard = lock_unpoisoned(&self.active);
+        match search_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if let Some((_, flag)) = guard.get(id) {
+                    flag.store(true, AtomicOrdering::Release);
+                }
+            }
+            None => {
+                for (entry_owner, flag) in guard.values() {
+                    if entry_owner == owner {
+                        flag.store(true, AtomicOrdering::Release);
+                    }
                 }
             }
         }
@@ -3931,6 +3999,20 @@ impl ExplorerSearchManager {
     where
         F: Fn(ExplorerSearchBatchEvent) + Send + Sync + 'static,
     {
+        self.start_search_for_owner("default", root_path, filter, search_id, emit)
+    }
+
+    pub fn start_search_for_owner<F>(
+        &self,
+        owner: &str,
+        root_path: &str,
+        filter: ExplorerSearchFilter,
+        search_id: Option<String>,
+        emit: F,
+    ) -> Result<String, String>
+    where
+        F: Fn(ExplorerSearchBatchEvent) + Send + Sync + 'static,
+    {
         if self.suspended.load(AtomicOrdering::Acquire) {
             return Err("Поиск отменён: окно скрыто".to_string());
         }
@@ -3943,12 +4025,17 @@ impl ExplorerSearchManager {
             return Err(format!("Папка не найдена: {root_norm}"));
         }
 
+        let owner_key = if owner.trim().is_empty() {
+            "default"
+        } else {
+            owner.trim()
+        };
         let sid = search_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
                 format!(
-                    "search-{}",
+                    "{owner_key}:search-{}",
                     self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1
                 )
             });
@@ -3959,10 +4046,12 @@ impl ExplorerSearchManager {
             if self.suspended.load(AtomicOrdering::Acquire) {
                 return Err("Поиск отменён: окно скрыто".to_string());
             }
-            for existing in active.values() {
-                existing.store(true, AtomicOrdering::Release);
+            for (existing_id, (existing_owner, existing_flag)) in active.iter() {
+                if existing_owner == owner_key || existing_id == &sid {
+                    existing_flag.store(true, AtomicOrdering::Release);
+                }
             }
-            active.insert(sid.clone(), Arc::clone(&cancel));
+            active.insert(sid.clone(), (owner_key.to_string(), Arc::clone(&cancel)));
         }
 
         let compiled = Arc::new(CompiledSearchFilter::compile(&filter, now_unix_ms()));
@@ -3972,7 +4061,7 @@ impl ExplorerSearchManager {
         thread::Builder::new()
             .name("explorer-search-coord".to_string())
             .spawn(move || {
-                let _cleanup = ActiveFlagCleanup {
+                let _cleanup = SearchFlagCleanup {
                     map: active_arc,
                     key: sid_thread.clone(),
                     flag: Arc::clone(&cancel),
@@ -4196,6 +4285,7 @@ enum WatcherControl {
 
 struct WatcherRuntime {
     watched: Arc<Mutex<HashMap<String, String>>>,
+    watched_by_window: HashMap<String, Vec<String>>,
     watcher: Option<RecommendedWatcher>,
     control_tx: Option<mpsc::Sender<WatcherControl>>,
     join: Option<JoinHandle<()>>,
@@ -4205,6 +4295,7 @@ impl Default for WatcherRuntime {
     fn default() -> Self {
         Self {
             watched: Arc::new(Mutex::new(HashMap::new())),
+            watched_by_window: HashMap::new(),
             watcher: None,
             control_tx: None,
             join: None,
@@ -4244,15 +4335,20 @@ impl ExplorerWatcherManager {
         count
     }
 
+    fn take_watcher_stop_locked(rt: &mut WatcherRuntime) -> Option<JoinHandle<()>> {
+        let _dropped_watcher = rt.watcher.take();
+        if let Some(tx) = rt.control_tx.take() {
+            let _ = tx.send(WatcherControl::Stop);
+        }
+        lock_unpoisoned(&rt.watched).clear();
+        rt.join.take()
+    }
+
     pub fn clear(&self) {
         let join = {
             let mut rt = lock_unpoisoned(&self.runtime);
-            let _dropped_watcher = rt.watcher.take();
-            if let Some(tx) = rt.control_tx.take() {
-                let _ = tx.send(WatcherControl::Stop);
-            }
-            lock_unpoisoned(&rt.watched).clear();
-            rt.join.take()
+            rt.watched_by_window.clear();
+            Self::take_watcher_stop_locked(&mut rt)
         };
         if let Some(handle) = join {
             let _ = handle.join();
@@ -4268,37 +4364,72 @@ impl ExplorerWatcherManager {
     where
         F: Fn(ExplorerFsChangedEvent) + Send + Sync + 'static,
     {
+        self.set_watched_paths_for_window("explorer", paths, folder_sizes, on_change)
+    }
+
+    pub fn set_watched_paths_for_window<F>(
+        &self,
+        window_label: &str,
+        paths: Vec<String>,
+        folder_sizes: Arc<ExplorerFolderSizeManager>,
+        on_change: F,
+    ) -> Result<usize, String>
+    where
+        F: Fn(ExplorerFsChangedEvent) + Send + Sync + 'static,
+    {
         if self.suspended.load(AtomicOrdering::Acquire) {
             self.clear();
             return Ok(0);
         }
 
+        // Hold `self.runtime` across BOTH per-window path merging and watcher updates so
+        // concurrent multi-window calls can never interleave and apply a stale path union.
+        let mut rt = lock_unpoisoned(&self.runtime);
+        if self.suspended.load(AtomicOrdering::Acquire) {
+            rt.watched_by_window.clear();
+            let join = Self::take_watcher_stop_locked(&mut rt);
+            drop(rt);
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
+            return Ok(0);
+        }
+
+        if paths.is_empty() {
+            rt.watched_by_window.remove(window_label);
+        } else {
+            rt.watched_by_window.insert(window_label.to_string(), paths);
+        }
+
+        let mut win_keys: Vec<String> = rt.watched_by_window.keys().cloned().collect();
+        win_keys.sort();
         let mut desired: HashMap<String, String> = HashMap::new();
-        for raw in paths {
-            if desired.len() >= MAX_WATCHED_PATHS {
-                break;
+        'outer: for k in win_keys {
+            if let Some(list) = rt.watched_by_window.get(&k) {
+                for raw in list {
+                    if desired.len() >= MAX_WATCHED_PATHS {
+                        break 'outer;
+                    }
+                    if normalize_virtual_location(raw).is_some() {
+                        continue;
+                    }
+                    let Ok(norm) = normalize_windows_path(raw) else {
+                        continue;
+                    };
+                    if !Path::new(&norm).is_dir() {
+                        continue;
+                    }
+                    desired.entry(norm.to_lowercase()).or_insert(norm);
+                }
             }
-            if normalize_virtual_location(&raw).is_some() {
-                continue;
-            }
-            let Ok(norm) = normalize_windows_path(&raw) else {
-                continue;
-            };
-            if !Path::new(&norm).is_dir() {
-                continue;
-            }
-            desired.entry(norm.to_lowercase()).or_insert(norm);
         }
 
         if desired.is_empty() {
-            self.clear();
-            return Ok(0);
-        }
-
-        let mut rt = lock_unpoisoned(&self.runtime);
-        if self.suspended.load(AtomicOrdering::Acquire) {
+            let join = Self::take_watcher_stop_locked(&mut rt);
             drop(rt);
-            self.clear();
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
             return Ok(0);
         }
         if rt.watcher.is_none() {
@@ -4431,8 +4562,11 @@ impl ExplorerWatcherManager {
         let count = active_watched.len();
         *lock_unpoisoned(&rt.watched) = active_watched;
         if count == 0 {
+            let join = Self::take_watcher_stop_locked(&mut rt);
             drop(rt);
-            self.clear();
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
         }
         Ok(count)
     }
@@ -4518,6 +4652,25 @@ impl ExplorerRuntimeServices {
             None => {
                 for flag in guard.values() {
                     flag.store(true, AtomicOrdering::Release);
+                }
+            }
+        }
+    }
+
+    pub fn cancel_sha256_for_owner(&self, owner: &str, request_id: Option<&str>) {
+        let guard = lock_unpoisoned(&self.sha256_active);
+        match request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if let Some(flag) = guard.get(id) {
+                    flag.store(true, AtomicOrdering::Release);
+                }
+            }
+            None => {
+                let prefix = format!("{owner}:");
+                for (k, flag) in guard.iter() {
+                    if k.starts_with(&prefix) {
+                        flag.store(true, AtomicOrdering::Release);
+                    }
                 }
             }
         }
@@ -4763,6 +4916,38 @@ impl ExplorerRuntimeServices {
     {
         self.watcher
             .set_watched_paths(paths, Arc::clone(&self.folder_sizes), on_change)
+    }
+
+    pub fn set_watched_paths_for_window<F>(
+        &self,
+        window_label: &str,
+        paths: Vec<String>,
+        on_change: F,
+    ) -> Result<usize, String>
+    where
+        F: Fn(ExplorerFsChangedEvent) + Send + Sync + 'static,
+    {
+        self.watcher.set_watched_paths_for_window(
+            window_label,
+            paths,
+            Arc::clone(&self.folder_sizes),
+            on_change,
+        )
+    }
+
+    pub fn release_window_services<F>(&self, window_label: &str, on_change: F)
+    where
+        F: Fn(ExplorerFsChangedEvent) + Send + Sync + 'static,
+    {
+        self.search.cancel_for_owner(window_label, None);
+        self.folder_sizes.cancel_for_owner(window_label, None);
+        self.cancel_sha256_for_owner(window_label, None);
+        let _ = self.watcher.set_watched_paths_for_window(
+            window_label,
+            Vec::new(),
+            Arc::clone(&self.folder_sizes),
+            on_change,
+        );
     }
 
     pub fn undo_status(&self) -> UndoStatus {
@@ -12296,15 +12481,28 @@ mod tests {
 
         // Explicit cancel terminates streaming search cleanly and sets active cancel flag
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let other_win_flag = Arc::new(AtomicBool::new(false));
         {
             let mut active = lock_unpoisoned(&services.search.active);
-            active.insert("cancel-search-id".to_string(), Arc::clone(&cancel_flag));
+            active.insert(
+                "explorer:cancel-search-id".to_string(),
+                ("explorer".to_string(), Arc::clone(&cancel_flag)),
+            );
+            active.insert(
+                "explorer-2:other-search".to_string(),
+                ("explorer-2".to_string(), Arc::clone(&other_win_flag)),
+            );
         }
-        services.search.cancel(Some("cancel-search-id"));
+        services.search.cancel_for_owner("explorer", None);
         assert!(cancel_flag.load(AtomicOrdering::Acquire));
+        assert!(
+            !other_win_flag.load(AtomicOrdering::Acquire),
+            "cancelling explorer searches must not cancel explorer-2 searches"
+        );
         {
             let mut active = lock_unpoisoned(&services.search.active);
-            active.remove("cancel-search-id");
+            active.remove("explorer:cancel-search-id");
+            active.remove("explorer-2:other-search");
         }
 
         // Virtual URI search returns clean Russian error

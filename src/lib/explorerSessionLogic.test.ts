@@ -6,20 +6,27 @@ import mainSrc from '../main.tsx?raw';
 import { computeVirtualGridRange, computeVirtualListRange } from './fileExplorerLogic';
 import {
   activateTab,
+  addTagDef,
   applyOpenLocationHandoff,
   applySelectionClick,
   buildExplorerListGridTemplate,
   buildTagCountsMap,
   clampGridTileSize,
+  closeOtherTabs,
   closeTab,
+  closeTabsToLeft,
+  closeTabsToRight,
   computeFolderFrecencyScore,
   computeGridRowHeightForTileSize,
   createExplorerTab,
   cycleActiveTab,
   DEFAULT_EXPLORER_COL_WIDTHS,
   DEFAULT_EXPLORER_TAGS,
+  deleteTagDef,
   deriveTabLabel,
   dismissVisitedFolder,
+  duplicateTab,
+  evaluateExplorerHandoffTx,
   getActiveTab,
   getMockDirectoryListing,
   getMockRecentFiles,
@@ -65,6 +72,7 @@ import {
   toggleTagForPaths,
   unpinFavorite,
   updateFavoriteStyle,
+  updateTagDef,
   VIRTUAL_NEWTAB_URI,
   VIRTUAL_NETWORK_URI,
   VIRTUAL_RECENT_URI,
@@ -74,7 +82,12 @@ import {
 import { RESIZE_HANDLES } from './shellHostLogic';
 import { ExplorerNewTabHub } from '../components/explorer/ExplorerNewTabHub';
 import { ExplorerView } from '../components/explorer/ExplorerView';
-import { renderExplorerTabIcon, renderFileCategoryIcon } from '../components/explorer/explorerIcons';
+import {
+  formatGridExtensionBadge,
+  renderExplorerTabIcon,
+  renderFileCategoryIcon,
+  resolveFileIconKind,
+} from '../components/explorer/explorerIcons';
 
 async function readTextAsset(relPath: string): Promise<string> {
   // @ts-expect-error -- tsconfig omits @types/node; Vitest resolves node:fs at test runtime
@@ -383,21 +396,18 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
       expect(html).toContain(`data-edge="${h.edge}"`);
     }
 
-    // Core Story 2.1 + 2.2 navigation surfaces present
+    // Core Story 2.1 + 2.2 navigation surfaces present & cleaned toolbar chrome (zero brand/inspector/2-pane/create clutter)
     expect(html).toContain('Избранное');
     expect(html).toContain('Недавние');
     expect(html).toContain('Диски');
     expect(html).toContain('Корзина');
     expect(html).toContain('Сеть');
-    expect(html).toContain('Список');
-    expect(html).toContain('Сетка');
-    expect(html).toContain('Колонки');
-    expect(html).toContain('2 панели');
-    expect(html).toContain('Инспектор');
-
-    // Live Story 2.3 "+ Создать" and Story 2.5 QuickLook eye trigger are present; Story 3.4 Lock Inspector remains absent
-    expect(html).toContain('Создать');
-    expect(html).toContain('data-quicklook-trigger="true"');
+    expect(html).toContain('data-view-mode-trigger="true"');
+    expect(html).toContain('data-tag-add-trigger="true"');
+    expect(html).not.toContain('>Explorer<');
+    expect(html).not.toContain('>Инспектор<');
+    expect(html).not.toContain('2 панели');
+    expect(html).not.toContain('data-quicklook-trigger="true"');
     expect(html).not.toContain('Кто держит файл?');
 
     // CSS invariants: @container <560px narrow folding, <70% WCAG scrim, Architectural Obsidian surfaces, zero vertical hover jump
@@ -508,6 +518,34 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
       React.createElement(React.Fragment, null, renderFileCategoryIcon('folder', true, 'ic24')),
     );
     expect(dirOverrideSvg).toBe(folderSvg);
+
+    // Distinct architectural duotone SVG glyphs for document subtypes (PDF, TXT, MD, XLSX, CSV, DOCX, PPTX, JSON)
+    const distinctFormats: Array<[string, string, string]> = [
+      ['document', 'pdf', 'pdf'],
+      ['document', 'txt', 'text'],
+      ['document', 'md', 'markdown'],
+      ['document', 'xlsx', 'spreadsheet'],
+      ['document', 'csv', 'csv'],
+      ['document', 'docx', 'word'],
+      ['document', 'pptx', 'presentation'],
+      ['code', 'json', 'data'],
+      ['code', 'ts', 'code'],
+    ];
+    const renderedSet = new Set<string>();
+    for (const [cat, ext, expectedKind] of distinctFormats) {
+      expect(resolveFileIconKind(cat, false, ext)).toBe(expectedKind);
+      expect(resolveFileIconKind(cat, false, `Report.${ext.toUpperCase()}`)).toBe(expectedKind);
+      const markup = renderToStaticMarkup(
+        React.createElement(React.Fragment, null, renderFileCategoryIcon(cat, false, 'ic16', ext)),
+      );
+      expect(markup).toContain(`data-file-kind="${expectedKind}"`);
+      expect(markup).toContain('class="ic16"');
+      renderedSet.add(markup);
+    }
+    expect(renderedSet.size).toBe(distinctFormats.length);
+    expect(formatGridExtensionBadge('xlsx', false)).toBe('XLSX');
+    expect(formatGridExtensionBadge('README.md', false)).toBe('MD');
+    expect(formatGridExtensionBadge('folder', true)).toBeNull();
 
     // obsidian-explorer.css enforces >= 11px typography floor
     const fontSizes = [...explorerCss.matchAll(/font-size:\s*([0-9.]+)px/g)].map((m) =>
@@ -968,13 +1006,12 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
         onDismissVisitedFolder: () => {},
       }),
     );
-    expect(populatedHtml).toContain('Продолжить работу');
+    expect(populatedHtml).toContain('Частые папки');
     expect(populatedHtml).toContain('Недавние файлы');
-    expect(populatedHtml).toContain('Диски');
-    expect(populatedHtml).toContain('Теги и коллекции');
-    expect(populatedHtml).toContain('Красный');
+    expect(populatedHtml).not.toContain('Диски');
+    expect(populatedHtml).not.toContain('Теги и коллекции');
 
-    // Empty history + zero tags omits tags section cleanly and switches to Быстрый старт
+    // Empty history cleanly falls back to Быстрый доступ without duplicating sidebar Drives/Tags
     const emptyHtml = renderToStaticMarkup(
       React.createElement(ExplorerNewTabHub, {
         paneId: 'left',
@@ -994,9 +1031,9 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
         onDismissVisitedFolder: () => {},
       }),
     );
-    expect(emptyHtml).toContain('Быстрый старт');
+    expect(emptyHtml).toContain('Быстрый доступ');
     expect(emptyHtml).not.toContain('data-hub-tags="true"');
-    expect(emptyHtml).toContain('Система (C:)');
+    expect(emptyHtml).not.toContain('Система (C:)');
 
     // ExplorerView pins + button outside .exp-tab-list scroll container & exposes matte loading skeleton CSS
     const viewHtml = renderToStaticMarkup(React.createElement(ExplorerView));
@@ -1011,5 +1048,113 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(themesCss).toContain(':root[data-glass-opaque="false"] .exp-tab:not(.is-active):not(.has-tag-color)');
     expect(themesCss).toContain(':root[data-glass-opaque="false"] .exp-tab.is-active:not(.has-tag-color)');
     expect(themesCss).toContain(':root[data-glass-opaque="false"] .exp-tab:hover:not(.has-tag-color)');
+  });
+
+  it('supports tab duplication, close others/left/right, and full tag CRUD (add, rename/recolor, delete)', () => {
+    let ws = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    ws = openNewTab(ws, 'left', 'C:\\Users\\Artyom\\Downloads');
+    ws = openNewTab(ws, 'left', 'D:\\Archive');
+    expect(ws.left.tabs).toHaveLength(3);
+
+    // Duplicate middle tab cleanly right after source
+    const midId = ws.left.tabs[1].id;
+    ws = duplicateTab(ws, 'left', midId);
+    expect(ws.left.tabs).toHaveLength(4);
+    expect(ws.left.tabs[2].path).toBe('C:\\Users\\Artyom\\Downloads');
+    expect(ws.left.activeTabId).toBe(ws.left.tabs[2].id);
+
+    // Close tabs to left & right
+    ws = closeTabsToLeft(ws, 'left', ws.left.tabs[2].id);
+    expect(ws.left.tabs).toHaveLength(2);
+    expect(ws.left.tabs[0].path).toBe('C:\\Users\\Artyom\\Downloads');
+
+    ws = openNewTab(ws, 'left', 'C:\\');
+    ws = closeTabsToRight(ws, 'left', ws.left.tabs[0].id);
+    expect(ws.left.tabs).toHaveLength(1);
+
+    ws = openNewTab(ws, 'left', 'D:\\');
+    ws = openNewTab(ws, 'left', 'C:\\Users');
+    const keepId = ws.left.tabs[1].id;
+    ws = closeOtherTabs(ws, 'left', keepId);
+    expect(ws.left.tabs).toHaveLength(1);
+    expect(ws.left.tabs[0].id).toBe(keepId);
+
+    // Tag CRUD: add -> rename & recolor -> delete (with fileTags & open tag tab cleanup)
+    const added = addTagDef(ws.tagDefs, 'Релизы', '#14b8a6');
+    expect(added.created).not.toBeNull();
+    expect(added.tagDefs.length).toBe(ws.tagDefs.length + 1);
+    const createdId = added.created!.id;
+
+    const renamed = updateTagDef(added.tagDefs, createdId, {
+      label: 'Продакшн',
+      color: '#ec4899',
+    });
+    expect(renamed.find((t) => t.id === createdId)).toEqual({
+      id: createdId,
+      label: 'Продакшн',
+      color: '#ec4899',
+    });
+
+    ws = {
+      ...ws,
+      tagDefs: renamed,
+      fileTags: { 'd:\\projects\\prismbar': [createdId] },
+    };
+    ws = openNewTab(ws, 'left', makeTagLocation(createdId));
+    ws = deleteTagDef(ws, createdId);
+    expect(ws.tagDefs.some((t) => t.id === createdId)).toBe(false);
+    expect(ws.fileTags['d:\\projects\\prismbar']).toBeUndefined();
+    expect(isNewTabLocation(getActiveTab(ws, 'left').path)).toBe(true);
+  });
+
+  it('rejects open-location handoff at 64-tab cap and requires committed active listing for ACK', () => {
+    let ws = hydrateWorkspaceFromConfig(null, 'D:\\Folder0');
+    for (let i = 1; i < 64; i += 1) {
+      ws = openNewTab(ws, 'left', `D:\\Folder${i}`);
+    }
+    expect(ws.left.tabs).toHaveLength(64);
+
+    // Unrelated new path when tab cap is full -> applied MUST be false (never hijack active tab!)
+    const fullCapRes = applyOpenLocationHandoff(ws, 'C:\\Users\\loki2\\Downloads', 'C:\\Users\\loki2\\Downloads\\file.zip');
+    expect(fullCapRes.applied).toBe(false);
+    expect(fullCapRes.state).toBe(ws);
+
+    // Matching already-open folder still succeeds by reusing that tab
+    const reuseRes = applyOpenLocationHandoff(ws, 'D:\\Folder5', 'D:\\Folder5\\a.txt');
+    expect(reuseRes.applied).toBe(true);
+    expect(reuseRes.reusedTab).toBe(true);
+
+    // Commit-time ACK verifier: pending until visible + listing committed + selection applied
+    let ws2 = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    const applied = applyOpenLocationHandoff(
+      ws2,
+      MOCK_DEFAULT_PATH,
+      `${MOCK_DEFAULT_PATH}\\ExplorerView.tsx`,
+    );
+    expect(applied.applied).toBe(true);
+    ws2 = applied.state;
+    const tx = {
+      requestId: 'intercept-42',
+      pane: applied.pane,
+      tabId: applied.tabId,
+      expectedDirKey: MOCK_DEFAULT_PATH.toLowerCase(),
+      isNewTab: false,
+      selectPath: `${MOCK_DEFAULT_PATH}\\ExplorerView.tsx`,
+      afterFetchSeq: 2,
+    };
+    const mockListing = getMockDirectoryListing(MOCK_DEFAULT_PATH);
+    // Stale cached listing OR stale prior-tab error (fetchSeq <= afterFetchSeq) MUST stay pending!
+    expect(evaluateExplorerHandoffTx(tx, ws2, { listing: mockListing, loading: false, error: null, fetchSeq: 2 }, true)).toBe('pending');
+    expect(evaluateExplorerHandoffTx(tx, ws2, { listing: null, loading: false, error: 'Stale offline error', fetchSeq: 2 }, true)).toBe('pending');
+    expect(evaluateExplorerHandoffTx(tx, ws2, { listing: mockListing, loading: false, error: null, fetchSeq: 3 }, false)).toBe('pending');
+    expect(evaluateExplorerHandoffTx(tx, ws2, { listing: null, loading: true, error: null, fetchSeq: 3 }, true)).toBe('pending');
+    // Fresh error (fetchSeq > afterFetchSeq) fails transaction cleanly
+    expect(evaluateExplorerHandoffTx(tx, ws2, { listing: null, loading: false, error: 'Access denied', fetchSeq: 3 }, true)).toBe('ack_fail');
+    // Fresh committed listing with selection applied acknowledges transaction cleanly
+    expect(evaluateExplorerHandoffTx(tx, ws2, { listing: mockListing, loading: false, error: null, fetchSeq: 3 }, true)).toBe('ack_ok');
+
+    // If user closes or switches away from the target tab before load finishes -> ack_fail!
+    const switchedWs = openNewTab(ws2, 'left', 'C:\\Users');
+    expect(evaluateExplorerHandoffTx(tx, switchedWs, { listing: mockListing, loading: false, error: null, fetchSeq: 3 }, true)).toBe('ack_fail');
   });
 });

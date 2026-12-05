@@ -1291,7 +1291,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                 }
                 aria-hidden="true"
               >
-                {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic16')}
+                {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic16', effectiveExt || effectiveName)}
               </span>
               <div className="exp-ql-head-titles">
                 <div className="exp-ql-title" title={effectiveName}>
@@ -1335,7 +1335,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
             {error && !matchedSession ? (
               <div className="exp-ql-fallback" role="alert">
                 <div className="exp-ql-fallback-icon" aria-hidden="true">
-                  {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
+                  {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24', effectiveExt || effectiveName)}
                 </div>
                 <div className="exp-ql-fallback-title">Не удалось открыть предпросмотр</div>
                 <div className="exp-ql-fallback-sub">{error}</div>
@@ -1362,7 +1362,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                   />
                 ) : (
                   <div className="exp-ql-fallback-icon" aria-hidden="true">
-                    {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
+                    {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24', effectiveExt || effectiveName)}
                   </div>
                 )}
                 <div className="exp-ql-loading-note">Подготовка просмотра…</div>
@@ -1575,7 +1575,7 @@ export const QuickLookModal: React.FC<QuickLookModalProps> = ({
                     }
                     aria-hidden="true"
                   >
-                    {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24')}
+                    {renderFileCategoryIcon(effectiveCategory, effectiveIsDir, 'ic24', effectiveExt || effectiveName)}
                   </div>
                   <div className="exp-ql-summary-id">
                     <div className="exp-ql-summary-name">{effectiveName}</div>

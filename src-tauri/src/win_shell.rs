@@ -22,9 +22,10 @@ use windows::Win32::Graphics::Dwm::{
 #[cfg(test)]
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_NCRENDERING_ENABLED};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetDCEx, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, PatBlt,
-    ReleaseDC, BLACKNESS, DCX_CACHE, DCX_WINDOW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    CreateRoundRectRgn, DeleteObject, EnumDisplayMonitors, GetDCEx, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromWindow, PatBlt, ReleaseDC, SetWindowRgn, BLACKNESS, DCX_CACHE,
+    DCX_WINDOW, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -54,37 +55,41 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::Shell::{
-    IShellWindows, IWebBrowserApp, SHAppBarMessage, SHQueryUserNotificationState, ShellExecuteW,
-    ShellWindows, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
-    ABN_POSCHANGED, APPBARDATA, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT,
-    QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
+    Folder2, IShellFolderViewDual, IShellWindows, IWebBrowserApp, SHAppBarMessage,
+    SHQueryUserNotificationState, ShellExecuteW, ShellWindows, ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS,
+    ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
+    QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CallNextHookEx, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetAncestor, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetShellWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, CREATESTRUCTW, GA_ROOT,
-    GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HC_ACTION, HHOOK, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MINMAXINFO, MONITORINFOF_PRIMARY, MSG,
-    MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SM_CXPADDEDBORDER, SM_CXSCREEN,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CallWindowProcW, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows, FindWindowW,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes,
+    SetLayeredWindowAttributes,
+    GetMessageW, GetShellWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    KillTimer, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, ShowWindowAsync, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
+    ASFW_ANY, CREATESTRUCTW, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE,
+    GW_OWNER, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, KBDLLHOOKSTRUCT,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE, MINMAXINFO, MONITORINFOF_PRIMARY,
+    MSG, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SM_CXPADDEDBORDER, SM_CXSCREEN,
     SM_CXSIZEFRAME, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
     SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWPOS,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETICON, WM_SETTINGCHANGE, WM_SETTEXT, WM_SHOWWINDOW,
-    WM_SIZE, WM_STYLECHANGED, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WNDPROC,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETICON,
+    WM_SETTINGCHANGE, WM_SETTEXT, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGED, WM_SYSCOLORCHANGE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub use crate::coordinator::{FLYOUT_ROOT_PAD_LOGICAL, START_ROOT_PAD_LOGICAL};
@@ -274,7 +279,21 @@ pub fn hotkey_mask_from_settings(settings: &crate::config::HotkeySettings) -> u3
 }
 
 pub fn set_hotkey_router_mask(mask: u32) {
-    HOTKEY_ROUTER_MASK.store(mask & HOTKEY_MASK_ALL, Ordering::Release);
+    let masked = mask & HOTKEY_MASK_ALL;
+    let prev = HOTKEY_ROUTER_MASK.load(Ordering::Acquire);
+    let win_e_now = (masked & HOTKEY_MASK_EXPLORER_WIN_E) != 0;
+    let win_e_prev = (prev & HOTKEY_MASK_EXPLORER_WIN_E) != 0;
+    HOTKEY_ROUTER_MASK.store(masked, Ordering::Release);
+    #[cfg(not(test))]
+    if win_e_now != win_e_prev {
+        crate::default_explorer::sync_default_file_manager_registration(win_e_now);
+    }
+    #[cfg(test)]
+    let _ = (win_e_now, win_e_prev);
+}
+
+pub fn is_native_taskbar_hidden() -> bool {
+    NATIVE_HIDDEN.load(Ordering::Acquire)
 }
 
 pub fn hotkey_router_mask() -> u32 {
@@ -455,6 +474,8 @@ pub enum ShellHookEvent {
     AltTabCancel,
     LockWorkstation,
     NativeStartSuppressed(isize),
+    NativeExplorerOpened(isize),
+    NativeExplorerChildProcess(u32),
     EmergencyRestore,
     GlobalMouseDown(i32, i32),
     OsdVolumeKey,
@@ -696,6 +717,7 @@ pub enum ShellAppBarEvent {
     TaskbarCreated,
     DisplayChanged,
     DpiChanged(u32),
+    DwmCompositionChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1173,11 +1195,8 @@ fn is_snapshot_compatible(
 
 fn is_native_taskbar_visible() -> bool {
     unsafe {
-        let cls = wide("Shell_TrayWnd");
-        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-            if !hwnd.0.is_null() {
-                return IsWindowVisible(hwnd).as_bool();
-            }
+        if let Some(hwnd) = crate::tray_spy::find_real_explorer_shell_tray_hwnd() {
+            return IsWindowVisible(hwnd).as_bool();
         }
         false
     }
@@ -1632,6 +1651,127 @@ pub fn restore_zoomed_window(hwnd_raw: isize) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DesktopRoundedRegionState {
+    last_w: i32,
+    last_h: i32,
+    last_rad_px: i32,
+    restored_radius_px: f32,
+}
+
+static DESKTOP_ROUNDED_REGION_STATE: OnceLock<Mutex<HashMap<isize, DesktopRoundedRegionState>>> =
+    OnceLock::new();
+
+fn desktop_rounded_region_store() -> &'static Mutex<HashMap<isize, DesktopRoundedRegionState>> {
+    DESKTOP_ROUNDED_REGION_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Applies an exact Win32 rounded-rectangle clip region (`SetWindowRgn(CreateRoundRectRgn)`) to
+/// frameless `DWMNCRP_DISABLED` desktop windows (`explorer`, `task_manager`) so the 4 outer corner
+/// triangles behind the CSS `border-radius` chassis are 100% transparent instead of showing solid
+/// black GDI `BLACKNESS` pixels, while keeping `DWMNCRP_DISABLED` (zero ghost caption buttons) and
+/// clearing the region cleanly when maximized (`radius_px < 1.0`).
+pub fn sync_desktop_window_rounded_region(hwnd_raw: isize, radius_px: f32) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        apply_desktop_rounded_region_dims(hwnd, hwnd_raw, w, h, radius_px);
+    }
+}
+
+unsafe fn apply_desktop_rounded_region_dims(
+    hwnd: HWND,
+    hwnd_raw: isize,
+    w: i32,
+    h: i32,
+    radius_px: f32,
+) {
+    let target_rad = if !radius_px.is_finite() || radius_px < 1.0 {
+        0
+    } else {
+        (radius_px.round() as i32).min(w / 2).min(h / 2)
+    };
+    {
+        let mut map = desktop_rounded_region_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = map.get(&hwnd_raw).copied();
+        let next_restored = if radius_px.is_finite() && radius_px >= 1.0 {
+            radius_px
+        } else {
+            prev.map(|p| p.restored_radius_px).unwrap_or(0.0)
+        };
+        if let Some(p) = prev {
+            if p.last_w == w && p.last_h == h && p.last_rad_px == target_rad {
+                if (p.restored_radius_px - next_restored).abs() > 0.01 {
+                    map.insert(
+                        hwnd_raw,
+                        DesktopRoundedRegionState {
+                            restored_radius_px: next_restored,
+                            ..p
+                        },
+                    );
+                }
+                return;
+            }
+        }
+        map.insert(
+            hwnd_raw,
+            DesktopRoundedRegionState {
+                last_w: w,
+                last_h: h,
+                last_rad_px: target_rad,
+                restored_radius_px: next_restored,
+            },
+        );
+    }
+
+    if target_rad <= 0 {
+        let _ = SetWindowRgn(hwnd, HRGN::default(), true);
+    } else {
+        let diam = target_rad.saturating_mul(2);
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
+        if !rgn.is_invalid() {
+            // On success Windows owns `rgn`; only delete if SetWindowRgn failed (returns 0).
+            if SetWindowRgn(hwnd, rgn, true) == 0 {
+                let _ = DeleteObject(rgn);
+            }
+        }
+    }
+}
+
+unsafe fn refresh_desktop_window_rounded_region(hwnd: HWND, hwnd_raw: isize, w: i32, h: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if IsZoomed(hwnd).as_bool() {
+        apply_desktop_rounded_region_dims(hwnd, hwnd_raw, w, h, 0.0);
+        return;
+    }
+    let stored_radius = desktop_rounded_region_store()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&hwnd_raw).map(|s| s.restored_radius_px))
+        .unwrap_or(0.0);
+    if stored_radius >= 1.0 {
+        apply_desktop_rounded_region_dims(hwnd, hwnd_raw, w, h, stored_radius);
+    }
+}
+
 /// Keeps DWM window corner rounding disabled on frameless desktop windows (`explorer`,
 /// `task_manager`) because `DWMNCRP_DISABLED` delegates exact corner curvature (Sharp / Standard /
 /// Soft) to CSS `border-radius` + our DComp Liquid Glass surface without DWM frame chrome.
@@ -1865,54 +2005,110 @@ pub fn set_desktop_window_visible(hwnd_raw: isize, visible: bool, always_on_top:
     }
 }
 
-/// Surfaces a desktop window cleanly above fullscreen/borderless apps (`Ctrl+Shift+Esc` over games)
-/// without leaving a non-Always-on-Top window permanently pinned topmost (`AD-9`, `AD-11`).
+/// Surfaces a desktop window cleanly above fullscreen/borderless apps (`Ctrl+Shift+Esc` over games,
+/// `Win+E` / external Explorer handoffs over browsers) without leaving a non-Always-on-Top window
+/// permanently pinned topmost (`AD-9`, `AD-11`).
 pub fn bring_desktop_window_over_fullscreen(hwnd_raw: isize, always_on_top: bool) {
+    let _ = bring_desktop_window_to_foreground_verified(hwnd_raw, always_on_top);
+}
+
+unsafe fn is_window_cloaked_win32(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+}
+
+unsafe fn is_window_foreground_owned(hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() {
+        return false;
+    }
+    if fg == hwnd {
+        return true;
+    }
+    GetAncestor(fg, GA_ROOT) == hwnd
+}
+
+/// Returns `true` strictly when `hwnd_raw` is an existing, visible, non-minimized, non-cloaked
+/// window that currently owns foreground focus.
+pub fn is_desktop_window_visible_and_foreground(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
-        return;
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        IsWindow(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !is_window_cloaked_win32(hwnd)
+            && is_window_foreground_owned(hwnd)
+    }
+}
+
+/// Surfaces a desktop window and verifies it is visible, uncloaked, restored, and actually foreground.
+/// Used by the transactional native Explorer interceptor so native Explorer is NEVER closed if
+/// Windows foreground locks prevented Obsidian Explorer from genuinely surfacing in front.
+pub fn bring_desktop_window_to_foreground_verified(hwnd_raw: isize, always_on_top: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
     }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
         if !IsWindow(hwnd).as_bool() {
-            return;
+            return false;
         }
-        allow_set_foreground_any();
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
-        );
-        force_focus_window(hwnd_raw);
-        clear_desktop_gdi_surface(hwnd);
-        if !always_on_top {
+        for attempt in 0..2 {
+            allow_set_foreground_any();
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             let _ = SetWindowPos(
                 hwnd,
-                HWND_NOTOPMOST,
+                HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOCOPYBITS,
             );
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOP,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
+            let focused = force_focus_window_verified(hwnd_raw);
+            clear_desktop_gdi_surface(hwnd);
+            if !always_on_top {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
+            if focused && is_desktop_window_visible_and_foreground(hwnd_raw) {
+                return true;
+            }
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
         }
+        is_desktop_window_visible_and_foreground(hwnd_raw)
     }
 }
 
@@ -2014,35 +2210,37 @@ pub fn style_overlay_window(hwnd_raw: isize, no_activate: bool) {
     }
 }
 
-/// Zero-stall foreground activation helper:
-/// 1. Fast path: if `hwnd` is already the visible foreground window, return immediately.
-/// 2. Direct path: call `AllowSetForegroundWindow(ASFW_ANY)` + `SetForegroundWindow(hwnd)` FIRST
-///    with ZERO `AttachThreadInput` (avoids synchronously stalling our GUI thread against heavy
-///    Chromium/Zen/Electron message queues).
-/// 3. Fallback: only attach to `fg_tid` (and `target_tid` if distinct) when direct
-///    `SetForegroundWindow` actually failed, and detach immediately afterward.
-pub fn force_focus_window(hwnd_raw: isize) {
+/// Zero-stall foreground activation helper returning `true` strictly when `hwnd_raw` is visible,
+/// uncloaked, restored, and actually owns foreground focus after activation:
+/// 1. Fast path: if `hwnd` is already visible and foreground, return `true` immediately.
+/// 2. Direct path: synchronous `ShowWindow` + `AllowSetForegroundWindow(ASFW_ANY)` + `BringWindowToTop`
+///    + `SetForegroundWindow` with ZERO `AttachThreadInput`.
+/// 3. Fallback: attach to `fg_tid` (and `target_tid` if distinct) only when direct activation was
+///    rejected by Windows foreground lock, then detach immediately.
+pub fn force_focus_window_verified(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
-        return;
+        return false;
     }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
         if !IsWindow(hwnd).as_bool() {
-            return;
+            return false;
         }
-        let already_visible = IsWindowVisible(hwnd).as_bool();
-        if already_visible && GetForegroundWindow() == hwnd {
-            return;
+        if is_desktop_window_visible_and_foreground(hwnd_raw) {
+            return true;
         }
 
         // Fast direct attempt without AttachThreadInput.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        if !already_visible {
-            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        if GetForegroundWindow() == hwnd {
-            return;
+        if is_desktop_window_visible_and_foreground(hwnd_raw) {
+            return true;
         }
 
         // Fallback: Windows foreground lock rejected direct SetForegroundWindow.
@@ -2068,6 +2266,7 @@ pub fn force_focus_window(hwnd_raw: isize) {
         let target_attached =
             attach_target && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
 
         if target_attached {
@@ -2076,7 +2275,13 @@ pub fn force_focus_window(hwnd_raw: isize) {
         if fg_attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
+
+        is_desktop_window_visible_and_foreground(hwnd_raw)
     }
+}
+
+pub fn force_focus_window(hwnd_raw: isize) {
+    let _ = force_focus_window_verified(hwnd_raw);
 }
 
 /// Atomically applies physical pixel position, size, and optional topmost Z-order in a single
@@ -2221,6 +2426,51 @@ pub fn is_cursor_near_window(hwnd_raw: isize, pad_x: i32, pad_top: i32, pad_bott
                 && pt.y <= rect.bottom.saturating_add(pad_bottom);
         }
         false
+    }
+}
+
+/// Re-applies borderless DWM window attributes (`DWMNCRP_DISABLED`, `DWMWA_COLOR_NONE`,
+/// `DWMWCP_DONOTROUND`) to a shell overlay HWND after `WM_DWMCOMPOSITIONCHANGED` / DWM restart.
+pub fn reapply_overlay_dwm_attributes(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            &ncrp as *const _ as *const _,
+            std::mem::size_of_val(&ncrp) as u32,
+        );
+        let border_none: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_none as *const _ as *const _,
+            std::mem::size_of_val(&border_none) as u32,
+        );
+        let pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+pub fn is_window_visible(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
     }
 }
 
@@ -2612,6 +2862,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                         }
                         crate::backdrop::update_surface_radius(label, 0.0);
                         set_desktop_window_corner_preference(hwnd_raw, false);
+                        apply_desktop_rounded_region_dims(hwnd, hwnd_raw, wp.cx, wp.cy, 0.0);
+                    } else if (wp.flags.0 & SWP_NOSIZE.0) == 0 || prev_zoomed || prev_iconic {
+                        refresh_desktop_window_rounded_region(hwnd, hwnd_raw, wp.cx, wp.cy);
                     }
                     crate::backdrop::sync_bounds(label, hwnd_raw, rect);
                     if prev_zoomed != zoomed {
@@ -2672,6 +2925,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&hwnd_raw);
         desktop_iconic_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hwnd_raw);
+        desktop_rounded_region_store()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&hwnd_raw);
@@ -2764,11 +3021,8 @@ fn is_any_secondary_native_taskbar_visible() -> bool {
 
 fn set_native_taskbars_visibility(primary_cmd: SHOW_WINDOW_CMD, secondary_cmd: SHOW_WINDOW_CMD) {
     unsafe {
-        let cls = wide("Shell_TrayWnd");
-        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, primary_cmd);
-            }
+        if let Some(hwnd) = crate::tray_spy::find_real_explorer_shell_tray_hwnd() {
+            let _ = ShowWindow(hwnd, primary_cmd);
         }
         extern "system" fn set_secondary(hwnd: HWND, lparam: LPARAM) -> BOOL {
             unsafe {
@@ -3060,6 +3314,11 @@ unsafe extern "system" fn appbar_msg_wnd_proc(
         let ctx = &*ctx_ptr;
 
         if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+            if crate::tray_spy::is_own_taskbar_created_broadcast_active() {
+                return Some(LRESULT(0));
+            }
+            crate::tray_spy::stop_tray_spy_nonblocking();
+    unveil_all_native_explorer_hwnds();
             ctx.shell_ops.hide_native_taskbar();
             ctx.shell_ops.schedule_staggered_rehide();
             ctx.appbar_registered.set(false);
@@ -3112,6 +3371,10 @@ unsafe extern "system" fn appbar_msg_wnd_proc(
             WM_DISPLAYCHANGE => {
                 apply_appbar_on_hwnd(hwnd, ctx, false, false, None);
                 (ctx.on_event)(ShellAppBarEvent::DisplayChanged);
+                Some(LRESULT(0))
+            }
+            WM_DWMCOMPOSITIONCHANGED => {
+                (ctx.on_event)(ShellAppBarEvent::DwmCompositionChanged);
                 Some(LRESULT(0))
             }
             WM_DPICHANGED => {
@@ -3599,6 +3862,947 @@ pub fn capture_open_explorer_folders() -> Vec<String> {
     dedupe_explorer_folder_paths(raw_paths)
 }
 
+// ======================= NATIVE WINDOWS EXPLORER INTERCEPTOR =======================
+
+static NATIVE_EXPLORER_BYPASS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static ALLOWED_NATIVE_EXPLORER_HWNDS: OnceLock<Mutex<std::collections::HashSet<isize>>> =
+    OnceLock::new();
+static VEILED_NATIVE_EXPLORER_HWNDS: OnceLock<Mutex<std::collections::HashMap<isize, bool>>> =
+    OnceLock::new();
+static LAST_INTERCEPT_EMIT_MS: OnceLock<Mutex<std::collections::HashMap<isize, u64>>> =
+    OnceLock::new();
+const NATIVE_EXPLORER_EMIT_DEBOUNCE_MS: u64 = 250;
+const NATIVE_EXPLORER_RECONCILE_TIMER_MS: u32 = 350;
+
+fn allowed_native_explorer_store() -> &'static Mutex<std::collections::HashSet<isize>> {
+    ALLOWED_NATIVE_EXPLORER_HWNDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn veiled_native_explorer_store() -> &'static Mutex<std::collections::HashMap<isize, bool>> {
+    VEILED_NATIVE_EXPLORER_HWNDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Immediately sets a newly spawned `CabinetWClass` window to 0% alpha (layered transparent)
+/// BEFORE its first painted frame, so hardcoded `explorer.exe /select,"..."` launches (such as
+/// T3 Code / VS Code) hand off cleanly to Obsidian Explorer with ZERO visible Windows Explorer flash.
+/// Always paired with `unveil_native_explorer_hwnd` on any Control Panel / multi-tab / fallback path.
+pub fn veil_native_explorer_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 || is_native_explorer_hwnd_allowed(hwnd_raw) {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !is_hwnd_cabinet_explorer(hwnd) {
+            return;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let added_layered = (ex_style & WS_EX_LAYERED.0) == 0;
+        if added_layered {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style | WS_EX_LAYERED.0) as isize);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 0, LWA_ALPHA);
+        if let Ok(mut guard) = veiled_native_explorer_store().lock() {
+            guard.entry(hwnd_raw).or_insert(added_layered);
+        }
+    }
+}
+
+/// Restores full visibility on a veiled `CabinetWClass` window (used whenever an intercepted
+/// window turns out to be Control Panel, multi-tab, bypass-allowed, or failed handoff).
+pub fn unveil_native_explorer_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let added_layered = veiled_native_explorer_store()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&hwnd_raw));
+    let Some(added) = added_layered else {
+        return;
+    };
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+        if added {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_LAYERED.0) != 0 {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !WS_EX_LAYERED.0) as isize);
+            }
+        }
+    }
+}
+
+/// Unconditionally restores opacity on every currently veiled `CabinetWClass` window (called on
+/// PrismBar exit / emergency restore so no native Explorer window can ever be left invisible).
+pub fn unveil_all_native_explorer_hwnds() {
+    let hwnds: Vec<isize> = veiled_native_explorer_store()
+        .lock()
+        .ok()
+        .map(|g| g.keys().copied().collect())
+        .unwrap_or_default();
+    for h in hwnds {
+        unveil_native_explorer_hwnd(h);
+    }
+}
+
+fn last_intercept_emit_store() -> &'static Mutex<std::collections::HashMap<isize, u64>> {
+    LAST_INTERCEPT_EMIT_MS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn now_unix_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn foreground_window_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Grants a short 4-second bypass window for intentional "Open in Windows Explorer" actions
+/// so PrismBar's `CabinetWClass` interceptor never steals explicitly requested native windows.
+pub fn mark_native_explorer_bypass() {
+    let until = now_unix_epoch_ms().saturating_add(4_000);
+    NATIVE_EXPLORER_BYPASS_UNTIL_MS.store(until, Ordering::Release);
+}
+
+pub fn is_native_explorer_bypass_active() -> bool {
+    now_unix_epoch_ms() < NATIVE_EXPLORER_BYPASS_UNTIL_MS.load(Ordering::Acquire)
+}
+
+pub fn mark_native_explorer_hwnd_allowed(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Ok(mut guard) = allowed_native_explorer_store().lock() {
+        if guard.len() > 64 {
+            guard.retain(|&h| unsafe { IsWindow(HWND(h as *mut _)).as_bool() });
+        }
+        guard.insert(hwnd_raw);
+    }
+    if let Ok(mut emits) = last_intercept_emit_store().lock() {
+        emits.remove(&hwnd_raw);
+    }
+    unveil_native_explorer_hwnd(hwnd_raw);
+}
+
+pub fn is_native_explorer_hwnd_allowed(hwnd_raw: isize) -> bool {
+    allowed_native_explorer_store()
+        .lock()
+        .map(|g| g.contains(&hwnd_raw))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+struct RecentFastSelectEntry {
+    dir_key: String,
+    explorer_hwnd: isize,
+    saved_aot: bool,
+    recorded_at_ms: u64,
+}
+
+static RECENT_FAST_SELECTS: OnceLock<Mutex<Vec<RecentFastSelectEntry>>> = OnceLock::new();
+static SEEN_CHILD_EXPLORER_PIDS: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
+
+fn recent_fast_select_store() -> &'static Mutex<Vec<RecentFastSelectEntry>> {
+    RECENT_FAST_SELECTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn seen_child_explorer_pid_store() -> &'static Mutex<HashMap<u32, u64>> {
+    SEEN_CHILD_EXPLORER_PIDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_fast_select_dir_key(path: &str) -> String {
+    let norm = path.trim().replace('/', "\\");
+    if norm.len() == 3 && norm.as_bytes()[1] == b':' && norm.ends_with('\\') {
+        return norm.to_ascii_lowercase();
+    }
+    norm.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Records an already-surfaced Obsidian Explorer fast-select handoff (from a child `explorer.exe
+/// /select,"<file>"` launcher) so the trailing veiled `CabinetWClass` window ~700ms later closes
+/// silently without opening a duplicate tab or reloading the directory.
+pub fn record_recent_fast_select(dir_path: &str, explorer_hwnd: isize, saved_aot: bool) {
+    let dir_key = normalize_fast_select_dir_key(dir_path);
+    if dir_key.is_empty() {
+        return;
+    }
+    let now = now_unix_epoch_ms();
+    if let Ok(mut guard) = recent_fast_select_store().lock() {
+        guard.retain(|e| now.saturating_sub(e.recorded_at_ms) < 6_000);
+        if let Some(existing) = guard.iter_mut().rev().find(|e| e.dir_key == dir_key) {
+            existing.explorer_hwnd = explorer_hwnd;
+            existing.saved_aot = saved_aot;
+            existing.recorded_at_ms = now;
+            return;
+        }
+        if guard.len() >= 12 {
+            guard.remove(0);
+        }
+        guard.push(RecentFastSelectEntry {
+            dir_key,
+            explorer_hwnd,
+            saved_aot,
+            recorded_at_ms: now,
+        });
+    }
+}
+
+/// Consumes a matching recent fast-select entry for `dir_path` (TTL 6s), returning the already
+/// surfaced Obsidian Explorer `(hwnd, always_on_top)` so the trailing veiled `CabinetWClass` can
+/// be closed silently.
+pub fn consume_recent_fast_select(dir_path: &str) -> Option<(isize, bool)> {
+    let dir_key = normalize_fast_select_dir_key(dir_path);
+    if dir_key.is_empty() {
+        return None;
+    }
+    let now = now_unix_epoch_ms();
+    let mut guard = recent_fast_select_store().lock().ok()?;
+    guard.retain(|e| now.saturating_sub(e.recorded_at_ms) < 6_000);
+    let idx = guard
+        .iter()
+        .rposition(|e| e.dir_key == dir_key && e.explorer_hwnd != 0)?;
+    let entry = guard.remove(idx);
+    Some((entry.explorer_hwnd, entry.saved_aot))
+}
+
+/// Pure parser for Windows `explorer.exe /select,"<target>"` command lines.
+/// Returns `Some((parent_dir, exact_target))` for real filesystem files/subfolders, and `None`
+/// for non-`/select` launches, Control Panel / virtual `::{CLSID}` paths, or root drives.
+pub fn parse_explorer_select_command_line(cmd_line: &str) -> Option<(String, String)> {
+    let lower = cmd_line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"/select";
+    let mut search_from = 0usize;
+    let mut select_end = None;
+    while search_from + needle.len() <= bytes.len() {
+        let rel = lower[search_from..].find("/select")?;
+        let pos = search_from + rel;
+        let before_ok = pos == 0
+            || matches!(
+                bytes[pos - 1],
+                b' ' | b'\t' | b',' | b'"'
+            );
+        let after_pos = pos + needle.len();
+        let after_ok = after_pos < bytes.len()
+            && matches!(bytes[after_pos], b',' | b' ' | b'\t');
+        if before_ok && after_ok {
+            select_end = Some(after_pos);
+            break;
+        }
+        search_from = pos + needle.len();
+    }
+    let after_select = &cmd_line[select_end?..];
+    let trimmed = after_select
+        .trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_target = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        rest[..end].trim()
+    } else {
+        trimmed.trim()
+    };
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target_low = raw_target.to_ascii_lowercase();
+    if target_low.starts_with("::{")
+        || target_low.starts_with("shell:")
+        || target_low.contains("{26ee0668-a00a-44d7-9371-beb064c98683}")
+        || target_low.contains("{21ec2020-3aea-1069-a2dd-08002b30309d}")
+    {
+        return None;
+    }
+    let normalized = raw_target.replace('/', "\\");
+    let stripped = if normalized.len() > 3 {
+        normalized.trim_end_matches('\\')
+    } else {
+        normalized.as_str()
+    };
+    let path = Path::new(stripped);
+    let parent = path.parent()?.to_string_lossy().to_string();
+    if parent.is_empty() {
+        return None;
+    }
+    Some((parent, stripped.to_string()))
+}
+
+/// Inspects a newly spawned child `explorer.exe` PID using ONLY `PROCESS_QUERY_LIMITED_INFORMATION`
+/// and kernel `NtQueryInformationProcess(ProcessCommandLineInformation = 60)` — ZERO DLL injection
+/// and ZERO `ReadProcessMemory` (`AD-2`). Returns `Some((parent_dir, exact_target))` when the
+/// launcher was invoked with `/select,"<target>"` by an external app (never PrismBar itself).
+pub fn inspect_child_explorer_select_pid(pid: u32) -> Option<(String, String)> {
+    if pid == 0 || is_restore_in_progress() || is_native_explorer_bypass_active() {
+        return None;
+    }
+    unsafe {
+        let self_pid = GetCurrentProcessId();
+        if pid == self_pid {
+            return None;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut img_buf = [0u16; 512];
+        let mut img_len = img_buf.len() as u32;
+        if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(img_buf.as_mut_ptr()),
+            &mut img_len,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let image_path = String::from_utf16_lossy(&img_buf[..img_len as usize]);
+        if !image_path
+            .to_ascii_lowercase()
+            .ends_with("\\explorer.exe")
+        {
+            return None;
+        }
+        // Never intercept PrismBar's own native Explorer fallback or "Open in Windows Explorer".
+        if crate::elevated_helper::query_process_parent_pid_safe(handle) == Some(self_pid) {
+            return None;
+        }
+        let cmd_line = crate::elevated_helper::query_process_command_line_safe(handle)?;
+        parse_explorer_select_command_line(&cmd_line)
+    }
+}
+
+unsafe fn is_hwnd_ole_main_thread_window(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 32];
+    let len = GetClassNameW(hwnd, &mut cls) as usize;
+    if len != 21 {
+        return false;
+    }
+    let mut expected = [0u16; 21];
+    for (dst, ch) in expected.iter_mut().zip("OleMainThreadWndClass".encode_utf16()) {
+        *dst = ch;
+    }
+    cls[..21] == expected
+}
+
+unsafe fn maybe_emit_native_explorer_child_pid(hwnd: HWND) {
+    if is_restore_in_progress()
+        || (hotkey_router_mask() & HOTKEY_MASK_EXPLORER_WIN_E) == 0
+        || is_native_explorer_bypass_active()
+        || !is_hwnd_ole_main_thread_window(hwnd)
+    {
+        return;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == GetCurrentProcessId() {
+        return;
+    }
+    let shell_wnd = GetShellWindow();
+    if !shell_wnd.0.is_null() {
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell_wnd, Some(&mut shell_pid));
+        if pid == shell_pid {
+            return;
+        }
+    }
+    let now_ms = now_unix_epoch_ms();
+    if let Ok(mut seen) = seen_child_explorer_pid_store().lock() {
+        if seen.len() > 64 {
+            seen.retain(|_, ts| now_ms.saturating_sub(*ts) < 10_000);
+        }
+        if let Some(&prev) = seen.get(&pid) {
+            if now_ms.saturating_sub(prev) < 5_000 {
+                return;
+            }
+        }
+        seen.insert(pid, now_ms);
+    }
+    let _ = HOOK_EVENT_SENDER.try_with(|slot| {
+        if let Some(ref tx) = *slot.borrow() {
+            let _ = tx.try_send(ShellHookEvent::NativeExplorerChildProcess(pid));
+        }
+    });
+}
+
+fn is_intercept_emit_debounced(hwnd_raw: isize, now_ms: u64) -> bool {
+    last_intercept_emit_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&hwnd_raw).copied())
+        .is_some_and(|last| now_ms.saturating_sub(last) < NATIVE_EXPLORER_EMIT_DEBOUNCE_MS)
+}
+
+fn record_intercept_emit_sent(hwnd_raw: isize, now_ms: u64) {
+    if let Ok(mut guard) = last_intercept_emit_store().lock() {
+        if guard.len() > 64 {
+            guard.retain(|&h, &mut ts| {
+                now_ms.saturating_sub(ts) <= 30_000 && unsafe { IsWindow(HWND(h as *mut _)).as_bool() }
+            });
+        }
+        guard.insert(hwnd_raw, now_ms);
+    }
+}
+
+fn forget_native_explorer_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Ok(mut guard) = allowed_native_explorer_store().lock() {
+        guard.remove(&hwnd_raw);
+    }
+    if let Ok(mut emits) = last_intercept_emit_store().lock() {
+        emits.remove(&hwnd_raw);
+    }
+    if let Ok(mut veiled) = veiled_native_explorer_store().lock() {
+        veiled.remove(&hwnd_raw);
+    }
+}
+
+/// Registers every already-VISIBLE top-level `CabinetWClass` window at hook startup so pre-existing
+/// native Windows Explorer windows (including tabbed windows across virtual desktops) are never
+/// intercepted, while hidden pooled `CabinetWClass` windows remain eligible when Explorer later
+/// reveals them for external "Show in folder" launches.
+unsafe fn seed_existing_native_explorer_hwnds() {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        if is_hwnd_cabinet_explorer(hwnd) && IsWindowVisible(hwnd).as_bool() {
+            mark_native_explorer_hwnd_allowed(hwnd.0 as isize);
+        }
+        BOOL(1)
+    }
+    let _ = EnumWindows(Some(enum_proc), LPARAM(0));
+}
+
+/// Counts Windows 11 `ShellTabWindowClass` descendant windows inside a `CabinetWClass` frame
+/// so multi-tab native Explorer windows are detected independently of COM `IShellWindows`.
+unsafe fn count_cabinet_shell_tab_children(cabinet_hwnd: HWND) -> usize {
+    let mut count = 0usize;
+    unsafe extern "system" fn enum_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        let mut cls_buf = [0u16; 32];
+        let len = GetClassNameW(child, &mut cls_buf);
+        if len == 19 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if cls == "ShellTabWindowClass" {
+                let counter = &mut *(lparam.0 as *mut usize);
+                *counter += 1;
+            }
+        }
+        BOOL(1)
+    }
+    let _ = EnumChildWindows(
+        cabinet_hwnd,
+        Some(enum_child_proc),
+        LPARAM(&mut count as *mut usize as isize),
+    );
+    count
+}
+
+/// Pure classifier checking whether an `IWebBrowserApp::FullName` path belongs to `explorer.exe`.
+pub fn is_explorer_browser_fullname(full_name: &str) -> bool {
+    let trimmed = full_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+}
+
+/// Pure fail-closed rule for `IWebBrowserApp::HWND()` errors during `IShellWindows` scans (`H5`):
+/// an entry may be skipped ONLY when `FullName()` positively proves it belongs to a non-Explorer
+/// executable; missing/empty/error `FullName()` or `explorer.exe` marks the scan incomplete.
+pub fn can_skip_shell_window_hwnd_error(full_name: Option<&str>) -> bool {
+    match full_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => !is_explorer_browser_fullname(name),
+        None => false,
+    }
+}
+
+/// Positive single-tab check for Win11 `CabinetWClass` (`H5`): requires strictly ONE
+/// `ShellTabWindowClass` child window (both `0` and `> 1` refuse destructive closing).
+pub fn is_confirmed_single_tab_child_count(shell_tab_children: usize) -> bool {
+    shell_tab_children == 1
+}
+
+fn normalize_location_for_compare(path: &str) -> String {
+    let trimmed = path.trim().replace('/', "\\");
+    let stripped = trimmed.trim_end_matches('\\');
+    if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+        format!("{}\\", stripped.to_lowercase())
+    } else if stripped.is_empty() && !trimmed.is_empty() {
+        trimmed.to_lowercase()
+    } else {
+        stripped.to_lowercase()
+    }
+}
+
+/// Revalidates that a native Explorer window is still at the same inspected location (`H4`).
+/// Returns `false` if the window navigated elsewhere, switched to Control Panel, or became Unknown.
+pub fn native_explorer_locations_match(
+    expected: &NativeExplorerLocationClass,
+    current: &NativeExplorerLocationClass,
+) -> bool {
+    match (expected, current) {
+        (
+            NativeExplorerLocationClass::FsFolder(exp),
+            NativeExplorerLocationClass::FsFolder(cur),
+        ) => normalize_location_for_compare(exp) == normalize_location_for_compare(cur),
+        (
+            NativeExplorerLocationClass::Virtual(exp),
+            NativeExplorerLocationClass::Virtual(cur),
+        ) => exp.trim().eq_ignore_ascii_case(cur.trim()),
+        _ => false,
+    }
+}
+
+struct ShellWindowsScan {
+    matched: Vec<IWebBrowserApp>,
+    enumeration_complete: bool,
+}
+
+/// Scans `IShellWindows` for browsers whose top-level `HWND()` equals `hwnd_raw`.
+/// Unrelated non-Explorer COM objects (which Microsoft documents may coexist in `IShellWindows`)
+/// are skipped ONLY when positively proven non-Explorer; any `Item()` error or uncertain
+/// `HWND()`/`FullName()` failure marks `enumeration_complete = false` (fail-closed, `H5`).
+fn is_empty_shell_window_item_hresult(code: windows::core::HRESULT) -> bool {
+    // Win11 Build 26200 returns S_OK (0) or S_FALSE (1) with a NULL IDispatch pointer for
+    // desktop/pending slots (e.g. IShellWindows::Item(0)); windows-rs converts S_OK+NULL to Err(S_OK).
+    code == windows::core::HRESULT(0) || code == windows::core::HRESULT(1)
+}
+
+unsafe fn scan_shell_windows_for_hwnd(hwnd_raw: isize) -> Option<ShellWindowsScan> {
+    let shell_windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+    let raw_count = shell_windows.Count().ok()?;
+    if !(0..=128).contains(&raw_count) {
+        return None;
+    }
+    let mut matched: Vec<IWebBrowserApp> = Vec::new();
+    let mut enumeration_complete = true;
+    for idx in 0..raw_count {
+        let var = VARIANT::from(idx);
+        let disp = match shell_windows.Item(&var) {
+            Ok(d) => d,
+            Err(e) if is_empty_shell_window_item_hresult(e.code()) => continue,
+            Err(_) => {
+                enumeration_complete = false;
+                break;
+            }
+        };
+        let Ok(browser) = disp.cast::<IWebBrowserApp>() else {
+            // Non-browser COM object registered in IShellWindows -> cannot be an Explorer tab.
+            continue;
+        };
+        match browser.HWND() {
+            Ok(win_hwnd) => {
+                if win_hwnd.0 == hwnd_raw {
+                    matched.push(browser);
+                    if matched.len() > 1 {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                let full_name_opt = browser.FullName().ok().map(|b| b.to_string());
+                if !can_skip_shell_window_hwnd_error(full_name_opt.as_deref()) {
+                    // Explorer tab or uncertain COM object failed HWND() -> fail closed!
+                    enumeration_complete = false;
+                    break;
+                }
+            }
+        }
+    }
+    Some(ShellWindowsScan {
+        matched,
+        enumeration_complete,
+    })
+}
+
+unsafe fn read_browser_location_class(browser: &IWebBrowserApp) -> NativeExplorerLocationClass {
+    let url = browser
+        .LocationURL()
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let loc_name = browser
+        .LocationName()
+        .map(|b| b.to_string())
+        .unwrap_or_default();
+    let mut folder_self_path: Option<String> = None;
+    if let Ok(doc) = browser.Document() {
+        if let Ok(view) = doc.cast::<IShellFolderViewDual>() {
+            if let Ok(folder) = view.Folder() {
+                if let Ok(folder2) = folder.cast::<Folder2>() {
+                    if let Ok(self_item) = folder2.Self_() {
+                        if let Ok(p) = self_item.Path() {
+                            let s = p.to_string();
+                            if !s.trim().is_empty() {
+                                folder_self_path = Some(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    classify_native_explorer_location(&url, folder_self_path.as_deref(), &loc_name)
+}
+
+unsafe fn read_selected_item_path(browser: &IWebBrowserApp) -> Option<String> {
+    let doc = browser.Document().ok()?;
+    let view = doc.cast::<IShellFolderViewDual>().ok()?;
+    let sel_items = view.SelectedItems().ok()?;
+    if sel_items.Count().unwrap_or(0) <= 0 {
+        return None;
+    }
+    let v0 = VARIANT::from(0i32);
+    let item0 = sel_items.Item(&v0).ok()?;
+    let p = item0.Path().ok()?.to_string();
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeExplorerLocationClass {
+    ControlPanelSkip,
+    FsFolder(String),
+    Virtual(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeExplorerIntercepted {
+    pub path: String,
+    pub select_file: Option<String>,
+    pub location_class: NativeExplorerLocationClass,
+}
+
+/// Pure classifier mapping a native `CabinetWClass` window's `LocationURL`, COM `Folder2::Self_.Path`,
+/// and `LocationName` into either a safe Control Panel skip or an Obsidian Explorer target.
+pub fn classify_native_explorer_location(
+    location_url: &str,
+    folder_self_path: Option<&str>,
+    location_name: &str,
+) -> NativeExplorerLocationClass {
+    let url_low = location_url.trim().to_ascii_lowercase();
+    let self_raw = folder_self_path.unwrap_or("").trim();
+    let self_low = self_raw.to_ascii_lowercase();
+    let title_low = location_name.trim().to_lowercase();
+
+    // Never hijack Control Panel or system settings applets hosted inside CabinetWClass!
+    const CONTROL_PANEL_CLSIDS: &[&str] = &[
+        "{26ee0668-a00a-44d7-9371-beb064c98683}", // Control Panel (Category)
+        "{21ec2020-3aea-1069-a2dd-08002b30309d}", // All Control Panel Items
+        "{7007acc7-3202-11d1-aad2-00805fc1270e}", // Network Connections
+        "{2227a280-3aea-1069-a2de-08002b30309d}", // Printers
+        "{d20ea4e1-3957-11d2-a40b-0c5020524152}", // Fonts
+        "{7b81be6a-ce2b-4676-a29e-eb907a5126c5}", // Programs and Features
+        "{a8a91a66-3a7d-4424-8d24-04e180695c7a}", // Devices and Printers
+        "{ed7ba470-8e54-465e-825c-99712043e01c}", // GodMode / All Tasks
+    ];
+    if CONTROL_PANEL_CLSIDS
+        .iter()
+        .any(|g| url_low.contains(g) || self_low.contains(g))
+    {
+        return NativeExplorerLocationClass::ControlPanelSkip;
+    }
+    if matches!(
+        title_low.as_str(),
+        "control panel"
+            | "all control panel items"
+            | "панель управления"
+            | "все элементы панели управления"
+            | "программы и компоненты"
+            | "сетевые подключения"
+            | "устройства и принтеры"
+            | "шрифты"
+            | "fonts"
+            | "network connections"
+            | "programs and features"
+    ) {
+        return NativeExplorerLocationClass::ControlPanelSkip;
+    }
+
+    if let Some(fs_path) = parse_shell_window_file_url(location_url) {
+        return NativeExplorerLocationClass::FsFolder(fs_path);
+    }
+
+    if !self_raw.is_empty() && !self_raw.starts_with("::") && !self_low.starts_with("shell:") {
+        let is_drive = self_raw.len() >= 2 && self_raw.as_bytes()[1] == b':';
+        let is_unc = self_raw.starts_with("\\\\");
+        if is_drive || is_unc {
+            return NativeExplorerLocationClass::FsFolder(self_raw.to_string());
+        }
+    }
+
+    // Known virtual Shell folders -> map directly into Obsidian Explorer virtual locations
+    if url_low.contains("{645ff040-5081-101b-9f08-00aa002f954e}")
+        || self_low.contains("{645ff040-5081-101b-9f08-00aa002f954e}")
+        || title_low == "корзина"
+        || title_low == "recycle bin"
+    {
+        return NativeExplorerLocationClass::Virtual("explorer://trash".to_string());
+    }
+    if url_low.contains("{f02c1a0d-be21-4350-88b0-7367fc96ef3c}")
+        || self_low.contains("{f02c1a0d-be21-4350-88b0-7367fc96ef3c}")
+        || title_low == "сеть"
+        || title_low == "network"
+    {
+        return NativeExplorerLocationClass::Virtual("explorer://network".to_string());
+    }
+    if url_low.contains("{20d04fe0-3aea-1069-a2d8-08002b30309d}")
+        || self_low.contains("{20d04fe0-3aea-1069-a2d8-08002b30309d}")
+        || url_low.contains("{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
+        || self_low.contains("{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
+        || matches!(
+            title_low.as_str(),
+            "главная" | "home" | "этот компьютер" | "this pc" | "быстрый доступ" | "quick access"
+        )
+    {
+        return NativeExplorerLocationClass::Virtual("explorer://newtab".to_string());
+    }
+
+    NativeExplorerLocationClass::Unknown
+}
+
+unsafe fn is_hwnd_cabinet_explorer(hwnd: HWND) -> bool {
+    let mut cls_buf = [0u16; 32];
+    let len = GetClassNameW(hwnd, &mut cls_buf);
+    if len != 13 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+    cls == "CabinetWClass"
+}
+
+/// Inspects a newly opened native Windows Explorer (`CabinetWClass`) window via STA COM
+/// `IShellWindows` (`AD-2`: zero DLL injection, zero `ReadProcessMemory` on `explorer.exe`),
+/// extracts its folder path and any genuinely selected file (`SelectedItems` only — never
+/// `FocusedItem`), and returns the handoff target for Obsidian Explorer WITHOUT closing the native
+/// window yet. Call `close_native_explorer_hwnd` ONLY after Obsidian Explorer confirms BOTH
+/// frontend handoff acknowledgement AND verified foreground activation. Leaves Control Panel,
+/// multi-tab windows, and unresolvable shell namespaces untouched.
+pub fn inspect_native_explorer_hwnd(hwnd_raw: isize) -> Option<NativeExplorerIntercepted> {
+    if hwnd_raw == 0 || is_native_explorer_hwnd_allowed(hwnd_raw) {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !is_hwnd_cabinet_explorer(hwnd) {
+            return None;
+        }
+        if count_cabinet_shell_tab_children(hwnd) > 1 {
+            mark_native_explorer_hwnd_allowed(hwnd_raw);
+            return None;
+        }
+    }
+
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return None;
+    }
+
+    // Explorer registers new CabinetWClass windows in IShellWindows asynchronously (~15ms-2.5s
+    // under load). Keep tight 20-50ms intervals during the first second so any direct
+    // `explorer.exe /select` fallback hands off to Obsidian Explorer immediately when ready.
+    let delays_ms = [
+        15u64, 20, 20, 25, 25, 30, 35, 40, 45, 50, 60, 75, 100, 150, 200, 250, 350, 450,
+    ];
+    for delay in delays_ms {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        unsafe {
+            if !IsWindow(hwnd).as_bool() || is_native_explorer_hwnd_allowed(hwnd_raw) {
+                return None;
+            }
+            let tab_children = count_cabinet_shell_tab_children(hwnd);
+            if tab_children > 1 {
+                mark_native_explorer_hwnd_allowed(hwnd_raw);
+                return None;
+            }
+            if !is_confirmed_single_tab_child_count(tab_children) {
+                continue;
+            }
+            let Some(scan) = scan_shell_windows_for_hwnd(hwnd_raw) else {
+                continue;
+            };
+            // Multi-tab native Explorer window -> NEVER intercept or close the user's tabs!
+            if scan.matched.len() > 1 {
+                mark_native_explorer_hwnd_allowed(hwnd_raw);
+                return None;
+            }
+            if !scan.enumeration_complete || scan.matched.is_empty() {
+                continue;
+            }
+            let browser = &scan.matched[0];
+            let class = read_browser_location_class(browser);
+            let mut select_file = read_selected_item_path(browser);
+
+            match class {
+                NativeExplorerLocationClass::ControlPanelSkip => {
+                    mark_native_explorer_hwnd_allowed(hwnd_raw);
+                    return None;
+                }
+                NativeExplorerLocationClass::FsFolder(ref fs_path) => {
+                    // Brief settlement read(s) when `/select` / `SHOpenFolderAndSelectItems` has
+                    // navigated to the parent folder and is still committing `SelectedItems`.
+                    let settle_passes = if delay <= 100 { 2 } else { 1 };
+                    for _ in 0..settle_passes {
+                        if select_file.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        if !IsWindow(hwnd).as_bool() || is_native_explorer_hwnd_allowed(hwnd_raw) {
+                            return None;
+                        }
+                        if count_cabinet_shell_tab_children(hwnd) > 1 {
+                            mark_native_explorer_hwnd_allowed(hwnd_raw);
+                            return None;
+                        }
+                        select_file = read_selected_item_path(browser);
+                    }
+                    // Re-read location after settlement sleep in case window navigated away.
+                    let settled_class = read_browser_location_class(browser);
+                    if !native_explorer_locations_match(&class, &settled_class) {
+                        continue;
+                    }
+                    return Some(NativeExplorerIntercepted {
+                        path: fs_path.clone(),
+                        select_file,
+                        location_class: class,
+                    });
+                }
+                NativeExplorerLocationClass::Virtual(ref uri) => {
+                    return Some(NativeExplorerIntercepted {
+                        path: uri.clone(),
+                        select_file: None,
+                        location_class: class,
+                    });
+                }
+                NativeExplorerLocationClass::Unknown => {
+                    // Window may still be navigating on initial creation; retry next tick
+                    continue;
+                }
+            }
+        }
+    }
+
+    // Exhausted full observation window on an unresolvable namespace -> allow this HWND so the
+    // periodic reconciler never loops indefinitely on it and the user keeps their native window.
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            mark_native_explorer_hwnd_allowed(hwnd_raw);
+        }
+    }
+    None
+}
+
+/// Closes a single-tab native `CabinetWClass` window strictly after revalidating:
+/// 1. The HWND is still an allowed=false `CabinetWClass` with strictly ONE `ShellTabWindowClass` child (`H5`).
+/// 2. Complete fail-closed `IShellWindows` scan finds strictly ONE matching browser (`H5`).
+/// 3. The native window's CURRENT location STILL matches `expected_location` (did not navigate to
+///    Control Panel or another folder while the handoff was in flight, `H4`).
+/// 4. `replacement_explorer_hwnd` is STILL visible, uncloaked, restored, and foreground right after
+///    the COM scan immediately prior to issuing `Quit()` (`H4`).
+/// Returns `true` strictly when the close request was issued; on `false`, callers must mark the
+/// HWND allowed so it does not loop (`M4`).
+pub fn close_native_explorer_hwnd_if_matching(
+    hwnd_raw: isize,
+    expected_location: &NativeExplorerLocationClass,
+    replacement_explorer_hwnd: isize,
+) -> bool {
+    if hwnd_raw == 0 || is_native_explorer_hwnd_allowed(hwnd_raw) {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !is_hwnd_cabinet_explorer(hwnd) {
+            return false;
+        }
+        let tab_children = count_cabinet_shell_tab_children(hwnd);
+        if tab_children > 1 {
+            mark_native_explorer_hwnd_allowed(hwnd_raw);
+            return false;
+        }
+        if !is_confirmed_single_tab_child_count(tab_children) {
+            return false;
+        }
+    }
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return false;
+    }
+    unsafe {
+        let Some(scan) = scan_shell_windows_for_hwnd(hwnd_raw) else {
+            return false;
+        };
+        if scan.matched.len() > 1 {
+            mark_native_explorer_hwnd_allowed(hwnd_raw);
+            return false;
+        }
+        if !scan.enumeration_complete || scan.matched.len() != 1 {
+            return false;
+        }
+        let current_location = read_browser_location_class(&scan.matched[0]);
+        if !native_explorer_locations_match(expected_location, &current_location) {
+            mark_native_explorer_hwnd_allowed(hwnd_raw);
+            return false;
+        }
+        // Re-verify single-tab child count AND replacement foreground readiness AFTER COM queries.
+        if !is_confirmed_single_tab_child_count(count_cabinet_shell_tab_children(hwnd))
+            || is_native_explorer_hwnd_allowed(hwnd_raw)
+            || !is_desktop_window_visible_and_foreground(replacement_explorer_hwnd)
+        {
+            return false;
+        }
+        if scan.matched[0].Quit().is_ok() {
+            return true;
+        }
+        // Single fallback mechanism: only if Quit() returned Err and a fresh fail-closed re-scan
+        // still proves identical location, strictly 1 tab, and replacement foreground readiness (H4).
+        if let Some(recheck) = scan_shell_windows_for_hwnd(hwnd_raw) {
+            if recheck.matched.len() > 1 {
+                mark_native_explorer_hwnd_allowed(hwnd_raw);
+                return false;
+            }
+            if !recheck.enumeration_complete || recheck.matched.len() != 1 {
+                return false;
+            }
+            let recheck_loc = read_browser_location_class(&recheck.matched[0]);
+            if !native_explorer_locations_match(expected_location, &recheck_loc) {
+                mark_native_explorer_hwnd_allowed(hwnd_raw);
+                return false;
+            }
+            if IsWindow(hwnd).as_bool()
+                && !is_native_explorer_hwnd_allowed(hwnd_raw)
+                && is_confirmed_single_tab_child_count(count_cabinet_shell_tab_children(hwnd))
+                && is_desktop_window_visible_and_foreground(replacement_explorer_hwnd)
+            {
+                return PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok();
+            }
+        }
+    }
+    false
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn ProcessIdToSessionId(dwprocessid: u32, psessionid: *mut u32) -> BOOL;
@@ -3649,6 +4853,8 @@ fn list_current_session_explorer_pids() -> Vec<u32> {
 /// 4. Awaits `TaskbarCreated` (`AD-2`), re-asserts native taskbar hide + `52px` AppBar.
 /// 5. Reopens captured folders via `ShellExecuteW`.
 pub fn restart_windows_explorer_safe(hide_native: bool) -> Result<ExplorerRestartReport, String> {
+    crate::tray_spy::stop_tray_spy();
+    unveil_all_native_explorer_hwnds();
     let folders = capture_open_explorer_folders();
     let captured_folders = folders.len();
     let prev_seq = taskbar_created_seq();
@@ -3707,6 +4913,7 @@ pub fn restart_windows_explorer_safe(hide_native: bool) -> Result<ExplorerRestar
 
     let mut reopened_folders = 0usize;
     if !folders.is_empty() {
+        mark_native_explorer_bypass();
         std::thread::sleep(std::time::Duration::from_millis(220));
         let _com_reopen = crate::windows_tracker::ComGuard::init_sta();
         let verb_w = wide("open");
@@ -3809,19 +5016,16 @@ pub fn flush_orphaned_appbars() {
 fn show_native_taskbars_and_restore_workarea(explicit_workarea: Option<PixelRect>) {
     set_native_taskbars_visibility(SW_SHOW, SW_SHOW);
     unsafe {
-        let cls = wide("Shell_TrayWnd");
-        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
-            if !hwnd.0.is_null() {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
+        if let Some(hwnd) = crate::tray_spy::find_real_explorer_shell_tray_hwnd() {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
     }
     if let Some(wa_rect) = get_recovery_workarea(explicit_workarea) {
@@ -3847,6 +5051,8 @@ fn show_native_taskbars_and_restore_workarea(explicit_workarea: Option<PixelRect
 /// and posts `WM_CLOSE` via `try_lock` without blocking on `APPBAR_MSG_WINDOW` or `join()`.
 pub fn restore_native_taskbar_nonblocking() {
     RESTORE_IN_PROGRESS.store(true, Ordering::SeqCst);
+    crate::tray_spy::stop_tray_spy_nonblocking();
+    unveil_all_native_explorer_hwnds();
     unregister_appbar();
     show_native_taskbars_and_restore_workarea(None);
     ensure_native_start_menu_healthy();
@@ -3861,6 +5067,8 @@ pub fn restore_native_taskbar_nonblocking() {
 
 fn restore_native_taskbar_internal(explicit_workarea: Option<PixelRect>, flush_orphans: bool) {
     RESTORE_IN_PROGRESS.store(true, Ordering::SeqCst);
+    crate::tray_spy::stop_tray_spy();
+    unveil_all_native_explorer_hwnds();
     stop_appbar_message_window();
     unregister_appbar();
     if flush_orphans {
@@ -3884,6 +5092,23 @@ pub fn restore_native_taskbar() {
         let _ = signal_clean_exit_event(pid);
     }
     restore_native_taskbar_internal(None, false);
+}
+
+/// Returns `true` when Windows' native `Shell_TrayWnd` taskbar exists and is currently hidden.
+pub fn is_native_shell_tray_hidden() -> bool {
+    unsafe {
+        crate::tray_spy::find_real_explorer_shell_tray_hwnd()
+            .is_some_and(|hwnd| !IsWindowVisible(hwnd).as_bool())
+    }
+}
+
+/// Uninstall/recovery safety net: restores Windows' native taskbar and work area ONLY when
+/// `Shell_TrayWnd` is currently hidden, avoiding unnecessary shell churn when already visible.
+pub fn restore_native_taskbar_if_hidden() {
+    ensure_process_dpi_aware();
+    if is_native_shell_tray_hidden() {
+        restore_native_taskbar_internal(None, true);
+    }
 }
 
 pub fn unregister_appbar() {
@@ -3945,6 +5170,7 @@ pub fn run_watchdog(args: WatchdogArgs) {
         Ok(None) => return,
         Err(_) => None,
     };
+    crate::default_explorer::unregister_default_file_manager();
     restore_native_taskbar_internal(args.work_area, true);
 }
 
@@ -3959,16 +5185,20 @@ pub struct FullscreenSnapshot {
 pub struct PerMonitorFullscreenSnapshot {
     pub notification_state: NotificationState,
     pub foreground: Option<DetailedForegroundWindow>,
+    /// `true` when foreground belongs to one of PrismBar's transient shell overlays (`start`,
+    /// `flyout`, `taskbar`, `alttab`, `clipboard`), as opposed to a normal desktop window
+    /// (`explorer`, `task_manager`) which must not freeze fullscreen detection on other monitors.
+    pub fg_is_own_shell_overlay: bool,
     pub zorder_windows: Vec<ZOrderWindowCandidate>,
     pub primary_monitor: PixelRect,
     pub secondary_monitor: Option<PixelRect>,
 }
 
 impl PerMonitorFullscreenSnapshot {
-    /// Returns `true` when the current foreground window belongs to TestBar itself
+    /// Returns `true` when the current foreground window belongs to a PrismBar shell overlay
     /// (e.g. Start or an interactive Flyout is open or mid-exit animation).
     pub fn fg_is_own_process(&self) -> bool {
-        self.foreground.as_ref().is_some_and(|fg| fg.is_own_process)
+        self.fg_is_own_shell_overlay
     }
 }
 
@@ -4143,7 +5373,23 @@ unsafe fn query_zorder_fullscreen_candidates(
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
         let is_transparent = (ex_style & WS_EX_TRANSPARENT.0) != 0;
-        if is_tool_window || is_transparent {
+        let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+        if is_tool_window || is_transparent || is_no_activate {
+            return BOOL(1);
+        }
+
+        let is_layered = (ex_style & WS_EX_LAYERED.0) != 0;
+        let is_no_redirection_bitmap = (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0;
+        let is_fully_transparent_alpha = if is_layered {
+            let mut alpha: u8 = 255;
+            let mut lwa_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut lwa_flags)).is_ok()
+                && (lwa_flags.0 & LWA_ALPHA.0) != 0
+                && alpha == 0
+        } else {
+            false
+        };
+        if is_fully_transparent_alpha {
             return BOOL(1);
         }
 
@@ -4168,13 +5414,19 @@ unsafe fn query_zorder_fullscreen_candidates(
             return BOOL(1);
         }
 
+        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null());
+
         ctx.out.push(ZOrderWindowCandidate {
             window,
             is_topmost: (ex_style & WS_EX_TOPMOST.0) != 0,
             is_tool_window,
-            is_no_activate: (ex_style & WS_EX_NOACTIVATE.0) != 0,
+            is_no_activate,
             is_transparent,
             is_cloaked,
+            is_layered,
+            is_no_redirection_bitmap,
+            is_fully_transparent_alpha,
+            has_owner,
         });
         BOOL(1)
     }
@@ -4207,11 +5459,29 @@ pub fn query_per_monitor_fullscreen_snapshot() -> PerMonitorFullscreenSnapshot {
         } else {
             query_detailed_window_info(fg, own_pid, primary_monitor)
         };
+        let fg_is_own_shell_overlay = foreground.as_ref().is_some_and(|info| {
+            if !info.is_own_process {
+                return false;
+            }
+            let fg_raw = fg.0 as isize;
+            let root = GetAncestor(fg, GA_ROOT);
+            let root_raw = if !root.0.is_null() {
+                root.0 as isize
+            } else {
+                fg_raw
+            };
+            let is_own_desktop = desktop_subclass_labels()
+                .lock()
+                .ok()
+                .is_some_and(|m| m.contains_key(&fg_raw) || m.contains_key(&root_raw));
+            !is_own_desktop
+        });
         let zorder_windows = query_zorder_fullscreen_candidates(own_pid, primary_monitor);
 
         PerMonitorFullscreenSnapshot {
             notification_state,
             foreground,
+            fg_is_own_shell_overlay,
             zorder_windows,
             primary_monitor,
             secondary_monitor,
@@ -6224,6 +7494,79 @@ unsafe extern "system" fn win_event_desktop_activity_proc(
     if is_desktop_activity_event(event, id_object, id_child, is_child_hwnd) {
         notify_desktop_activity();
     }
+    if !is_child_hwnd && id_object == OBJID_WINDOW && id_child == CHILDID_SELF {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match event {
+            EVENT_OBJECT_CREATE => {
+                if is_hwnd_cabinet_explorer(hwnd) {
+                    let hwnd_raw = hwnd.0 as isize;
+                    if is_native_explorer_bypass_active() {
+                        mark_native_explorer_hwnd_allowed(hwnd_raw);
+                    } else {
+                        maybe_emit_native_explorer_intercept(hwnd);
+                    }
+                } else {
+                    maybe_emit_native_explorer_child_pid(hwnd);
+                }
+            }
+            EVENT_OBJECT_DESTROY => {
+                forget_native_explorer_hwnd(hwnd.0 as isize);
+            }
+            EVENT_OBJECT_SHOW => {
+                maybe_emit_native_explorer_intercept(hwnd);
+            }
+            _ => {}
+        }));
+    }
+}
+
+/// Layer 2 pre-paint catcher ONLY for apps that hardcode `explorer.exe /select,"..."` directly
+/// (such as T3 Code, VS Code, or terminal commands) bypassing `HKCU\Software\Classes\Folder`:
+/// veils the newly spawned `CabinetWClass` to 0% alpha before its first frame paints, then hands
+/// off to Obsidian Explorer via `IShellWindows` and closes the invisible native window.
+unsafe fn maybe_emit_native_explorer_intercept(hwnd: HWND) {
+    if is_restore_in_progress()
+        || (hotkey_router_mask() & HOTKEY_MASK_EXPLORER_WIN_E) == 0
+        || !is_hwnd_cabinet_explorer(hwnd)
+    {
+        return;
+    }
+    let hwnd_raw = hwnd.0 as isize;
+    if hwnd_raw == 0 || is_native_explorer_hwnd_allowed(hwnd_raw) {
+        return;
+    }
+    if is_native_explorer_bypass_active() {
+        mark_native_explorer_hwnd_allowed(hwnd_raw);
+        return;
+    }
+    // Veil immediately before DWM composites a frame (Control Panel / multi-tab / error paths
+    // unveil cleanly via `mark_native_explorer_hwnd_allowed` / `UnveilGuard`).
+    veil_native_explorer_hwnd(hwnd_raw);
+
+    let now_ms = now_unix_epoch_ms();
+    if is_intercept_emit_debounced(hwnd_raw, now_ms) {
+        return;
+    }
+    record_intercept_emit_sent(hwnd_raw, now_ms);
+    let _ = HOOK_EVENT_SENDER.try_with(|slot| {
+        if let Some(ref tx) = *slot.borrow() {
+            let _ = tx.try_send(ShellHookEvent::NativeExplorerOpened(hwnd_raw));
+        }
+    });
+}
+
+/// Reconciles any visible non-allowed `CabinetWClass` window (e.g. pooled hidden Explorer frame
+/// revealed without `EVENT_OBJECT_CREATE`) so hardcoded `explorer.exe` launches are never missed.
+unsafe fn reconcile_visible_native_explorer_windows() {
+    if is_restore_in_progress() || (hotkey_router_mask() & HOTKEY_MASK_EXPLORER_WIN_E) == 0 {
+        return;
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        if is_hwnd_cabinet_explorer(hwnd) && IsWindowVisible(hwnd).as_bool() {
+            maybe_emit_native_explorer_intercept(hwnd);
+        }
+        BOOL(1)
+    }
+    let _ = EnumWindows(Some(enum_proc), LPARAM(0));
 }
 
 /// Out-of-context `EVENT_SYSTEM_FOREGROUND` + `EVENT_OBJECT_UNCLOAKED` suppressor guard
@@ -6261,6 +7604,9 @@ unsafe extern "system" fn win_event_start_guard_proc(
         }));
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if matches!(event, EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_FOREGROUND) {
+            maybe_emit_native_explorer_intercept(hwnd);
+        }
         if !NATIVE_HIDDEN.load(Ordering::Acquire)
             || is_restore_in_progress()
             || (hotkey_router_mask() & HOTKEY_MASK_START_WIN) == 0
@@ -6332,6 +7678,7 @@ where
                 let _ = HOOK_EVENT_SENDER.try_with(|slot| {
                     *slot.borrow_mut() = Some(winevent_sender);
                 });
+                seed_existing_native_explorer_hwnds();
 
                 let fg_event_hook = SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
@@ -6385,14 +7732,28 @@ where
                     || object_window_event_hook != 0
                     || location_event_hook != 0
                 {
+                    let reconcile_timer =
+                        SetTimer(HWND::default(), 0, NATIVE_EXPLORER_RECONCILE_TIMER_MS, None);
                     let mut msg = MSG::default();
                     loop {
                         let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
                         if ret.0 <= 0 {
                             break;
                         }
+                        if msg.message == WM_TIMER
+                            && reconcile_timer != 0
+                            && msg.wParam.0 == reconcile_timer
+                        {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                reconcile_visible_native_explorer_windows();
+                            }));
+                            continue;
+                        }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                    }
+                    if reconcile_timer != 0 {
+                        let _ = KillTimer(HWND::default(), reconcile_timer);
                     }
                 }
 
@@ -7976,6 +9337,14 @@ mod tests {
                 vec![FakeOp::AbmQueryPos(edge_144), FakeOp::AbmSetPos(edge_144)]
             );
             fake_state.lock().unwrap().ops.clear();
+
+            // WM_DWMCOMPOSITIONCHANGED emits DwmCompositionChanged without mutating AppBar
+            PostMessageW(hwnd, WM_DWMCOMPOSITIONCHANGED, WPARAM(0), LPARAM(0)).unwrap();
+            assert_eq!(
+                ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                ShellAppBarEvent::DwmCompositionChanged
+            );
+            assert!(fake_state.lock().unwrap().ops.is_empty());
 
             // TaskbarCreated re-hides native taskbars and forces ABM_NEW + QueryPos + SetPos
             PostMessageW(hwnd, wnd.taskbar_created_msg(), WPARAM(0), LPARAM(0)).unwrap();
@@ -10215,6 +11584,92 @@ mod tests {
     }
 
     #[test]
+    fn classify_native_explorer_location_routes_folders_and_skips_control_panel() {
+        assert_eq!(
+            classify_native_explorer_location(
+                "file:///C:/Users/loki2/Downloads",
+                None,
+                "Загрузки"
+            ),
+            NativeExplorerLocationClass::FsFolder(r"C:\Users\loki2\Downloads".to_string())
+        );
+        assert_eq!(
+            classify_native_explorer_location(
+                "",
+                Some(r"C:\Users\loki2\Downloads"),
+                "Загрузки"
+            ),
+            NativeExplorerLocationClass::FsFolder(r"C:\Users\loki2\Downloads".to_string())
+        );
+        assert_eq!(
+            classify_native_explorer_location(
+                "",
+                Some("::{26EE0668-A00A-44D7-9371-BEB064C98683}"),
+                "Панель управления"
+            ),
+            NativeExplorerLocationClass::ControlPanelSkip
+        );
+        assert_eq!(
+            classify_native_explorer_location(
+                "",
+                Some("::{645FF040-5081-101B-9F08-00AA002F954E}"),
+                "Корзина"
+            ),
+            NativeExplorerLocationClass::Virtual("explorer://trash".to_string())
+        );
+        assert_eq!(
+            classify_native_explorer_location("", None, "Этот компьютер"),
+            NativeExplorerLocationClass::Virtual("explorer://newtab".to_string())
+        );
+
+        // Explorer FullName classifier & fail-closed HWND-error skip rule (H5)
+        assert!(is_explorer_browser_fullname(r"C:\Windows\explorer.exe"));
+        assert!(is_explorer_browser_fullname(r"C:\WINDOWS\EXPLORER.EXE"));
+        assert!(!is_explorer_browser_fullname(r"C:\Program Files\Internet Explorer\iexplore.exe"));
+        assert!(!is_explorer_browser_fullname(""));
+        assert!(!can_skip_shell_window_hwnd_error(None)); // FullName() failed -> fail closed!
+        assert!(!can_skip_shell_window_hwnd_error(Some(""))); // empty -> fail closed!
+        assert!(!can_skip_shell_window_hwnd_error(Some(r"C:\Windows\explorer.exe")));
+        assert!(can_skip_shell_window_hwnd_error(Some(r"C:\Program Files\Internet Explorer\iexplore.exe")));
+
+        // Positive single-tab child verification (H5): only strictly 1 passes
+        assert!(!is_confirmed_single_tab_child_count(0));
+        assert!(is_confirmed_single_tab_child_count(1));
+        assert!(!is_confirmed_single_tab_child_count(2));
+
+        // Pre-close location revalidation (H4): catches navigation to another folder or Control Panel
+        assert!(native_explorer_locations_match(
+            &NativeExplorerLocationClass::FsFolder(r"C:\Users\loki2\Downloads\".to_string()),
+            &NativeExplorerLocationClass::FsFolder(r"c:\users\loki2\downloads".to_string()),
+        ));
+        assert!(!native_explorer_locations_match(
+            &NativeExplorerLocationClass::FsFolder(r"C:\Users\loki2\Downloads".to_string()),
+            &NativeExplorerLocationClass::FsFolder(r"C:\Users\loki2\Desktop".to_string()),
+        ));
+        assert!(!native_explorer_locations_match(
+            &NativeExplorerLocationClass::FsFolder(r"C:\Users\loki2\Downloads".to_string()),
+            &NativeExplorerLocationClass::ControlPanelSkip,
+        ));
+        assert!(native_explorer_locations_match(
+            &NativeExplorerLocationClass::Virtual("explorer://trash".to_string()),
+            &NativeExplorerLocationClass::Virtual("EXPLORER://TRASH".to_string()),
+        ));
+
+        // Non-destructive debounce + allow/forget lifecycle on synthetic HWND keys
+        let synth_hwnd: isize = 0x7FFF_1234;
+        forget_native_explorer_hwnd(synth_hwnd);
+        assert!(!is_native_explorer_hwnd_allowed(synth_hwnd));
+        assert!(!is_intercept_emit_debounced(synth_hwnd, 1_000));
+        record_intercept_emit_sent(synth_hwnd, 1_000);
+        assert!(is_intercept_emit_debounced(synth_hwnd, 1_100));
+        assert!(!is_intercept_emit_debounced(synth_hwnd, 1_300));
+        mark_native_explorer_hwnd_allowed(synth_hwnd);
+        assert!(is_native_explorer_hwnd_allowed(synth_hwnd));
+        forget_native_explorer_hwnd(synth_hwnd);
+        assert!(!is_native_explorer_hwnd_allowed(synth_hwnd));
+    }
+
+    #[test]
     fn osd_key_observer_detects_volume_rising_edge_locks_and_layout_chords_without_swallowing() {
         let mut obs = OsdKeyObserverState::new();
         let no_mods = RouterModifiers::default();
@@ -11078,5 +12533,45 @@ mod tests {
         // Orphaned hold (>= 2.5s with Win physically UP) is treated as stale so hook self-heals!
         assert!(!is_win_hold_genuinely_active(true, 10_000, 13_000, false));
         assert!(!is_win_hold_genuinely_active(true, 0, 13_000, false));
+    }
+
+    #[test]
+    fn parses_explorer_select_command_lines_for_instant_handoff() {
+        assert_eq!(
+            parse_explorer_select_command_line(
+                r#""C:\Windows\explorer.exe" /select,"C:\Users\loki2\Documents\testbar\package.json" "#
+            ),
+            Some((
+                r"C:\Users\loki2\Documents\testbar".to_string(),
+                r"C:\Users\loki2\Documents\testbar\package.json".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_explorer_select_command_line(
+                r#"explorer.exe /n,/SELECT,"C:\My Docs\Report (1).pdf""#
+            ),
+            Some((
+                r"C:\My Docs".to_string(),
+                r"C:\My Docs\Report (1).pdf".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_explorer_select_command_line(r"explorer.exe /select,C:\temp\notes.txt"),
+            Some((r"C:\temp".to_string(), r"C:\temp\notes.txt".to_string()))
+        );
+        assert_eq!(
+            parse_explorer_select_command_line(r#"explorer.exe /select "D:\work\sub\""#),
+            Some((r"D:\work".to_string(), r"D:\work\sub".to_string()))
+        );
+        assert_eq!(
+            parse_explorer_select_command_line(r"C:\Windows\explorer.exe C:\Users\loki2"),
+            None
+        );
+        assert_eq!(
+            parse_explorer_select_command_line(
+                r"explorer.exe /select,::{26EE0668-A00A-44D7-9371-BEB064C98683}"
+            ),
+            None
+        );
     }
 }

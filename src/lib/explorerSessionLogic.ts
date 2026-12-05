@@ -137,7 +137,20 @@ export interface OpenLocationApplyResult {
   tabId: string;
   selectPath: string | null;
   reusedTab: boolean;
+  applied: boolean;
 }
+
+export interface PendingExplorerHandoffTx {
+  requestId: string;
+  pane: ExplorerPaneId;
+  tabId: string;
+  expectedDirKey: string;
+  isNewTab: boolean;
+  selectPath: string | null;
+  afterFetchSeq?: number;
+}
+
+export type ExplorerHandoffTxVerdict = 'pending' | 'ack_ok' | 'ack_fail';
 
 let tabIdCounter = 1;
 
@@ -1145,6 +1158,101 @@ export function closeTab(
   };
 }
 
+export function duplicateTab(
+  state: ExplorerWorkspaceState,
+  pane: ExplorerPaneId,
+  sourceTabId: string,
+): ExplorerWorkspaceState {
+  const targetPane = getPaneState(state, pane);
+  if (targetPane.tabs.length >= MAX_TABS_PER_PANE) return state;
+  const idx = targetPane.tabs.findIndex((t) => t.id === sourceTabId);
+  if (idx < 0) return state;
+  const src = targetPane.tabs[idx];
+  const copy = createExplorerTab(
+    src.path,
+    {
+      viewMode: src.viewMode,
+      sortBy: src.sortBy,
+      sortDir: src.sortDir,
+    },
+    state.tagDefs,
+  );
+  const nextTabs = [
+    ...targetPane.tabs.slice(0, idx + 1),
+    copy,
+    ...targetPane.tabs.slice(idx + 1),
+  ];
+  return {
+    ...withPane(state, pane, { tabs: nextTabs, activeTabId: copy.id }),
+    activePane: pane,
+  };
+}
+
+export function closeOtherTabs(
+  state: ExplorerWorkspaceState,
+  pane: ExplorerPaneId,
+  keepTabId: string,
+): ExplorerWorkspaceState {
+  const targetPane = getPaneState(state, pane);
+  const keepTab = targetPane.tabs.find((t) => t.id === keepTabId);
+  if (!keepTab || targetPane.tabs.length <= 1) return state;
+  const removed = targetPane.tabs
+    .map((tab, index) => ({ pane, index, tab }))
+    .filter((r) => r.tab.id !== keepTabId)
+    .reverse();
+  const closedTabs = [...removed, ...state.closedTabs].slice(0, MAX_CLOSED_TAB_STACK);
+  return {
+    ...withPane(state, pane, { tabs: [keepTab], activeTabId: keepTab.id }),
+    closedTabs,
+  };
+}
+
+export function closeTabsToLeft(
+  state: ExplorerWorkspaceState,
+  pane: ExplorerPaneId,
+  anchorTabId: string,
+): ExplorerWorkspaceState {
+  const targetPane = getPaneState(state, pane);
+  const idx = targetPane.tabs.findIndex((t) => t.id === anchorTabId);
+  if (idx <= 0) return state;
+  const removed = targetPane.tabs
+    .slice(0, idx)
+    .map((tab, index) => ({ pane, index, tab }))
+    .reverse();
+  const nextTabs = targetPane.tabs.slice(idx);
+  const nextActiveId = nextTabs.some((t) => t.id === targetPane.activeTabId)
+    ? targetPane.activeTabId
+    : anchorTabId;
+  const closedTabs = [...removed, ...state.closedTabs].slice(0, MAX_CLOSED_TAB_STACK);
+  return {
+    ...withPane(state, pane, { tabs: nextTabs, activeTabId: nextActiveId }),
+    closedTabs,
+  };
+}
+
+export function closeTabsToRight(
+  state: ExplorerWorkspaceState,
+  pane: ExplorerPaneId,
+  anchorTabId: string,
+): ExplorerWorkspaceState {
+  const targetPane = getPaneState(state, pane);
+  const idx = targetPane.tabs.findIndex((t) => t.id === anchorTabId);
+  if (idx < 0 || idx >= targetPane.tabs.length - 1) return state;
+  const removed = targetPane.tabs
+    .slice(idx + 1)
+    .map((tab, offset) => ({ pane, index: idx + 1 + offset, tab }))
+    .reverse();
+  const nextTabs = targetPane.tabs.slice(0, idx + 1);
+  const nextActiveId = nextTabs.some((t) => t.id === targetPane.activeTabId)
+    ? targetPane.activeTabId
+    : anchorTabId;
+  const closedTabs = [...removed, ...state.closedTabs].slice(0, MAX_CLOSED_TAB_STACK);
+  return {
+    ...withPane(state, pane, { tabs: nextTabs, activeTabId: nextActiveId }),
+    closedTabs,
+  };
+}
+
 export function reopenLastClosedTab(state: ExplorerWorkspaceState): ExplorerWorkspaceState {
   if (state.closedTabs.length === 0) return state;
   const [record, ...rest] = state.closedTabs;
@@ -1397,6 +1505,17 @@ export function applyOpenLocationHandoff(
 ): OpenLocationApplyResult {
   const cleanDir = targetDir.trim();
   const cleanSelect = selectFile?.trim() || null;
+  const targetPaneId: ExplorerPaneId = state.dualPane ? state.activePane : 'left';
+  if (!cleanDir) {
+    return {
+      state,
+      pane: targetPaneId,
+      tabId: getActiveTab(state, targetPaneId).id,
+      selectPath: null,
+      reusedTab: false,
+      applied: false,
+    };
+  }
   const targetKey = normalizeLocationKey(cleanDir);
   const panesToSearch: ExplorerPaneId[] = state.dualPane
     ? [state.activePane, state.activePane === 'left' ? 'right' : 'left']
@@ -1425,16 +1544,37 @@ export function applyOpenLocationHandoff(
         tabId: match.id,
         selectPath: cleanSelect,
         reusedTab: true,
+        applied: true,
       };
     }
   }
 
-  const targetPaneId: ExplorerPaneId = state.dualPane ? state.activePane : 'left';
   const opened = openNewTab(state, targetPaneId, cleanDir, {
     activate: true,
     inheritFromActive: true,
   });
+  if (opened === state) {
+    // Tab cap (MAX_TABS_PER_PANE) reached -> do NOT pretend an unrelated active tab is the target!
+    return {
+      state,
+      pane: targetPaneId,
+      tabId: getActiveTab(state, targetPaneId).id,
+      selectPath: null,
+      reusedTab: false,
+      applied: false,
+    };
+  }
   const activeNew = getActiveTab(opened, targetPaneId);
+  if (normalizeLocationKey(activeNew.path) !== targetKey) {
+    return {
+      state,
+      pane: targetPaneId,
+      tabId: getActiveTab(state, targetPaneId).id,
+      selectPath: null,
+      reusedTab: false,
+      applied: false,
+    };
+  }
   const finalState = cleanSelect
     ? updateTabInPane(opened, targetPaneId, activeNew.id, (t) => ({
         ...t,
@@ -1449,7 +1589,69 @@ export function applyOpenLocationHandoff(
     tabId: activeNew.id,
     selectPath: cleanSelect,
     reusedTab: false,
+    applied: true,
   };
+}
+
+/**
+ * Pure commit-time verifier for transactional Explorer handoff ACKs (`H2`/`H3`):
+ * returns `'ack_ok'` strictly when the target tab still exists, is the active tab of the active
+ * pane, points to `expectedDirKey`, the window is visible, and the committed listing (plus any
+ * requested selection present in that listing) matches without error.
+ */
+export function evaluateExplorerHandoffTx(
+  tx: PendingExplorerHandoffTx,
+  workspace: ExplorerWorkspaceState,
+  tabRecord:
+    | { listing: DirectoryListing | null; loading: boolean; error: string | null; fetchSeq?: number }
+    | undefined,
+  isWindowVisible: boolean,
+): ExplorerHandoffTxVerdict {
+  const pane = getPaneState(workspace, tx.pane);
+  const tab = pane.tabs.find((t) => t.id === tx.tabId);
+  if (!tab) {
+    return 'ack_fail';
+  }
+  const activePaneMatches = workspace.dualPane ? workspace.activePane === tx.pane : tx.pane === 'left';
+  if (!activePaneMatches || pane.activeTabId !== tx.tabId) {
+    return 'ack_fail';
+  }
+  if (normalizeLocationKey(tab.path) !== tx.expectedDirKey) {
+    return 'ack_fail';
+  }
+  if (!isWindowVisible) {
+    return 'pending';
+  }
+  if (tx.isNewTab) {
+    return 'ack_ok';
+  }
+  // Check committed record's atomic fetchSeq BEFORE inspecting error or listing so neither a stale
+  // cached listing nor a stale error from an earlier inactive fetch can settle this transaction.
+  if (typeof tx.afterFetchSeq === 'number' && (tabRecord?.fetchSeq ?? 0) <= tx.afterFetchSeq) {
+    return 'pending';
+  }
+  if (tabRecord?.error) {
+    return 'ack_fail';
+  }
+  if (!tabRecord || tabRecord.loading || !tabRecord.listing) {
+    return 'pending';
+  }
+  if (normalizeLocationKey(tabRecord.listing.currentPath) !== tx.expectedDirKey) {
+    return 'pending';
+  }
+  if (tx.selectPath) {
+    const selKey = normalizeLocationKey(tx.selectPath);
+    const existsInListing = tabRecord.listing.entries.some(
+      (e) => normalizeLocationKey(e.path) === selKey,
+    );
+    if (
+      existsInListing &&
+      !tab.selectedPaths.some((p) => normalizeLocationKey(p) === selKey)
+    ) {
+      return 'pending';
+    }
+  }
+  return 'ack_ok';
 }
 
 export function applySelectionClick(
@@ -1931,6 +2133,98 @@ export function buildTagCountsMap(
   return counts;
 }
 
+export const MAX_EXPLORER_TAG_DEFS = 32;
+
+export function addTagDef(
+  tagDefs: readonly ExplorerTagDef[],
+  rawLabel: string,
+  rawColor: string,
+): { tagDefs: ExplorerTagDef[]; created: ExplorerTagDef | null } {
+  const label = rawLabel.trim();
+  const color = rawColor.trim().toLowerCase();
+  if (!label || !/^#[0-9a-f]{6}$/.test(color) || tagDefs.length >= MAX_EXPLORER_TAG_DEFS) {
+    return { tagDefs: [...tagDefs], created: null };
+  }
+  const existingIds = new Set(tagDefs.map((t) => t.id.toLowerCase()));
+  const slug = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 18);
+  const base = slug ? `tag-${slug}` : 'tag';
+  let candidate = base;
+  let seq = 2;
+  while (existingIds.has(candidate)) {
+    candidate = `${base}-${seq}`;
+    seq += 1;
+  }
+  const created: ExplorerTagDef = { id: candidate, label, color };
+  return { tagDefs: [...tagDefs, created], created };
+}
+
+export function updateTagDef(
+  tagDefs: readonly ExplorerTagDef[],
+  tagId: string,
+  patch: { label?: string; color?: string },
+): ExplorerTagDef[] {
+  const targetId = tagId.trim().toLowerCase();
+  let changed = false;
+  const next = tagDefs.map((tag) => {
+    if (tag.id.toLowerCase() !== targetId) return tag;
+    const nextLabel = patch.label !== undefined ? patch.label.trim() : tag.label;
+    const rawColor = patch.color !== undefined ? patch.color.trim().toLowerCase() : tag.color;
+    const nextColor = /^#[0-9a-f]{6}$/.test(rawColor) ? rawColor : tag.color;
+    if (!nextLabel || (nextLabel === tag.label && nextColor === tag.color)) {
+      return tag;
+    }
+    changed = true;
+    return { ...tag, label: nextLabel, color: nextColor };
+  });
+  return changed ? next : [...tagDefs];
+}
+
+export function deleteTagDef(
+  state: ExplorerWorkspaceState,
+  tagId: string,
+): ExplorerWorkspaceState {
+  const targetId = tagId.trim().toLowerCase();
+  if (state.tagDefs.length <= 1) return state;
+  const nextTagDefs = state.tagDefs.filter((t) => t.id.toLowerCase() !== targetId);
+  if (nextTagDefs.length === state.tagDefs.length) return state;
+
+  const nextFileTags: Record<string, string[]> = {};
+  for (const [k, list] of Object.entries(state.fileTags)) {
+    const filtered = list.filter((id) => id.toLowerCase() !== targetId);
+    if (filtered.length > 0) {
+      nextFileTags[k] = filtered;
+    }
+  }
+
+  const deletedUri = makeTagLocation(targetId);
+  const sanitizePane = (pane: ExplorerPaneState): ExplorerPaneState => ({
+    ...pane,
+    tabs: pane.tabs.map((tab) =>
+      normalizeLocationKey(tab.path) === deletedUri
+        ? {
+            ...tab,
+            path: VIRTUAL_NEWTAB_URI,
+            label: 'Новая вкладка',
+            selectedPaths: [],
+            anchorPath: null,
+          }
+        : tab,
+    ),
+  });
+
+  return {
+    ...state,
+    tagDefs: nextTagDefs,
+    fileTags: nextFileTags,
+    left: sanitizePane(state.left),
+    right: sanitizePane(state.right),
+  };
+}
+
 export function getMockTaggedDirectoryListing(
   tagId: string,
   fileTags: Record<string, string[]>,
@@ -1983,7 +2277,7 @@ export function getMockTaggedDirectoryListing(
 
 // ======================= DETERMINISTIC BROWSER-PREVIEW MOCK FS =======================
 
-const MOCK_NOW_MS = new Date(2026, 10, 24, 21, 30, 0).getTime();
+const MOCK_NOW_MS = Date.now();
 
 const MOCK_DRIVES: DriveEntry[] = [
   {

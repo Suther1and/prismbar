@@ -518,6 +518,12 @@ export function buildExplorerContextMenuItems(
       label: 'Открыть в новой вкладке',
       icon: 'tab',
     });
+    items.push({
+      kind: 'action',
+      id: 'open-new-window',
+      label: 'Открыть в новом окне',
+      icon: 'open',
+    });
   }
 
   if (ctx.supportsQuickLook && single) {

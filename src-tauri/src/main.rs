@@ -2,8 +2,10 @@
 
 #[cfg(target_os = "windows")]
 mod windows_entry {
+    use testbar_lib::default_explorer::{parse_open_folder_cli_args, OpenFolderCli};
     use testbar_lib::elevated_helper::{parse_helper_cli_args, HelperCli};
     use testbar_lib::win_shell::{parse_watchdog_args, WatchdogCli};
+    use testbar_lib::{parse_maintenance_cli_args, MaintenanceCli};
 
     fn configure_webview2_browser_args() {
         // Merge all 4 same-origin `http://tauri.localhost` WebViews into a single Chromium renderer
@@ -24,6 +26,34 @@ mod windows_entry {
 
     pub fn main() {
         let args: Vec<String> = std::env::args().collect();
+
+        // Ultra-fast default file manager & SHOpenFolderAndSelectItems receiver before WebView2
+        match parse_open_folder_cli_args(&args) {
+            OpenFolderCli::UnregisterDefaultExplorer => {
+                testbar_lib::default_explorer::unregister_default_file_manager();
+                return;
+            }
+            OpenFolderCli::OpenFolder { target } => {
+                let code = testbar_lib::default_explorer::run_open_folder_cli_mode(target);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
+            OpenFolderCli::NotOpenFolder => {}
+        }
+
+        // Installer / uninstaller lifecycle cleanup before WebView2
+        match parse_maintenance_cli_args(&args) {
+            MaintenanceCli::NotMaintenance => {}
+            mode => {
+                let code = testbar_lib::run_maintenance_cli_mode(mode);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
+        }
 
         // Companion watchdog mode: waits for main process exit and restores native Windows taskbar
         match parse_watchdog_args(&args) {

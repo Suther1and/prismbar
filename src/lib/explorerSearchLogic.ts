@@ -419,3 +419,43 @@ export function formatRelativeSubpath(rootPath: string, itemPath: string): strin
   }
   return parent;
 }
+
+/**
+ * Windows-style in-folder type-ahead jump:
+ * - Multi-character query jumps to the first entry whose name starts with `query` (case-insensitive),
+ *   starting from `currentIndex` (wrapping around) or falling back to substring match if no prefix matches.
+ * - Repeated single-character press (`cycleNext === true`, e.g. pressing 'c' again while on a 'c*' item)
+ *   cycles smoothly to the next matching entry starting with that character.
+ */
+export function findTypeAheadMatchIndex(
+  entries: readonly FileEntry[],
+  rawQuery: string,
+  currentIndex: number,
+  cycleNext = false,
+): number {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q || entries.length === 0) return -1;
+
+  const len = entries.length;
+  const start = cycleNext && currentIndex >= 0 ? (currentIndex + 1) % len : 0;
+
+  // 1. Prefix match (standard Windows Explorer behavior)
+  for (let offset = 0; offset < len; offset += 1) {
+    const idx = (start + offset) % len;
+    if (entries[idx].name.toLowerCase().startsWith(q)) {
+      return idx;
+    }
+  }
+
+  // 2. Fallback: substring match for multi-char queries when no prefix matched
+  if (q.length >= 2) {
+    for (let offset = 0; offset < len; offset += 1) {
+      const idx = (start + offset) % len;
+      if (entries[idx].name.toLowerCase().includes(q)) {
+        return idx;
+      }
+    }
+  }
+
+  return -1;
+}

@@ -162,18 +162,20 @@ export interface FrecencyEntry {
   lastUsedMs: number;
 }
 
+export type ExplorerWindowLabel = 'explorer' | `explorer-${number}`;
+
 export type ShellWindowLabel =
   | 'taskbar'
   | 'taskbar-secondary'
   | 'start'
   | 'flyout'
-  | 'explorer'
+  | ExplorerWindowLabel
   | 'task_manager'
   | 'alttab'
   | 'osd'
   | 'clipboard';
 
-export type DesktopWindowLabel = 'explorer' | 'task_manager';
+export type DesktopWindowLabel = ExplorerWindowLabel | 'task_manager';
 export type OverlayWindowLabel = 'alttab' | 'osd' | 'clipboard';
 export type ShellViewKind =
   | 'taskbar'
@@ -670,6 +672,7 @@ export interface HelperStatusSnapshot {
   connected: boolean;
   mode: HelperMode | string;
   taskRegistered: boolean;
+  taskPathMismatch?: boolean;
   helperPid: number | null;
   helperVersion: string | null;
   appVersion: string;
@@ -1307,6 +1310,7 @@ export interface TrayAppItem {
   iconKey?: string | null;
   iconData?: string | null;
   initialTooltip?: string | null;
+  trayIconId?: string | null;
 }
 
 export interface SessionAlert {
@@ -1991,6 +1995,7 @@ export interface OpenLocationHandoff {
   kind: 'open_location';
   path: string;
   selectFile?: string | null;
+  requestId?: string | null;
 }
 
 export interface FocusProcessHandoff {
@@ -2142,6 +2147,10 @@ export function openStyleStudio(origin?: string): Promise<void> {
 
 export function consumePendingHandoff(label: string): Promise<PendingHandoff | null> {
   return ipc<PendingHandoff | null>('consume_pending_handoff', { label });
+}
+
+export function ackExplorerHandoff(requestId: string, ok = true): Promise<void> {
+  return ipc<void>('ack_explorer_handoff', { requestId, ok });
 }
 
 export function startFramelessResize(label: DesktopWindowLabel, edge: ResizeEdge): Promise<void> {
@@ -2487,6 +2496,10 @@ export function seekMedia(positionSec: number): Promise<MediaState> {
 
 export function selectMediaSession(sessionId: string): Promise<MediaState> {
   return ipc<MediaState>('select_media_session', { sessionId });
+}
+
+export function dismissMediaSession(sessionId?: string | null): Promise<MediaState> {
+  return ipc<MediaState>('dismiss_media_session', { sessionId: sessionId ?? null });
 }
 
 export function snapWindow(hwnd: number, zone: SnapZone): Promise<void> {
@@ -2949,6 +2962,16 @@ export function openLocation(path: string, selectFile?: string | null): Promise<
   });
 }
 
+export function openNewExplorerWindow(
+  path?: string | null,
+  selectFile?: string | null,
+): Promise<string> {
+  return ipc<string>('open_new_explorer_window', {
+    path: path ?? null,
+    selectFile: selectFile ?? null,
+  });
+}
+
 export function listSubfolders(path: string, showHidden?: boolean): Promise<BreadcrumbPart[]> {
   return ipc<BreadcrumbPart[]>('list_subfolders', {
     path,
@@ -2960,8 +2983,41 @@ export function ejectDrive(path: string): Promise<void> {
   return ipc<void>('eject_drive', { path });
 }
 
+export type ExplorerSharedMutation =
+  | { op: 'seedFavoritesIfUnseeded'; favorites: ExplorerFavorite[] }
+  | { op: 'restoreDefaultFavorites'; favorites: ExplorerFavorite[] }
+  | {
+      op: 'pinFavorites';
+      items: ExplorerFavorite[];
+      overId?: string | null;
+      position?: 'before' | 'after' | null;
+    }
+  | { op: 'unpinFavorite'; favId: string }
+  | { op: 'reorderFavorites'; fromId: string; overId: string; position: 'before' | 'after' }
+  | {
+      op: 'updateFavoriteStyle';
+      favId: string;
+      label?: string;
+      icon?: string;
+      clearIcon?: boolean;
+      color?: string;
+      clearColor?: boolean;
+    }
+  | { op: 'addTagDef'; tag: ExplorerTagDef }
+  | { op: 'updateTagDef'; tagId: string; label: string; color: string }
+  | { op: 'deleteTagDef'; tagId: string }
+  | { op: 'toggleFileTag'; paths: string[]; tagId: string; assign: boolean }
+  | { op: 'rewriteFileTagsForRenames'; renames: Array<[string, string]> }
+  | { op: 'removeFileTagsForPaths'; paths: string[] };
+
 export function saveExplorerSession(patch: ExplorerSessionPatch): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('save_explorer_session', { patch });
+}
+
+export function mutateExplorerSharedState(
+  mutation: ExplorerSharedMutation,
+): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('mutate_explorer_shared_state', { mutation });
 }
 
 export function fsComputeSha256(
@@ -3130,12 +3186,14 @@ export function openTrayAppNativeMenu(params: {
   initialTooltip?: string | null;
   exePath: string;
   pid: number;
+  trayIconId?: string | null;
 }): Promise<boolean> {
   return ipc<boolean>('open_tray_app_native_menu', {
     name: params.name,
     initialTooltip: params.initialTooltip ?? null,
     exePath: params.exePath,
     pid: params.pid,
+    trayIconId: params.trayIconId ?? null,
   });
 }
 

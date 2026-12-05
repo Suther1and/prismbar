@@ -59,14 +59,6 @@ import {
   ExternalWindowIcon,
   EyeIcon,
   EyeOffIcon,
-  FileArchiveIcon,
-  FileAudioIcon,
-  FileCodeIcon,
-  FileDocIcon,
-  FileExeIcon,
-  FileImageIcon,
-  FileSvg,
-  FileVideoIcon,
   FolderPlusIcon,
   FolderSvg,
   GridViewIcon,
@@ -80,6 +72,7 @@ import {
   TerminalIcon,
   TrashIcon,
 } from '../Icons';
+import { renderFileCategoryIcon } from '../explorer/explorerIcons';
 
 export type { ExplorerSessionSnapshot };
 
@@ -176,24 +169,12 @@ function renderEntryFallbackIcon(entry: FileEntry, className: string): React.Rea
   if (entry.isDir || entry.category === 'folder') {
     return <FolderSvg className={`${className} fx-ic-folder`} />;
   }
-  switch (entry.category) {
-    case 'image':
-      return <FileImageIcon className={`${className} fx-ic-image`} />;
-    case 'video':
-      return <FileVideoIcon className={`${className} fx-ic-video`} />;
-    case 'audio':
-      return <FileAudioIcon className={`${className} fx-ic-audio`} />;
-    case 'code':
-      return <FileCodeIcon className={`${className} fx-ic-code`} />;
-    case 'archive':
-      return <FileArchiveIcon className={`${className} fx-ic-archive`} />;
-    case 'document':
-      return <FileDocIcon className={`${className} fx-ic-doc`} />;
-    case 'app':
-      return <FileExeIcon className={`${className} fx-ic-app`} />;
-    default:
-      return <FileSvg className={`${className} fx-ic-file`} />;
-  }
+  return renderFileCategoryIcon(
+    entry.category,
+    entry.isDir,
+    className,
+    entry.extension || entry.name,
+  );
 }
 
 function chunkItems<T>(items: readonly T[], chunkSize: number): T[][] {

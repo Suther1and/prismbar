@@ -17,6 +17,7 @@ import {
   mergeTaskbarItems,
   normalizeStartStatePayload,
   onEvent,
+  openNewExplorerWindow,
   openTaskManager,
   showShellWindow,
   toggleStart,
@@ -1238,7 +1239,9 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       hoverTimer.current = null;
     }
     if (isObsidianExplorerBarItem(item, winEEnabled)) {
-      showShellWindow('explorer').catch(() => {});
+      openNewExplorerWindow().catch(() => {
+        showShellWindow('explorer').catch(() => {});
+      });
       return;
     }
     if (isObsidianTaskManagerBarItem(item)) {

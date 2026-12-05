@@ -189,6 +189,8 @@ pub enum PendingHandoff {
         path: String,
         #[serde(rename = "selectFile", default, skip_serializing_if = "Option::is_none")]
         select_file: Option<String>,
+        #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     FocusProcess { pid: u32 },
     InspectLock { target: LockTarget },
@@ -1142,6 +1144,9 @@ fn consume_pending_handoff(state: State<MacAppState>, label: String) -> Option<P
 }
 
 #[tauri::command]
+fn ack_explorer_handoff(_request_id: String, _ok: bool) {}
+
+#[tauri::command]
 fn start_frameless_resize(_label: String, _edge: String) -> Result<(), String> {
     Ok(())
 }
@@ -1466,6 +1471,7 @@ fn get_helper_status(app: AppHandle) -> serde_json::Value {
         "connected": false,
         "mode": "none",
         "taskRegistered": false,
+        "taskPathMismatch": false,
         "helperPid": serde_json::Value::Null,
         "helperVersion": serde_json::Value::Null,
         "appVersion": crate::updater::current_app_version(&app),
@@ -3175,6 +3181,18 @@ fn save_explorer_session(
 }
 
 #[tauri::command]
+fn mutate_explorer_shared_state(
+    app: AppHandle,
+    state: State<MacAppState>,
+    mutation: config::ExplorerSharedMutation,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::apply_explorer_shared_mutation(cfg, mutation.clone())
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
 async fn fs_compute_sha256(
     state: State<'_, MacAppState>,
     path: String,
@@ -3530,6 +3548,7 @@ pub fn run() {
             open_start_settings,
             open_style_studio,
             consume_pending_handoff,
+            ack_explorer_handoff,
             start_frameless_resize,
             show_shell_window,
             hide_shell_window,
@@ -3683,6 +3702,7 @@ pub fn run() {
             list_subfolders,
             eject_drive,
             save_explorer_session,
+            mutate_explorer_shared_state,
             fs_compute_sha256,
             fs_cancel_sha256,
             fs_get_item_inspector,

@@ -116,7 +116,7 @@ describe('Story 4.5 — PrismBar 2.0 end-to-end release verification & cross-mod
     expect(explorerCss).toContain('@container (max-width: 560px)');
     expect(explorerCss).toContain('.exp-crumb-btn.is-current');
     expect(explorerCss).toContain('text-overflow: ellipsis');
-    expect(explorerCss).toContain('clamp(128px, 14cqi, 176px)');
+    expect(explorerCss).toContain('clamp(236px, 28cqi, 340px)');
     expect(explorerCss.indexOf('@container (max-width: 1040px)')).toBeGreaterThan(
       explorerCss.indexOf('.exp-search-wrap'),
     );

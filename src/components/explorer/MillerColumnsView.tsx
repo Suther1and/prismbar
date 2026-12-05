@@ -36,6 +36,7 @@ export interface MillerColumnsViewProps {
   failedThumbKeys?: ReadonlySet<string>;
   thumbsEnabled?: boolean;
   fileTags?: Record<string, string[]>;
+  tagDefs?: readonly ExplorerTagDef[];
   tagDefsMap?: ReadonlyMap<string, ExplorerTagDef>;
   folderSizeMap: Record<string, FolderSizeUpdate>;
   showFolderSizes: boolean;
@@ -49,6 +50,8 @@ export interface MillerColumnsViewProps {
   sha256Error: string | null;
   folderSizeComputing: boolean;
   onSelectItem: (colIndex: number, entry: FileEntry) => void;
+  onClearSelection?: (colIndex: number) => void;
+  onToggleTag?: (paths: string[], tagId: string) => void;
   onOpenEntry: (entry: FileEntry) => void;
   onFocusColumn: (colIndex: number) => void;
   onRetryColumn: (dirPath: string) => void;
@@ -108,6 +111,7 @@ interface MillerColumnPaneProps {
   folderSizeMap: Record<string, FolderSizeUpdate>;
   showFolderSizes: boolean;
   onSelectItem: (colIndex: number, entry: FileEntry) => void;
+  onClearSelection?: (colIndex: number) => void;
   onOpenEntry: (entry: FileEntry) => void;
   onFocusColumn: (colIndex: number) => void;
   onRetryColumn: (dirPath: string) => void;
@@ -214,6 +218,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   folderSizeMap,
   showFolderSizes,
   onSelectItem,
+  onClearSelection,
   onOpenEntry,
   onFocusColumn,
   onRetryColumn,
@@ -332,6 +337,11 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
         className="exp-miller-col-scroll"
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         onMouseLeave={() => onItemHoverChange?.(null)}
+        onClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('.exp-miller-item, button, input, a')) return;
+          onClearSelection?.(colIndex);
+        }}
         style={{ '--exp-miller-row-h': `${millerRowHeight}px` } as React.CSSProperties}
       >
         {record.error ? (
@@ -429,7 +439,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                           }
                           aria-hidden="true"
                         >
-                          {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14')}
+                          {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14', entry.extension || entry.name)}
                         </span>
                       )}
                       <MillerInlineRenameInput
@@ -485,7 +495,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
                         }
                         aria-hidden="true"
                       >
-                        {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14')}
+                        {renderFileCategoryIcon(entry.category, entry.isDir, 'ic14', entry.extension || entry.name)}
                       </span>
                     )}
                     <span className="exp-miller-item-name">{entry.name}</span>
@@ -535,6 +545,7 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   failedThumbKeys,
   thumbsEnabled = false,
   fileTags,
+  tagDefs,
   tagDefsMap,
   folderSizeMap,
   showFolderSizes,
@@ -548,6 +559,8 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   sha256Error,
   folderSizeComputing,
   onSelectItem,
+  onClearSelection,
+  onToggleTag,
   onOpenEntry,
   onFocusColumn,
   onRetryColumn,
@@ -633,6 +646,7 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
             folderSizeMap={folderSizeMap}
             showFolderSizes={showFolderSizes}
             onSelectItem={onSelectItem}
+            onClearSelection={onClearSelection}
             onOpenEntry={onOpenEntry}
             onFocusColumn={onFocusColumn}
             onRetryColumn={onRetryColumn}
@@ -663,6 +677,10 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
         variant="miller"
         selectedEntries={focusedEntry ? [focusedEntry] : []}
         currentFolderPath={deepestPath}
+        currentFolderEntries={
+          columnRecords[normalizeLocationKey(deepestPath)]?.listing?.entries ?? []
+        }
+        folderSizeMap={folderSizeMap}
         details={inspectorDetails}
         detailsLoading={inspectorLoading}
         detailsError={inspectorError}
@@ -680,14 +698,14 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
               )
             : undefined
         }
+        tagDefs={tagDefs}
+        fileTags={fileTags}
+        onToggleTag={onToggleTag}
         onComputeSha256={onComputeSha256}
         onCancelSha256={onCancelSha256}
         onCopyText={onCopyText}
         onComputeFolderSize={onComputeFolderSize}
         onCancelFolderSize={onCancelFolderSize}
-        onOpenEntry={onOpenEntry}
-        onOpenQuickLook={onOpenQuickLook}
-        onInspectLock={onInspectLock}
         onOpenExternalUrl={onOpenExternalUrl}
       />
     </div>

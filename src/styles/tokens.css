@@ -183,6 +183,43 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { box-shadow: 
 .ic14 { width: 14px; height: 14px; display: block; flex-shrink: 0; }
 .ic12 { width: 12px; height: 12px; display: block; flex-shrink: 0; }
 
+/* Architectural Obsidian File-Type Icon Palette (curated desaturated jewels on dark glass, >= 5.5:1 AA) */
+:root {
+  --file-kind-pdf: #e86a76;
+  --file-kind-spreadsheet: #4cc38a;
+  --file-kind-csv: #45c4b0;
+  --file-kind-markdown: #a78bfa;
+  --file-kind-word: #689bf8;
+  --file-kind-presentation: #e8a245;
+  --file-kind-text: #b8bccb;
+  --file-kind-data: #d9b55f;
+  --file-kind-code: #58b9e8;
+  --file-kind-image: #4fc3dc;
+  --file-kind-video: #c084fc;
+  --file-kind-audio: #e87ea1;
+  --file-kind-archive: #d6a354;
+  --file-kind-app: #8194e8;
+  --file-kind-document: #8fa8d8;
+  --file-kind-file: #8f93a3;
+}
+
+[data-file-kind="pdf"] { color: var(--file-kind-pdf); }
+[data-file-kind="spreadsheet"] { color: var(--file-kind-spreadsheet); }
+[data-file-kind="csv"] { color: var(--file-kind-csv); }
+[data-file-kind="markdown"] { color: var(--file-kind-markdown); }
+[data-file-kind="word"] { color: var(--file-kind-word); }
+[data-file-kind="presentation"] { color: var(--file-kind-presentation); }
+[data-file-kind="text"] { color: var(--file-kind-text); }
+[data-file-kind="data"] { color: var(--file-kind-data); }
+[data-file-kind="code"] { color: var(--file-kind-code); }
+[data-file-kind="image"] { color: var(--file-kind-image); }
+[data-file-kind="video"] { color: var(--file-kind-video); }
+[data-file-kind="audio"] { color: var(--file-kind-audio); }
+[data-file-kind="archive"] { color: var(--file-kind-archive); }
+[data-file-kind="app"] { color: var(--file-kind-app); }
+[data-file-kind="document"] { color: var(--file-kind-document); }
+[data-file-kind="file"] { color: var(--file-kind-file); }
+
 .native-ic {
   width: 24px; height: 24px; object-fit: contain; display: block;
   border-radius: 5px; flex-shrink: 0; image-rendering: auto;
@@ -1055,6 +1092,8 @@ body.is-reordering-pins, body.is-reordering-pins * { cursor: grabbing !important
 @keyframes eqScaleY { from { transform: scaleY(0.22); } to { transform: scaleY(1); } }
 
 .m-ctrls { display: flex; align-items: center; gap: 4px; margin-left: auto; flex-shrink: 0; }
+.m-btn.m-dismiss-btn { color: var(--t3); opacity: 0.78; }
+.m-btn.m-dismiss-btn:hover { color: var(--danger-ink, #ff8f8f); background: rgba(var(--danger-rgb, 239, 68, 68), 0.14); border-color: rgba(var(--danger-rgb, 239, 68, 68), 0.3); opacity: 1; }
 .m-btn {
   width: 28px; height: 28px; padding: 0; line-height: 0; border-radius: 8px;
   border: 1px solid var(--stroke-subtle); background: rgba(255, 255, 255, 0.045);

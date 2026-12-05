@@ -22,6 +22,7 @@ import {
   buildProcessRows,
   buildTelemetryStripCells,
   buildTopConsumersForSubsystem,
+  classifyProcessCategory,
   computeStartupFilterCounts,
   createMockHelperStatus,
   createMockLockScanState,
@@ -392,10 +393,17 @@ describe('Story 3.2 — Processes workspace groups, CLI ungrouping, :port search
     expect(pwshRows).toHaveLength(2);
     expect(pyRows).toHaveLength(2);
 
-    // Chip counters match hung & GPU subsets accurately
+    // Chip counters match games, apps, background, system, hung & GPU subsets accurately
+    expect(grouped.chipCounts.games).toBeGreaterThanOrEqual(1);
+    expect(grouped.chipCounts.system).toBeGreaterThanOrEqual(1);
     expect(grouped.chipCounts.hung).toBe(1);
     expect(grouped.chipCounts.gpu).toBeGreaterThanOrEqual(4);
-    expect(grouped.chipCounts.apps + grouped.chipCounts.background).toBe(grouped.chipCounts.all);
+    expect(
+      grouped.chipCounts.games +
+        grouped.chipCounts.apps +
+        grouped.chipCounts.background +
+        grouped.chipCounts.system,
+    ).toBe(grouped.chipCounts.all);
   });
 
   it('filters 300+ rows by :port, PID, title, and path in <= 16 ms and auto-expands matching group children', () => {
@@ -1752,17 +1760,25 @@ describe('Story 3.6 — Epic 3 Obsidian Task Manager & Helper cleanup contracts'
     expect(formatProcessGpuPctRu(14.04)).toBe('14.0%');
     expect(formatProcessGpuPctRu(125)).toBe('100.0%');
 
-    // 4. Disconnected-registered helper exposes inline Reconnect action & aligned copy
+    // 4. Disconnected-registered and path-mismatched helpers expose direct inline recovery actions
     const discReg = createMockHelperStatus('disconnected_registered');
     expect(discReg.connected).toBe(false);
     expect(discReg.taskRegistered).toBe(true);
     const discVm = deriveHelperViewModel(discReg);
     expect(discVm.showReconnectButton).toBe(true);
+    expect(discVm.showRefreshVersionButton).toBe(true);
     expect(discVm.sidebarSubtitle).toContain('Переподключить');
     expect(deriveHelperViewModel(createMockHelperStatus('non_admin')).showReconnectButton).toBe(false);
     expect(deriveHelperViewModel(createMockHelperStatus('admin_scheduled')).showReconnectButton).toBe(false);
 
-    // 5. SSR TaskManagerView renders two-line column totals, uniform GPU % cells, and collapsed 1-click reconnect
+    const pathMismatch = createMockHelperStatus('task_path_mismatch');
+    const pathMismatchVm = deriveHelperViewModel(pathMismatch);
+    expect(pathMismatchVm.roleTone).toBe('warn');
+    expect(pathMismatchVm.showReconnectButton).toBe(false);
+    expect(pathMismatchVm.showRefreshVersionButton).toBe(true);
+    expect(pathMismatchVm.bannerText).toContain('другой копии PrismBar');
+
+    // 5. SSR TaskManagerView renders two-line column totals, uniform GPU % cells, and inline helper recovery
     const tmHtml = renderToStaticMarkup(React.createElement(TaskManagerView));
     expect(tmHtml).toContain('data-col-total="cpu"');
     expect(tmHtml).toContain('data-col-total="ram"');
@@ -1780,6 +1796,21 @@ describe('Story 3.6 — Epic 3 Obsidian Task Manager & Helper cleanup contracts'
       expect(collapsedHtml).toContain('tm-helper-collapsed-reconnect');
       expect(collapsedHtml).toContain('data-helper-inline-reconnect="true"');
       expect(collapsedHtml).toContain('aria-label="Переподключить помощник"');
+
+      (globalThis as { window?: unknown }).window = {
+        location: { search: '?mockHelper=disconnected_registered' },
+      };
+      const expandedDiscHtml = renderToStaticMarkup(React.createElement(TaskManagerView));
+      expect(expandedDiscHtml).toContain('data-helper-inline-reconnect="true"');
+      expect(expandedDiscHtml).toContain('data-helper-inline-refresh="true"');
+
+      (globalThis as { window?: unknown }).window = {
+        location: { search: '?mockHelper=task_path_mismatch' },
+      };
+      const pathMismatchHtml = renderToStaticMarkup(React.createElement(TaskManagerView));
+      expect(pathMismatchHtml).not.toContain('data-helper-inline-reconnect="true"');
+      expect(pathMismatchHtml).toContain('data-helper-inline-refresh="true"');
+      expect(pathMismatchHtml).toContain('Обновить задачу (UAC)');
     } finally {
       if (prevWindow === undefined) {
         delete (globalThis as { window?: unknown }).window;
@@ -1787,5 +1818,96 @@ describe('Story 3.6 — Epic 3 Obsidian Task Manager & Helper cleanup contracts'
         (globalThis as { window?: unknown }).window = prevWindow;
       }
     }
+  });
+
+  it('classifies Games, Apps, Background, and System processes and sorts/filters by category cleanly', () => {
+    const snap = createMockProcessesSnapshot(true, 120);
+    const game = snap.processes.find((p) => p.rawName === 'Cyberpunk2077.exe')!;
+    const premiere = snap.processes.find((p) => p.rawName === 'Premiere.exe')!;
+    const nodeProc = snap.processes.find((p) => p.rawName === 'node.exe')!;
+    const dwm = snap.processes.find((p) => p.rawName === 'dwm.exe')!;
+
+    expect(classifyProcessCategory(game)).toBe('games');
+    expect(classifyProcessCategory(premiere)).toBe('apps');
+    expect(classifyProcessCategory(nodeProc)).toBe('background');
+    expect(classifyProcessCategory(dwm)).toBe('system');
+
+    // Category classification must remain stable when an unknown desktop app spikes GPU/VRAM load
+    const gpuAppIdle = {
+      ...premiere,
+      rawName: 'Custom3DViewer.exe',
+      name: 'Custom3DViewer',
+      exePath: 'C:\\Tools\\Custom3DViewer\\Custom3DViewer.exe',
+      usesGpu: true,
+      vramBytes: 128 * 1024 * 1024,
+      gpuPct: 1,
+    };
+    const gpuAppHot = {
+      ...gpuAppIdle,
+      vramBytes: 2 * 1024 * 1024 * 1024,
+      gpuPct: 48,
+    };
+    expect(classifyProcessCategory(gpuAppIdle)).toBe('apps');
+    expect(classifyProcessCategory(gpuAppHot)).toBe('apps');
+
+    // Grouped mode places Игры first, Приложения second, Фоновые third, Системные fourth
+    const groupedAsc = buildProcessRows({
+      processes: snap.processes,
+      viewMode: 'grouped',
+      filterChip: 'all',
+      searchQuery: '',
+      sortBy: 'category',
+      sortDir: 'asc',
+      expandedGroups: new Set(),
+      backgroundCollapsed: false,
+      systemCollapsed: false,
+    });
+    const sectionOrderAsc = groupedAsc.rows
+      .filter((r) => r.kind === 'section')
+      .map((r) => (r.kind === 'section' ? r.section : ''));
+    expect(sectionOrderAsc).toEqual(['games', 'apps', 'background', 'system']);
+
+    // Descending category sort reverses sections (Системные -> Фоновые -> Приложения -> Игры)
+    const groupedDesc = buildProcessRows({
+      processes: snap.processes,
+      viewMode: 'grouped',
+      filterChip: 'all',
+      searchQuery: '',
+      sortBy: 'category',
+      sortDir: 'desc',
+      expandedGroups: new Set(),
+      backgroundCollapsed: false,
+      systemCollapsed: false,
+    });
+    const sectionOrderDesc = groupedDesc.rows
+      .filter((r) => r.kind === 'section')
+      .map((r) => (r.kind === 'section' ? r.section : ''));
+    expect(sectionOrderDesc).toEqual(['system', 'background', 'apps', 'games']);
+
+    // Games chip filters strictly to games; System chip filters strictly to system
+    const gamesOnly = buildProcessRows({
+      processes: snap.processes,
+      viewMode: 'flat',
+      filterChip: 'games',
+      searchQuery: '',
+      sortBy: 'cpu',
+      sortDir: 'desc',
+      expandedGroups: new Set(),
+      backgroundCollapsed: false,
+    });
+    expect(gamesOnly.rows.length).toBeGreaterThanOrEqual(1);
+    expect(gamesOnly.rows.every((r) => r.kind === 'process' && r.category === 'games')).toBe(true);
+
+    const flatCatSort = buildProcessRows({
+      processes: snap.processes,
+      viewMode: 'flat',
+      filterChip: 'all',
+      searchQuery: '',
+      sortBy: 'category',
+      sortDir: 'asc',
+      expandedGroups: new Set(),
+      backgroundCollapsed: false,
+    });
+    expect(flatCatSort.rows[0].kind === 'process' && flatCatSort.rows[0].category).toBe('games');
   });
 });

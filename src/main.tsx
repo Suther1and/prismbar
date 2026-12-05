@@ -69,7 +69,7 @@ if (typeof document !== 'undefined') {
   const winLabel = currentWindowLabel();
   document.documentElement.dataset.backdrop = 'dcomp';
   document.documentElement.dataset.shellView = view;
-  setDocumentWindowHidden(initialWindowHiddenForView(view, tauriEnv));
+  setDocumentWindowHidden(initialWindowHiddenForView(view, tauriEnv, winLabel));
 
   let appliedTheme: ThemeProfile | null = null;
   applyThemeProfileToDocument(DEFAULT_THEME_PROFILE);

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{BSTR, GUID, PCWSTR, PWSTR, VARIANT};
@@ -14,11 +14,12 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, BOOL, ERROR_SUCCESS, E_UNEXPECTED, FILETIME, HANDLE, HGLOBAL, HWND,
-    LPARAM, LRESULT, RECT, S_FALSE, S_OK, WPARAM,
+    LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    CreateCompatibleDC, DeleteDC, GetDIBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
@@ -51,12 +52,14 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, TreeScope_Subtree,
+    CUIAutomation, IUIAutomation, IUIAutomationElementArray, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, TreeScope_Subtree, UIA_ButtonControlTypeId,
+    UIA_ControlTypePropertyId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, INPUT, INPUT_0,
     INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL,
     VK_LSHIFT, VK_LWIN, VK_RETURN, VK_RSHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
@@ -64,14 +67,16 @@ use windows::Win32::UI::Shell::{
     KNOWN_FOLDER_FLAG, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
-    GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, RegisterClassW,
-    SendMessageTimeoutW, SetCursorPos, ShowWindow, TranslateMessage, GCLP_HICON, GCLP_HICONSM,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HWND_MESSAGE, ICON_BIG, ICON_SMALL, ICON_SMALL2, MSG,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLIPBOARDUPDATE, WM_GETICON,
-    WM_INPUTLANGCHANGEREQUEST, WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumChildWindows, EnumWindows,
+    FindWindowExW, FindWindowW, GetAncestor, GetClassLongPtrW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, RegisterClassW, SendMessageTimeoutW, SetCursorPos,
+    SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint, GA_ROOT, GCLP_HICON, GCLP_HICONSM,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HWND_MESSAGE, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    ICON_SMALL2, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLIPBOARDUPDATE, WM_GETICON, WM_INPUTLANGCHANGEREQUEST,
+    WNDCLASSW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::config::{
@@ -179,6 +184,8 @@ pub struct TrayAppItem {
     pub icon_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tray_icon_id: Option<String>,
 }
 
 /// Alias matching Wave 1B naming while preserving full compatibility with `TrayAppItem`.
@@ -2677,12 +2684,7 @@ fn send_single_vk(vk: VIRTUAL_KEY) {
 }
 
 fn find_shell_tray_hwnd() -> Option<HWND> {
-    unsafe {
-        let cls = wide("Shell_TrayWnd");
-        FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
-            .ok()
-            .filter(|h| !h.0.is_null())
-    }
+    crate::tray_spy::find_real_explorer_shell_tray_hwnd()
 }
 
 fn find_native_tray_overflow_hwnd() -> Option<HWND> {
@@ -2743,22 +2745,28 @@ pub fn open_windows_notifications() -> Result<(), String> {
 /// overflow flyout actually opens, then spawns a bounded watcher thread that re-hides
 /// `Shell_TrayWnd` once the overflow closes or loses focus.
 static NATIVE_TRAY_TEMP_REVEAL_ACTIVE: AtomicBool = AtomicBool::new(false);
-static NATIVE_TRAY_PROBE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static NATIVE_TRAY_PROBE_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 /// Returns `true` while PrismBar has temporarily unhidden `Shell_TrayWnd` to open the native
-/// Windows tray overflow or an app's native tray context menu, pausing the taskbar watchdog.
+/// Windows tray overflow, pausing the taskbar watchdog.
 pub fn is_native_tray_temp_reveal_active() -> bool {
     NATIVE_TRAY_TEMP_REVEAL_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Marks whether `open_tray_app_native_menu` is actively probing/invoking the native tray so
-/// `flyout` focus-loss handlers preserve the tray flyout until the probe succeeds or restores it.
-pub fn set_native_tray_probe_in_progress(active: bool) {
-    NATIVE_TRAY_PROBE_IN_PROGRESS.store(active, Ordering::Release);
+/// Reference-counted tray probe depth guard (`M2`): overlapping `open_tray_app_native_menu` calls
+/// cannot clear each other's flyout protection prematurely.
+pub fn enter_native_tray_probe() {
+    NATIVE_TRAY_PROBE_DEPTH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn exit_native_tray_probe() {
+    let _ = NATIVE_TRAY_PROBE_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(cur.saturating_sub(1))
+    });
 }
 
 pub fn is_native_tray_probe_in_progress() -> bool {
-    NATIVE_TRAY_PROBE_IN_PROGRESS.load(Ordering::Acquire)
+    NATIVE_TRAY_PROBE_DEPTH.load(Ordering::Acquire) > 0
 }
 
 /// Pure helper deciding whether a native tray call owns temporary reveal/re-hide lifecycle.
@@ -2768,16 +2776,91 @@ pub fn should_manage_temp_tray_reveal(shell_tray_visible: bool, temp_reveal_acti
     !shell_tray_visible || temp_reveal_active
 }
 
+/// Atomically clears any orphaned `NATIVE_TRAY_TEMP_REVEAL_ACTIVE` flag left by an earlier
+/// `trigger_native_tray_overflow` fallback — ALWAYS clearing the flag even if `Shell_TrayWnd` is
+/// temporarily absent during an Explorer restart (`H7`), and hiding `Shell_TrayWnd` when present.
+/// Must be called while holding `NATIVE_TRAY_OP_LOCK`.
+fn reclaim_orphaned_temp_tray_reveal_locked(tray_opt: Option<HWND>) -> bool {
+    if NATIVE_TRAY_TEMP_REVEAL_ACTIVE.swap(false, Ordering::AcqRel) {
+        if !crate::win_shell::is_restore_in_progress() {
+            if let Some(tray_hwnd) = tray_opt {
+                unsafe {
+                    if IsWindow(tray_hwnd).as_bool() {
+                        let _ = ShowWindow(tray_hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Restores any displaced `TopLevelWindowForOverflowXamlIsland` canonical origin owned by a
+/// superseded right-click cleanup worker (`M2`). Must be called while holding `NATIVE_TRAY_OP_LOCK`.
+fn restore_displaced_overflow_origin_locked() {
+    if crate::win_shell::is_restore_in_progress() {
+        return;
+    }
+    if let Some((saved_raw, ox, oy)) = take_overflow_canonical_origin() {
+        let saved_hwnd = HWND(saved_raw as *mut _);
+        unsafe {
+            if IsWindow(saved_hwnd).as_bool() {
+                if IsWindowVisible(saved_hwnd).as_bool() {
+                    let _ = ShowWindow(saved_hwnd, SW_HIDE);
+                }
+                let _ = SetWindowPos(
+                    saved_hwnd,
+                    HWND::default(),
+                    ox,
+                    oy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
 pub fn trigger_native_tray_overflow() -> Result<(), String> {
+    let op_gen = NATIVE_TRAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _op_guard = crate::config::lock_unpoisoned(&NATIVE_TRAY_OP_LOCK);
     let tray_opt = find_shell_tray_hwnd();
-    let was_visible = is_native_shell_tray_visible();
+    let reclaimed_temp = reclaim_orphaned_temp_tray_reveal_locked(tray_opt);
+    restore_displaced_overflow_origin_locked();
+    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+        return Ok(());
+    }
+    let was_visible = !reclaimed_temp && is_native_shell_tray_visible();
+
+    // First attempt: invoke the Windows 11 XAML composition bridge chevron directly while
+    // `Shell_TrayWnd` stays completely hidden (zero bottom-taskbar flash on Win11 24H2/25H2!).
+    if !was_visible {
+        if let Some(tray_hwnd) = tray_opt {
+            if invoke_native_tray_chevron_uia(tray_hwnd) {
+                for _ in 0..14 {
+                    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    if find_native_tray_overflow_hwnd()
+                        .is_some_and(|ov| unsafe { IsWindowVisible(ov).as_bool() })
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+        return Ok(());
+    }
+
     let owns_temp_reveal =
         should_manage_temp_tray_reveal(was_visible, is_native_tray_temp_reveal_active());
-    let reveal_gen = if owns_temp_reveal {
-        Some(NATIVE_TRAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1)
-    } else {
-        None
-    };
+    let reveal_gen = if owns_temp_reveal { Some(op_gen) } else { None };
 
     if owns_temp_reveal {
         if let Some(tray_hwnd) = tray_opt {
@@ -2791,37 +2874,49 @@ pub fn trigger_native_tray_overflow() -> Result<(), String> {
         }
     }
 
-    if let Err(err) = send_win_chord(b'B' as u16) {
-        if let Some(gen) = reveal_gen {
-            if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) == gen {
-                NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
-                if let Some(tray_hwnd) = tray_opt {
-                    unsafe {
-                        if IsWindow(tray_hwnd).as_bool() {
-                            let _ = ShowWindow(tray_hwnd, SW_HIDE);
+    // Prefer direct UIA InvokePattern on the "Show hidden icons" chevron (zero Win+B / VK_LWIN
+    // key synthesis, so native Windows Start can never pop up accidentally).
+    let invoked_via_uia = tray_opt
+        .map(invoke_native_tray_chevron_uia)
+        .unwrap_or(false);
+
+    if !invoked_via_uia {
+        if let Err(err) = send_win_chord(b'B' as u16) {
+            if let Some(gen) = reveal_gen {
+                if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) == gen {
+                    NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
+                    if let Some(tray_hwnd) = tray_opt {
+                        unsafe {
+                            if IsWindow(tray_hwnd).as_bool() {
+                                let _ = ShowWindow(tray_hwnd, SW_HIDE);
+                            }
                         }
                     }
                 }
             }
+            return Err(err);
         }
-        return Err(err);
     }
 
     if !owns_temp_reveal {
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(60));
-            send_single_vk(VK_RETURN);
-        });
+        if !invoked_via_uia {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                send_single_vk(VK_RETURN);
+            });
+        }
     } else if let (Some(tray_hwnd), Some(gen)) = (tray_opt, reveal_gen) {
         let tray_raw = tray_hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("prismbar-native-tray-watcher".to_string())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(80));
-                if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != gen {
-                    return;
+                if !invoked_via_uia {
+                    std::thread::sleep(Duration::from_millis(80));
+                    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    send_single_vk(VK_RETURN);
                 }
-                send_single_vk(VK_RETURN);
 
                 let hwnd = HWND(tray_raw as *mut _);
                 let started = Instant::now();
@@ -2834,6 +2929,7 @@ pub fn trigger_native_tray_overflow() -> Result<(), String> {
                     if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != gen
                         || crate::win_shell::is_restore_in_progress()
                     {
+                        let _lock = crate::config::lock_unpoisoned(&NATIVE_TRAY_OP_LOCK);
                         if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) == gen {
                             NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
                         }
@@ -2849,6 +2945,7 @@ pub fn trigger_native_tray_overflow() -> Result<(), String> {
                     }
                 }
 
+                let _lock = crate::config::lock_unpoisoned(&NATIVE_TRAY_OP_LOCK);
                 if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) == gen {
                     NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
                     if !crate::win_shell::is_restore_in_progress() {
@@ -2860,6 +2957,16 @@ pub fn trigger_native_tray_overflow() -> Result<(), String> {
                     }
                 }
             });
+        if spawn_res.is_err() {
+            NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
+            if !crate::win_shell::is_restore_in_progress() {
+                unsafe {
+                    if IsWindow(tray_hwnd).as_bool() {
+                        let _ = ShowWindow(tray_hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2874,8 +2981,244 @@ fn normalize_uia_token(raw: &str) -> String {
 fn is_tray_chevron_uia_name(lower: &str) -> bool {
     lower.contains("show hidden icons")
         || lower.contains("показать скрытые значки")
+        || lower.contains("отображать скрытые значки")
+        || lower.contains("скрытые значки")
         || lower.contains("notification chevron")
-        || lower == "systemtrayicon"
+}
+
+/// Identifies strictly the system tray overflow chevron ("Show hidden icons" / "Показать скрытые значки").
+/// NOTE: On Windows 11 Build 26200+, `AutomationId == "SystemTrayIcon"` is shared across Volume,
+/// Clock, Network, Input, Privacy, AND the chevron — so bare `SystemTrayIcon` must NEVER match!
+fn is_tray_chevron_uia_element(name_low: &str, cls_low: &str, auto_id_low: &str) -> bool {
+    is_tray_chevron_uia_name(name_low)
+        || auto_id_low.contains("showhiddenicons")
+        || cls_low.contains("chevronicon")
+}
+
+/// Rejects built-in Windows 11 system tray tiles (clock, volume, network, privacy indicators)
+/// so third-party tray menu matching can never click a system indicator.
+pub fn is_system_tray_builtin_control(class_name: &str, element_name: &str) -> bool {
+    let cls_low = class_name.trim().to_ascii_lowercase();
+    if cls_low.contains("omnibutton")
+        || cls_low.contains("accenttext")
+        || cls_low.contains("accentbutton")
+        || cls_low.contains("chevronicon")
+    {
+        return true;
+    }
+    let name_low = element_name.trim().to_lowercase();
+    is_tray_chevron_uia_name(&name_low)
+}
+
+/// Enumerates descendant HWNDs of `parent_hwnd` to find Windows 11 XAML composition bridge hosts
+/// (`Windows.UI.Composition.DesktopWindowContentBridge` / `*Xaml*`).
+/// On Windows 11 24H2/25H2 (Build 26200+), querying UIA directly on `Shell_TrayWnd` or
+/// `TrayNotifyWnd` returns 0 descendants while `Shell_TrayWnd` is hidden, whereas its child
+/// `DesktopWindowContentBridge` exposes all live tray UIA elements (including the chevron with
+/// working `InvokePattern`) WITHOUT ever revealing `Shell_TrayWnd`.
+fn collect_xaml_bridge_roots(parent_hwnd: HWND) -> Vec<HWND> {
+    let mut bridges: Vec<HWND> = Vec::new();
+    let mut notify_fallback: Vec<HWND> = Vec::new();
+
+    struct EnumCtx {
+        bridges: *mut Vec<HWND>,
+        notify_fallback: *mut Vec<HWND>,
+    }
+
+    unsafe extern "system" fn enum_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        if child.0.is_null() {
+            return BOOL(1);
+        }
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        let mut cls_buf = [0u16; 128];
+        let len = GetClassNameW(child, &mut cls_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            let cls_low = cls.to_ascii_lowercase();
+            if cls_low.contains("desktopwindowcontentbridge") || cls_low.contains("xaml") {
+                (*ctx.bridges).push(child);
+            } else if cls_low == "traynotifywnd" {
+                (*ctx.notify_fallback).push(child);
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        if !parent_hwnd.0.is_null() && IsWindow(parent_hwnd).as_bool() {
+            let mut ctx = EnumCtx {
+                bridges: &mut bridges,
+                notify_fallback: &mut notify_fallback,
+            };
+            let _ = EnumChildWindows(
+                parent_hwnd,
+                Some(enum_child_proc),
+                LPARAM(&mut ctx as *mut EnumCtx as isize),
+            );
+        }
+    }
+
+    let mut ordered: Vec<HWND> = Vec::with_capacity(bridges.len() + notify_fallback.len() + 1);
+    let mut seen: HashSet<isize> = HashSet::new();
+    for h in bridges
+        .into_iter()
+        .chain(notify_fallback.into_iter())
+        .chain(std::iter::once(parent_hwnd))
+    {
+        let raw = h.0 as isize;
+        if raw != 0 && seen.insert(raw) {
+            ordered.push(h);
+        }
+    }
+    ordered
+}
+
+/// Pure helper computing a monitor-clamped origin `(x, y)` for `TopLevelWindowForOverflowXamlIsland`
+/// so a target icon at offset `(icon_dx, icon_dy)` inside the overflow window lands directly under
+/// the user's right-click cursor `(cursor_x, cursor_y)` and the app's native context menu opens in place.
+pub fn compute_repositioned_overflow_origin(
+    cursor: (i32, i32),
+    icon_offset_in_window: (i32, i32),
+    window_size: (i32, i32),
+    work_area: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (wl, wt, wr, wb) = work_area;
+    let max_x = (wr - window_size.0).max(wl);
+    let max_y = (wb - window_size.1).max(wt);
+    let desired_x = cursor.0 - icon_offset_in_window.0;
+    let desired_y = cursor.1 - icon_offset_in_window.1;
+    (desired_x.clamp(wl, max_x), desired_y.clamp(wt, max_y))
+}
+
+/// Directly invokes Windows 11's native system tray overflow chevron via `IUIAutomationInvokePattern`
+/// (with `LegacyIAccessiblePattern::DoDefaultAction` fallback) directly on the XAML composition
+/// bridge (`Windows.UI.Composition.DesktopWindowContentBridge`), working even while `Shell_TrayWnd`
+/// remains `SW_HIDE` — ZERO taskbar flash and ZERO `Win+B` (`VK_LWIN`) key synthesis.
+fn invoke_native_tray_chevron_uia(tray_hwnd: HWND) -> bool {
+    let _com = ComGuard::init_mta();
+    let search_roots = collect_xaml_bridge_roots(tray_hwnd);
+
+    unsafe {
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return false;
+        };
+        let btn_cond = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0),
+            )
+            .ok();
+        let true_cond = uia.CreateTrueCondition().ok();
+
+        let try_invoke_from_array = |arr: &IUIAutomationElementArray| -> bool {
+            let len = arr.Length().unwrap_or(0).min(512);
+            for i in 0..len {
+                let Ok(el) = arr.GetElement(i) else {
+                    continue;
+                };
+                let name_low = el
+                    .CurrentName()
+                    .map(|b| b.to_string().trim().to_lowercase())
+                    .unwrap_or_default();
+                let cls_low = el
+                    .CurrentClassName()
+                    .map(|b| b.to_string().trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let auto_id_low = el
+                    .CurrentAutomationId()
+                    .map(|b| b.to_string().trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !is_tray_chevron_uia_element(&name_low, &cls_low, &auto_id_low) {
+                    continue;
+                }
+                if let Ok(pat) =
+                    el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    if pat.Invoke().is_ok() {
+                        return true;
+                    }
+                }
+                if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                ) {
+                    if pat.DoDefaultAction().is_ok() {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        for root_hwnd in search_roots {
+            if root_hwnd.0.is_null() || !IsWindow(root_hwnd).as_bool() {
+                continue;
+            }
+            let Ok(root) = uia.ElementFromHandle(root_hwnd) else {
+                continue;
+            };
+            if let Some(ref c) = btn_cond {
+                if let Ok(arr) = root.FindAll(TreeScope_Subtree, c) {
+                    if try_invoke_from_array(&arr) {
+                        return true;
+                    }
+                }
+            }
+            // Fall back to unrestricted subtree whenever the button query did not locate the chevron
+            // (not only on COM error — some Win11 builds host the chevron under a custom control type).
+            if let Some(ref c) = true_cond {
+                if let Ok(arr) = root.FindAll(TreeScope_Subtree, c) {
+                    if try_invoke_from_array(&arr) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Minimum UIA match score required before issuing a native right-click (prevents stale registry
+/// records from accidentally clicking an unrelated tray icon on weak partial overlaps).
+const MIN_TRAY_UIA_MATCH_SCORE: u32 = 72;
+
+/// Pure accumulator choosing a unique, sufficiently strong tray UIA candidate while deduplicating
+/// identical physical buttons observed across both a XAML bridge child and its host window.
+#[derive(Debug, Default)]
+pub struct TrayCandidateAccumulator {
+    best_score: u32,
+    best_centers: Vec<(i32, i32)>,
+}
+
+impl TrayCandidateAccumulator {
+    pub fn record(&mut self, center: (i32, i32), score: u32) {
+        if score < MIN_TRAY_UIA_MATCH_SCORE {
+            return;
+        }
+        if score > self.best_score {
+            self.best_score = score;
+            self.best_centers.clear();
+            self.best_centers.push(center);
+        } else if score == self.best_score {
+            let same_physical = self
+                .best_centers
+                .iter()
+                .any(|&(bx, by)| (bx - center.0).abs() <= 6 && (by - center.1).abs() <= 6);
+            if !same_physical {
+                self.best_centers.push(center);
+            }
+        }
+    }
+
+    /// Returns `Some((center, score))` strictly when a single unambiguous physical icon wins.
+    pub fn finish(self) -> Option<((i32, i32), u32)> {
+        if self.best_score >= MIN_TRAY_UIA_MATCH_SCORE && self.best_centers.len() == 1 {
+            Some((self.best_centers[0], self.best_score))
+        } else {
+            None
+        }
+    }
 }
 
 /// Score threshold at or above which a UIA match on pinned `TrayNotifyWnd` is considered exact
@@ -3015,7 +3358,10 @@ pub fn score_tray_uia_match(
         } else {
             let app_norm = normalize_uia_token(&app_clean);
             if app_norm.len() >= 3
-                && (elem_norm == app_norm || has_normalized_token_prefix(&elem_low, &app_norm))
+                && (elem_norm == app_norm
+                    || has_normalized_token_prefix(&elem_low, &app_norm)
+                    || (elem_first_line.chars().count() >= 3
+                        && contains_whole_token(&app_clean, elem_first_line)))
             {
                 best = best.max(72);
             }
@@ -3036,6 +3382,22 @@ pub fn score_tray_uia_match(
                 && (elem_norm == stem_norm || has_normalized_token_prefix(&elem_low, &stem_norm)))
         {
             best = best.max(62);
+        }
+    }
+
+    let friendly = friendly_exe_name(exe_path.trim());
+    if !friendly.trim().is_empty() {
+        let friendly_low = friendly.trim().to_lowercase();
+        let friendly_norm = normalize_uia_token(&friendly_low);
+        if elem_low == friendly_low || elem_first_line == friendly_low {
+            best = best.max(92);
+        } else if friendly_low.chars().count() >= 3 && contains_whole_token(&elem_low, &friendly_low) {
+            best = best.max(76);
+        } else if friendly_norm.len() >= 3
+            && (elem_norm == friendly_norm
+                || has_normalized_token_prefix(&elem_low, &friendly_norm))
+        {
+            best = best.max(68);
         }
     }
 
@@ -3101,6 +3463,141 @@ fn find_tray_notify_hwnd_and_rect(tray_hwnd: HWND) -> Option<(HWND, (i32, i32, i
     }
 }
 
+fn find_tray_button_center_uia_with_count(
+    root_hwnd: HWND,
+    app_name: &str,
+    initial_tooltip: Option<&str>,
+    exe_path: &str,
+    restrict_rect: Option<(i32, i32, i32, i32)>,
+    reject_taskbar_buttons: bool,
+) -> (Option<((i32, i32), u32)>, usize) {
+    const MAX_UIA_ELEMENTS: i32 = 1024;
+    let _com = ComGuard::init_mta();
+    let friendly_alias = (!exe_path.trim().is_empty())
+        .then(|| friendly_exe_name(exe_path))
+        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case(app_name.trim()));
+    unsafe {
+        if root_hwnd.0.is_null() || !IsWindow(root_hwnd).as_bool() {
+            return (None, 0);
+        }
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return (None, 0);
+        };
+        let btn_cond = uia
+            .CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0),
+            )
+            .ok();
+        let true_cond = uia.CreateTrueCondition().ok();
+
+        let search_roots = collect_xaml_bridge_roots(root_hwnd);
+        let mut acc = TrayCandidateAccumulator::default();
+        let mut live_icon_count = 0usize;
+
+        let scan_array = |arr: &IUIAutomationElementArray,
+                          acc: &mut TrayCandidateAccumulator,
+                          live_icon_count: &mut usize| {
+            let len = arr.Length().unwrap_or(0).min(MAX_UIA_ELEMENTS);
+            for i in 0..len {
+                let Ok(el) = arr.GetElement(i) else {
+                    continue;
+                };
+                let name = el
+                    .CurrentName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let help_text = el
+                    .CurrentHelpText()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if name.trim().is_empty() && help_text.trim().is_empty() {
+                    continue;
+                }
+                let cls_name = el
+                    .CurrentClassName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if is_system_tray_builtin_control(&cls_name, &name) {
+                    continue;
+                }
+                let Ok(rc) = el.CurrentBoundingRectangle() else {
+                    continue;
+                };
+                let auto_id = el
+                    .CurrentAutomationId()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if !is_tray_uia_candidate_allowed(
+                    &cls_name,
+                    &auto_id,
+                    rc.left,
+                    rc.top,
+                    rc.right,
+                    rc.bottom,
+                    restrict_rect,
+                    reject_taskbar_buttons,
+                ) {
+                    continue;
+                }
+                *live_icon_count += 1;
+
+                let mut score = score_tray_uia_match(&name, app_name, initial_tooltip, exe_path);
+                if !help_text.trim().is_empty() {
+                    score = score.max(score_tray_uia_match(
+                        &help_text,
+                        app_name,
+                        initial_tooltip,
+                        exe_path,
+                    ));
+                }
+                if let Some(ref alias) = friendly_alias {
+                    score = score.max(score_tray_uia_match(&name, alias, initial_tooltip, exe_path));
+                    if !help_text.trim().is_empty() {
+                        score = score.max(score_tray_uia_match(
+                            &help_text,
+                            alias,
+                            initial_tooltip,
+                            exe_path,
+                        ));
+                    }
+                }
+                if score >= MIN_TRAY_UIA_MATCH_SCORE {
+                    let w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    acc.record((rc.left + w / 2, rc.top + h / 2), score);
+                }
+            }
+        };
+
+        for sub_hwnd in search_roots {
+            if sub_hwnd.0.is_null() || !IsWindow(sub_hwnd).as_bool() {
+                continue;
+            }
+            let Ok(root) = uia.ElementFromHandle(sub_hwnd) else {
+                continue;
+            };
+            let prev_score = acc.best_score;
+            if let Some(ref c) = btn_cond {
+                if let Ok(arr) = root.FindAll(TreeScope_Subtree, c) {
+                    scan_array(&arr, &mut acc, &mut live_icon_count);
+                }
+            }
+            // Fall back to unrestricted subtree whenever button search did not yield a match.
+            if acc.best_score == prev_score {
+                if let Some(ref c) = true_cond {
+                    if let Ok(arr) = root.FindAll(TreeScope_Subtree, c) {
+                        scan_array(&arr, &mut acc, &mut live_icon_count);
+                    }
+                }
+            }
+        }
+        (acc.finish(), live_icon_count)
+    }
+}
+
 fn find_tray_button_center_uia(
     root_hwnd: HWND,
     app_name: &str,
@@ -3109,72 +3606,51 @@ fn find_tray_button_center_uia(
     restrict_rect: Option<(i32, i32, i32, i32)>,
     reject_taskbar_buttons: bool,
 ) -> Option<((i32, i32), u32)> {
-    const MAX_UIA_ELEMENTS: i32 = 1024;
-    let _com = ComGuard::init_mta();
-    unsafe {
-        if root_hwnd.0.is_null() || !IsWindow(root_hwnd).as_bool() {
-            return None;
-        }
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let root: IUIAutomationElement = uia.ElementFromHandle(root_hwnd).ok()?;
-        let cond = uia.CreateTrueCondition().ok()?;
-        let arr = root.FindAll(TreeScope_Subtree, &cond).ok()?;
-        let len = arr.Length().ok()?.min(MAX_UIA_ELEMENTS);
-
-        let mut best_score = 0u32;
-        let mut best_center: Option<(i32, i32)> = None;
-
-        for i in 0..len {
-            let Ok(el) = arr.GetElement(i) else {
-                continue;
-            };
-            let Ok(name_bstr) = el.CurrentName() else {
-                continue;
-            };
-            let name = name_bstr.to_string();
-            let score = score_tray_uia_match(&name, app_name, initial_tooltip, exe_path);
-            if score <= best_score {
-                continue;
-            }
-            let Ok(rc) = el.CurrentBoundingRectangle() else {
-                continue;
-            };
-            let cls_name = el
-                .CurrentClassName()
-                .map(|b| b.to_string())
-                .unwrap_or_default();
-            let auto_id = el
-                .CurrentAutomationId()
-                .map(|b| b.to_string())
-                .unwrap_or_default();
-            if !is_tray_uia_candidate_allowed(
-                &cls_name,
-                &auto_id,
-                rc.left,
-                rc.top,
-                rc.right,
-                rc.bottom,
-                restrict_rect,
-                reject_taskbar_buttons,
-            ) {
-                continue;
-            }
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            best_score = score;
-            best_center = Some((rc.left + w / 2, rc.top + h / 2));
-        }
-        best_center.map(|center| (center, best_score))
-    }
+    find_tray_button_center_uia_with_count(
+        root_hwnd,
+        app_name,
+        initial_tooltip,
+        exe_path,
+        restrict_rect,
+        reject_taskbar_buttons,
+    )
+    .0
 }
 
-fn send_right_click_at(x: i32, y: i32) -> Result<(), String> {
+/// Moves the cursor to `(x, y)`, waits briefly for Win32 hover settle, and THEN IMMEDIATELY BEFORE
+/// `SendInput` re-verifies generation currency, cursor proximity (`<= 2px`), and live hit-testing
+/// against `target_hwnd` (`H6`/`M2`). Returns `Ok(true)` if the right-click was injected, `Ok(false)`
+/// if aborted safely due to supersession, cursor movement, or occlusion.
+fn send_right_click_at_verified(
+    x: i32,
+    y: i32,
+    target_hwnd: HWND,
+    op_gen: u64,
+) -> Result<bool, String> {
     unsafe {
+        if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen
+            || !is_point_hitting_window(x, y, target_hwnd)
+        {
+            return Ok(false);
+        }
         if SetCursorPos(x, y).is_err() {
             return Err("Не удалось переместить курсор на значок трея".to_string());
         }
         std::thread::sleep(Duration::from_millis(18));
+        // Re-verify generation, actual cursor location, and live hit-test immediately before SendInput.
+        if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+            return Ok(false);
+        }
+        let mut cur_pt = POINT::default();
+        if GetCursorPos(&mut cur_pt).is_err()
+            || (cur_pt.x - x).abs() > 2
+            || (cur_pt.y - y).abs() > 2
+        {
+            return Ok(false);
+        }
+        if !is_point_hitting_window(cur_pt.x, cur_pt.y, target_hwnd) {
+            return Ok(false);
+        }
         let inputs = [
             INPUT {
                 r#type: INPUT_MOUSE,
@@ -3201,7 +3677,7 @@ fn send_right_click_at(x: i32, y: i32) -> Result<(), String> {
         if sent as usize != inputs.len() {
             return Err("Windows отклонила правый клик по значку системного трея".to_string());
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -3215,218 +3691,713 @@ fn is_win32_popup_menu_visible() -> bool {
     }
 }
 
-fn is_native_tray_or_app_menu_active(tray_hwnd: HWND, target_pid: u32) -> bool {
-    if is_native_tray_or_overflow_focused(tray_hwnd) || is_win32_popup_menu_visible() {
-        return true;
+fn get_work_area_for_point(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.0.is_null() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let r = mi.rcWork;
+            return (r.left, r.top, r.right, r.bottom);
+        }
     }
-    if target_pid != 0 {
-        unsafe {
-            let fg = GetForegroundWindow();
-            if !fg.0.is_null() {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(fg, Some(&mut pid));
-                if pid == target_pid {
-                    let mut cls_buf = [0u16; 96];
-                    let len = GetClassNameW(fg, &mut cls_buf);
-                    let cls = if len > 0 {
-                        String::from_utf16_lossy(&cls_buf[..len as usize])
-                    } else {
-                        String::new()
-                    };
-                    // Keep watcher active while target app's tray popup/menu window owns focus.
-                    if cls == "#32768"
-                        || cls.contains("Menu")
-                        || cls.contains("Popup")
-                        || cls.contains("Tray")
-                    {
-                        return true;
-                    }
-                }
+    (0, 0, 1920, 1080)
+}
+
+/// Opens a specific background app's native Windows tray context menu directly at the user's
+/// cursor using strictly AD-2-compliant public Windows UI Automation (`IUIAutomation`, zero DLL
+/// injection, zero `ReadProcessMemory` on `explorer.exe`, and ZERO `Win+B` key synthesis so native
+/// Windows Start never opens).
+/// - Invokes the native overflow chevron directly via UIA `InvokePattern`.
+/// - Repositions `TopLevelWindowForOverflowXamlIsland` so the target icon sits right under the
+///   user's cursor before right-clicking (opening the app's native menu in place), then restores
+///   the overflow window's original coordinates once dismissed.
+/// - Immediately re-hides `Shell_TrayWnd` right after the app's popup spawns (~100ms) instead of
+///   leaving the native Windows taskbar sitting on screen for 25 seconds.
+static NATIVE_OVERFLOW_CANONICAL_ORIGIN: Mutex<Option<(isize, i32, i32)>> = Mutex::new(None);
+static NATIVE_TRAY_OP_LOCK: Mutex<()> = Mutex::new(());
+
+fn is_point_hitting_window(x: i32, y: i32, target_hwnd: HWND) -> bool {
+    unsafe {
+        if target_hwnd.0.is_null() || !IsWindow(target_hwnd).as_bool() {
+            return false;
+        }
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0.is_null() {
+            return false;
+        }
+        if hit == target_hwnd {
+            return true;
+        }
+        GetAncestor(hit, GA_ROOT) == target_hwnd
+    }
+}
+
+fn collect_visible_hwnds_by_classes(classes: &[&str]) -> HashSet<isize> {
+    struct Ctx<'a> {
+        classes: &'a [&'a str],
+        out: HashSet<isize>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        let mut cls_buf = [0u16; 96];
+        let len = GetClassNameW(hwnd, &mut cls_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if ctx.classes.iter().any(|&c| cls == c) {
+                ctx.out.insert(hwnd.0 as isize);
             }
         }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        classes,
+        out: HashSet::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
+    }
+    ctx.out
+}
+
+#[derive(Debug, Default)]
+struct TrayPopupBaseline {
+    fg_before: isize,
+    win32_menus: HashSet<isize>,
+    xaml_popups: HashSet<isize>,
+}
+
+fn capture_tray_popup_baseline() -> TrayPopupBaseline {
+    TrayPopupBaseline {
+        fg_before: unsafe { GetForegroundWindow().0 as isize },
+        win32_menus: collect_visible_hwnds_by_classes(&["#32768"]),
+        xaml_popups: collect_visible_hwnds_by_classes(&["Xaml_WindowedPopupClass", "PopupHost"]),
+    }
+}
+
+/// Pure transition verifier (`M1`) proving a NEW native popup or menu appeared attributable to
+/// the right-click — rejecting pre-existing menus, already-foreground apps, and desktop focus.
+pub fn evaluate_tray_popup_transition(
+    has_new_win32_menu: bool,
+    has_new_xaml_popup: bool,
+    fg_before: isize,
+    fg_now: isize,
+    fg_pid: u32,
+    own_pid: u32,
+    target_pid: u32,
+    fg_is_tray_or_ov: bool,
+    fg_class: &str,
+) -> bool {
+    if has_new_win32_menu || has_new_xaml_popup {
+        return true;
+    }
+    if fg_now == 0 || fg_now == fg_before || fg_pid == own_pid || fg_is_tray_or_ov {
+        return false;
+    }
+    if matches!(
+        fg_class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    if target_pid != 0 && fg_pid == target_pid {
+        return true;
+    }
+    fg_class == "#32768"
+        || fg_class.contains("Menu")
+        || fg_class.contains("Popup")
+        || fg_class.contains("Tray")
+        || fg_class.contains("Chrome_WidgetWin")
+        || fg_class.contains("Qt")
+        || fg_class.contains("HwndWrapper")
+        || fg_class == "ApplicationFrameWindow"
+}
+
+/// Verifies that a right-click on a live native tray icon actually opened a NEW context menu or
+/// switched foreground to a new target popup compared to `baseline` before reporting `Ok(true)`.
+fn verify_native_tray_popup_opened(
+    baseline: &TrayPopupBaseline,
+    ov_opt: Option<HWND>,
+    tray_hwnd: HWND,
+    target_pid: u32,
+    op_gen: u64,
+) -> bool {
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let ov_raw = ov_opt.map(|h| h.0 as isize).unwrap_or(0);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(320) {
+        if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+            return false;
+        }
+        let now_menus = collect_visible_hwnds_by_classes(&["#32768"]);
+        let has_new_win32_menu = now_menus.iter().any(|h| !baseline.win32_menus.contains(h));
+        let now_xaml = collect_visible_hwnds_by_classes(&["Xaml_WindowedPopupClass", "PopupHost"]);
+        let has_new_xaml_popup = now_xaml
+            .iter()
+            .any(|&h| h != ov_raw && !baseline.xaml_popups.contains(&h));
+
+        let (fg_now, fg_pid, fg_is_tray_or_ov, fg_class) = unsafe {
+            let fg = GetForegroundWindow();
+            let raw = fg.0 as isize;
+            if fg.0.is_null() {
+                (0, 0, false, String::new())
+            } else {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut pid));
+                let is_tray_or_ov = fg == tray_hwnd
+                    || ov_opt.is_some_and(|ov| fg == ov || GetAncestor(fg, GA_ROOT) == ov);
+                let mut cls_buf = [0u16; 96];
+                let len = GetClassNameW(fg, &mut cls_buf);
+                let cls = if len > 0 {
+                    String::from_utf16_lossy(&cls_buf[..len as usize])
+                } else {
+                    String::new()
+                };
+                (raw, pid, is_tray_or_ov, cls)
+            }
+        };
+
+        if evaluate_tray_popup_transition(
+            has_new_win32_menu,
+            has_new_xaml_popup,
+            baseline.fg_before,
+            fg_now,
+            fg_pid,
+            own_pid,
+            target_pid,
+            fg_is_tray_or_ov,
+            &fg_class,
+        ) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
     false
 }
 
-/// Opens a specific background app's native Windows tray context menu (e.g. Windropper's
-/// "Закрепить окно" / Steam / Telegram / Discord tray menus) using strictly AD-2-compliant
-/// public Windows UI Automation (`IUIAutomation`, zero DLL injection, zero `ReadProcessMemory`
-/// on `explorer.exe`). Falls back cleanly to native Windows tray overflow if the specific icon
-/// cannot be matched by UIA. Returns `Ok(true)` when the exact app icon was right-clicked.
+fn is_xaml_popup_visible() -> bool {
+    !collect_visible_hwnds_by_classes(&["Xaml_WindowedPopupClass", "PopupHost"]).is_empty()
+}
+
+fn record_or_get_overflow_canonical_origin(ov_raw: isize, current_x: i32, current_y: i32) -> (i32, i32) {
+    let mut guard = crate::config::lock_unpoisoned(&NATIVE_OVERFLOW_CANONICAL_ORIGIN);
+    if let Some((saved_hwnd, ox, oy)) = *guard {
+        if saved_hwnd == ov_raw {
+            return (ox, oy);
+        }
+    }
+    *guard = Some((ov_raw, current_x, current_y));
+    (current_x, current_y)
+}
+
+fn clear_overflow_canonical_origin(ov_raw: isize) {
+    let mut guard = crate::config::lock_unpoisoned(&NATIVE_OVERFLOW_CANONICAL_ORIGIN);
+    if guard.is_some_and(|(saved_hwnd, _, _)| saved_hwnd == ov_raw) {
+        *guard = None;
+    }
+}
+
+fn peek_overflow_canonical_origin() -> Option<(isize, i32, i32)> {
+    *crate::config::lock_unpoisoned(&NATIVE_OVERFLOW_CANONICAL_ORIGIN)
+}
+
+fn take_overflow_canonical_origin() -> Option<(isize, i32, i32)> {
+    crate::config::lock_unpoisoned(&NATIVE_OVERFLOW_CANONICAL_ORIGIN).take()
+}
+
+fn hide_and_restore_overflow_if_current(ov_opt: Option<HWND>, op_gen: u64) {
+    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen
+        || crate::win_shell::is_restore_in_progress()
+    {
+        return;
+    }
+    if let Some(ov) = ov_opt {
+        unsafe {
+            if IsWindow(ov).as_bool() && IsWindowVisible(ov).as_bool() {
+                let _ = ShowWindow(ov, SW_HIDE);
+            }
+        }
+    }
+    if let Some((saved_raw, ox, oy)) = take_overflow_canonical_origin() {
+        let saved_hwnd = HWND(saved_raw as *mut _);
+        unsafe {
+            if IsWindow(saved_hwnd).as_bool() {
+                if IsWindowVisible(saved_hwnd).as_bool() {
+                    let _ = ShowWindow(saved_hwnd, SW_HIDE);
+                }
+                let _ = SetWindowPos(
+                    saved_hwnd,
+                    HWND::default(),
+                    ox,
+                    oy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+/// Opens the native Windows right-click context menu of a specific background tray app directly at
+/// the user's cursor using strictly AD-2-compliant Windows UI Automation (`IUIAutomation`, zero DLL
+/// injection, zero `ReadProcessMemory`, ZERO `Win+B` / `VK_LWIN` synthesis, and **ZERO `Shell_TrayWnd`
+/// revelation/flash**).
+/// - Queries Windows 11's hidden `Windows.UI.Composition.DesktopWindowContentBridge` directly to
+///   invoke the "Show hidden icons" chevron while `Shell_TrayWnd` remains completely hidden.
+/// - Repositions `TopLevelWindowForOverflowXamlIsland` beneath the cursor, re-resolves the icon's
+///   live bounds, verifies hit-testing via `WindowFromPoint`, right-clicks, and verifies a native
+///   menu actually opened before returning `Ok(true)`.
+/// - Returns `Ok(false)` cleanly (never flashing `Shell_TrayWnd`) whenever the app has no live
+///   native icon or fails verification, allowing PrismBar's own menu to appear seamlessly.
 pub fn open_tray_app_native_menu(
     app_name: &str,
     initial_tooltip: Option<&str>,
     exe_path: &str,
     target_pid: u32,
+    prismbar_taskbar_hwnd: Option<isize>,
 ) -> Result<bool, String> {
+    // Advance generation FIRST so any prior cleanup thread yields immediately before we take the op lock.
+    let op_gen = NATIVE_TRAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _op_guard = crate::config::lock_unpoisoned(&NATIVE_TRAY_OP_LOCK);
     let tray_opt = find_shell_tray_hwnd();
+    // ALWAYS reclaim any orphaned temporary Shell_TrayWnd reveal flag BEFORE early returns (even if
+    // Shell_TrayWnd is absent during Explorer restart, H7), so the watchdog never stalls.
+    let reclaimed_temp = reclaim_orphaned_temp_tray_reveal_locked(tray_opt);
+    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+        return Ok(false);
+    }
+
     let Some(tray_hwnd) = tray_opt else {
         return Err("Системный трей Windows недоступен".to_string());
     };
-    let was_visible = is_native_shell_tray_visible();
-    let owns_temp_reveal =
-        should_manage_temp_tray_reveal(was_visible, is_native_tray_temp_reveal_active());
-    // Immediately supersede any prior watcher thread BEFORE probing so a previous watcher
-    // cannot re-hide `Shell_TrayWnd` mid-probe or while the new app menu is open.
-    let reveal_gen = if owns_temp_reveal {
-        Some(NATIVE_TRAY_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1)
-    } else {
-        None
+
+    let orig_cursor = unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
     };
 
-    if owns_temp_reveal {
-        NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(true, Ordering::Release);
-        if !was_visible {
-            unsafe {
-                let _ = ShowWindow(tray_hwnd, SW_SHOWNOACTIVATE);
-            }
-            std::thread::sleep(Duration::from_millis(35));
-        }
-    }
+    // Never reveal `Shell_TrayWnd` on tray icon right-click! Only probe pinned `TrayNotifyWnd`
+    // icons directly if the native taskbar was genuinely visible on screen (not temp-revealed).
+    let was_visible = !reclaimed_temp && is_native_shell_tray_visible();
 
-    // 1. Check pinned notification icons strictly inside `TrayNotifyWnd` (scanning `TrayNotifyWnd`
-    //    directly first so populated taskbars never hit UIA node limits before reaching the tray,
-    //    then falling back to `Shell_TrayWnd` bounded to `notify_rc` for Win11 XAML siblings).
-    let pinned_match = find_tray_notify_hwnd_and_rect(tray_hwnd).and_then(|(notify_hwnd, notify_rc)| {
-        find_tray_button_center_uia(
-            notify_hwnd,
-            app_name,
-            initial_tooltip,
-            exe_path,
-            Some(notify_rc),
-            true,
-        )
-        .or_else(|| {
+    let restore_prismbar_taskbar_topmost = || {
+        if let Some(tb_raw) = prismbar_taskbar_hwnd {
+            if tb_raw != 0 {
+                unsafe {
+                    let tb = HWND(tb_raw as *mut _);
+                    if IsWindow(tb).as_bool() {
+                        let _ = SetWindowPos(
+                            tb,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. If `Shell_TrayWnd` is already visible (e.g. `hide_native == false`), check pinned tray icons.
+    let pinned_match = if was_visible {
+        find_tray_notify_hwnd_and_rect(tray_hwnd).and_then(|(notify_hwnd, notify_rc)| {
             find_tray_button_center_uia(
-                tray_hwnd,
+                notify_hwnd,
                 app_name,
                 initial_tooltip,
                 exe_path,
                 Some(notify_rc),
                 true,
             )
-        })
-    });
-
-    // 2. Unless pinned tray yielded an exact tooltip/name match (>= 96), also probe the Win11
-    //    overflow island so a weaker pinned partial match never shadows an exact hidden icon.
-    let mut overflow_opened = false;
-    let mut overflow_match: Option<((i32, i32), u32)> = None;
-    if pinned_match.is_none_or(|(_, score)| score < EXACT_TRAY_UIA_MATCH_SCORE) {
-        if send_win_chord(b'B' as u16).is_ok() {
-            std::thread::sleep(Duration::from_millis(75));
-            send_single_vk(VK_RETURN);
-
-            let mut overflow_hwnd: Option<HWND> = None;
-            for _ in 0..14 {
-                std::thread::sleep(Duration::from_millis(35));
-                if let Some(ov) = find_native_tray_overflow_hwnd() {
-                    if unsafe { IsWindowVisible(ov).as_bool() } {
-                        overflow_hwnd = Some(ov);
-                        break;
-                    }
-                }
-            }
-            if let Some(ov) = overflow_hwnd {
-                overflow_opened = true;
-                // Brief settle for XAML overflow buttons to lay out their bounding rects
-                std::thread::sleep(Duration::from_millis(45));
-                overflow_match = find_tray_button_center_uia(
-                    ov,
+            .or_else(|| {
+                find_tray_button_center_uia(
+                    tray_hwnd,
                     app_name,
                     initial_tooltip,
                     exe_path,
-                    None,
-                    false,
-                );
+                    Some(notify_rc),
+                    true,
+                )
+            })
+        })
+    } else {
+        None
+    };
+
+    // 2. Unless pinned tray yielded an exact match (>= 96), invoke the Win11 overflow island via
+    //    direct UIA `InvokePattern` on `Shell_TrayWnd`'s hidden XAML `DesktopWindowContentBridge`
+    //    (ZERO `ShowWindow(Shell_TrayWnd)` flash and ZERO `Win+B` synthesis!).
+    let mut overflow_hwnd: Option<HWND> = None;
+    let mut overflow_match: Option<((i32, i32), u32)> = None;
+    if pinned_match.is_none_or(|(_, score)| score < EXACT_TRAY_UIA_MATCH_SCORE) {
+        let already_visible = find_native_tray_overflow_hwnd()
+            .filter(|ov| unsafe { IsWindowVisible(*ov).as_bool() });
+        let invoked = if already_visible.is_some() {
+            true
+        } else {
+            invoke_native_tray_chevron_uia(tray_hwnd)
+        };
+
+        if invoked {
+            if let Some(ov) = already_visible {
+                overflow_hwnd = Some(ov);
+            }
+            let wait_started = Instant::now();
+            let mut hydrated_at: Option<Instant> = None;
+            let max_wait = if already_visible.is_some() {
+                Duration::from_millis(350)
+            } else {
+                Duration::from_millis(750)
+            };
+
+            while wait_started.elapsed() < max_wait {
+                if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+                    return Ok(false);
+                }
+                if overflow_hwnd.is_none() {
+                    if let Some(ov) = find_native_tray_overflow_hwnd() {
+                        if unsafe { IsWindowVisible(ov).as_bool() } {
+                            overflow_hwnd = Some(ov);
+                        }
+                    }
+                }
+                if let Some(ov) = overflow_hwnd {
+                    if !unsafe { IsWindow(ov).as_bool() && IsWindowVisible(ov).as_bool() } {
+                        overflow_hwnd = None;
+                    } else {
+                        let (matched, live_icons) = find_tray_button_center_uia_with_count(
+                            ov,
+                            app_name,
+                            initial_tooltip,
+                            exe_path,
+                            None,
+                            false,
+                        );
+                        if matched.is_some() {
+                            overflow_match = matched;
+                            break;
+                        }
+                        if live_icons > 0 {
+                            let first_seen = *hydrated_at.get_or_insert_with(Instant::now);
+                            // Overflow is populated with live icons and still no match -> fail fast
+                            // so stale registry records fall back smoothly without lagging.
+                            if first_seen.elapsed() >= Duration::from_millis(160) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
     }
 
     let best_match = pick_best_tray_uia_candidate(pinned_match, overflow_match);
-    let chose_pinned_while_overflow_open = overflow_opened
-        && best_match.is_some()
-        && pinned_match == best_match
-        && overflow_match != best_match;
-    if chose_pinned_while_overflow_open {
-        // Dismiss modal overflow popup first so our right-click lands on the pinned icon
-        // instead of being eaten by overflow light-dismiss.
-        send_single_vk(VK_ESCAPE);
-        std::thread::sleep(Duration::from_millis(55));
-    }
+    let chose_overflow =
+        best_match.is_some() && overflow_match == best_match && overflow_hwnd.is_some();
+    let chose_pinned = best_match.is_some() && !chose_overflow;
 
-    let mut click_err: Option<String> = None;
-    let matched = if let Some(((cx, cy), _score)) = best_match {
-        match send_right_click_at(cx, cy) {
-            Ok(()) => true,
-            Err(err) => {
-                click_err = Some(err);
-                false
-            }
-        }
-    } else {
-        false
+    // No unambiguous live native icon -> hide overflow cleanly (restoring canonical coords) and
+    // return Ok(false) so FlyoutView opens PrismBar's menu with ZERO taskbar flash.
+    let Some(((mut click_x, mut click_y), _score)) = best_match else {
+        hide_and_restore_overflow_if_current(overflow_hwnd, op_gen);
+        restore_prismbar_taskbar_topmost();
+        return Ok(false);
     };
 
-    if click_err.is_some() || (!matched && !overflow_opened) {
-        if let Some(gen) = reveal_gen {
-            if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) == gen {
-                NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
+    if chose_pinned {
+        hide_and_restore_overflow_if_current(overflow_hwnd, op_gen);
+    }
+
+    // Reposition `TopLevelWindowForOverflowXamlIsland` directly under the user's cursor, then
+    // REQUIRE fresh live UIA re-resolution (never clicking stale pre-move offsets, H6) and verify
+    // hit-testing + generation currency right before issuing the right-click (M2).
+    let mut moved_overflow: Option<(HWND, i32, i32)> = None;
+    if chose_overflow {
+        if let Some(ov) = overflow_hwnd {
+            if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+                return Ok(false);
+            }
+            if let Some((cx, cy)) = orig_cursor {
                 unsafe {
-                    if IsWindow(tray_hwnd).as_bool() {
-                        let _ = ShowWindow(tray_hwnd, SW_HIDE);
+                    let mut orig_rc = RECT::default();
+                    if GetWindowRect(ov, &mut orig_rc).is_ok()
+                        && orig_rc.right > orig_rc.left
+                        && orig_rc.bottom > orig_rc.top
+                    {
+                        let ov_w = orig_rc.right - orig_rc.left;
+                        let ov_h = orig_rc.bottom - orig_rc.top;
+                        let icon_dx = click_x - orig_rc.left;
+                        let icon_dy = click_y - orig_rc.top;
+                        let work = get_work_area_for_point(cx, cy);
+                        let (target_x, target_y) = compute_repositioned_overflow_origin(
+                            (cx, cy),
+                            (icon_dx, icon_dy),
+                            (ov_w, ov_h),
+                            work,
+                        );
+                        if SetWindowPos(
+                            ov,
+                            HWND_TOPMOST,
+                            target_x,
+                            target_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        )
+                        .is_ok()
+                        {
+                            let (canon_x, canon_y) = record_or_get_overflow_canonical_origin(
+                                ov.0 as isize,
+                                orig_rc.left,
+                                orig_rc.top,
+                            );
+                            moved_overflow = Some((ov, canon_x, canon_y));
+                            std::thread::sleep(Duration::from_millis(24));
+                        }
                     }
                 }
             }
+            if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+                return Ok(false);
+            }
+            // Strictly re-resolve unambiguous live UIA coordinates right before clicking (H6).
+            // Never fall back to stale pre-move offsets if the icon disappeared or became ambiguous!
+            let Some(((rx, ry), _)) = find_tray_button_center_uia(
+                ov,
+                app_name,
+                initial_tooltip,
+                exe_path,
+                None,
+                false,
+            ) else {
+                hide_and_restore_overflow_if_current(
+                    overflow_hwnd.or_else(|| moved_overflow.map(|(h, _, _)| h)),
+                    op_gen,
+                );
+                restore_prismbar_taskbar_topmost();
+                return Ok(false);
+            };
+            click_x = rx;
+            click_y = ry;
+
+            // Verify hit-test actually lands on the overflow island before sending mouse input.
+            if !is_point_hitting_window(click_x, click_y, ov) {
+                unsafe {
+                    let _ = SetWindowPos(
+                        ov,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(16));
+                if !is_point_hitting_window(click_x, click_y, ov) {
+                    hide_and_restore_overflow_if_current(
+                        overflow_hwnd.or_else(|| moved_overflow.map(|(h, _, _)| h)),
+                        op_gen,
+                    );
+                    restore_prismbar_taskbar_topmost();
+                    return Ok(false);
+                }
+            }
         }
-        return Err(click_err
-            .unwrap_or_else(|| "Не удалось открыть системное меню приложения".to_string()));
+    } else if chose_pinned {
+        if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen {
+            return Ok(false);
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                tray_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(12));
+        // Re-resolve pinned icon geometry & verify hit-test on Shell_TrayWnd before clicking (H6).
+        let live_pinned = find_tray_notify_hwnd_and_rect(tray_hwnd).and_then(|(notify_hwnd, notify_rc)| {
+            find_tray_button_center_uia(
+                notify_hwnd,
+                app_name,
+                initial_tooltip,
+                exe_path,
+                Some(notify_rc),
+                true,
+            )
+            .or_else(|| {
+                find_tray_button_center_uia(
+                    tray_hwnd,
+                    app_name,
+                    initial_tooltip,
+                    exe_path,
+                    Some(notify_rc),
+                    true,
+                )
+            })
+        });
+        let Some(((rx, ry), _)) = live_pinned else {
+            restore_prismbar_taskbar_topmost();
+            return Ok(false);
+        };
+        click_x = rx;
+        click_y = ry;
+        if !is_point_hitting_window(click_x, click_y, tray_hwnd) {
+            restore_prismbar_taskbar_topmost();
+            return Ok(false);
+        }
     }
 
-    if let Some(gen) = reveal_gen {
-        let tray_raw = tray_hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
-            .name("prismbar-native-tray-watcher".to_string())
-            .spawn(move || {
-                let hwnd = HWND(tray_raw as *mut _);
-                let started = Instant::now();
-                let mut saw_active = false;
-                let max_watch = Duration::from_secs(25);
-                let initial_grace = Duration::from_millis(1200);
+    // Capture popup baseline BEFORE final pre-input verification + right-click (H6/M2).
+    let click_target_hwnd = if chose_overflow {
+        overflow_hwnd.unwrap_or(tray_hwnd)
+    } else {
+        tray_hwnd
+    };
+    let popup_baseline = capture_tray_popup_baseline();
+    let click_res = send_right_click_at_verified(click_x, click_y, click_target_hwnd, op_gen);
 
-                while started.elapsed() < max_watch {
-                    std::thread::sleep(Duration::from_millis(150));
-                    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != gen
+    match click_res {
+        Ok(true) => {}
+        Ok(false) => {
+            // Safely aborted before SendInput (superseded, cursor moved, or occluded).
+            hide_and_restore_overflow_if_current(
+                overflow_hwnd.or_else(|| moved_overflow.map(|(ov, _, _)| ov)),
+                op_gen,
+            );
+            restore_prismbar_taskbar_topmost();
+            return Ok(false);
+        }
+        Err(err) => {
+            hide_and_restore_overflow_if_current(
+                overflow_hwnd.or_else(|| moved_overflow.map(|(ov, _, _)| ov)),
+                op_gen,
+            );
+            if let Some((ox, oy)) = orig_cursor {
+                unsafe {
+                    let _ = SetCursorPos(ox, oy);
+                }
+            }
+            restore_prismbar_taskbar_topmost();
+            return Err(err);
+        }
+    }
+
+    if chose_pinned {
+        if let Some((ox, oy)) = orig_cursor {
+            std::thread::sleep(Duration::from_millis(8));
+            unsafe {
+                let _ = SetCursorPos(ox, oy);
+            }
+        }
+        restore_prismbar_taskbar_topmost();
+    }
+
+    // Confirm a NEW native context menu or app popup actually appeared compared to baseline (M1)!
+    let popup_verified = verify_native_tray_popup_opened(
+        &popup_baseline,
+        if chose_overflow { overflow_hwnd } else { None },
+        tray_hwnd,
+        target_pid,
+        op_gen,
+    );
+    if !popup_verified {
+        hide_and_restore_overflow_if_current(
+            overflow_hwnd.or_else(|| moved_overflow.map(|(ov, _, _)| ov)),
+            op_gen,
+        );
+        if let Some((ox, oy)) = orig_cursor {
+            unsafe {
+                let _ = SetCursorPos(ox, oy);
+            }
+        }
+        restore_prismbar_taskbar_topmost();
+        return Ok(false);
+    }
+
+    // Background cleanup: hide lingering overflow island once app popup settles and restore its
+    // canonical coordinates ATOMICALLY under NATIVE_TRAY_OP_LOCK while op_gen is still current (M2).
+    let moved_ov_info = moved_overflow
+        .map(|(h, x, y)| (h.0 as isize, x, y))
+        .or_else(peek_overflow_canonical_origin);
+    let _ = std::thread::Builder::new()
+        .name("prismbar-native-tray-cleanup".to_string())
+        .spawn(move || {
+            if let Some((ov_raw, orig_x, orig_y)) = moved_ov_info {
+                let ov = HWND(ov_raw as *mut _);
+                let ov_wait = Instant::now();
+                while ov_wait.elapsed() < Duration::from_secs(4) {
+                    if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen
                         || crate::win_shell::is_restore_in_progress()
                     {
-                        if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) == gen {
-                            NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
-                        }
                         return;
                     }
-                    if is_native_tray_or_app_menu_active(hwnd, target_pid) {
-                        saw_active = true;
-                        continue;
-                    }
-                    if saw_active || started.elapsed() >= initial_grace {
-                        break;
-                    }
-                }
-
-                if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) == gen {
-                    NATIVE_TRAY_TEMP_REVEAL_ACTIVE.store(false, Ordering::Release);
-                    if !crate::win_shell::is_restore_in_progress() {
-                        unsafe {
-                            if IsWindow(hwnd).as_bool() {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                            }
+                    unsafe {
+                        if !IsWindow(ov).as_bool() || !IsWindowVisible(ov).as_bool() {
+                            break;
                         }
                     }
+                    if (is_win32_popup_menu_visible() || is_xaml_popup_visible())
+                        && ov_wait.elapsed() >= Duration::from_millis(80)
+                    {
+                        let _lock = crate::config::lock_unpoisoned(&NATIVE_TRAY_OP_LOCK);
+                        if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen
+                            || crate::win_shell::is_restore_in_progress()
+                        {
+                            return;
+                        }
+                        unsafe {
+                            if IsWindow(ov).as_bool() {
+                                let _ = ShowWindow(ov, SW_HIDE);
+                            }
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
                 }
-            });
-    }
+                let _lock = crate::config::lock_unpoisoned(&NATIVE_TRAY_OP_LOCK);
+                if NATIVE_TRAY_WATCHER_GEN.load(Ordering::SeqCst) != op_gen
+                    || crate::win_shell::is_restore_in_progress()
+                {
+                    return;
+                }
+                unsafe {
+                    if IsWindow(ov).as_bool() {
+                        let _ = SetWindowPos(
+                            ov,
+                            HWND::default(),
+                            orig_x,
+                            orig_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                clear_overflow_canonical_origin(ov_raw);
+            }
+        });
 
-    Ok(matched)
+    Ok(true)
 }
 
 // ======================= KEYBOARD LAYOUT =======================
@@ -4147,6 +5118,7 @@ where
                 icon_key,
                 icon_data: None,
                 initial_tooltip: None,
+                tray_icon_id: None,
             })
         })
         .collect();
@@ -4998,6 +5970,7 @@ where
                 icon_key,
                 icon_data: None,
                 initial_tooltip,
+                tray_icon_id: None,
             })
         })
         .collect();
@@ -5283,6 +6256,25 @@ fn read_notify_icon_settings_registry() -> Option<Vec<RawNotifyIconEntry>> {
     }
 
     Some(entries)
+}
+
+/// Independently verifies against Windows 11's `HKCU\Control Panel\NotifyIconSettings` registry
+/// whether `exe_path` belongs to a real user-session tray application (and is not an excluded
+/// OS/shell host). Used by the Elevated Helper (`AD-11`) to validate `InvokeTrayCallback` targets.
+pub fn is_exe_registered_in_notify_icon_settings(exe_path: &str) -> bool {
+    if is_excluded_notify_icon_process(exe_path) {
+        return false;
+    }
+    let target_key = canonical_tray_exe_key(exe_path);
+    if target_key.is_empty() {
+        return false;
+    }
+    let Some(entries) = read_notify_icon_settings_registry() else {
+        return false;
+    };
+    entries
+        .iter()
+        .any(|e| canonical_tray_exe_key(&e.executable_path) == target_key)
 }
 
 #[link(name = "kernel32")]
@@ -5827,10 +6819,161 @@ fn resolve_tray_icon_into_cache_mutex(
     None
 }
 
-/// Enumerates real Windows 11 tray apps (`NotifyIconSettings` × live current-session processes)
-/// with user ignore-list filtering using narrow `Mutex<IconCache>` locking: registry reads,
-/// Toolhelp32 process scan, PID-filtered `EnumWindows`, base64 encoding, and icon extraction
-/// all run completely outside the shared `IconCache` mutex.
+fn merge_live_tray_spy_items_into_cache(
+    live_icons: Vec<crate::tray_spy::LiveTrayIcon>,
+    fallback_items: Vec<TrayAppInfo>,
+    own_pid: u32,
+    cache: &Mutex<IconCache>,
+    icon_sources: &mut Vec<(String, String)>,
+    seen_sources: &mut HashSet<String>,
+) -> Vec<TrayAppInfo> {
+    if live_icons.is_empty() {
+        return fallback_items;
+    }
+
+    let mut fallback_by_exe: HashMap<String, &TrayAppInfo> = HashMap::new();
+    let mut fallback_by_pid: HashMap<u32, &TrayAppInfo> = HashMap::new();
+    for item in &fallback_items {
+        let key = canonical_tray_exe_key(&item.exe_path);
+        if !key.is_empty() {
+            fallback_by_exe.entry(key).or_insert(item);
+        }
+        if item.pid != 0 {
+            fallback_by_pid.entry(item.pid).or_insert(item);
+        }
+    }
+
+    let mut merged: Vec<TrayAppInfo> = Vec::with_capacity(live_icons.len() + fallback_items.len());
+    let mut covered_exes: HashSet<String> = HashSet::new();
+    let mut covered_pids: HashSet<u32> = HashSet::new();
+
+    for live in live_icons {
+        if own_pid != 0 && live.owner_pid == own_pid {
+            continue;
+        }
+        let exe_base = exe_basename_lower(&live.exe_path);
+        if exe_base == "explorer.exe"
+            || exe_base == "sihost.exe"
+            || exe_base == "shellexperiencehost.exe"
+            || exe_base == "prismbar.exe"
+            || exe_base == "testbar.exe"
+        {
+            continue;
+        }
+        let exe_key = canonical_tray_exe_key(&live.exe_path);
+        let fb = (!exe_key.is_empty())
+            .then(|| fallback_by_exe.get(&exe_key).copied())
+            .flatten()
+            .or_else(|| (live.owner_pid != 0).then(|| fallback_by_pid.get(&live.owner_pid).copied()).flatten());
+
+        let tip_first = live
+            .tooltip
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let friendly = friendly_exe_name(&live.exe_path);
+        let name = if !tip_first.is_empty() {
+            tip_first.to_string()
+        } else if !friendly.trim().is_empty() {
+            friendly
+        } else if let Some(f) = fb {
+            f.name.clone()
+        } else {
+            "Фоновое приложение".to_string()
+        };
+
+        // Prefer crisp high-res (64px) exe/NotifyIconSettings app icon when the app only sent a
+        // tiny low-res 16px/24px system-tray HICON; use live HICON directly when crisp (>= 32px)
+        // or when no high-res app icon is available.
+        let live_icon_is_crisp = live.icon_native_px >= 32 && live.icon_data_url.is_some();
+        let icon_key = if live_icon_is_crisp {
+            let data_url = live.icon_data_url.as_ref().unwrap();
+            let key = format!("tray:live:{}:{}", live.stable_id, live.icon_handle as usize);
+            if let Ok(mut guard) = cache.lock() {
+                guard.put(key.clone(), data_url.clone());
+            }
+            Some(key)
+        } else {
+            resolve_tray_icon_into_cache_mutex(
+                &live.exe_path,
+                Some(live.window_handle),
+                cache,
+                icon_sources,
+                seen_sources,
+            )
+            .or_else(|| fb.and_then(|f| f.icon_key.clone()))
+            .or_else(|| {
+                live.icon_data_url.as_ref().map(|data_url| {
+                    let key = format!("tray:live:{}:{}", live.stable_id, live.icon_handle as usize);
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.put(key.clone(), data_url.clone());
+                    }
+                    key
+                })
+            })
+        };
+
+        if !exe_key.is_empty() {
+            covered_exes.insert(exe_key);
+        }
+        if live.owner_pid != 0 {
+            covered_pids.insert(live.owner_pid);
+        }
+
+        let all_pids = fb
+            .map(|f| f.all_pids.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                if live.owner_pid != 0 {
+                    vec![live.owner_pid]
+                } else {
+                    Vec::new()
+                }
+            });
+
+        merged.push(TrayAppInfo {
+            id: format!("live:{}", live.stable_id),
+            hwnd: fb.and_then(|f| f.hwnd).or(Some(live.window_handle)),
+            pid: live.owner_pid,
+            all_pids,
+            name,
+            exe_path: if !live.exe_path.is_empty() {
+                live.exe_path
+            } else {
+                fb.map(|f| f.exe_path.clone()).unwrap_or_default()
+            },
+            icon_key,
+            icon_data: None,
+            initial_tooltip: (!live.tooltip.is_empty()).then_some(live.tooltip),
+            tray_icon_id: Some(live.stable_id),
+        });
+    }
+
+    for item in fallback_items {
+        let exe_key = canonical_tray_exe_key(&item.exe_path);
+        let covered_by_exe = !exe_key.is_empty() && covered_exes.contains(&exe_key);
+        let covered_by_pid = item.pid != 0 && covered_pids.contains(&item.pid);
+        if covered_by_exe || covered_by_pid {
+            continue;
+        }
+        merged.push(item);
+    }
+
+    merged.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if merged.len() > MAX_TRAY_APPS {
+        merged.truncate(MAX_TRAY_APPS);
+    }
+    merged
+}
+
+/// Enumerates real Windows 11 tray apps (`TraySpy` live `WM_COPYDATA` icons merged with
+/// `NotifyIconSettings` × live current-session processes) with user ignore-list filtering.
 pub fn list_tray_background_apps_filtered_with_open_mutex(
     cache: &Mutex<IconCache>,
     open_taskbar_groups: &[AppWindowGroup],
@@ -5839,6 +6982,7 @@ pub fn list_tray_background_apps_filtered_with_open_mutex(
     let own_pid = unsafe { GetCurrentProcessId() };
     let mut icon_sources = Vec::new();
     let mut seen_sources = HashSet::new();
+    let live_spy_icons = crate::tray_spy::snapshot_live_tray_icons();
 
     if let Some((entries, live_processes, fallback_hwnds, visible_main_bases)) =
         collect_live_notify_tray_inputs(own_pid, open_taskbar_groups)
@@ -5862,7 +7006,15 @@ pub fn list_tray_background_apps_filtered_with_open_mutex(
                 )
             },
         );
-        let filtered = filter_hidden_tray_apps(items, hidden_keys);
+        let merged = merge_live_tray_spy_items_into_cache(
+            live_spy_icons,
+            items,
+            own_pid,
+            cache,
+            &mut icon_sources,
+            &mut seen_sources,
+        );
+        let filtered = filter_hidden_tray_apps(merged, hidden_keys);
         return (filtered, icon_sources);
     }
 
@@ -5896,8 +7048,123 @@ pub fn list_tray_background_apps_filtered_with_open_mutex(
     let items = build_tray_background_apps(candidates, effective_open, own_pid, |exe, hwnd| {
         resolve_tray_icon_into_cache_mutex(exe, hwnd, cache, &mut icon_sources, &mut seen_sources)
     });
-    let filtered = filter_hidden_tray_apps(items, hidden_keys);
+    let merged = merge_live_tray_spy_items_into_cache(
+        live_spy_icons,
+        items,
+        own_pid,
+        cache,
+        &mut icon_sources,
+        &mut seen_sources,
+    );
+    let filtered = filter_hidden_tray_apps(merged, hidden_keys);
     (filtered, icon_sources)
+}
+
+#[cfg(test)]
+mod tray_spy_merge_tests {
+    use super::*;
+    use crate::tray_spy::LiveTrayIcon;
+
+    #[test]
+    fn merges_live_tray_spy_icons_with_fallback_dedup_and_self_exclusion() {
+        let cache = Mutex::new(IconCache::new(64));
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+
+        let live = vec![
+            LiveTrayIcon {
+                stable_id: "hwnd:1001:1".to_string(),
+                window_handle: 1001,
+                uid: 1,
+                guid: None,
+                callback_message: 0x0401,
+                version: 4,
+                tooltip: "Discord".to_string(),
+                icon_handle: 77,
+                icon_native_px: 32,
+                icon_data_url: Some("data:image/png;base64,AAAA".to_string()),
+                is_visible: true,
+                owner_pid: 4001,
+                exe_path: r"C:\Apps\Discord\Discord.exe".to_string(),
+            },
+            LiveTrayIcon {
+                stable_id: "hwnd:1002:1".to_string(),
+                window_handle: 1002,
+                uid: 1,
+                guid: None,
+                callback_message: 0x0401,
+                version: 4,
+                tooltip: "Explorer".to_string(),
+                icon_handle: 88,
+                icon_native_px: 16,
+                icon_data_url: None,
+                is_visible: true,
+                owner_pid: 4002,
+                exe_path: r"C:\Windows\explorer.exe".to_string(),
+            },
+            LiveTrayIcon {
+                stable_id: "hwnd:1003:1".to_string(),
+                window_handle: 1003,
+                uid: 1,
+                guid: None,
+                callback_message: 0x0401,
+                version: 4,
+                tooltip: "PrismBar".to_string(),
+                icon_handle: 99,
+                icon_native_px: 16,
+                icon_data_url: None,
+                is_visible: true,
+                owner_pid: 9999,
+                exe_path: r"C:\Apps\PrismBar\prismbar.exe".to_string(),
+            },
+        ];
+
+        let fallback = vec![
+            TrayAppInfo {
+                id: "notify:discord".to_string(),
+                hwnd: Some(5555),
+                pid: 4001,
+                all_pids: vec![4001, 4005],
+                name: "Discord".to_string(),
+                exe_path: r"C:\Apps\Discord\Discord.exe".to_string(),
+                icon_key: None,
+                icon_data: None,
+                initial_tooltip: Some("Discord".to_string()),
+                tray_icon_id: None,
+            },
+            TrayAppInfo {
+                id: "notify:vpn".to_string(),
+                hwnd: Some(6666),
+                pid: 5001,
+                all_pids: vec![5001],
+                name: "Happ".to_string(),
+                exe_path: r"C:\Apps\Happ\happ.exe".to_string(),
+                icon_key: None,
+                icon_data: None,
+                initial_tooltip: Some("Happ".to_string()),
+                tray_icon_id: None,
+            },
+        ];
+
+        let merged = merge_live_tray_spy_items_into_cache(
+            live,
+            fallback,
+            9999,
+            &cache,
+            &mut sources,
+            &mut seen,
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].name, "Discord");
+        assert_eq!(merged[0].tray_icon_id.as_deref(), Some("hwnd:1001:1"));
+        assert_eq!(merged[0].all_pids, vec![4001, 4005]);
+        assert!(merged[0]
+            .icon_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("tray:live:")));
+        assert_eq!(merged[1].name, "Happ");
+        assert_eq!(merged[1].tray_icon_id, None);
+    }
 }
 
 /// Enumerates real Windows 11 tray apps with user ignore-list filtering and returns BOTH the
@@ -7177,6 +8444,7 @@ mod tests {
                 icon_key: Some("exe:tg".into()),
                 icon_data: None,
                 initial_tooltip: Some("Telegram".into()),
+                tray_icon_id: None,
             },
             TrayAppInfo {
                 id: r"c:\apps\steam\steam.exe".into(),
@@ -7188,6 +8456,7 @@ mod tests {
                 icon_key: Some("exe:st".into()),
                 icon_data: None,
                 initial_tooltip: Some("Steam".into()),
+                tray_icon_id: None,
             },
         ];
 
@@ -7867,5 +9136,98 @@ mod tests {
             None,
             false,
         ));
+        // Repositioned overflow places target icon directly under user cursor, clamped to monitor work area
+        assert_eq!(
+            compute_repositioned_overflow_origin((1100, 920), (48, 36), (220, 140), (0, 0, 1920, 1040)),
+            (1052, 884)
+        );
+        assert_eq!(
+            compute_repositioned_overflow_origin((10, 10), (48, 36), (220, 140), (0, 0, 1920, 1040)),
+            (0, 0)
+        );
+        // Chevron selector on Win11 Build 26200+ ru-RU / en-US: must match ONLY the real chevron
+        // and NEVER Volume/Clock/Network/Privacy/Input that share AutomationId == "SystemTrayIcon"!
+        assert!(is_tray_chevron_uia_element(
+            "показать скрытые значки",
+            "systemtray.normalbutton",
+            "systemtrayicon"
+        ));
+        assert!(is_tray_chevron_uia_element(
+            "show hidden icons",
+            "systemtray.normalbutton",
+            "systemtrayicon"
+        ));
+        assert!(is_tray_chevron_uia_element("", "systemtray.chevroniconview", ""));
+        assert!(is_tray_chevron_uia_element("", "", "showhiddeniconsbutton"));
+        assert!(!is_tray_chevron_uia_element(
+            "том: 80%",
+            "systemtray.omnibuttonright",
+            "systemtrayicon"
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "часы: 00:25",
+            "systemtray.omnibutton",
+            "systemtrayicon"
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "сеть: ethernet",
+            "systemtray.accentbutton",
+            "systemtrayicon"
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "конфиденциальность микрофона",
+            "systemtray.accenttext",
+            "systemtrayicon"
+        ));
+        assert!(!is_tray_chevron_uia_element(
+            "индикатор ввода в области уведомлений",
+            "systemtray.normalbutton",
+            "systemtrayicon"
+        ));
+        assert!(!is_tray_chevron_uia_element("telegram", "button", "notifyitemicon"));
+
+        // Built-in Win11 system tiles are rejected as third-party tray app icons
+        assert!(is_system_tray_builtin_control("SystemTray.OmniButton", "Часы"));
+        assert!(is_system_tray_builtin_control("SystemTray.OmniButtonRight", "Том"));
+        assert!(is_system_tray_builtin_control("SystemTray.AccentText", "Конфиденциальность"));
+        assert!(is_system_tray_builtin_control("SystemTray.NormalButton", "Показать скрытые значки"));
+        assert!(!is_system_tray_builtin_control("SystemTray.NormalButton", "Telegram"));
+
+        // Candidate accumulator requires >= 72, deduplicates same button across bridge/host, rejects ties
+        let mut acc_ok = TrayCandidateAccumulator::default();
+        acc_ok.record((100, 200), 62); // below threshold -> ignored
+        acc_ok.record((160, 200), 96);
+        acc_ok.record((162, 201), 96); // same physical icon via host root -> deduped
+        assert_eq!(acc_ok.finish(), Some(((160, 200), 96)));
+
+        let mut acc_tie = TrayCandidateAccumulator::default();
+        acc_tie.record((160, 200), 80);
+        acc_tie.record((220, 200), 80); // distinct second icon with identical top score -> ambiguous!
+        assert_eq!(acc_tie.finish(), None);
+
+        // Popup attribution (M1): reject pre-existing menus, unchanged foreground, and desktop focus
+        assert!(evaluate_tray_popup_transition(true, false, 100, 100, 10, 1, 20, false, ""));
+        assert!(evaluate_tray_popup_transition(false, true, 100, 100, 10, 1, 20, false, ""));
+        // Already-foreground target app with NO new menu/popup must NOT false-positive!
+        assert!(!evaluate_tray_popup_transition(false, false, 100, 100, 20, 1, 20, false, "Qt5QWindow"));
+        // Desktop taking foreground after overflow dismiss must NOT false-positive!
+        assert!(!evaluate_tray_popup_transition(false, false, 100, 200, 99, 1, 20, false, "WorkerW"));
+        assert!(!evaluate_tray_popup_transition(false, false, 100, 200, 99, 1, 20, false, "Progman"));
+        // New foreground window owned by target_pid OR new popup class succeeds
+        assert!(evaluate_tray_popup_transition(false, false, 100, 200, 20, 1, 20, false, "Chrome_WidgetWin_1"));
+        assert!(evaluate_tray_popup_transition(false, false, 100, 200, 55, 1, 20, false, "Qt6PopupMenu"));
+        // Own PrismBar window or tray/overflow never counts
+        assert!(!evaluate_tray_popup_transition(false, false, 100, 200, 1, 1, 20, false, "Chrome_WidgetWin_1"));
+        assert!(!evaluate_tray_popup_transition(false, false, 100, 200, 20, 1, 20, true, "Popup"));
+
+        // Reference-counted tray probe depth (M2): overlapping enter/exit preserves protection
+        assert!(!is_native_tray_probe_in_progress());
+        enter_native_tray_probe();
+        enter_native_tray_probe();
+        assert!(is_native_tray_probe_in_progress());
+        exit_native_tray_probe();
+        assert!(is_native_tray_probe_in_progress());
+        exit_native_tray_probe();
+        assert!(!is_native_tray_probe_in_progress());
     }
 }

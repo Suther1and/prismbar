@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 /// Minimum delay in milliseconds after a focus-loss or click-outside dismissal
@@ -61,10 +61,29 @@ pub const SHELL_WINDOW_LABELS: &[&str] = &[
     "clipboard",
 ];
 pub const DESKTOP_WINDOW_LABELS: &[&str] = &["explorer", "task_manager"];
+pub const SECONDARY_EXPLORER_WINDOW_LABELS: &[&str] = &[
+    "explorer-2",
+    "explorer-3",
+    "explorer-4",
+    "explorer-5",
+    "explorer-6",
+    "explorer-7",
+    "explorer-8",
+];
 pub const OVERLAY_WINDOW_LABELS: &[&str] = &["alttab", "osd", "clipboard"];
 
+pub fn is_explorer_window_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed == "explorer" || SECONDARY_EXPLORER_WINDOW_LABELS.contains(&trimmed)
+}
+
+pub fn is_secondary_explorer_window_label(label: &str) -> bool {
+    SECONDARY_EXPLORER_WINDOW_LABELS.contains(&label.trim())
+}
+
 pub fn is_desktop_window_label(label: &str) -> bool {
-    DESKTOP_WINDOW_LABELS.contains(&label.trim())
+    let trimmed = label.trim();
+    DESKTOP_WINDOW_LABELS.contains(&trimmed) || SECONDARY_EXPLORER_WINDOW_LABELS.contains(&trimmed)
 }
 
 pub fn is_overlay_window_label(label: &str) -> bool {
@@ -486,6 +505,9 @@ pub struct OsdSessionState {
     visible: bool,
     exiting: bool,
     current: Option<OsdPayload>,
+    /// Optional monotonic deadline (ms) after which a visible/exiting OSD session is considered
+    /// stale and must be force-hidden by the idle/fullscreen reconciler.
+    hide_deadline_ms: Option<u64>,
 }
 
 impl OsdSessionState {
@@ -510,7 +532,25 @@ impl OsdSessionState {
         self.visible = true;
         self.exiting = false;
         self.current = Some(payload.clone());
+        self.hide_deadline_ms = None;
         (payload, duration)
+    }
+
+    /// Records the latest monotonic timestamp (ms) by which this OSD generation must have
+    /// completed hiding (auto-hide duration + exit animation + safety margin).
+    pub fn set_hide_deadline_ms(&mut self, gen: u64, deadline_ms: u64) {
+        if self.gen == gen && (self.visible || self.exiting) {
+            self.hide_deadline_ms = Some(deadline_ms);
+        }
+    }
+
+    /// Returns `true` when an active/exiting OSD session has outlived its expected auto-hide
+    /// deadline (guarding against dropped main-thread callbacks or sleep/DWM stalls).
+    pub fn is_stale_at(&self, now_ms: u64) -> bool {
+        (self.visible || self.exiting)
+            && self
+                .hide_deadline_ms
+                .is_some_and(|deadline| now_ms >= deadline)
     }
 
     /// Updates a currently visible Media OSD capsule's thumbnail in place without bumping `gen`,
@@ -548,6 +588,7 @@ impl OsdSessionState {
             self.visible = false;
             self.exiting = false;
             self.current = None;
+            self.hide_deadline_ms = None;
             true
         } else {
             false
@@ -559,6 +600,7 @@ impl OsdSessionState {
         self.visible = false;
         self.exiting = false;
         self.current = None;
+        self.hide_deadline_ms = None;
         self.gen
     }
 
@@ -767,6 +809,19 @@ impl PixelRect {
             && self.right >= other.right
             && self.bottom >= other.bottom
     }
+
+    pub fn intersection(self, other: PixelRect) -> PixelRect {
+        let left = self.left.max(other.left);
+        let top = self.top.max(other.top);
+        let right = self.right.min(other.right).max(left);
+        let bottom = self.bottom.min(other.bottom).max(top);
+        PixelRect::new(left, top, right, bottom)
+    }
+
+    pub fn intersects(self, other: PixelRect) -> bool {
+        let inter = self.intersection(other);
+        inter.width() > 0 && inter.height() > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -799,6 +854,10 @@ pub struct ZOrderWindowCandidate {
     pub is_no_activate: bool,
     pub is_transparent: bool,
     pub is_cloaked: bool,
+    pub is_layered: bool,
+    pub is_no_redirection_bitmap: bool,
+    pub is_fully_transparent_alpha: bool,
+    pub has_owner: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -815,6 +874,33 @@ fn is_shell_desktop_class(class_name: &str) -> bool {
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "MultitaskingViewFrame"
+    )
+}
+
+/// System/IME/GPU/utility transparent overlay window classes that must never trigger fullscreen
+/// suppression on their own and must never occlude an underlying fullscreen/borderless game in
+/// Z-order scans.
+fn is_known_overlay_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_InputSwitchTopLevelWindow"
+            | "Shell_InputSwitchDismissOverlay"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Xaml_WindowedPopupClass"
+            | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "EdgeUiInputTopWndClass"
+            | "NativeHWNDHost"
+            | "DummyDWMListenerWindow"
+            | "MSCTFIME UI"
+            | "IME"
+            | "tooltips_class32"
+            | "SysShadow"
+            | "CEF-OSC-WIDGET"
+            | "RTSS"
+            | "GDI+ Hook Window Class"
+            | "TestBarDCompBackdrop"
     )
 }
 
@@ -925,12 +1011,51 @@ pub fn classify_fullscreen_for_monitor(
         return !fg.is_maximized || has_reserved_appbar;
     }
 
-    // Borderless games/engines that retain WS_CAPTION/WS_THICKFRAME while placing an un-maximized
-    // frame over the entire monitor (including the reserved AppBar strip).
-    !fg.is_maximized && has_reserved_appbar && fg.extended_rect == target_monitor
+    // Borderless games/engines that retain WS_CAPTION/WS_THICKFRAME while covering the entire
+    // monitor past the reserved AppBar strip (including maximized or slight-overscan borderless frames).
+    has_reserved_appbar && covers_target
 }
 
 const MIN_OCCLUDING_WINDOW_DIM_PX: i32 = 100;
+
+/// Returns `true` when a Z-order window candidate is a non-occluding overlay/utility surface
+/// (click-through `WS_EX_TRANSPARENT`, `WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`, 0-alpha layered,
+/// known system/HUD class, or frameless layered/DComp/owned utility widget like Wispr Flow Status
+/// or Screenshotter) that must neither fake fullscreen nor hide a real fullscreen game beneath it.
+fn is_non_occluding_overlay_candidate(cand: &ZOrderWindowCandidate) -> bool {
+    let w = &cand.window;
+    if !w.visible || cand.is_cloaked || w.is_own_process {
+        return true;
+    }
+    if is_shell_desktop_class(&w.class_name) || is_known_overlay_window_class(&w.class_name) {
+        return true;
+    }
+    if cand.is_tool_window
+        || cand.is_transparent
+        || cand.is_no_activate
+        || cand.is_fully_transparent_alpha
+    {
+        return true;
+    }
+    if w.extended_rect.width() <= 1 || w.extended_rect.height() <= 1 {
+        return true;
+    }
+
+    let has_caption = (w.style & WS_CAPTION_FLAG) == WS_CAPTION_FLAG;
+    let has_thickframe = (w.style & WS_THICKFRAME_FLAG) != 0;
+    // Frameless transparent/DComp/owned utility overlays (e.g. Electron `transparent: true` /
+    // `skipTaskbar: true` widgets such as Wispr Flow `Status` or Screenshotter overlays) lack both
+    // `WS_CAPTION` and `WS_THICKFRAME` and use layered, no-redirection-bitmap, or owned-window
+    // composition. Real borderless games/video players do not use these overlay styles.
+    if !has_caption
+        && !has_thickframe
+        && (cand.is_layered || cand.is_no_redirection_bitmap || cand.has_owner)
+    {
+        return true;
+    }
+
+    false
+}
 
 /// Per-monitor authoritative fullscreen classifier using BOTH foreground/notification state AND
 /// top-to-bottom Z-order windows on `target_monitor`.
@@ -960,27 +1085,17 @@ pub fn classify_fullscreen_for_monitor_zorder(
     }
 
     for cand in zorder_windows {
+        if is_non_occluding_overlay_candidate(cand) {
+            continue;
+        }
         let w = &cand.window;
-        if !w.visible || cand.is_cloaked || w.is_own_process {
-            continue;
-        }
-        if is_shell_desktop_class(&w.class_name) {
-            continue;
-        }
-        if cand.is_tool_window || cand.is_transparent {
-            continue;
-        }
-        if w.extended_rect.width() <= 1 || w.extended_rect.height() <= 1 {
+        let covers_target = w.extended_rect.covers(target_monitor);
+        let overlap = w.extended_rect.intersection(target_monitor);
+        if !covers_target && (overlap.width() <= 0 || overlap.height() <= 0) {
             continue;
         }
 
-        let on_target_monitor =
-            w.monitor_rect == target_monitor || w.extended_rect.covers(target_monitor);
-        if !on_target_monitor {
-            continue;
-        }
-
-        if !cand.is_no_activate
+        if covers_target
             && classify_fullscreen_for_monitor(
                 NotificationState::AcceptsNotifications,
                 Some(w),
@@ -991,15 +1106,15 @@ pub fn classify_fullscreen_for_monitor_zorder(
             return true;
         }
 
-        // A real non-topmost normal app window on `target_monitor` sitting above anything below it
-        // in Z-order occludes any underlying fullscreen video/game on that monitor.
-        // Topmost floating overlays/PiP/HUDs (`is_topmost`), non-activating popups (`is_no_activate`),
-        // and tiny helper windows (<100px) do NOT occlude fullscreen windows beneath them.
+        // A real non-topmost normal app window materially overlapping `target_monitor`
+        // (`>= 100x100px` intersection) sitting above anything below it in Z-order occludes any
+        // underlying fullscreen video/game on that monitor.
+        // Topmost floating overlays/PiP/HUDs (`is_topmost`), click-through/tool/noactivate/layered
+        // utility overlays, offscreen windows, and tiny helper windows (<100px overlap) do NOT
+        // occlude fullscreen windows beneath them.
         if !cand.is_topmost
-            && !cand.is_no_activate
-            && w.monitor_rect == target_monitor
-            && w.extended_rect.width() >= MIN_OCCLUDING_WINDOW_DIM_PX
-            && w.extended_rect.height() >= MIN_OCCLUDING_WINDOW_DIM_PX
+            && overlap.width() >= MIN_OCCLUDING_WINDOW_DIM_PX
+            && overlap.height() >= MIN_OCCLUDING_WINDOW_DIM_PX
         {
             return false;
         }
@@ -1116,6 +1231,8 @@ pub enum PendingHandoff {
         path: String,
         #[serde(rename = "selectFile", default, skip_serializing_if = "Option::is_none")]
         select_file: Option<String>,
+        #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     FocusProcess {
         pid: u32,
@@ -1270,7 +1387,7 @@ pub struct WindowCoordinator {
     start_anim_gen: u64,
     flyout_anim_gen: u64,
     start_target_monitor: Option<String>,
-    pending_handoffs: HashMap<String, PendingHandoff>,
+    pending_handoffs: HashMap<String, VecDeque<PendingHandoff>>,
     managed_windows: HashMap<String, ManagedWindowRecord>,
     hotkey_relay_dedup: HotkeyRelayDeduplicator,
 }
@@ -1351,6 +1468,21 @@ impl WindowCoordinator {
             always_on_top: entry.always_on_top,
             idle_suspended: entry.idle_suspended,
         })
+    }
+
+    pub fn remove_dynamic_shell_window(&mut self, label: &str) {
+        let norm = label.trim();
+        if is_secondary_explorer_window_label(norm) {
+            self.managed_windows.remove(norm);
+            self.pending_handoffs.remove(norm);
+        }
+    }
+
+    pub fn any_explorer_window_visible(&self) -> bool {
+        self.is_window_visible("explorer")
+            || SECONDARY_EXPLORER_WINDOW_LABELS
+                .iter()
+                .any(|&lbl| self.is_window_visible(lbl))
     }
 
     pub fn set_shell_window_maximized(
@@ -1464,21 +1596,53 @@ impl WindowCoordinator {
     pub fn visible_desktop_window_labels(&self) -> Vec<&'static str> {
         DESKTOP_WINDOW_LABELS
             .iter()
+            .chain(SECONDARY_EXPLORER_WINDOW_LABELS.iter())
             .copied()
             .filter(|lbl| self.is_window_visible(lbl))
             .collect()
     }
 
     pub fn queue_pending_handoff(&mut self, label: impl Into<String>, handoff: PendingHandoff) {
-        self.pending_handoffs.insert(label.into(), handoff);
+        const MAX_PENDING_HANDOFFS_PER_WINDOW: usize = 16;
+        let queue = self.pending_handoffs.entry(label.into()).or_default();
+        match &handoff {
+            PendingHandoff::OpenLocation { request_id, .. } => {
+                if let Some(req_id) = request_id.as_deref().filter(|s| !s.is_empty()) {
+                    if queue.iter().any(|existing| {
+                        matches!(
+                            existing,
+                            PendingHandoff::OpenLocation {
+                                request_id: Some(existing_id),
+                                ..
+                            } if existing_id == req_id
+                        )
+                    }) {
+                        return;
+                    }
+                }
+                while queue.len() >= MAX_PENDING_HANDOFFS_PER_WINDOW {
+                    queue.pop_front();
+                }
+                queue.push_back(handoff);
+            }
+            _ => {
+                queue.clear();
+                queue.push_back(handoff);
+            }
+        }
     }
 
     pub fn consume_pending_handoff(&mut self, label: &str) -> Option<PendingHandoff> {
-        self.pending_handoffs.remove(label)
+        let queue = self.pending_handoffs.get_mut(label)?;
+        let item = queue.pop_front();
+        if queue.is_empty() {
+            self.pending_handoffs.remove(label);
+        }
+        item
     }
 
     pub fn peek_pending_handoff(&self, label: &str) -> Option<&PendingHandoff> {
-        self.pending_handoffs.get(label)
+        self.pending_handoffs.get(label).and_then(|q| q.front())
     }
 
     pub fn reset_helper_relay_session(&mut self) {
@@ -1645,6 +1809,17 @@ impl WindowCoordinator {
 
     pub fn should_show_secondary_taskbar(&self) -> bool {
         !self.secondary_fullscreen || self.secondary_fullscreen_overlay_active
+    }
+
+    /// Returns `true` when topmost shell surfaces (such as OSD or dock) on the specified monitor
+    /// MUST stay hidden so they never break DWM Independent Flip / DirectFlip over a fullscreen
+    /// or borderless-fullscreen game.
+    pub fn is_monitor_fullscreen_suppressed(&self, is_primary: bool) -> bool {
+        if is_primary {
+            self.primary_fullscreen && !self.fullscreen_overlay_active
+        } else {
+            self.secondary_fullscreen && !self.secondary_fullscreen_overlay_active
+        }
     }
 
     /// Returns `true` only when `taskbar` bounds updates (`SetWindowPos`) may be applied.
@@ -4030,6 +4205,10 @@ mod tests {
                 is_no_activate: false,
                 is_transparent: false,
                 is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
             },
             ZOrderWindowCandidate {
                 window: fg_mon2.clone(),
@@ -4038,6 +4217,10 @@ mod tests {
                 is_no_activate: false,
                 is_transparent: false,
                 is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
             },
             ZOrderWindowCandidate {
                 window: video_mon1.clone(),
@@ -4046,6 +4229,10 @@ mod tests {
                 is_no_activate: false,
                 is_transparent: false,
                 is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
             },
         ];
 
@@ -4090,6 +4277,10 @@ mod tests {
                 is_no_activate: false,
                 is_transparent: false,
                 is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
             },
             ZOrderWindowCandidate {
                 window: video_mon1,
@@ -4098,6 +4289,10 @@ mod tests {
                 is_no_activate: false,
                 is_transparent: false,
                 is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
             },
         ];
         assert!(
@@ -4148,6 +4343,10 @@ mod tests {
                 is_no_activate: false,
                 is_transparent: false,
                 is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
             },
             ZOrderWindowCandidate {
                 window: video_mon2,
@@ -4156,6 +4355,10 @@ mod tests {
                 is_no_activate: false,
                 is_transparent: false,
                 is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
             },
         ];
 
@@ -4173,6 +4376,305 @@ mod tests {
             mon2,
             false,
         ));
+    }
+
+    #[test]
+    fn zorder_ignores_transparent_tool_noactivate_layered_and_offscreen_overlays_above_borderless_game() {
+        let mon1 = PixelRect::new(0, 0, 3840, 1600);
+        let work1 = PixelRect::new(0, 0, 3840, 1533);
+        let mon2 = PixelRect::new(3840, 0, 5760, 1080);
+
+        let fg_mon2 = DetailedForegroundWindow {
+            visible: true,
+            is_own_process: false,
+            is_maximized: true,
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            style: WS_CAPTION_FLAG | WS_THICKFRAME_FLAG,
+            window_rect: mon2,
+            extended_rect: mon2,
+            monitor_rect: mon2,
+            work_area_rect: mon2,
+        };
+        let overwatch_borderless = DetailedForegroundWindow {
+            visible: true,
+            is_own_process: false,
+            is_maximized: false,
+            class_name: "TankWindowClass".to_string(),
+            style: 0x1600_0000, // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+            window_rect: mon1,
+            extended_rect: mon1,
+            monitor_rect: mon1,
+            work_area_rect: work1,
+        };
+
+        // 1. Click-through WS_EX_TRANSPARENT overlay (e.g. Screenshotter) above game
+        let clickthrough_overlay = ZOrderWindowCandidate {
+            window: DetailedForegroundWindow {
+                visible: true,
+                is_own_process: false,
+                is_maximized: false,
+                class_name: "ScreenshotterOverlay".into(),
+                style: 0,
+                window_rect: mon1,
+                extended_rect: mon1,
+                monitor_rect: mon1,
+                work_area_rect: work1,
+            },
+            is_topmost: false,
+            is_tool_window: false,
+            is_no_activate: false,
+            is_transparent: true,
+            is_cloaked: false,
+            is_layered: true,
+            is_no_redirection_bitmap: false,
+            is_fully_transparent_alpha: false,
+            has_owner: false,
+        };
+
+        // 2. Non-topmost frameless Electron layered/owned Status widget (Wispr Flow `Status`)
+        let wispr_status_overlay = ZOrderWindowCandidate {
+            window: DetailedForegroundWindow {
+                visible: true,
+                is_own_process: false,
+                is_maximized: false,
+                class_name: "Chrome_WidgetWin_1".into(),
+                style: 0x1600_0000, // frameless popup, no WS_CAPTION/WS_THICKFRAME
+                window_rect: PixelRect::new(1720, 1420, 2120, 1540),
+                extended_rect: PixelRect::new(1720, 1420, 2120, 1540),
+                monitor_rect: mon1,
+                work_area_rect: work1,
+            },
+            is_topmost: false,
+            is_tool_window: false,
+            is_no_activate: false,
+            is_transparent: false,
+            is_cloaked: false,
+            is_layered: true,
+            is_no_redirection_bitmap: false,
+            is_fully_transparent_alpha: false,
+            has_owner: true,
+        };
+
+        // 3. Toolwindow + NoActivate overlay above game
+        let tool_noactivate_overlay = ZOrderWindowCandidate {
+            window: DetailedForegroundWindow {
+                visible: true,
+                is_own_process: false,
+                is_maximized: false,
+                class_name: "UtilityOverlay".into(),
+                style: WS_CAPTION_FLAG,
+                window_rect: PixelRect::new(100, 100, 600, 400),
+                extended_rect: PixelRect::new(100, 100, 600, 400),
+                monitor_rect: mon1,
+                work_area_rect: work1,
+            },
+            is_topmost: false,
+            is_tool_window: true,
+            is_no_activate: true,
+            is_transparent: false,
+            is_cloaked: false,
+            is_layered: false,
+            is_no_redirection_bitmap: false,
+            is_fully_transparent_alpha: false,
+            has_owner: false,
+        };
+
+        // 4. Offscreen hidden-by-coords window assigned to mon1 by MONITOR_DEFAULTTONEAREST
+        let offscreen_helper = ZOrderWindowCandidate {
+            window: DetailedForegroundWindow {
+                visible: true,
+                is_own_process: false,
+                is_maximized: false,
+                class_name: "Chrome_WidgetWin_1".into(),
+                style: WS_CAPTION_FLAG | WS_THICKFRAME_FLAG,
+                window_rect: PixelRect::new(-32000, -32000, -31400, -31600),
+                extended_rect: PixelRect::new(-32000, -32000, -31400, -31600),
+                monitor_rect: mon1,
+                work_area_rect: work1,
+            },
+            is_topmost: false,
+            is_tool_window: false,
+            is_no_activate: false,
+            is_transparent: false,
+            is_cloaked: false,
+            is_layered: false,
+            is_no_redirection_bitmap: false,
+            is_fully_transparent_alpha: false,
+            has_owner: false,
+        };
+
+        // 5. Known NVIDIA/system overlay class above game
+        let nvidia_overlay = ZOrderWindowCandidate {
+            window: DetailedForegroundWindow {
+                visible: true,
+                is_own_process: false,
+                is_maximized: false,
+                class_name: "CEF-OSC-WIDGET".into(),
+                style: WS_CAPTION_FLAG | WS_THICKFRAME_FLAG,
+                window_rect: mon1,
+                extended_rect: mon1,
+                monitor_rect: mon1,
+                work_area_rect: work1,
+            },
+            is_topmost: false,
+            is_tool_window: false,
+            is_no_activate: false,
+            is_transparent: false,
+            is_cloaked: false,
+            is_layered: false,
+            is_no_redirection_bitmap: false,
+            is_fully_transparent_alpha: false,
+            has_owner: false,
+        };
+
+        // 6. Fully transparent (LWA_ALPHA == 0) overlay above game
+        let zero_alpha_overlay = ZOrderWindowCandidate {
+            window: DetailedForegroundWindow {
+                visible: true,
+                is_own_process: false,
+                is_maximized: false,
+                class_name: "HiddenOverlay".into(),
+                style: WS_CAPTION_FLAG | WS_THICKFRAME_FLAG,
+                window_rect: PixelRect::new(200, 200, 900, 700),
+                extended_rect: PixelRect::new(200, 200, 900, 700),
+                monitor_rect: mon1,
+                work_area_rect: work1,
+            },
+            is_topmost: false,
+            is_tool_window: false,
+            is_no_activate: false,
+            is_transparent: false,
+            is_cloaked: false,
+            is_layered: true,
+            is_no_redirection_bitmap: false,
+            is_fully_transparent_alpha: true,
+            has_owner: false,
+        };
+
+        // None of those overlays may fake fullscreen on an empty desktop (without the game)
+        let overlays_only = vec![
+            clickthrough_overlay.clone(),
+            wispr_status_overlay.clone(),
+            tool_noactivate_overlay.clone(),
+            offscreen_helper.clone(),
+            nvidia_overlay.clone(),
+            zero_alpha_overlay.clone(),
+            ZOrderWindowCandidate {
+                window: fg_mon2.clone(),
+                is_topmost: false,
+                is_tool_window: false,
+                is_no_activate: false,
+                is_transparent: false,
+                is_cloaked: false,
+                is_layered: false,
+                is_no_redirection_bitmap: false,
+                is_fully_transparent_alpha: false,
+                has_owner: false,
+            },
+        ];
+        assert!(
+            !classify_fullscreen_for_monitor_zorder(
+                NotificationState::AcceptsNotifications,
+                Some(&fg_mon2),
+                &overlays_only,
+                mon1,
+                true,
+            ),
+            "Transparent/tool/layered/system overlays alone must NEVER trigger false fullscreen"
+        );
+
+        // With Overwatch Borderless Fullscreen underneath ALL of those overlays on DISPLAY1,
+        // even while focus is on DISPLAY2, DISPLAY1 MUST be classified as fullscreen and DISPLAY2 MUST NOT!
+        let mut with_game = overlays_only;
+        with_game.push(ZOrderWindowCandidate {
+            window: overwatch_borderless,
+            is_topmost: false,
+            is_tool_window: false,
+            is_no_activate: false,
+            is_transparent: false,
+            is_cloaked: false,
+            is_layered: false,
+            is_no_redirection_bitmap: false,
+            is_fully_transparent_alpha: false,
+            has_owner: false,
+        });
+        assert!(
+            classify_fullscreen_for_monitor_zorder(
+                NotificationState::AcceptsNotifications,
+                Some(&fg_mon2),
+                &with_game,
+                mon1,
+                true,
+            ),
+            "Borderless game on DISPLAY1 must remain suppressed beneath transparent/tool/layered overlays when focus is on DISPLAY2"
+        );
+        assert!(
+            !classify_fullscreen_for_monitor_zorder(
+                NotificationState::AcceptsNotifications,
+                Some(&fg_mon2),
+                &with_game,
+                mon2,
+                false,
+            ),
+            "Non-gaming DISPLAY2 must stay visible and un-suppressed"
+        );
+
+        // As soon as the game is minimized/closed (removed from visible Z-order), DISPLAY1 immediately restores
+        with_game.pop();
+        assert!(
+            !classify_fullscreen_for_monitor_zorder(
+                NotificationState::AcceptsNotifications,
+                Some(&fg_mon2),
+                &with_game,
+                mon1,
+                true,
+            ),
+            "DISPLAY1 must restore immediately once the game closes or minimizes"
+        );
+    }
+
+    #[test]
+    fn osd_session_deadline_and_monitor_fullscreen_suppression_invariants() {
+        let mut sess = OsdSessionState::new();
+        assert!(!sess.is_stale_at(10_000));
+
+        let (shown, dur) = sess.show(OsdPayload {
+            gen: 0,
+            category: OsdCategory::Volume,
+            level: Some(50),
+            muted: false,
+            label: "Громкость".into(),
+            value: None,
+            active: None,
+            lock_key: None,
+            thumbnail: None,
+            source: None,
+            position: OsdPosition::TopCenter,
+        });
+        sess.set_hide_deadline_ms(shown.gen, 1000 + dur + 500);
+        assert!(!sess.is_stale_at(1000 + dur + 499));
+        assert!(sess.is_stale_at(1000 + dur + 500));
+
+        // Stale gen deadline update is ignored; completing hide clears deadline
+        sess.set_hide_deadline_ms(shown.gen + 99, 50);
+        assert!(!sess.is_stale_at(100));
+        assert!(sess.complete_hide_if_gen(shown.gen));
+        assert!(!sess.is_stale_at(99_999));
+
+        // Monitor fullscreen suppression tracks primary and secondary independently
+        let mut coord = WindowCoordinator::new();
+        assert!(!coord.is_monitor_fullscreen_suppressed(true));
+        assert!(!coord.is_monitor_fullscreen_suppressed(false));
+
+        let _ = coord.set_monitor_fullscreen(true, false, 100);
+        assert!(coord.is_monitor_fullscreen_suppressed(true));
+        assert!(!coord.is_monitor_fullscreen_suppressed(false));
+
+        // Opening Start over primary fullscreen temporarily lifts suppression on primary only
+        let _ = coord.request_toggle_start_on_monitor(Some(true), Some("primary".into()), 200);
+        assert!(!coord.is_monitor_fullscreen_suppressed(true));
+        let _ = coord.request_toggle_start(Some(false), 300);
+        assert!(coord.is_monitor_fullscreen_suppressed(true));
     }
 
     #[test]
@@ -4321,6 +4823,24 @@ mod tests {
         };
         coord.queue_pending_handoff("task_manager", lock_handoff.clone());
         assert_eq!(coord.consume_pending_handoff("task_manager"), Some(lock_handoff));
+
+        // Multiple OpenLocation handoffs queue FIFO without overwriting each other
+        let h1 = PendingHandoff::OpenLocation {
+            path: r"C:\Users\loki2\Downloads".to_string(),
+            select_file: Some(r"C:\Users\loki2\Downloads\a.zip".to_string()),
+            request_id: Some("intercept-1".to_string()),
+        };
+        let h2 = PendingHandoff::OpenLocation {
+            path: r"C:\Users\loki2\Desktop".to_string(),
+            select_file: None,
+            request_id: Some("intercept-2".to_string()),
+        };
+        coord.queue_pending_handoff("explorer", h1.clone());
+        coord.queue_pending_handoff("explorer", h1.clone()); // duplicate requestId ignored
+        coord.queue_pending_handoff("explorer", h2.clone());
+        assert_eq!(coord.consume_pending_handoff("explorer"), Some(h1));
+        assert_eq!(coord.consume_pending_handoff("explorer"), Some(h2));
+        assert_eq!(coord.consume_pending_handoff("explorer"), None);
     }
 
     #[test]
@@ -4493,6 +5013,7 @@ mod tests {
         let open_loc = PendingHandoff::OpenLocation {
             path: r"C:\Work".to_string(),
             select_file: Some("report.pdf".to_string()),
+            request_id: None,
         };
         let open_loc_json = serde_json::to_value(&open_loc).unwrap();
         assert_eq!(open_loc_json["kind"], "open_location");

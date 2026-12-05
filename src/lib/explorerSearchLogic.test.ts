@@ -8,6 +8,7 @@ import {
   createMillerTrail,
   DEFAULT_EXPLORER_FILTER,
   doesWatcherEventAffectPath,
+  findTypeAheadMatchIndex,
   formatRelativeSubpath,
   getMillerDeepestDir,
   hasActiveFilters,
@@ -263,15 +264,15 @@ describe('Obsidian Explorer search, filters, Miller Columns & watcher logic (Sto
         onCopyText: () => {},
         onComputeFolderSize: () => {},
         onCancelFolderSize: () => {},
-        onOpenEntry: () => {},
         onClose: () => {},
       }),
     );
     expect(inspectorHtml).not.toMatch(emojiRe);
-    expect(inspectorHtml).toContain('Инспектор');
+    expect(inspectorHtml).not.toContain('Инспектор');
     expect(inspectorHtml).toContain('SHA-256');
     expect(inspectorHtml).toContain('theme.json');
     expect(inspectorHtml).toContain(sha.hash);
+    expect(inspectorHtml).not.toContain('Открыть');
     expect(inspectorHtml).not.toContain('Быстрый просмотр');
     expect(inspectorHtml).not.toContain('Кто держит файл?');
 
@@ -353,7 +354,6 @@ describe('Obsidian Explorer search, filters, Miller Columns & watcher logic (Sto
         onCopyText: () => {},
         onComputeFolderSize: () => {},
         onCancelFolderSize: () => {},
-        onOpenEntry: () => {},
       }),
     );
     expect(staleGuardedHtml).toContain('file_explorer.rs');
@@ -409,5 +409,31 @@ describe('Obsidian Explorer search, filters, Miller Columns & watcher logic (Sto
       }),
     );
     expect(truncMillerHtml).toContain('&gt; 2 КБ');
+  });
+
+  it('jumps to matching entries with Windows-style in-folder type-ahead & repeated-key cycling', () => {
+    const mockEntries = getMockDirectoryListing(MOCK_DEFAULT_PATH).entries;
+    const names = mockEntries.map((e) => e.name);
+    const themeIdx = names.indexOf('theme.json');
+    expect(themeIdx).toBeGreaterThanOrEqual(0);
+
+    // Multi-char prefix jump
+    expect(findTypeAheadMatchIndex(mockEntries, 'th', -1, false)).toBe(themeIdx);
+
+    // Repeated single-char cycling across entries starting with the same letter
+    const sIndices = mockEntries
+      .map((e, i) => (e.name.toLowerCase().startsWith('s') ? i : -1))
+      .filter((i) => i >= 0);
+    if (sIndices.length >= 2) {
+      const first = findTypeAheadMatchIndex(mockEntries, 's', -1, false);
+      expect(first).toBe(sIndices[0]);
+      const second = findTypeAheadMatchIndex(mockEntries, 's', first, true);
+      expect(second).toBe(sIndices[1]);
+    }
+
+    // Substring fallback for multi-char queries when no prefix matches
+    const subIdx = findTypeAheadMatchIndex(mockEntries, 'json', -1, false);
+    expect(subIdx).toBeGreaterThanOrEqual(0);
+    expect(mockEntries[subIdx].name.toLowerCase()).toContain('json');
   });
 });

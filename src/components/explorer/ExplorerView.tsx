@@ -12,6 +12,7 @@ import {
   canGoForward,
   computeScrollTopForGridIndex,
   computeScrollTopForListIndex,
+  computeVisibleBreadcrumbStartIndex,
   computeVirtualGridRange,
   computeVirtualListRange,
   defaultSortDirForField,
@@ -33,19 +34,26 @@ import {
 } from '../../lib/fileExplorerLogic';
 import {
   activateTab,
+  addTagDef,
   applyOpenLocationHandoff,
   applySelectionClick,
   areExplorerColWidthsEqual,
   buildExplorerListGridTemplate,
   buildTagCountsMap,
+  closeOtherTabs,
   closeTab,
+  closeTabsToLeft,
+  closeTabsToRight,
   computeGridRowHeightForTileSize,
   computeMockFolderSize,
   computeMockSha256,
   cycleActiveTab,
   DEFAULT_EXPLORER_COL_WIDTHS,
+  deleteTagDef,
   deriveTabLabel,
   dismissVisitedFolder,
+  duplicateTab,
+  evaluateExplorerHandoffTx,
   getActiveTab,
   getMockDirectoryListing,
   getMockItemInspectorDetails,
@@ -118,6 +126,7 @@ import {
   unpinFavorite,
   updateFavoriteStyle,
   updateTabInPane,
+  updateTagDef,
   VIRTUAL_NEWTAB_URI,
   VIRTUAL_NETWORK_URI,
   VIRTUAL_RECENT_URI,
@@ -125,8 +134,10 @@ import {
   type ExplorerListDividerKey,
   type ExplorerListColumnWidths,
   type ExplorerPaneId,
+  type ExplorerTabDisplay,
   type ExplorerTabState,
   type ExplorerWorkspaceState,
+  type PendingExplorerHandoffTx,
   type PinFavoriteItemInput,
   type VisitedFolderEntry,
 } from '../../lib/explorerSessionLogic';
@@ -137,6 +148,7 @@ import {
   createMillerTrail,
   DEFAULT_EXPLORER_FILTER,
   doesWatcherEventAffectPath,
+  findTypeAheadMatchIndex,
   getMillerDeepestDir,
   hasActiveFilters,
   isPathWithinDir,
@@ -165,8 +177,10 @@ import {
 import { getQuickLookPosition, stepQuickLookNeighbor } from '../../lib/quickLookLogic';
 import { formatIpcError } from '../../lib/flyoutLogic';
 import {
+  ackExplorerHandoff,
   consumePendingHandoff,
   ejectDrive,
+  emptyRecycleBin,
   explorerCancelFolderSizes,
   explorerCancelSearch,
   explorerComputeFolderSizes,
@@ -215,8 +229,10 @@ import {
   listTaggedEntries,
   LruIconCache,
   minimizeShellWindow,
+  mutateExplorerSharedState,
   onEvent,
   openExternalUrl,
+  openNewExplorerWindow,
   openStyleStudio,
   openTerminalAt,
   quicklookClose,
@@ -230,7 +246,9 @@ import {
   type ExplorerFsChangedEvent,
   type ExplorerSearchBatchEvent,
   type ExplorerSearchMatch,
+  type ExplorerSharedMutation,
   type ExplorerTagDef,
+  type ExplorerWindowLabel,
   type FolderSizeUpdate,
   type ItemInspectorDetails,
   type ItemPropertiesDetails,
@@ -248,9 +266,9 @@ import {
 } from '../../lib/ipc';
 import { RESIZE_HANDLES, shouldApplyWindowVisibility } from '../../lib/shellHostLogic';
 import { useAnimatedPresence, useRetainedValue } from '../../lib/useAnimatedPresence';
-import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
 import { UnifiedContextMenu, type UnifiedContextEntry } from '../UnifiedContextMenu';
 import {
+  ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -280,9 +298,11 @@ import {
   defaultFavoriteIconForKind,
   FAVORITE_COLOR_SWATCHES,
   FAVORITE_ICON_OPTIONS,
+  formatGridExtensionBadge,
   renderExplorerTabIcon,
   renderFavoriteIcon,
   renderFileCategoryIcon,
+  resolveFileIconKind,
 } from './explorerIcons';
 import { BatchRenameModal } from './BatchRenameModal';
 import { ExplorerContextMenu } from './ExplorerContextMenu';
@@ -307,20 +327,60 @@ const SESSION_SAVE_DEBOUNCE_MS = 350;
 const DRAG_THRESHOLD_PX = 5;
 const SUBSEARCH_DEBOUNCE_MS = 140;
 
-const VIEW_MODE_OPTIONS: ReadonlyArray<SegmentedOption<ExplorerStandaloneViewMode>> = [
-  { value: 'list', label: 'Список', title: 'Табличный список' },
-  { value: 'grid', label: 'Сетка', title: 'Сетка эскизов (Ctrl+Колесо — масштаб)' },
-  { value: 'columns', label: 'Колонки', title: 'Колонки Miller Columns' },
-];
+const VIEW_MODE_META: Record<
+  ExplorerStandaloneViewMode,
+  { label: string; hint: string; title: string }
+> = {
+  list: { label: 'Список', hint: 'Ctrl+1', title: 'Вид: Список (Ctrl+1)' },
+  grid: { label: 'Сетка', hint: 'Ctrl+2', title: 'Вид: Сетка (Ctrl+2)' },
+  columns: { label: 'Колонки', hint: 'Ctrl+3', title: 'Вид: Колонки (Ctrl+3)' },
+};
+
+const ListViewGlyph: React.FC = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+    <line x1="8" y1="6" x2="20" y2="6" />
+    <line x1="8" y1="12" x2="20" y2="12" />
+    <line x1="8" y1="18" x2="20" y2="18" />
+    <circle cx="4.5" cy="6" r="1" fill="currentColor" stroke="none" />
+    <circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none" />
+    <circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+const GridViewGlyph: React.FC = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3.5" y="3.5" width="7" height="7" rx="1.5" />
+    <rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
+    <rect x="3.5" y="13.5" width="7" height="7" rx="1.5" />
+    <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
+  </svg>
+);
+
+const ColumnsViewGlyph: React.FC = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <line x1="9" y1="4" x2="9" y2="20" />
+    <line x1="15" y1="4" x2="15" y2="20" />
+  </svg>
+);
+
+function renderViewModeGlyph(mode: ExplorerStandaloneViewMode): React.ReactNode {
+  if (mode === 'grid') return <GridViewGlyph />;
+  if (mode === 'columns') return <ColumnsViewGlyph />;
+  return <ListViewGlyph />;
+}
 
 interface TabListingRecord {
   listing: DirectoryListing | null;
   loading: boolean;
   error: string | null;
+  fetchSeq?: number;
 }
 
 interface CrumbDropdownState {
+  kind: 'subfolders' | 'ancestors';
   segmentPath: string;
+  activeChildPath?: string;
   anchorLeft: number;
   anchorTop: number;
   loading: boolean;
@@ -657,6 +717,59 @@ interface SubfolderSearchBannerState {
   error: string | null;
 }
 
+interface ClosingTabGhost {
+  id: string;
+  pane: ExplorerPaneId;
+  index: number;
+  display: ExplorerTabDisplay;
+}
+
+type TabStripRenderSlot =
+  | { kind: 'live'; tab: ExplorerTabState }
+  | { kind: 'ghost'; ghost: ClosingTabGhost };
+
+function interleaveTabGhosts(
+  tabs: readonly ExplorerTabState[],
+  ghosts: readonly ClosingTabGhost[],
+): TabStripRenderSlot[] {
+  if (ghosts.length === 0) {
+    return tabs.map((tab) => ({ kind: 'live', tab }));
+  }
+  const liveIds = new Set(tabs.map((t) => t.id));
+  const sortedGhosts = [...ghosts]
+    .filter((g) => !liveIds.has(g.id))
+    .sort((a, b) => a.index - b.index);
+  if (sortedGhosts.length === 0) {
+    return tabs.map((tab) => ({ kind: 'live', tab }));
+  }
+  const slots: TabStripRenderSlot[] = [];
+  let gi = 0;
+  for (let i = 0; i <= tabs.length; i += 1) {
+    while (gi < sortedGhosts.length && sortedGhosts[gi].index <= i) {
+      slots.push({ kind: 'ghost', ghost: sortedGhosts[gi] });
+      gi += 1;
+    }
+    if (i < tabs.length) {
+      slots.push({ kind: 'live', tab: tabs[i] });
+    }
+  }
+  while (gi < sortedGhosts.length) {
+    slots.push({ kind: 'ghost', ghost: sortedGhosts[gi] });
+    gi += 1;
+  }
+  return slots;
+}
+
+function isExplorerMotionDisabled(): boolean {
+  if (typeof document !== 'undefined' && document.documentElement.dataset.motion === 'none') {
+    return true;
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+  return false;
+}
+
 interface ExplorerPaneSurfaceProps {
   paneId: ExplorerPaneId;
   isDual: boolean;
@@ -679,12 +792,16 @@ interface ExplorerPaneSurfaceProps {
   showFolderSizes: boolean;
   pendingScrollTarget: { tabId: string; path: string; seq: number } | null;
   tabDrag: TabDragState | null;
+  closingTabGhosts: readonly ClosingTabGhost[];
+  viewModeTransitionTick: number;
   onActivatePane: (pane: ExplorerPaneId) => void;
   onActivateTab: (pane: ExplorerPaneId, tabId: string) => void;
   onCloseTab: (pane: ExplorerPaneId, tabId: string) => void;
   onNewTab: (pane: ExplorerPaneId) => void;
   onTabPointerDown: (pane: ExplorerPaneId, tabId: string, e: React.PointerEvent<HTMLButtonElement>) => void;
+  onTabContextMenu: (pane: ExplorerPaneId, tab: ExplorerTabState, e: React.MouseEvent<HTMLButtonElement>) => void;
   onSelectEntry: (pane: ExplorerPaneId, tabId: string, entry: FileEntry, e: React.MouseEvent) => void;
+  onClearSelection: (pane: ExplorerPaneId, tabId: string) => void;
   onOpenEntry: (pane: ExplorerPaneId, tabId: string, entry: FileEntry) => void;
   onMiddleOpenFolder: (pane: ExplorerPaneId, entry: FileEntry) => void;
   onSortColumn: (pane: ExplorerPaneId, tabId: string, field: ExplorerSortBy) => void;
@@ -776,12 +893,16 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   showFolderSizes,
   pendingScrollTarget,
   tabDrag,
+  closingTabGhosts,
+  viewModeTransitionTick,
   onActivatePane,
   onActivateTab,
   onCloseTab,
   onNewTab,
   onTabPointerDown,
+  onTabContextMenu,
   onSelectEntry,
+  onClearSelection,
   onOpenEntry,
   onMiddleOpenFolder,
   onSortColumn,
@@ -1140,7 +1261,37 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                 }
               }}
             >
-              {paneTabs.map((tab) => {
+              {interleaveTabGhosts(paneTabs, closingTabGhosts).map((slot) => {
+                if (slot.kind === 'ghost') {
+                  const { ghost } = slot;
+                  return (
+                    <div
+                      key={ghost.id}
+                      className="exp-tab-wrap is-closing"
+                      aria-hidden="true"
+                    >
+                      <div
+                        className={`exp-tab${ghost.display.tagColor ? ' has-tag-color' : ''}`}
+                        style={
+                          ghost.display.tagColor
+                            ? ({ '--exp-tab-tag': ghost.display.tagColor } as React.CSSProperties)
+                            : undefined
+                        }
+                      >
+                        <span className="exp-tab-icon" aria-hidden="true">
+                          {renderExplorerTabIcon(
+                            ghost.display.iconKind,
+                            'ic13',
+                            ghost.display.tagColor,
+                            ghost.display.customIconId,
+                          )}
+                        </span>
+                        <span className="exp-tab-title">{ghost.display.label}</span>
+                      </div>
+                    </div>
+                  );
+                }
+                const tab = slot.tab;
                 const isTabActive = tab.id === activeTab.id;
                 const display = resolveExplorerTabDisplay({
                   path: tab.path,
@@ -1196,6 +1347,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                         }
                       }}
                       onPointerDown={(e) => onTabPointerDown(paneId, tab.id, e)}
+                      onContextMenu={(e) => onTabContextMenu(paneId, tab, e)}
                     >
                       <span className="exp-tab-icon" aria-hidden="true">
                         {renderExplorerTabIcon(
@@ -1401,6 +1553,17 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
           onScrollChange(paneId, activeTab.id, top);
         }}
         onContextMenu={(e) => onCanvasContextMenu(paneId, activeTab.id, activeTab.path, e)}
+        onClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (
+            target?.closest(
+              '[data-entry-path], button, input, a, [role="columnheader"], .exp-state-box',
+            )
+          ) {
+            return;
+          }
+          onClearSelection(paneId, activeTab.id);
+        }}
         onWheel={handleWheel}
         style={{ '--exp-row-h': `${rowHeight}px` } as React.CSSProperties}
       >
@@ -1510,7 +1673,12 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
             </div>
           )
         ) : effectiveRenderMode === 'list' ? (
-          <div className="exp-list-surface" role="grid" aria-label="Список файлов">
+          <div
+            key={viewModeTransitionTick > 0 ? `list-${viewModeTransitionTick}` : 'list'}
+            className={`exp-list-surface${viewModeTransitionTick > 0 ? ' exp-view-transition-surface' : ''}`}
+            role="grid"
+            aria-label="Список файлов"
+          >
             {listRange.topSpacerPx > 0 && (
               <div style={{ height: `${listRange.topSpacerPx}px` }} aria-hidden="true" />
             )}
@@ -1595,7 +1763,12 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                         }
                         aria-hidden="true"
                       >
-                        {renderFileCategoryIcon(entry.category, entry.isDir, 'ic16')}
+                        {renderFileCategoryIcon(
+                          entry.category,
+                          entry.isDir,
+                          'ic16',
+                          entry.extension || entry.name,
+                        )}
                       </span>
                     )}
                     {isRenaming ? (
@@ -1650,7 +1823,12 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
             )}
           </div>
         ) : (
-          <div className="exp-grid-surface" role="grid" aria-label="Сетка файлов">
+          <div
+            key={viewModeTransitionTick > 0 ? `grid-${viewModeTransitionTick}` : 'grid'}
+            className={`exp-grid-surface${viewModeTransitionTick > 0 ? ' exp-view-transition-surface' : ''}`}
+            role="grid"
+            aria-label="Сетка файлов"
+          >
             {gridRange.topSpacerPx > 0 && (
               <div style={{ height: `${gridRange.topSpacerPx}px` }} aria-hidden="true" />
             )}
@@ -1661,7 +1839,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                 gridAutoRows: `${gridRowHeight - GRID_CELL_GAP}px`,
               }}
             >
-              {visibleEntries.map((entry) => {
+              {visibleEntries.map((entry, tileIdx) => {
                 const entryKey = normalizeLocationKey(entry.path);
                 const isSelected = selectedSet.has(entry.path);
                 const isCut = cutPathSet.has(entryKey);
@@ -1696,6 +1874,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                     data-entry-path={entry.path}
                     data-drop-folder-path={entry.isDir ? entry.path : undefined}
                     className={`exp-tile${isSelected ? ' is-selected' : ''}${entry.isHidden ? ' is-hidden-entry' : ''}${isCut ? ' is-cut' : ''}${isRenaming ? ' is-renaming' : ''}${isFolderDropTarget ? ' is-drop-target' : ''}`}
+                    style={{ '--tile-idx': tileIdx } as React.CSSProperties}
                     title={relSubpath ? `${entry.name} (${relSubpath})` : entry.name}
                     onMouseEnter={() => {
                       if (!isRenaming) onEntryHoverChange(entry);
@@ -1749,7 +1928,35 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                       ) : isThumbPending ? (
                         <div className="exp-thumb-pending is-grid" aria-hidden="true" />
                       ) : (
-                        renderFileCategoryIcon(entry.category, entry.isDir, 'ic24')
+                        <>
+                          {renderFileCategoryIcon(
+                            entry.category,
+                            entry.isDir,
+                            'ic24',
+                            entry.extension || entry.name,
+                          )}
+                          {(() => {
+                            const badge = formatGridExtensionBadge(
+                              entry.extension || entry.name,
+                              entry.isDir,
+                            );
+                            if (!badge) return null;
+                            const kind = resolveFileIconKind(
+                              entry.category,
+                              entry.isDir,
+                              entry.extension || entry.name,
+                            );
+                            return (
+                              <span
+                                className="exp-tile-ext-badge"
+                                data-file-kind={kind}
+                                aria-hidden="true"
+                              >
+                                {badge}
+                              </span>
+                            );
+                          })()}
+                        </>
                       )}
                     </div>
                     {isRenaming ? (
@@ -1884,13 +2091,23 @@ export const ExplorerView: React.FC = () => {
     }
     return ws;
   });
+  const windowLabel = useMemo<ExplorerWindowLabel>(() => {
+    if (!tauriEnv) return 'explorer';
+    try {
+      const raw = getCurrentWebviewWindow().label || 'explorer';
+      return (raw === 'explorer' || /^explorer-\d+$/.test(raw) ? raw : 'explorer') as ExplorerWindowLabel;
+    } catch {
+      return 'explorer';
+    }
+  }, [tauriEnv]);
+  const isSecondaryWindow = windowLabel !== 'explorer';
   const [hydrated, setHydrated] = useState(!tauriEnv);
   const [winState, setWinState] = useState<ShellWindowState>({
-    label: 'explorer',
-    visible: !tauriEnv,
+    label: windowLabel,
+    visible: !tauriEnv || isSecondaryWindow,
     maximized: false,
     alwaysOnTop: false,
-    idleSuspended: tauriEnv,
+    idleSuspended: tauriEnv && !isSecondaryWindow,
   });
   const [rowHeight, setRowHeight] = useState<number>(() => readDocumentRowHeight());
   const [listColWidths, setListColWidths] = useState<ExplorerListColumnWidths>(() =>
@@ -1936,6 +2153,7 @@ export const ExplorerView: React.FC = () => {
   // Path editing, breadcrumb subfolder dropdown, ⋯ overflow, search/filter popover, toast
   const [pathEditing, setPathEditing] = useState(false);
   const [pathDraft, setPathDraft] = useState('');
+  const [visibleCrumbStart, setVisibleCrumbStart] = useState(0);
   const [crumbDropdown, setCrumbDropdown] = useState<CrumbDropdownState | null>(null);
   const [moreMenuPos, setMoreMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [favPlusMenuPos, setFavPlusMenuPos] = useState<{ left: number; top: number } | null>(null);
@@ -1949,6 +2167,46 @@ export const ExplorerView: React.FC = () => {
     left: number;
     top: number;
   } | null>(null);
+  const [viewModeMenuPos, setViewModeMenuPos] = useState<{ left: number; top: number } | null>(
+    null,
+  );
+  const [tabCtxMenu, setTabCtxMenu] = useState<{
+    pane: ExplorerPaneId;
+    tab: ExplorerTabState;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
+  const [driveCtxMenu, setDriveCtxMenu] = useState<{
+    drive: DriveEntry;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
+  const [systemCtxMenu, setSystemCtxMenu] = useState<{
+    kind: 'trash' | 'network';
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
+  const [tagCtxMenu, setTagCtxMenu] = useState<{
+    tag: ExplorerTagDef;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
+  const [tagEditorPopover, setTagEditorPopover] = useState<{
+    mode: 'create' | 'edit';
+    tagId?: string;
+    label: string;
+    color: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [emptyTrashConfirmOpen, setEmptyTrashConfirmOpen] = useState(false);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [typeAheadQuery, setTypeAheadQuery] = useState('');
+  const [selectedFolderSizesComputing, setSelectedFolderSizesComputing] = useState(false);
+  const [closingTabGhosts, setClosingTabGhosts] = useState<ClosingTabGhost[]>([]);
+  const closingTabTimersRef = useRef<Map<string, number>>(new Map());
+  const [viewModeTransitionTick, setViewModeTransitionTick] = useState(0);
+  const [handoffTxTick, setHandoffTxTick] = useState(0);
   const [filter, setFilter] = useState<ExplorerFilterState>(DEFAULT_EXPLORER_FILTER);
   const [filterPopoverPos, setFilterPopoverPos] = useState<{ left: number; top: number } | null>(
     null,
@@ -2120,6 +2378,11 @@ export const ExplorerView: React.FC = () => {
   const dirtySessionRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
   const lastHandoffSigRef = useRef<{ sig: string; at: number } | null>(null);
+  const handledHandoffRequestIdsRef = useRef<string[]>([]);
+  const pendingHandoffTxsRef = useRef<Map<string, PendingExplorerHandoffTx>>(new Map());
+  const fetchCommitSeqRef = useRef(0);
+  const drainingHandoffsRef = useRef<Promise<boolean> | null>(null);
+  const drainAgainRef = useRef(false);
   const lastWatchedKeyRef = useRef<string>('');
   const activeSearchIdRef = useRef<string | null>(null);
   const searchSeqRef = useRef(0);
@@ -2134,6 +2397,18 @@ export const ExplorerView: React.FC = () => {
   const folderSizeSeqRef = useRef(0);
   const activeInspectorFolderReqIdRef = useRef<string | null>(null);
   const activeListFolderReqIdRef = useRef<string | null>(null);
+  const activeSelectedFolderReqIdRef = useRef<string | null>(null);
+  const pendingSelectedFolderKeysRef = useRef<Set<string>>(new Set());
+  const selectedFolderMockTimerRef = useRef<number | null>(null);
+  const sharedMutationInFlightRef = useRef(0);
+  const lastAppliedConfigRevRef = useRef(0);
+  const latestPendingConfigRef = useRef<TestBarConfig | null>(null);
+  const cancelSearchForNavRef = useRef<() => void>(() => {});
+  const typeAheadRef = useRef<{ buffer: string; lastAt: number; timer: number | null }>({
+    buffer: '',
+    lastAt: 0,
+    timer: null,
+  });
   const handleFsChangedRef = useRef<(ev: ExplorerFsChangedEvent) => void>(() => {});
   const activeDisplayEntriesRef = useRef<FileEntry[]>([]);
 
@@ -2143,8 +2418,10 @@ export const ExplorerView: React.FC = () => {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const filterBtnRef = useRef<HTMLButtonElement>(null);
   const crumbsRef = useRef<HTMLDivElement>(null);
+  const crumbsMeasureRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
-  const createBtnRef = useRef<HTMLButtonElement>(null);
+  const viewModeBtnRef = useRef<HTMLButtonElement>(null);
+  const tagEditorInputRef = useRef<HTMLInputElement>(null);
 
   const activePaneId = workspace.dualPane ? workspace.activePane : 'left';
   const leftActiveTab = getActiveTab(workspace, 'left');
@@ -2211,6 +2488,92 @@ export const ExplorerView: React.FC = () => {
     thumbTimersRef.current.clear();
   }, []);
 
+  const applySharedConfigSnapshot = useCallback((cfg: TestBarConfig | null | undefined) => {
+    const expCfg = cfg?.explorer;
+    if (!expCfg) return;
+    const rev = typeof cfg.revision === 'number' ? cfg.revision : 0;
+    if (rev < lastAppliedConfigRevRef.current) return;
+    lastAppliedConfigRevRef.current = rev;
+    setWorkspace((prev) => {
+      const nextTagDefs =
+        Array.isArray(expCfg.tagDefs) && expCfg.tagDefs.length > 0
+          ? expCfg.tagDefs
+          : prev.tagDefs;
+      const nextFileTags = expCfg.fileTags ?? prev.fileTags;
+      const nextFavorites =
+        Array.isArray(expCfg.favorites) && expCfg.favoritesSeeded
+          ? expCfg.favorites
+          : prev.favorites;
+      const nextSeeded = Boolean(expCfg.favoritesSeeded) || prev.favoritesSeeded;
+      if (
+        nextSeeded === prev.favoritesSeeded &&
+        JSON.stringify(nextTagDefs) === JSON.stringify(prev.tagDefs) &&
+        JSON.stringify(nextFileTags) === JSON.stringify(prev.fileTags) &&
+        JSON.stringify(nextFavorites) === JSON.stringify(prev.favorites)
+      ) {
+        return prev;
+      }
+      const next = {
+        ...prev,
+        favoritesSeeded: nextSeeded,
+        tagDefs: nextTagDefs,
+        fileTags: nextFileTags,
+        favorites: nextFavorites,
+      };
+      workspaceRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const recordCandidateSharedConfig = useCallback((cfg: TestBarConfig | null | undefined) => {
+    if (!cfg?.explorer) return;
+    const rev = typeof cfg.revision === 'number' ? cfg.revision : 0;
+    if (rev < lastAppliedConfigRevRef.current) return;
+    const existing = latestPendingConfigRef.current;
+    const existingRev = existing && typeof existing.revision === 'number' ? existing.revision : -1;
+    if (!existing || rev >= existingRev) {
+      latestPendingConfigRef.current = cfg;
+    }
+  }, []);
+
+  const flushPendingSharedConfig = useCallback(() => {
+    if (!mountedRef.current || sharedMutationInFlightRef.current > 0) return;
+    const pending = latestPendingConfigRef.current;
+    latestPendingConfigRef.current = null;
+    if (pending) {
+      applySharedConfigSnapshot(pending);
+    }
+  }, [applySharedConfigSnapshot]);
+
+  const commitSharedMutation = useCallback(
+    (mutation: ExplorerSharedMutation) => {
+      if (!tauriEnv) return;
+      sharedMutationInFlightRef.current += 1;
+      void mutateExplorerSharedState(mutation)
+        .then((cfg) => {
+          recordCandidateSharedConfig(cfg);
+          sharedMutationInFlightRef.current = Math.max(0, sharedMutationInFlightRef.current - 1);
+          flushPendingSharedConfig();
+        })
+        .catch(() => {
+          sharedMutationInFlightRef.current = Math.max(0, sharedMutationInFlightRef.current - 1);
+          if (!mountedRef.current || sharedMutationInFlightRef.current > 0) return;
+          if (latestPendingConfigRef.current) {
+            flushPendingSharedConfig();
+          } else {
+            void ipc<TestBarConfig>('get_config')
+              .then((fresh) => {
+                if (mountedRef.current && sharedMutationInFlightRef.current === 0) {
+                  applySharedConfigSnapshot(fresh);
+                }
+              })
+              .catch(() => {});
+          }
+        });
+    },
+    [tauriEnv, recordCandidateSharedConfig, flushPendingSharedConfig, applySharedConfigSnapshot],
+  );
+
   const flushSessionSave = useCallback(() => {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
@@ -2218,9 +2581,28 @@ export const ExplorerView: React.FC = () => {
     }
     if (!tauriEnv || !dirtySessionRef.current) return;
     dirtySessionRef.current = false;
-    const patch = serializeWorkspaceToPatch(workspaceRef.current);
+    const fullPatch = serializeWorkspaceToPatch(workspaceRef.current);
+    // Shared collections (`favorites`, `tagDefs`, `fileTags`) are persisted exclusively via
+    // atomic `mutateExplorerSharedState` commands (AD-4) so multi-window session flushes
+    // never overwrite another window's tag or favorite edits.
+    const {
+      favorites: _favorites,
+      favoritesSeeded: _favoritesSeeded,
+      tagDefs: _tagDefs,
+      fileTags: _fileTags,
+      ...localPatch
+    } = fullPatch;
+    const patch = isSecondaryWindow
+      ? {
+          showHidden: localPatch.showHidden,
+          gridTileSize: localPatch.gridTileSize,
+          inspectorOpen: localPatch.inspectorOpen,
+          showFolderSizes: localPatch.showFolderSizes,
+          folderSortPrefs: localPatch.folderSortPrefs,
+        }
+      : localPatch;
     void saveExplorerSession(patch).catch(() => {});
-  }, [tauriEnv]);
+  }, [tauriEnv, isSecondaryWindow]);
 
   const scheduleSessionSave = useCallback(() => {
     if (!tauriEnv || !hydrated) return;
@@ -2361,7 +2743,12 @@ export const ExplorerView: React.FC = () => {
         if (res.drives.length > 0 || res.quickRoots.length > 0) {
           setSidebarMeta({ drives: res.drives, quickRoots: res.quickRoots });
           if (res.quickRoots.length > 0 && !workspaceRef.current.favoritesSeeded) {
-            updateWorkspace((prev) => seedUnifiedFavorites(prev, res.quickRoots), true);
+            const seeded = seedUnifiedFavorites(workspaceRef.current, res.quickRoots);
+            updateWorkspace((prev) => seedUnifiedFavorites(prev, res.quickRoots), false);
+            commitSharedMutation({
+              op: 'seedFavoritesIfUnseeded',
+              favorites: seeded.favorites,
+            });
           }
         }
       } catch {
@@ -2410,6 +2797,7 @@ export const ExplorerView: React.FC = () => {
               listing: seedListing,
               loading: seedListing === null,
               error: null,
+              fetchSeq: prev[tabId]?.fetchSeq,
             },
           };
         });
@@ -2467,9 +2855,11 @@ export const ExplorerView: React.FC = () => {
           return null;
         }
 
+        fetchCommitSeqRef.current += 1;
+        const commitSeq = fetchCommitSeqRef.current;
         setTabRecords((prev) => ({
           ...prev,
-          [tabId]: { listing: res, loading: false, error: null },
+          [tabId]: { listing: res, loading: false, error: null, fetchSeq: commitSeq },
         }));
         cacheDirectoryListing(res, opts);
         const shouldRecordVisit = opts.recordVisit ?? !opts.silent;
@@ -2480,7 +2870,12 @@ export const ExplorerView: React.FC = () => {
           setSidebarMeta({ drives: res.drives, quickRoots: res.quickRoots });
         }
         if (res.quickRoots.length > 0 && !workspaceRef.current.favoritesSeeded) {
-          updateWorkspace((prev) => seedUnifiedFavorites(prev, res.quickRoots), true);
+          const seeded = seedUnifiedFavorites(workspaceRef.current, res.quickRoots);
+          updateWorkspace((prev) => seedUnifiedFavorites(prev, res.quickRoots), false);
+          commitSharedMutation({
+            op: 'seedFavoritesIfUnseeded',
+            favorites: seeded.favorites,
+          });
         }
 
         // Sync canonical path & label back to tab if initial empty path resolved (e.g. Home)
@@ -2570,9 +2965,11 @@ export const ExplorerView: React.FC = () => {
           return null;
         }
         const msg = formatIpcError(err);
+        fetchCommitSeqRef.current += 1;
+        const errCommitSeq = fetchCommitSeqRef.current;
         setTabRecords((prev) => ({
           ...prev,
-          [tabId]: { listing: null, loading: false, error: msg },
+          [tabId]: { listing: null, loading: false, error: msg, fetchSeq: errCommitSeq },
         }));
         if (tauriEnv && sidebarMetaRef.current.drives.length === 0 && path.trim().length > 0) {
           void listDirectory('', { sortBy: 'name', sortDir: 'asc', showHidden: false })
@@ -2598,12 +2995,46 @@ export const ExplorerView: React.FC = () => {
     ],
   );
 
-  // Consume open-location handoffs with deduplication so mount + event never double-open tabs
+  const settleHandoffTx = useCallback(
+    (reqId: string, ok: boolean) => {
+      pendingHandoffTxsRef.current.delete(reqId);
+      if (tauriEnv) {
+        void ackExplorerHandoff(reqId, ok).catch(() => {});
+      }
+    },
+    [tauriEnv],
+  );
+
+  const rejectAllPendingHandoffTxs = useCallback(() => {
+    if (pendingHandoffTxsRef.current.size === 0) return;
+    const ids = Array.from(pendingHandoffTxsRef.current.keys());
+    pendingHandoffTxsRef.current.clear();
+    if (tauriEnv) {
+      for (const reqId of ids) {
+        void ackExplorerHandoff(reqId, false).catch(() => {});
+      }
+    }
+  }, [tauriEnv]);
+
+  // Consume open-location handoffs with strict requestId deduplication, tab-cap rejection (H1),
+  // single-fetch coordination without self-cancellation (H2), and commit-time ACK verification (H3).
   const handleOpenLocationHandoff = useCallback(
     (handoff: OpenLocationHandoff) => {
+      const reqId =
+        typeof handoff.requestId === 'string' && handoff.requestId.trim()
+          ? handoff.requestId.trim()
+          : null;
       const sig = `${normalizeLocationKey(handoff.path)}|${normalizeLocationKey(handoff.selectFile)}`;
       const now = Date.now();
-      if (
+      if (reqId) {
+        if (handledHandoffRequestIdsRef.current.includes(reqId)) {
+          return;
+        }
+        handledHandoffRequestIdsRef.current.push(reqId);
+        if (handledHandoffRequestIdsRef.current.length > 64) {
+          handledHandoffRequestIdsRef.current.shift();
+        }
+      } else if (
         lastHandoffSigRef.current &&
         lastHandoffSigRef.current.sig === sig &&
         now - lastHandoffSigRef.current.at < 350
@@ -2612,16 +3043,38 @@ export const ExplorerView: React.FC = () => {
       }
       lastHandoffSigRef.current = { sig, at: now };
 
+      setCrumbDropdown(null);
+      setFilterPopoverPos(null);
+      setPathEditing(false);
+      cancelSearchForNavRef.current();
+
+      const prevWs = workspaceRef.current;
       const applied = applyOpenLocationHandoff(
-        workspaceRef.current,
+        prevWs,
         handoff.path,
         handoff.selectFile ?? null,
       );
+      const isInterceptTx = Boolean(reqId && reqId.startsWith('intercept-'));
+      if (!applied.applied) {
+        // Tab cap reached or invalid target -> immediately fail transaction so native Explorer stays open.
+        if (isInterceptTx && reqId) {
+          settleHandoffTx(reqId, false);
+        }
+        return;
+      }
+
+      const prevActiveInPane = getActiveTab(prevWs, applied.pane);
+      const prevLoadKey = `${prevActiveInPane.id}|${prevActiveInPane.path}|${prevActiveInPane.sortBy}|${prevActiveInPane.sortDir}|${prevWs.showHidden}`;
+
       workspaceRef.current = applied.state;
       setWorkspace(applied.state);
       scheduleSessionSave();
 
       const targetTab = getActiveTab(applied.state, applied.pane);
+      const nextLoadKey = `${targetTab.id}|${targetTab.path}|${targetTab.sortBy}|${targetTab.sortDir}|${applied.state.showHidden}`;
+      if (applied.pane === 'left') {
+        setMillerTrail((prev) => syncMillerTrailToPath(prev, targetTab.path));
+      }
       if (applied.selectPath) {
         pendingSelectByTabRef.current.set(applied.tabId, {
           dirKey: normalizeLocationKey(targetTab.path),
@@ -2630,29 +3083,70 @@ export const ExplorerView: React.FC = () => {
       } else {
         pendingSelectByTabRef.current.delete(applied.tabId);
       }
-      void fetchListingForTab(applied.pane, applied.tabId, targetTab.path, {
-        sortBy: targetTab.sortBy,
-        sortDir: targetTab.sortDir,
-        showHidden: applied.state.showHidden,
-        selectAfterLoad: applied.selectPath,
-      });
+
+      const isTargetNewTab = isNewTabLocation(targetTab.path);
+      if (isInterceptTx && reqId) {
+        pendingHandoffTxsRef.current.set(reqId, {
+          requestId: reqId,
+          pane: applied.pane,
+          tabId: applied.tabId,
+          expectedDirKey: normalizeLocationKey(targetTab.path),
+          isNewTab: isTargetNewTab,
+          selectPath: applied.selectPath,
+          // Use the monotonic commit counter so any earlier fetch already queued into React state
+          // (not yet painted) cannot satisfy `fetchSeq > afterFetchSeq` ahead of our fresh fetch.
+          afterFetchSeq: fetchCommitSeqRef.current,
+        });
+        setHandoffTxTick((n) => n + 1);
+      }
+
+      // Only trigger a direct fetch when the active-tab effect will NOT run (same active tab/path/sort
+      // while window is already visible); otherwise the single active-tab effect owns the fetch so
+      // two concurrent fetches never cancel each other via tabSeqRef.
+      const windowAlreadyVisible = !tauriEnv || visibleRef.current;
+      if (prevLoadKey === nextLoadKey && windowAlreadyVisible) {
+        void fetchListingForTab(applied.pane, applied.tabId, targetTab.path, {
+          sortBy: targetTab.sortBy,
+          sortDir: targetTab.sortDir,
+          showHidden: applied.state.showHidden,
+          selectAfterLoad: applied.selectPath,
+        });
+      }
     },
-    [fetchListingForTab, scheduleSessionSave],
+    [tauriEnv, fetchListingForTab, scheduleSessionSave, settleHandoffTx],
   );
 
+  // Single serialized FIFO queue drainer (drains all <= 16 coordinator slots in strict FIFO order).
   const checkPendingHandoff = useCallback(async (): Promise<boolean> => {
     if (!tauriEnv) return false;
-    try {
-      const pending = await consumePendingHandoff('explorer');
-      if (pending && pending.kind === 'open_location') {
-        handleOpenLocationHandoff(pending);
-        return true;
-      }
-    } catch {
-      // ignore outside Tauri
+    if (drainingHandoffsRef.current) {
+      drainAgainRef.current = true;
+      return drainingHandoffsRef.current;
     }
-    return false;
-  }, [tauriEnv, handleOpenLocationHandoff]);
+    const runDrain = (async (): Promise<boolean> => {
+      let consumedAny = false;
+      try {
+        do {
+          drainAgainRef.current = false;
+          for (let i = 0; i < 32; i += 1) {
+            const pending = await consumePendingHandoff(windowLabel);
+            if (!pending) break;
+            if (pending.kind === 'open_location') {
+              handleOpenLocationHandoff(pending);
+              consumedAny = true;
+            }
+          }
+        } while (drainAgainRef.current && mountedRef.current);
+      } catch {
+        // ignore outside Tauri
+      } finally {
+        drainingHandoffsRef.current = null;
+      }
+      return consumedAny;
+    })();
+    drainingHandoffsRef.current = runDrain;
+    return runDrain;
+  }, [tauriEnv, windowLabel, handleOpenLocationHandoff]);
 
   // Initial config hydration & Tauri listeners
   useEffect(() => {
@@ -2667,7 +3161,35 @@ export const ExplorerView: React.FC = () => {
         try {
           const cfg = await ipc<TestBarConfig>('get_config');
           if (!active) return;
+          if (typeof cfg?.revision === 'number') {
+            lastAppliedConfigRevRef.current = Math.max(lastAppliedConfigRevRef.current, cfg.revision);
+          }
           initialWs = hydrateWorkspaceFromConfig(cfg?.explorer ?? null, '');
+          if (isSecondaryWindow) {
+            const singleTabId = `tab-${Date.now()}`;
+            initialWs = {
+              ...initialWs,
+              dualPane: false,
+              activePane: 'left',
+              left: {
+                activeTabId: singleTabId,
+                tabs: [
+                  {
+                    id: singleTabId,
+                    path: VIRTUAL_NEWTAB_URI,
+                    label: 'Новая вкладка',
+                    viewMode: 'list',
+                    sortBy: 'name',
+                    sortDir: 'asc',
+                    history: { entries: [VIRTUAL_NEWTAB_URI], index: 0 },
+                    scrollTop: 0,
+                    selectedPaths: [],
+                    anchorPath: null,
+                  },
+                ],
+              },
+            };
+          }
           workspaceRef.current = initialWs;
           setWorkspace(initialWs);
         } catch {
@@ -2685,10 +3207,20 @@ export const ExplorerView: React.FC = () => {
           }
         };
 
+        // Keep shared Explorer state (tags, fileTags, favorites) in sync across multiple windows
+        // by always tracking the highest config revision and applying it once in-flight writes settle.
+        await register<TestBarConfig>('config-updated', (cfg) => {
+          if (sharedMutationInFlightRef.current > 0) {
+            recordCandidateSharedConfig(cfg);
+            return;
+          }
+          applySharedConfigSnapshot(cfg);
+        });
+
         // Register all listeners BEFORE querying current visibility / pending handoffs so
         // no early Win+E or open_location event can be lost in a startup registration gap.
         await register<ShellWindowState>('shell-window-state', (payload) => {
-          if (payload?.label === 'explorer') {
+          if (payload?.label === windowLabel) {
             sawLiveVisEvent = true;
             setWinState(payload);
             visibleRef.current = payload.visible;
@@ -2697,8 +3229,13 @@ export const ExplorerView: React.FC = () => {
 
         await register<OpenLocationHandoff>('explorer-open-location', (payload) => {
           if (payload?.kind === 'open_location' && payload.path) {
-            void consumePendingHandoff('explorer').catch(() => {});
-            handleOpenLocationHandoff(payload);
+            // Always drain the FIFO queue FIRST so older queued handoffs run before newer events.
+            // If payload was already consumed from the queue, requestId dedup makes the call a no-op.
+            void checkPendingHandoff().then(() => {
+              if (mountedRef.current) {
+                handleOpenLocationHandoff(payload);
+              }
+            });
           }
         });
 
@@ -2733,6 +3270,13 @@ export const ExplorerView: React.FC = () => {
           if (update.requestId === activeInspectorFolderReqIdRef.current && update.done) {
             setInspectorFolderSizeComputing(false);
             activeInspectorFolderReqIdRef.current = null;
+          }
+          if (update.requestId === activeSelectedFolderReqIdRef.current && update.done) {
+            pendingSelectedFolderKeysRef.current.delete(key);
+            if (pendingSelectedFolderKeysRef.current.size === 0) {
+              setSelectedFolderSizesComputing(false);
+              activeSelectedFolderReqIdRef.current = null;
+            }
           }
           if (update.requestId === propsFolderReqIdRef.current && update.done) {
             setPropertiesFolderSizeComputing(false);
@@ -2769,7 +3313,7 @@ export const ExplorerView: React.FC = () => {
         }
 
         await register<WindowVisibilityEvent>('window-visibility', (payload) => {
-          if (!shouldApplyWindowVisibility('explorer', payload)) return;
+          if (!shouldApplyWindowVisibility(windowLabel, payload)) return;
           sawLiveVisEvent = true;
           visibleRef.current = payload.visible;
           setWinState((prev) => ({
@@ -2779,6 +3323,12 @@ export const ExplorerView: React.FC = () => {
           }));
           if (!payload.visible) {
             // Hidden-window idle suspension (AD-9 §5): cancel async timers, workers, & flush session
+            rejectAllPendingHandoffTxs();
+            for (const timer of closingTabTimersRef.current.values()) {
+              window.clearTimeout(timer);
+            }
+            closingTabTimersRef.current.clear();
+            setClosingTabGhosts([]);
             globalGenRef.current += 1;
             lastWatchedKeyRef.current = '';
             activeSearchIdRef.current = null;
@@ -2808,6 +3358,25 @@ export const ExplorerView: React.FC = () => {
             setMoreMenuPos(null);
             setFilterPopoverPos(null);
             setCreateMenuPos(null);
+            setViewModeMenuPos(null);
+            setTabCtxMenu(null);
+            setDriveCtxMenu(null);
+            setSystemCtxMenu(null);
+            setTagCtxMenu(null);
+            setTagEditorPopover(null);
+            setEmptyTrashConfirmOpen(false);
+            if (typeAheadRef.current.timer !== null) {
+              window.clearTimeout(typeAheadRef.current.timer);
+              typeAheadRef.current.timer = null;
+            }
+            typeAheadRef.current.buffer = '';
+            setTypeAheadQuery('');
+            if (selectedFolderMockTimerRef.current !== null) {
+              window.clearTimeout(selectedFolderMockTimerRef.current);
+              selectedFolderMockTimerRef.current = null;
+            }
+            activeSelectedFolderReqIdRef.current = null;
+            setSelectedFolderSizesComputing(false);
             contextExtrasSeqRef.current += 1;
             setContextMenu(null);
             quickLookSeqRef.current += 1;
@@ -2827,7 +3396,6 @@ export const ExplorerView: React.FC = () => {
             setPropertiesFolderSizeComputing(false);
             setSubSearch((prev) => (prev.active ? { ...prev, active: false } : prev));
           } else {
-            globalGenRef.current += 1;
             lastWatchedKeyRef.current = '';
             syncClipboardRef.current();
             void (async () => {
@@ -2873,7 +3441,7 @@ export const ExplorerView: React.FC = () => {
         if (!active) return;
 
         // Reconcile state immediately after listener registration
-        const ws = await getShellWindowState('explorer').catch(() => null);
+        const ws = await getShellWindowState(windowLabel).catch(() => null);
         if (!active) return;
         if (ws && !sawLiveVisEvent) {
           setWinState(ws);
@@ -2932,12 +3500,23 @@ export const ExplorerView: React.FC = () => {
       if (mockSearchTimerRef.current !== null) window.clearTimeout(mockSearchTimerRef.current);
       if (mockShaTimerRef.current !== null) window.clearTimeout(mockShaTimerRef.current);
       if (mockFolderTimerRef.current !== null) window.clearTimeout(mockFolderTimerRef.current);
+      if (selectedFolderMockTimerRef.current !== null) {
+        window.clearTimeout(selectedFolderMockTimerRef.current);
+      }
+      if (typeAheadRef.current.timer !== null) {
+        window.clearTimeout(typeAheadRef.current.timer);
+      }
       if (propsMockShaTimerRef.current !== null) window.clearTimeout(propsMockShaTimerRef.current);
       if (propsMockFolderTimerRef.current !== null) window.clearTimeout(propsMockFolderTimerRef.current);
       for (const timer of transferDismissTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
       transferDismissTimersRef.current.clear();
+      for (const timer of closingTabTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      closingTabTimersRef.current.clear();
+      rejectAllPendingHandoffTxs();
       if (tauriEnv) {
         void explorerSetWatchedPaths([]).catch(() => {});
         void explorerCancelSearch().catch(() => {});
@@ -2957,7 +3536,29 @@ export const ExplorerView: React.FC = () => {
     fetchListingForTab,
     cancelAllThumbnailTimers,
     flushSessionSave,
+    rejectAllPendingHandoffTxs,
   ]);
+
+  // Commit-time transactional handoff ACK evaluator (H2/H3): settles each pending request strictly
+  // AFTER React commits the active target tab, visibility, fresh listing, and requested selection.
+  useEffect(() => {
+    if (!hydrated || pendingHandoffTxsRef.current.size === 0) return;
+    const isWindowVisible = !tauriEnv || winState.visible;
+    const entries = Array.from(pendingHandoffTxsRef.current.entries());
+    for (const [reqId, tx] of entries) {
+      const verdict = evaluateExplorerHandoffTx(
+        tx,
+        workspace,
+        tabRecords[tx.tabId],
+        isWindowVisible,
+      );
+      if (verdict === 'ack_ok') {
+        settleHandoffTx(reqId, true);
+      } else if (verdict === 'ack_fail') {
+        settleHandoffTx(reqId, false);
+      }
+    }
+  }, [workspace, tabRecords, winState.visible, hydrated, tauriEnv, handoffTxTick, settleHandoffTx]);
 
   // Ensure active visible tab(s) always have loaded listings when switching tabs/sort/hidden/dual-pane
   const lastRecordedNavRef = useRef<{ left: string; right: string }>({ left: '', right: '' });
@@ -2994,7 +3595,12 @@ export const ExplorerView: React.FC = () => {
     if (cachedListing) {
       setTabRecords((prev) => ({
         ...prev,
-        [leftActiveTab.id]: { listing: cachedListing, loading: false, error: null },
+        [leftActiveTab.id]: {
+          listing: cachedListing,
+          loading: false,
+          error: null,
+          fetchSeq: prev[leftActiveTab.id]?.fetchSeq,
+        },
       }));
     }
     void fetchListingForTab('left', leftActiveTab.id, leftActiveTab.path, {
@@ -3040,7 +3646,12 @@ export const ExplorerView: React.FC = () => {
     if (cachedListing) {
       setTabRecords((prev) => ({
         ...prev,
-        [rightActiveTab.id]: { listing: cachedListing, loading: false, error: null },
+        [rightActiveTab.id]: {
+          listing: cachedListing,
+          loading: false,
+          error: null,
+          fetchSeq: prev[rightActiveTab.id]?.fetchSeq,
+        },
       }));
     }
     void fetchListingForTab('right', rightActiveTab.id, rightActiveTab.path, {
@@ -3553,7 +4164,7 @@ export const ExplorerView: React.FC = () => {
       if (!mountedRef.current || (tauriEnv && !visibleRef.current)) return;
 
       searchSeqRef.current += 1;
-      const sid = `exp-search-${searchSeqRef.current}`;
+      const sid = `${windowLabel}:search-${searchSeqRef.current}`;
       activeSearchIdRef.current = sid;
       setSubSearch({
         active: true,
@@ -3802,7 +4413,7 @@ export const ExplorerView: React.FC = () => {
 
     if (tauriEnv) {
       folderSizeSeqRef.current += 1;
-      const reqId = `list:${folderSizeSeqRef.current}`;
+      const reqId = `${windowLabel}:list:${folderSizeSeqRef.current}`;
       activeListFolderReqIdRef.current = reqId;
       void explorerComputeFolderSizes(missing, reqId).catch(() => {});
     } else {
@@ -3821,6 +4432,79 @@ export const ExplorerView: React.FC = () => {
     visibleDirPathsForSizing,
     cancelActiveListFolderSizes,
   ]);
+
+  // Automatically calculate sizes of selected real folders so Status Bar & Inspector
+  // ALWAYS show true combined total size when 1+ folders are selected.
+  const selectedRealDirPaths = useMemo(() => {
+    if (isActiveNewTab) return [] as string[];
+    const seen = new Set<string>();
+    const dirs: string[] = [];
+    const selectedSet = new Set(activeTab.selectedPaths.map(normalizeLocationKey));
+    if (selectedSet.size === 0) return dirs;
+    for (const entry of activeDisplayEntries) {
+      if (!entry.isDir || isVirtualLocation(entry.path)) continue;
+      const key = normalizeLocationKey(entry.path);
+      if (!selectedSet.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      dirs.push(entry.path);
+      if (dirs.length >= 24) break;
+    }
+    return dirs;
+  }, [isActiveNewTab, activeTab.selectedPaths, activeDisplayEntries]);
+  const selectedRealDirPathsKey = selectedRealDirPaths.map(normalizeLocationKey).join('|');
+
+  useEffect(() => {
+    if (selectedFolderMockTimerRef.current !== null) {
+      window.clearTimeout(selectedFolderMockTimerRef.current);
+      selectedFolderMockTimerRef.current = null;
+    }
+    if (!hydrated || (tauriEnv && !winState.visible) || selectedRealDirPaths.length === 0) {
+      if (activeSelectedFolderReqIdRef.current && tauriEnv) {
+        void explorerCancelFolderSizes(activeSelectedFolderReqIdRef.current).catch(() => {});
+      }
+      activeSelectedFolderReqIdRef.current = null;
+      pendingSelectedFolderKeysRef.current.clear();
+      setSelectedFolderSizesComputing(false);
+      return;
+    }
+    const missing = selectedRealDirPaths.filter(
+      (p) => !folderSizeMapRef.current[normalizeLocationKey(p)],
+    );
+    if (missing.length === 0) {
+      pendingSelectedFolderKeysRef.current.clear();
+      setSelectedFolderSizesComputing(false);
+      return;
+    }
+    if (tauriEnv) {
+      if (activeSelectedFolderReqIdRef.current) {
+        void explorerCancelFolderSizes(activeSelectedFolderReqIdRef.current).catch(() => {});
+      }
+      folderSizeSeqRef.current += 1;
+      const reqId = `${windowLabel}:sel:${folderSizeSeqRef.current}`;
+      activeSelectedFolderReqIdRef.current = reqId;
+      pendingSelectedFolderKeysRef.current = new Set(missing.map(normalizeLocationKey));
+      setSelectedFolderSizesComputing(true);
+      void explorerComputeFolderSizes(missing, reqId).catch(() => {
+        if (activeSelectedFolderReqIdRef.current === reqId) {
+          activeSelectedFolderReqIdRef.current = null;
+          pendingSelectedFolderKeysRef.current.clear();
+          setSelectedFolderSizesComputing(false);
+        }
+      });
+    } else {
+      setSelectedFolderSizesComputing(true);
+      selectedFolderMockTimerRef.current = window.setTimeout(() => {
+        selectedFolderMockTimerRef.current = null;
+        if (!mountedRef.current) return;
+        const computed: Record<string, FolderSizeUpdate> = {};
+        for (const p of missing) {
+          computed[normalizeLocationKey(p)] = computeMockFolderSize(p);
+        }
+        setFolderSizeMap((prev) => ({ ...prev, ...computed }));
+        setSelectedFolderSizesComputing(false);
+      }, 60);
+    }
+  }, [hydrated, tauriEnv, winState.visible, selectedRealDirPathsKey, selectedRealDirPaths]);
 
   // Resolve inspected item(s) for FileInspector (sidebar or Miller rightmost column)
   const millerFocusedEntry = useMemo<FileEntry | null>(() => {
@@ -3947,16 +4631,16 @@ export const ExplorerView: React.FC = () => {
       }
     })();
 
-    // Fetch 128px preview thumbnail for images/media in Tauri
+    // Fetch crisp 256px preview thumbnail for images/media in Tauri Inspector (1.5× preview box)
     if (tauriEnv && singleInspectedEntry.hasPreview && !isVirtualLocation(targetPath)) {
-      const tKey = makeThumbKey(singleInspectedEntry, 128);
+      const tKey = makeThumbKey(singleInspectedEntry, 256);
       if (
         thumbLruRef.current.get(tKey) === undefined &&
         !inFlightThumbsRef.current.has(tKey) &&
         !failedThumbsRef.current.has(tKey)
       ) {
         inFlightThumbsRef.current.add(tKey);
-        void getFileThumbnails([targetPath], 128)
+        void getFileThumbnails([targetPath], 256)
           .then((batch) => {
             const uri = batch?.[targetPath];
             if (mountedRef.current && typeof uri === 'string' && uri.length > 0) {
@@ -3990,7 +4674,8 @@ export const ExplorerView: React.FC = () => {
   ]);
 
   const inspectorThumbUri = singleInspectedEntry
-    ? (thumbMap[makeThumbKey(singleInspectedEntry, 128)] ??
+    ? (thumbMap[makeThumbKey(singleInspectedEntry, 256)] ??
+        thumbMap[makeThumbKey(singleInspectedEntry, 128)] ??
         thumbMap[makeThumbKey(singleInspectedEntry, 32)] ??
         null)
     : null;
@@ -4002,7 +4687,7 @@ export const ExplorerView: React.FC = () => {
     (path: string) => {
       cancelActiveSha256();
       shaSeqRef.current += 1;
-      const reqId = `sha-${shaSeqRef.current}`;
+      const reqId = `${windowLabel}:sha:${shaSeqRef.current}`;
       activeShaReqIdRef.current = reqId;
       setSha256Computing(true);
       setSha256Error(null);
@@ -4057,7 +4742,7 @@ export const ExplorerView: React.FC = () => {
     (path: string) => {
       cancelActiveInspectorFolderSize();
       folderSizeSeqRef.current += 1;
-      const reqId = `inspector:${folderSizeSeqRef.current}`;
+      const reqId = `${windowLabel}:inspector:${folderSizeSeqRef.current}`;
       activeInspectorFolderReqIdRef.current = reqId;
       setInspectorFolderSizeComputing(true);
 
@@ -4176,9 +4861,69 @@ export const ExplorerView: React.FC = () => {
     [fetchMillerColumn],
   );
 
+  const handleMillerClearSelection = useCallback(
+    (colIndex: number) => {
+      setMillerTrail((prev) => {
+        const nextCols = prev.columnPaths.slice(0, colIndex + 1);
+        const nextSelected: Record<number, string> = {};
+        for (const [kStr, val] of Object.entries(prev.selectedByCol)) {
+          const idx = Number(kStr);
+          if (idx < colIndex) nextSelected[idx] = val;
+        }
+        return {
+          columnPaths: nextCols,
+          activeColIndex: colIndex,
+          selectedByCol: nextSelected,
+          focusedEntryPath: null,
+          focusedIsFile: false,
+        };
+      });
+      const ws = workspaceRef.current;
+      const leftTab = getActiveTab(ws, 'left');
+      if (leftTab.selectedPaths.length > 0 || leftTab.anchorPath !== null) {
+        updateWorkspace(
+          (prev) =>
+            updateTabInPane(prev, 'left', leftTab.id, (t) => ({
+              ...t,
+              selectedPaths: [],
+              anchorPath: null,
+            })),
+          false,
+        );
+      }
+    },
+    [updateWorkspace],
+  );
+
+  const clearTypeAhead = useCallback(() => {
+    if (typeAheadRef.current.timer !== null) {
+      window.clearTimeout(typeAheadRef.current.timer);
+      typeAheadRef.current.timer = null;
+    }
+    typeAheadRef.current.buffer = '';
+    typeAheadRef.current.lastAt = 0;
+    setTypeAheadQuery('');
+  }, []);
+
   const closeContextMenu = useCallback(() => {
     contextExtrasSeqRef.current += 1;
     setContextMenu(null);
+  }, []);
+
+  const closeAllAuxMenus = useCallback(() => {
+    setCrumbDropdown(null);
+    setMoreMenuPos(null);
+    setFilterPopoverPos(null);
+    setCreateMenuPos(null);
+    setViewModeMenuPos(null);
+    setFavPlusMenuPos(null);
+    setFavCtxMenu(null);
+    setFavStylePopover(null);
+    setTabCtxMenu(null);
+    setDriveCtxMenu(null);
+    setSystemCtxMenu(null);
+    setTagCtxMenu(null);
+    setTagEditorPopover(null);
   }, []);
 
   // Close popovers & 1-level context menu on outside click / pane scroll
@@ -4188,10 +4933,16 @@ export const ExplorerView: React.FC = () => {
       !moreMenuPos &&
       !filterPopoverPos &&
       !createMenuPos &&
+      !viewModeMenuPos &&
       !contextMenu &&
       !favPlusMenuPos &&
       !favCtxMenu &&
-      !favStylePopover
+      !favStylePopover &&
+      !tabCtxMenu &&
+      !driveCtxMenu &&
+      !systemCtxMenu &&
+      !tagCtxMenu &&
+      !tagEditorPopover
     ) {
       return;
     }
@@ -4199,7 +4950,7 @@ export const ExplorerView: React.FC = () => {
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
-          '.exp-popover, .ucm-root:not(.exp-ctx-menu), .exp-crumb-chevron, [data-more-trigger="true"], [data-filter-trigger="true"], [data-create-trigger="true"], [data-fav-plus-trigger="true"]',
+          '.exp-popover, .ucm-root:not(.exp-ctx-menu), .exp-crumb-chevron, .exp-crumb-overflow-btn, [data-more-trigger="true"], [data-filter-trigger="true"], [data-view-mode-trigger="true"], [data-fav-plus-trigger="true"], [data-tag-add-trigger="true"]',
         )
       ) {
         if (contextMenuRef.current) {
@@ -4210,13 +4961,7 @@ export const ExplorerView: React.FC = () => {
       if (target?.closest('.exp-ctx-menu')) {
         return;
       }
-      setCrumbDropdown(null);
-      setMoreMenuPos(null);
-      setFilterPopoverPos(null);
-      setCreateMenuPos(null);
-      setFavPlusMenuPos(null);
-      setFavCtxMenu(null);
-      setFavStylePopover(null);
+      closeAllAuxMenus();
       if (contextMenuRef.current) {
         closeContextMenu();
       }
@@ -4238,22 +4983,23 @@ export const ExplorerView: React.FC = () => {
     moreMenuPos,
     filterPopoverPos,
     createMenuPos,
+    viewModeMenuPos,
     contextMenu,
     favPlusMenuPos,
     favCtxMenu,
     favStylePopover,
+    tabCtxMenu,
+    driveCtxMenu,
+    systemCtxMenu,
+    tagCtxMenu,
+    tagEditorPopover,
+    closeAllAuxMenus,
     closeContextMenu,
   ]);
 
-  // Auto-scroll breadcrumb strip to end on path change
   const millerDeepestPath = isMillerView && !isSubfolderSearchMode
     ? getMillerDeepestDir(millerTrail, leftActiveTab.path)
     : activeTab.path;
-  useEffect(() => {
-    if (crumbsRef.current && !pathEditing) {
-      crumbsRef.current.scrollLeft = crumbsRef.current.scrollWidth;
-    }
-  }, [activeTab.path, millerDeepestPath, pathEditing]);
 
   const getEffectiveCurrentPath = useCallback((): string => {
     const ws = workspaceRef.current;
@@ -4268,10 +5014,19 @@ export const ExplorerView: React.FC = () => {
   const cancelSearchAndFolderWorkForNav = useCallback(() => {
     cancelActiveSubSearch(true);
     cancelActiveListFolderSizes();
-    if (filterRef.current.scope !== 'folder') {
-      setFilter((prev) => (prev.scope === 'folder' ? prev : { ...prev, scope: 'folder' }));
+    clearTypeAhead();
+    if (
+      isSearchOrFilterActive(filterRef.current) ||
+      filterRef.current.scope !== 'folder'
+    ) {
+      setFilter(DEFAULT_EXPLORER_FILTER);
     }
-  }, [cancelActiveSubSearch, cancelActiveListFolderSizes]);
+    setFilterPopoverPos(null);
+    if (typeof document !== 'undefined' && document.activeElement === searchInputRef.current) {
+      searchInputRef.current?.blur();
+    }
+  }, [cancelActiveSubSearch, cancelActiveListFolderSizes, clearTypeAhead]);
+  cancelSearchForNavRef.current = cancelSearchAndFolderWorkForNav;
 
   // Navigation & actions
   const navigatePaneTab = useCallback(
@@ -4307,12 +5062,22 @@ export const ExplorerView: React.FC = () => {
       if (isNewTabLocation(clean)) {
         setTabRecords((prev) => ({
           ...prev,
-          [tabId]: { listing: null, loading: false, error: null },
+          [tabId]: {
+            listing: null,
+            loading: false,
+            error: null,
+            fetchSeq: prev[tabId]?.fetchSeq,
+          },
         }));
       } else if (cached) {
         setTabRecords((prev) => ({
           ...prev,
-          [tabId]: { listing: cached, loading: false, error: null },
+          [tabId]: {
+            listing: cached,
+            loading: false,
+            error: null,
+            fetchSeq: prev[tabId]?.fetchSeq,
+          },
         }));
       } else {
         const leavingNewTab = isNewTabLocation(curTab?.path ?? '');
@@ -4325,6 +5090,7 @@ export const ExplorerView: React.FC = () => {
               listing: keepListing ? cur!.listing : null,
               loading: true,
               error: null,
+              fetchSeq: cur?.fetchSeq,
             },
           };
         });
@@ -4353,7 +5119,12 @@ export const ExplorerView: React.FC = () => {
       if (isNewTabLocation(nextPath)) {
         setTabRecords((prev) => ({
           ...prev,
-          [tab.id]: { listing: null, loading: false, error: null },
+          [tab.id]: {
+            listing: null,
+            loading: false,
+            error: null,
+            fetchSeq: prev[tab.id]?.fetchSeq,
+          },
         }));
         return;
       }
@@ -4365,7 +5136,12 @@ export const ExplorerView: React.FC = () => {
       if (cached) {
         setTabRecords((prev) => ({
           ...prev,
-          [tab.id]: { listing: cached, loading: false, error: null },
+          [tab.id]: {
+            listing: cached,
+            loading: false,
+            error: null,
+            fetchSeq: prev[tab.id]?.fetchSeq,
+          },
         }));
         return;
       }
@@ -4379,6 +5155,7 @@ export const ExplorerView: React.FC = () => {
             listing: keepListing ? cur!.listing : null,
             loading: true,
             error: null,
+            fetchSeq: cur?.fetchSeq,
           },
         };
       });
@@ -4424,6 +5201,7 @@ export const ExplorerView: React.FC = () => {
       const parentCol =
         millerTrailRef.current.columnPaths[millerTrailRef.current.columnPaths.length - 2];
       if (parentCol) {
+        setCrumbDropdown(null);
         setMillerTrail((prev) => syncMillerTrailToPath(prev, parentCol));
         return;
       }
@@ -4467,17 +5245,17 @@ export const ExplorerView: React.FC = () => {
       return;
     }
     try {
-      const next = await toggleMaximizeShellWindow('explorer');
+      const next = await toggleMaximizeShellWindow(windowLabel);
       setWinState(next);
     } catch {
       // ignore
     }
-  }, [tauriEnv]);
+  }, [tauriEnv, windowLabel]);
 
   const handleMinimize = useCallback(() => {
     if (!tauriEnv) return;
-    void minimizeShellWindow('explorer').catch(() => {});
-  }, [tauriEnv]);
+    void minimizeShellWindow(windowLabel).catch(() => {});
+  }, [tauriEnv, windowLabel]);
 
   const handleHideWindow = useCallback(() => {
     flushSessionSave();
@@ -4530,9 +5308,10 @@ export const ExplorerView: React.FC = () => {
       setWinState((prev) => ({ ...prev, visible: false, idleSuspended: true }));
       return;
     }
-    void hideShellWindow('explorer').catch(() => {});
+    void hideShellWindow(windowLabel).catch(() => {});
   }, [
     tauriEnv,
+    windowLabel,
     flushSessionSave,
     cancelActiveSubSearch,
     cancelActiveSha256,
@@ -4546,10 +5325,10 @@ export const ExplorerView: React.FC = () => {
       event.preventDefault();
       event.stopPropagation();
       if (tauriEnv) {
-        void startFramelessResize('explorer', edge).catch(() => {});
+        void startFramelessResize(windowLabel, edge).catch(() => {});
       }
     },
-    [tauriEnv, winState.maximized],
+    [tauriEnv, windowLabel, winState.maximized],
   );
 
   const handleDragWindowMouseDown = useCallback(
@@ -4585,6 +5364,14 @@ export const ExplorerView: React.FC = () => {
     [handleToggleMaximize],
   );
 
+  const clearClosingTabGhosts = useCallback(() => {
+    for (const timer of closingTabTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    closingTabTimersRef.current.clear();
+    setClosingTabGhosts([]);
+  }, []);
+
   const handleCloseTabAction = useCallback(
     (pane: ExplorerPaneId, tabId: string) => {
       closeContextMenu();
@@ -4592,25 +5379,83 @@ export const ExplorerView: React.FC = () => {
       setCrumbDropdown(null);
       setMoreMenuPos(null);
       setFilterPopoverPos(null);
-      const result = closeTab(workspaceRef.current, pane, tabId);
-      if (result.shouldHideWindow) {
+
+      const wsNow = workspaceRef.current;
+      const paneState = getPaneState(wsNow, pane);
+      const closingIdx = paneState.tabs.findIndex((t) => t.id === tabId);
+      if (closingIdx < 0) return;
+      const closingTab = paneState.tabs[closingIdx];
+
+      if (paneState.activeTabId === tabId) {
+        cancelSearchAndFolderWorkForNav();
+      }
+
+      // Remove the tab from logical workspace state IMMEDIATELY on frame 0 (M6):
+      // Ctrl+Tab, open-location handoffs, and dual-pane promotion can never see or reuse a dying tab.
+      const res = closeTab(wsNow, pane, tabId);
+      if (res.shouldHideWindow) {
+        clearClosingTabGhosts();
         handleHideWindow();
         return;
       }
-      workspaceRef.current = result.state;
-      setWorkspace(result.state);
+
+      const dualPaneCollapsed = wsNow.dualPane && !res.state.dualPane;
+      workspaceRef.current = res.state;
+      setWorkspace(res.state);
       scheduleSessionSave();
+
+      if (dualPaneCollapsed) {
+        clearClosingTabGhosts();
+        return;
+      }
+
+      // Skip visual collapse ghost & timer completely under reduced-motion / no-motion (L2).
+      if (isExplorerMotionDisabled()) {
+        return;
+      }
+
+      const display = resolveExplorerTabDisplay({
+        path: closingTab.path,
+        quickRoots: sidebarMetaRef.current.quickRoots,
+        drives: sidebarMetaRef.current.drives,
+        favorites: wsNow.favorites,
+        tagDefs: wsNow.tagDefs,
+        tagDefsMap,
+        fileTags: wsNow.fileTags,
+      });
+
+      const existingTimer = closingTabTimersRef.current.get(tabId);
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+      }
+
+      setClosingTabGhosts((prev) => [
+        ...prev.filter((g) => g.id !== tabId),
+        { id: tabId, pane, index: closingIdx, display },
+      ]);
+
+      const timer = window.setTimeout(() => {
+        closingTabTimersRef.current.delete(tabId);
+        if (!mountedRef.current) return;
+        setClosingTabGhosts((prev) => prev.filter((g) => g.id !== tabId));
+      }, 185);
+      closingTabTimersRef.current.set(tabId, timer);
     },
-    [closeContextMenu, handleHideWindow, scheduleSessionSave],
+    [
+      closeContextMenu,
+      handleHideWindow,
+      cancelSearchAndFolderWorkForNav,
+      scheduleSessionSave,
+      clearClosingTabGhosts,
+      tagDefsMap,
+    ],
   );
 
   const handleNewTabAction = useCallback(
     (pane: ExplorerPaneId, path?: string) => {
       closeContextMenu();
-      setCreateMenuPos(null);
-      setCrumbDropdown(null);
-      setMoreMenuPos(null);
-      setFilterPopoverPos(null);
+      closeAllAuxMenus();
+      cancelSearchAndFolderWorkForNav();
       const ws = workspaceRef.current;
       const seedPath = path?.trim() || VIRTUAL_NEWTAB_URI;
       const nextWs = openNewTab(ws, pane, seedPath, { activate: true });
@@ -4652,7 +5497,7 @@ export const ExplorerView: React.FC = () => {
       setWorkspace(nextWs);
       scheduleSessionSave();
     },
-    [closeContextMenu, makeListingCacheKey, scheduleSessionSave],
+    [closeContextMenu, closeAllAuxMenus, cancelSearchAndFolderWorkForNav, makeListingCacheKey, scheduleSessionSave],
   );
 
   const handleActivateTabAction = useCallback(
@@ -4685,8 +5530,9 @@ export const ExplorerView: React.FC = () => {
     setCrumbDropdown(null);
     setMoreMenuPos(null);
     setFilterPopoverPos(null);
+    clearClosingTabGhosts();
     updateWorkspace((prev) => toggleDualPane(prev));
-  }, [closeContextMenu, updateWorkspace]);
+  }, [closeContextMenu, clearClosingTabGhosts, updateWorkspace]);
 
   const handleViewModeChange = useCallback(
     (nextMode: ExplorerStandaloneViewMode) => {
@@ -4695,9 +5541,15 @@ export const ExplorerView: React.FC = () => {
       const ws = workspaceRef.current;
       const pane = ws.dualPane ? ws.activePane : 'left';
       const tab = getActiveTab(ws, pane);
+      if (tab.viewMode !== nextMode) {
+        setViewModeTransitionTick((n) => n + 1);
+      }
+      if (nextMode === 'columns' && ws.dualPane) {
+        clearClosingTabGhosts();
+      }
       updateWorkspace((prev) => setTabViewMode(prev, pane, tab.id, nextMode));
     },
-    [updateWorkspace],
+    [clearClosingTabGhosts, updateWorkspace],
   );
 
   const handleToggleInspector = useCallback(() => {
@@ -4785,21 +5637,35 @@ export const ExplorerView: React.FC = () => {
       showToast(`«${targetLabel}» уже в избранном`);
       return;
     }
-    updateWorkspace((prev) => ({
-      ...prev,
-      favorites: pinFavorite(prev.favorites, targetPath, targetLabel),
-      favoritesSeeded: true,
-    }));
+    const nextFavs = pinFavorite(workspaceRef.current.favorites, targetPath, targetLabel);
+    const addedItem = nextFavs[nextFavs.length - 1];
+    updateWorkspace(
+      (prev) => ({
+        ...prev,
+        favorites: pinFavorite(prev.favorites, targetPath, targetLabel),
+        favoritesSeeded: true,
+      }),
+      false,
+    );
+    if (addedItem) {
+      commitSharedMutation({ op: 'pinFavorites', items: [addedItem] });
+    }
     showToast(`Закреплено в избранном: ${targetLabel}`);
-  }, [getEffectiveCurrentPath, updateWorkspace, showToast]);
+  }, [getEffectiveCurrentPath, updateWorkspace, commitSharedMutation, showToast]);
 
   const handleRestoreDefaultFavorites = useCallback(() => {
     setFavPlusMenuPos(null);
-    updateWorkspace((prev) =>
-      restoreDefaultFavorites(prev, sidebarMetaRef.current.quickRoots),
+    const defaultOnly = seedUnifiedFavorites(
+      { ...workspaceRef.current, favorites: [], favoritesSeeded: false },
+      sidebarMetaRef.current.quickRoots,
+    ).favorites;
+    updateWorkspace(
+      (prev) => restoreDefaultFavorites(prev, sidebarMetaRef.current.quickRoots),
+      false,
     );
+    commitSharedMutation({ op: 'restoreDefaultFavorites', favorites: defaultOnly });
     showToast('Стандартные разделы избранного восстановлены');
-  }, [updateWorkspace, showToast]);
+  }, [updateWorkspace, commitSharedMutation, showToast]);
 
   const handleToggleFavPlusMenu = useCallback(
     (buttonEl: HTMLButtonElement) => {
@@ -4880,8 +5746,8 @@ export const ExplorerView: React.FC = () => {
 
   // Breadcrumb per-segment subfolder dropdown (`list_subfolders`)
   const handleToggleCrumbDropdown = useCallback(
-    async (segmentPath: string, buttonEl: HTMLButtonElement) => {
-      if (crumbDropdown?.segmentPath === segmentPath) {
+    async (segmentPath: string, buttonEl: HTMLButtonElement, activeChildPath?: string) => {
+      if (crumbDropdown?.kind === 'subfolders' && crumbDropdown.segmentPath === segmentPath) {
         setCrumbDropdown(null);
         return;
       }
@@ -4894,7 +5760,9 @@ export const ExplorerView: React.FC = () => {
       setFavStylePopover(null);
       setContextMenu(null);
       setCrumbDropdown({
+        kind: 'subfolders',
         segmentPath,
+        activeChildPath,
         anchorLeft: Math.round(rect.left),
         anchorTop: Math.round(rect.bottom + 4),
         loading: true,
@@ -4905,14 +5773,43 @@ export const ExplorerView: React.FC = () => {
           ? await listSubfolders(segmentPath, workspaceRef.current.showHidden)
           : getMockSubfolders(segmentPath, workspaceRef.current.showHidden);
         setCrumbDropdown((prev) =>
-          prev && prev.segmentPath === segmentPath ? { ...prev, loading: false, items } : prev,
+          prev && prev.kind === 'subfolders' && prev.segmentPath === segmentPath
+            ? { ...prev, loading: false, items }
+            : prev,
         );
       } catch (err) {
         setCrumbDropdown(null);
         showToast(formatIpcError(err));
       }
     },
-    [crumbDropdown?.segmentPath, tauriEnv, showToast],
+    [crumbDropdown?.kind, crumbDropdown?.segmentPath, tauriEnv, showToast],
+  );
+
+  // Collapsed breadcrumb overflow (`…`) dropdown showing hidden ancestor folders above (nearest parent first)
+  const handleToggleAncestorsDropdown = useCallback(
+    (ancestors: readonly BreadcrumbPart[], buttonEl: HTMLButtonElement) => {
+      if (crumbDropdown?.kind === 'ancestors') {
+        setCrumbDropdown(null);
+        return;
+      }
+      const rect = buttonEl.getBoundingClientRect();
+      setMoreMenuPos(null);
+      setCreateMenuPos(null);
+      setFilterPopoverPos(null);
+      setFavPlusMenuPos(null);
+      setFavCtxMenu(null);
+      setFavStylePopover(null);
+      setContextMenu(null);
+      setCrumbDropdown({
+        kind: 'ancestors',
+        segmentPath: '__ancestors__',
+        anchorLeft: Math.round(rect.left),
+        anchorTop: Math.round(rect.bottom + 4),
+        loading: false,
+        items: [...ancestors].reverse(),
+      });
+    },
+    [crumbDropdown?.kind],
   );
 
   // Editable path submit (`Ctrl+L` / `Alt+D`)
@@ -5110,10 +6007,17 @@ export const ExplorerView: React.FC = () => {
         suppressFavClickUntilRef.current =
           typeof performance !== 'undefined' ? performance.now() + 260 : Date.now() + 260;
         if (cur.overId && cur.overId !== cur.fromId) {
-          updateWorkspace((ws) => ({
-            ...ws,
-            favorites: reorderFavorites(ws.favorites, cur.fromId, cur.overId!, cur.position),
-          }));
+          const fromId = cur.fromId;
+          const overId = cur.overId;
+          const pos = cur.position;
+          updateWorkspace(
+            (ws) => ({
+              ...ws,
+              favorites: reorderFavorites(ws.favorites, fromId, overId, pos),
+            }),
+            false,
+          );
+          commitSharedMutation({ op: 'reorderFavorites', fromId, overId, position: pos });
         }
       }
     };
@@ -5162,6 +6066,179 @@ export const ExplorerView: React.FC = () => {
     },
     [updateWorkspace],
   );
+
+  const handleClearSelection = useCallback(
+    (pane: ExplorerPaneId, tabId: string) => {
+      clearTypeAhead();
+      updateWorkspace(
+        (prev) => {
+          const tab = getPaneState(prev, pane).tabs.find((t) => t.id === tabId);
+          if (!tab || (tab.selectedPaths.length === 0 && tab.anchorPath === null)) {
+            return prev;
+          }
+          return updateTabInPane(prev, pane, tabId, (t) => ({
+            ...t,
+            selectedPaths: [],
+            anchorPath: null,
+          }));
+        },
+        false,
+      );
+    },
+    [clearTypeAhead, updateWorkspace],
+  );
+
+  const handleOpenTabContextMenu = useCallback(
+    (pane: ExplorerPaneId, tab: ExplorerTabState, e: React.MouseEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      closeContextMenu();
+      closeAllAuxMenus();
+      setTabCtxMenu({ pane, tab, anchorX: e.clientX, anchorY: e.clientY });
+    },
+    [closeContextMenu, closeAllAuxMenus],
+  );
+
+  const handleOpenInNewExplorerWindow = useCallback(
+    (targetPath?: string | null) => {
+      const clean = targetPath && !isNewTabLocation(targetPath) ? targetPath : null;
+      if (tauriEnv) {
+        void openNewExplorerWindow(clean).catch((err) => showToast(formatIpcError(err)));
+      } else {
+        showToast(clean ? `Новое окно: ${deriveTabLabel(clean)}` : 'Новое окно Obsidian Explorer');
+      }
+    },
+    [tauriEnv, showToast],
+  );
+
+  const handleOpenTagEditor = useCallback(
+    (opts: { mode: 'create' | 'edit'; tag?: ExplorerTagDef; anchorX: number; anchorY: number }) => {
+      closeContextMenu();
+      closeAllAuxMenus();
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      setTagEditorPopover({
+        mode: opts.mode,
+        tagId: opts.tag?.id,
+        label: opts.tag?.label ?? '',
+        color: opts.tag?.color ?? FAVORITE_COLOR_SWATCHES[0].color,
+        left: Math.max(8, Math.min(opts.anchorX, vw - 294)),
+        top: Math.max(8, Math.min(opts.anchorY, vh - 262)),
+      });
+      requestAnimationFrame(() => {
+        tagEditorInputRef.current?.focus();
+        tagEditorInputRef.current?.select();
+      });
+    },
+    [closeContextMenu, closeAllAuxMenus],
+  );
+
+  const handleSaveTagEditor = useCallback(() => {
+    setTagEditorPopover((cur) => {
+      if (!cur) return null;
+      const cleanLabel = cur.label.trim();
+      if (!cleanLabel) return cur;
+      if (cur.mode === 'create') {
+        const preview = addTagDef(workspaceRef.current.tagDefs, cleanLabel, cur.color);
+        if (!preview.created) {
+          showToast('Достигнут лимит тегов (32)');
+          return null;
+        }
+        const createdTag = preview.created;
+        updateWorkspace((prev) => {
+          const added = addTagDef(prev.tagDefs, cleanLabel, cur.color);
+          return added.created ? { ...prev, tagDefs: added.tagDefs } : prev;
+        }, false);
+        commitSharedMutation({ op: 'addTagDef', tag: createdTag });
+        showToast(`Тег «${cleanLabel}» создан`);
+      } else if (cur.tagId) {
+        const editId = cur.tagId;
+        updateWorkspace((prev) => {
+          const nextTagDefs = updateTagDef(prev.tagDefs, editId, {
+            label: cleanLabel,
+            color: cur.color,
+          });
+          const refreshPaneLabels = (pane: ExplorerWorkspaceState['left']) => ({
+            ...pane,
+            tabs: pane.tabs.map((t) =>
+              isTagLocation(t.path)
+                ? { ...t, label: deriveTabLabel(t.path, nextTagDefs) }
+                : t,
+            ),
+          });
+          return {
+            ...prev,
+            tagDefs: nextTagDefs,
+            left: refreshPaneLabels(prev.left),
+            right: refreshPaneLabels(prev.right),
+          };
+        }, false);
+        commitSharedMutation({
+          op: 'updateTagDef',
+          tagId: editId,
+          label: cleanLabel,
+          color: cur.color,
+        });
+        showToast(`Тег «${cleanLabel}» обновлён`);
+      }
+      return null;
+    });
+  }, [updateWorkspace, commitSharedMutation, showToast]);
+
+  const handleDeleteTag = useCallback(
+    (tag: ExplorerTagDef) => {
+      if (workspaceRef.current.tagDefs.length <= 1) {
+        showToast('Нельзя удалить последний тег');
+        return;
+      }
+      updateWorkspace((prev) => deleteTagDef(prev, tag.id), false);
+      commitSharedMutation({ op: 'deleteTagDef', tagId: tag.id });
+      showToast(`Тег «${tag.label}» удалён`);
+    },
+    [updateWorkspace, commitSharedMutation, showToast],
+  );
+
+  const handleConfirmEmptyTrash = useCallback(() => {
+    if (emptyingTrash) return;
+    setEmptyingTrash(true);
+    void (async () => {
+      try {
+        if (tauriEnv) {
+          await emptyRecycleBin();
+        }
+        if (!mountedRef.current) return;
+        setEmptyTrashConfirmOpen(false);
+        showToast('Корзина очищена');
+        const ws = workspaceRef.current;
+        const leftTab = getActiveTab(ws, 'left');
+        if (normalizeLocationKey(leftTab.path) === VIRTUAL_TRASH_URI) {
+          void fetchListingForTab('left', leftTab.id, leftTab.path, {
+            sortBy: leftTab.sortBy,
+            sortDir: leftTab.sortDir,
+            showHidden: ws.showHidden,
+          });
+        }
+        if (ws.dualPane && ws.right.tabs.length > 0) {
+          const rightTab = getActiveTab(ws, 'right');
+          if (normalizeLocationKey(rightTab.path) === VIRTUAL_TRASH_URI) {
+            void fetchListingForTab('right', rightTab.id, rightTab.path, {
+              sortBy: rightTab.sortBy,
+              sortDir: rightTab.sortDir,
+              showHidden: ws.showHidden,
+            });
+          }
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          showToast(formatIpcError(err));
+        }
+      } finally {
+        if (mountedRef.current) {
+          setEmptyingTrash(false);
+        }
+      }
+    })();
+  }, [emptyingTrash, tauriEnv, showToast, fetchListingForTab]);
 
   const handleOpenEntry = useCallback(
     (pane: ExplorerPaneId, tabId: string, entry: FileEntry) => {
@@ -5636,12 +6713,19 @@ export const ExplorerView: React.FC = () => {
             : mockRenameItem(cur.path, check.trimmed);
           if (!mountedRef.current) return;
           setRenameState(null);
-          updateWorkspace((prev) => ({
-            ...prev,
-            fileTags: rewriteFileTagsForRenames(prev.fileTags, [
-              { oldPath: cur.path, newPath: renamed.path },
-            ]),
-          }));
+          updateWorkspace(
+            (prev) => ({
+              ...prev,
+              fileTags: rewriteFileTagsForRenames(prev.fileTags, [
+                { oldPath: cur.path, newPath: renamed.path },
+              ]),
+            }),
+            false,
+          );
+          commitSharedMutation({
+            op: 'rewriteFileTagsForRenames',
+            renames: [[cur.path, renamed.path]],
+          });
           const parentDir = extractParentPathLocal(renamed.path);
 
           // Update Miller trail (including descendant column paths when renaming a drilled-open folder)
@@ -5818,16 +6902,24 @@ export const ExplorerView: React.FC = () => {
           setBatchRenameSubmitting(false);
           setBatchRenameEntries(null);
           if (result.oldPaths.length === result.newPaths.length && result.oldPaths.length > 0) {
-            updateWorkspace((prev) => ({
-              ...prev,
-              fileTags: rewriteFileTagsForRenames(
-                prev.fileTags,
-                result.oldPaths.map((oldPath, idx) => ({
-                  oldPath,
-                  newPath: result.newPaths[idx],
-                })),
-              ),
-            }));
+            const renamePairs: Array<[string, string]> = result.oldPaths.map((oldPath, idx) => [
+              oldPath,
+              result.newPaths[idx],
+            ]);
+            updateWorkspace(
+              (prev) => ({
+                ...prev,
+                fileTags: rewriteFileTagsForRenames(
+                  prev.fileTags,
+                  result.oldPaths.map((oldPath, idx) => ({
+                    oldPath,
+                    newPath: result.newPaths[idx],
+                  })),
+                ),
+              }),
+              false,
+            );
+            commitSharedMutation({ op: 'rewriteFileTagsForRenames', renames: renamePairs });
           }
           const parentDirs = new Set<string>();
           for (const p of [...result.oldPaths, ...result.newPaths]) {
@@ -5918,16 +7010,24 @@ export const ExplorerView: React.FC = () => {
             ev.completedPaths.length === jobSources.length &&
             jobSources.length > 0
           ) {
-            updateWorkspace((prev) => ({
-              ...prev,
-              fileTags: rewriteFileTagsForRenames(
-                prev.fileTags,
-                jobSources.map((oldPath, idx) => ({
-                  oldPath,
-                  newPath: ev.completedPaths[idx],
-                })),
-              ),
-            }));
+            const movePairs: Array<[string, string]> = jobSources.map((oldPath, idx) => [
+              oldPath,
+              ev.completedPaths[idx],
+            ]);
+            updateWorkspace(
+              (prev) => ({
+                ...prev,
+                fileTags: rewriteFileTagsForRenames(
+                  prev.fileTags,
+                  jobSources.map((oldPath, idx) => ({
+                    oldPath,
+                    newPath: ev.completedPaths[idx],
+                  })),
+                ),
+              }),
+              false,
+            );
+            commitSharedMutation({ op: 'rewriteFileTagsForRenames', renames: movePairs });
           }
           if (wasCutJob) {
             clearCutClipboardAndState();
@@ -6147,10 +7247,14 @@ export const ExplorerView: React.FC = () => {
         try {
           const count = tauriEnv ? await fsTrashItems(clean) : mockTrashItems(clean);
           if (!mountedRef.current) return;
-          updateWorkspace((prev) => ({
-            ...prev,
-            fileTags: removeFileTagsForPaths(prev.fileTags, clean),
-          }));
+          updateWorkspace(
+            (prev) => ({
+              ...prev,
+              fileTags: removeFileTagsForPaths(prev.fileTags, clean),
+            }),
+            false,
+          );
+          commitSharedMutation({ op: 'removeFileTagsForPaths', paths: clean });
           const parentDirs = new Set<string>([VIRTUAL_TRASH_URI]);
           for (const p of clean) {
             const par = extractParentPathLocal(p);
@@ -6206,10 +7310,14 @@ export const ExplorerView: React.FC = () => {
         if (!mountedRef.current) return;
         setPermanentDeleteSubmitting(false);
         setPermanentDeleteEntries(null);
-        updateWorkspace((prev) => ({
-          ...prev,
-          fileTags: removeFileTagsForPaths(prev.fileTags, paths),
-        }));
+        updateWorkspace(
+          (prev) => ({
+            ...prev,
+            fileTags: removeFileTagsForPaths(prev.fileTags, paths),
+          }),
+          false,
+        );
+        commitSharedMutation({ op: 'removeFileTagsForPaths', paths });
         const parentDirs = new Set<string>([VIRTUAL_TRASH_URI, VIRTUAL_RECENT_URI]);
         for (const p of paths) {
           const par = extractParentPathLocal(p);
@@ -6397,7 +7505,7 @@ export const ExplorerView: React.FC = () => {
     (path: string) => {
       cancelPropertiesSha256();
       shaSeqRef.current += 1;
-      const reqId = `props-sha-${shaSeqRef.current}`;
+      const reqId = `${windowLabel}:props-sha:${shaSeqRef.current}`;
       propsShaReqIdRef.current = reqId;
       setPropertiesShaComputing(true);
       setPropertiesShaError(null);
@@ -6459,7 +7567,7 @@ export const ExplorerView: React.FC = () => {
     (path: string) => {
       cancelPropertiesFolderSize();
       folderSizeSeqRef.current += 1;
-      const reqId = `props-dir:${folderSizeSeqRef.current}`;
+      const reqId = `${windowLabel}:props:${folderSizeSeqRef.current}`;
       propsFolderReqIdRef.current = reqId;
       setPropertiesFolderSizeComputing(true);
 
@@ -6920,22 +8028,37 @@ export const ExplorerView: React.FC = () => {
       );
       const label = opts?.label?.trim() || deriveTabLabel(itemPath);
       if (existing) {
-        updateWorkspace((prev) => ({
-          ...prev,
-          favorites: unpinFavorite(prev.favorites, existing.id),
-        }));
+        updateWorkspace(
+          (prev) => ({
+            ...prev,
+            favorites: unpinFavorite(prev.favorites, existing.id),
+          }),
+          false,
+        );
+        commitSharedMutation({ op: 'unpinFavorite', favId: existing.id });
         showToast(`Откреплено из избранного: ${existing.label}`);
       } else {
         const isFile = Boolean(opts?.isFile);
         const icon = isFile ? defaultFavoriteIconForFile(itemPath, opts?.category) : undefined;
-        updateWorkspace((prev) => ({
-          ...prev,
-          favorites: pinFavorite(prev.favorites, itemPath, label, { isFile, icon }),
-        }));
+        const previewFavs = pinFavorite(workspaceRef.current.favorites, itemPath, label, {
+          isFile,
+          icon,
+        });
+        const addedFav = previewFavs[previewFavs.length - 1];
+        updateWorkspace(
+          (prev) => ({
+            ...prev,
+            favorites: pinFavorite(prev.favorites, itemPath, label, { isFile, icon }),
+          }),
+          false,
+        );
+        if (addedFav) {
+          commitSharedMutation({ op: 'pinFavorites', items: [addedFav] });
+        }
         showToast(`Закреплено в избранном: ${label}`);
       }
     },
-    [updateWorkspace, showToast],
+    [updateWorkspace, commitSharedMutation, showToast],
   );
 
   const handleOpenExternalUrl = useCallback(
@@ -6965,6 +8088,12 @@ export const ExplorerView: React.FC = () => {
       updateWorkspace((prev) => {
         const res = pinFavoritesAt(prev.favorites, items, insertAt);
         return res.addedCount === 0 ? prev : { ...prev, favorites: res.favorites };
+      }, false);
+      commitSharedMutation({
+        op: 'pinFavorites',
+        items: preview.addedItems,
+        overId: insertAt?.targetId ?? null,
+        position: insertAt?.position ?? null,
       });
       if (preview.addedCount === 1) {
         const added = preview.addedItems[0];
@@ -7052,6 +8181,12 @@ export const ExplorerView: React.FC = () => {
         case 'open-new-tab': {
           if (single?.isDir) {
             handleNewTabAction(menu.pane, single.path);
+          }
+          return;
+        }
+        case 'open-new-window': {
+          if (single?.isDir) {
+            handleOpenInNewExplorerWindow(single.path);
           }
           return;
         }
@@ -7297,6 +8432,7 @@ export const ExplorerView: React.FC = () => {
       refreshDirectoriesAfterMutation,
       handleOpenEntry,
       handleNewTabAction,
+      handleOpenInNewExplorerWindow,
       startExplorerTransfer,
       startSingleRename,
       startZipCompress,
@@ -7314,18 +8450,20 @@ export const ExplorerView: React.FC = () => {
     ],
   );
 
-  const handleToggleContextMenuTag = useCallback(
-    (tagId: string) => {
-      const menu = contextMenuRef.current;
-      if (!menu) return;
-      const realPaths = menu.entries
-        .map((e) => e.path)
-        .filter((p) => !isVirtualLocation(p));
+  const handleToggleTagForPaths = useCallback(
+    (paths: string[], tagId: string) => {
+      const realPaths = paths.filter((p) => Boolean(p) && !isVirtualLocation(p));
       if (realPaths.length === 0) return;
       const preview = toggleTagForPaths(workspaceRef.current.fileTags, realPaths, tagId);
       updateWorkspace((prev) => {
         const toggled = toggleTagForPaths(prev.fileTags, realPaths, tagId);
         return { ...prev, fileTags: toggled.fileTags };
+      }, false);
+      commitSharedMutation({
+        op: 'toggleFileTag',
+        paths: realPaths,
+        tagId,
+        assign: preview.applied,
       });
       const tagDef = workspaceRef.current.tagDefs.find((t) => t.id === tagId);
       showToast(
@@ -7338,8 +8476,33 @@ export const ExplorerView: React.FC = () => {
     [updateWorkspace, showToast, refreshDirectoriesAfterMutation],
   );
 
+  const handleToggleContextMenuTag = useCallback(
+    (tagId: string) => {
+      const menu = contextMenuRef.current;
+      if (!menu) return;
+      handleToggleTagForPaths(
+        menu.entries.map((e) => e.path),
+        tagId,
+      );
+    },
+    [handleToggleTagForPaths],
+  );
+
   // Interruptible enter/exit presence states for all Explorer menus, popovers, drawers, modals & toast
-  const inspectorPresence = useAnimatedPresence(workspace.inspectorOpen, 175);
+  const inspectorPresence = useAnimatedPresence(workspace.inspectorOpen, 235);
+  const viewModePresence = useAnimatedPresence(Boolean(viewModeMenuPos), 115);
+  const retainedViewMode = useRetainedValue(viewModeMenuPos, viewModePresence.mounted);
+  const tabCtxPresence = useAnimatedPresence(Boolean(tabCtxMenu), 115);
+  const retainedTabCtx = useRetainedValue(tabCtxMenu, tabCtxPresence.mounted);
+  const driveCtxPresence = useAnimatedPresence(Boolean(driveCtxMenu), 115);
+  const retainedDriveCtx = useRetainedValue(driveCtxMenu, driveCtxPresence.mounted);
+  const systemCtxPresence = useAnimatedPresence(Boolean(systemCtxMenu), 115);
+  const retainedSystemCtx = useRetainedValue(systemCtxMenu, systemCtxPresence.mounted);
+  const tagCtxPresence = useAnimatedPresence(Boolean(tagCtxMenu), 115);
+  const retainedTagCtx = useRetainedValue(tagCtxMenu, tagCtxPresence.mounted);
+  const tagEditorPresence = useAnimatedPresence(Boolean(tagEditorPopover), 115);
+  const retainedTagEditor = useRetainedValue(tagEditorPopover, tagEditorPresence.mounted);
+  const emptyTrashPresence = useAnimatedPresence(emptyTrashConfirmOpen, 120);
   const createMenuPresence = useAnimatedPresence(Boolean(createMenuPos), 115);
   const retainedCreateMenu = useRetainedValue(createMenuPos, createMenuPresence.mounted);
   const filterPopoverPresence = useAnimatedPresence(Boolean(filterPopoverPos), 115);
@@ -8201,7 +9364,11 @@ export const ExplorerView: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       const editing = isEditableTarget(e.target);
       const hasModalOpen = Boolean(
-        quickLookEntry || permanentDeleteEntries || batchRenameEntries || propertiesPaths,
+        quickLookEntry ||
+          permanentDeleteEntries ||
+          batchRenameEntries ||
+          propertiesPaths ||
+          emptyTrashConfirmOpen,
       );
 
       // Ctrl+F -> focus inline search input (blocked while any Story 2.3/2.5 modal is open)
@@ -8265,23 +9432,33 @@ export const ExplorerView: React.FC = () => {
           closeContextMenu();
           return;
         }
+        if (emptyTrashConfirmOpen) {
+          e.preventDefault();
+          if (!emptyingTrash) setEmptyTrashConfirmOpen(false);
+          return;
+        }
         if (
           createMenuPos ||
           crumbDropdown ||
           moreMenuPos ||
           filterPopoverPos ||
+          viewModeMenuPos ||
           favCtxMenu ||
           favStylePopover ||
-          favPlusMenuPos
+          favPlusMenuPos ||
+          tabCtxMenu ||
+          driveCtxMenu ||
+          systemCtxMenu ||
+          tagCtxMenu ||
+          tagEditorPopover
         ) {
           e.preventDefault();
-          setCreateMenuPos(null);
-          setCrumbDropdown(null);
-          setMoreMenuPos(null);
-          setFilterPopoverPos(null);
-          setFavCtxMenu(null);
-          setFavStylePopover(null);
-          setFavPlusMenuPos(null);
+          closeAllAuxMenus();
+          return;
+        }
+        if (typeAheadRef.current.buffer) {
+          e.preventDefault();
+          clearTypeAhead();
           return;
         }
         if (pathEditing) {
@@ -8357,13 +9534,32 @@ export const ExplorerView: React.FC = () => {
         !crumbDropdown &&
         !moreMenuPos &&
         !filterPopoverPos &&
+        !viewModeMenuPos &&
         !favCtxMenu &&
         !favStylePopover &&
-        !favPlusMenuPos
+        !favPlusMenuPos &&
+        !tabCtxMenu &&
+        !driveCtxMenu &&
+        !systemCtxMenu &&
+        !tagCtxMenu &&
+        !tagEditorPopover
       ) {
         if (e.key === 'F3' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
           e.preventDefault();
           handleToggleDualPane();
+          return;
+        }
+
+        if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyN') {
+          e.preventDefault();
+          const curPath = getEffectiveCurrentPath();
+          if (tauriEnv) {
+            void openNewExplorerWindow(curPath || null).catch((err) =>
+              showToast(formatIpcError(err)),
+            );
+          } else {
+            showToast('Новое окно Obsidian Explorer');
+          }
           return;
         }
 
@@ -8730,6 +9926,119 @@ export const ExplorerView: React.FC = () => {
           e.preventDefault();
           handleOpenEntry(pane, tab.id, target);
         }
+        return;
+      }
+
+      // Windows-style in-folder type-ahead jump (typing letters/digits selects matching file/folder)
+      if (
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        e.key.length === 1 &&
+        /^[\p{L}\p{N}._\-]$/u.test(e.key) &&
+        !createMenuPos &&
+        !crumbDropdown &&
+        !moreMenuPos &&
+        !filterPopoverPos &&
+        !viewModeMenuPos &&
+        !favCtxMenu &&
+        !favStylePopover &&
+        !favPlusMenuPos &&
+        !tabCtxMenu &&
+        !driveCtxMenu &&
+        !systemCtxMenu &&
+        !tagCtxMenu &&
+        !tagEditorPopover
+      ) {
+        const ws = workspaceRef.current;
+        const pane = ws.dualPane ? ws.activePane : 'left';
+        const tab = getActiveTab(ws, pane);
+        if (isNewTabLocation(tab.path)) return;
+
+        const now = Date.now();
+        const prevBuf = now - typeAheadRef.current.lastAt > 900 ? '' : typeAheadRef.current.buffer;
+        const chLow = e.key.toLowerCase();
+        const isRepeatSingle = prevBuf.length === 1 && prevBuf === chLow;
+        const nextBuf = isRepeatSingle ? chLow : `${prevBuf}${chLow}`;
+
+        const commitTypeAhead = (matchedBuf: string) => {
+          typeAheadRef.current.buffer = matchedBuf;
+          typeAheadRef.current.lastAt = now;
+          if (typeAheadRef.current.timer !== null) {
+            window.clearTimeout(typeAheadRef.current.timer);
+          }
+          setTypeAheadQuery(matchedBuf);
+          typeAheadRef.current.timer = window.setTimeout(() => {
+            typeAheadRef.current.buffer = '';
+            typeAheadRef.current.timer = null;
+            setTypeAheadQuery('');
+          }, 950);
+        };
+
+        if (inMillerNow) {
+          const trail = millerTrailRef.current;
+          const colIdx = trail.activeColIndex;
+          const colPath = trail.columnPaths[colIdx];
+          if (!colPath) return;
+          const colKey = normalizeLocationKey(colPath);
+          const rawColEntries = millerRecordsRef.current[colKey]?.listing?.entries ?? [];
+          const filterColIdx = Math.max(0, trail.columnPaths.length - 1);
+          const colEntries =
+            isSearchOrFilterActive(filterRef.current) && colIdx === filterColIdx
+              ? applyExplorerFilters(rawColEntries, filterRef.current)
+              : rawColEntries;
+          if (colEntries.length === 0) return;
+
+          const curSelKey = normalizeLocationKey(
+            colIdx + 1 < trail.columnPaths.length
+              ? trail.columnPaths[colIdx + 1]
+              : (trail.focusedEntryPath ?? ''),
+          );
+          const curIdx = curSelKey
+            ? colEntries.findIndex((it) => normalizeLocationKey(it.path) === curSelKey)
+            : -1;
+
+          let matchIdx = findTypeAheadMatchIndex(colEntries, nextBuf, curIdx, isRepeatSingle);
+          let appliedBuf = nextBuf;
+          if (matchIdx < 0 && prevBuf.length > 0) {
+            matchIdx = findTypeAheadMatchIndex(colEntries, chLow, curIdx, true);
+            appliedBuf = chLow;
+          }
+          if (matchIdx >= 0) {
+            e.preventDefault();
+            commitTypeAhead(appliedBuf);
+            handleMillerSelectItem(colIdx, colEntries[matchIdx]);
+          }
+          return;
+        }
+
+        const entries = activeDisplayEntriesRef.current;
+        if (entries.length === 0) return;
+        const curSel = tab.selectedPaths[tab.selectedPaths.length - 1] ?? null;
+        const curIdx = curSel ? entries.findIndex((item) => item.path === curSel) : -1;
+
+        let matchIdx = findTypeAheadMatchIndex(entries, nextBuf, curIdx, isRepeatSingle);
+        let appliedBuf = nextBuf;
+        if (matchIdx < 0 && prevBuf.length > 0) {
+          matchIdx = findTypeAheadMatchIndex(entries, chLow, curIdx, true);
+          appliedBuf = chLow;
+        }
+        if (matchIdx >= 0) {
+          const matchedEntry = entries[matchIdx];
+          e.preventDefault();
+          commitTypeAhead(appliedBuf);
+          updateWorkspace(
+            (prev) =>
+              updateTabInPane(prev, pane, tab.id, (t) => ({
+                ...t,
+                selectedPaths: [matchedEntry.path],
+                anchorPath: matchedEntry.path,
+              })),
+            false,
+          );
+          scrollSeqRef.current += 1;
+          setPendingScroll({ tabId: tab.id, path: matchedEntry.path, seq: scrollSeqRef.current });
+        }
       }
     };
 
@@ -8763,9 +10072,19 @@ export const ExplorerView: React.FC = () => {
     crumbDropdown,
     moreMenuPos,
     filterPopoverPos,
+    viewModeMenuPos,
     favCtxMenu,
     favStylePopover,
     favPlusMenuPos,
+    tabCtxMenu,
+    driveCtxMenu,
+    systemCtxMenu,
+    tagCtxMenu,
+    tagEditorPopover,
+    emptyTrashConfirmOpen,
+    emptyingTrash,
+    closeAllAuxMenus,
+    clearTypeAhead,
     pathEditing,
     permanentDeleteEntries,
     permanentDeleteSubmitting,
@@ -8808,56 +10127,154 @@ export const ExplorerView: React.FC = () => {
     handleViewModeChange,
   ]);
 
-  // Status bar summary
+  // Status bar summary — always shows folder info when unselected, and combined total size
+  // (including selected folders!) when 1 or multiple items are selected.
   const activeRawEntries = activeRecord.listing?.entries ?? [];
   const selectedSummary = useMemo(() => {
     if (isActiveNewTab) {
-      return sidebarMeta.drives.length > 0
-        ? `${formatRussianCount(sidebarMeta.drives.length, 'диск', 'диска', 'дисков')} · Новая вкладка`
-        : 'Новая вкладка';
+      return 'Новая вкладка';
     }
     if (isMillerView && !isSubfolderSearchMode) {
       if (millerFocusedEntry) {
-        return millerFocusedEntry.isDir
-          ? `Папка: ${millerFocusedEntry.name}`
-          : `${millerFocusedEntry.name} · ${formatFileSize(millerFocusedEntry.sizeBytes, false)}`;
+        if (millerFocusedEntry.isDir) {
+          const fInfo = folderSizeMap[normalizeLocationKey(millerFocusedEntry.path)];
+          if (fInfo && !fInfo.error) {
+            return `Папка: ${millerFocusedEntry.name} · ${fInfo.truncated ? '> ' : ''}${formatFileSize(fInfo.sizeBytes, false)}`;
+          }
+          return `Папка: ${millerFocusedEntry.name}`;
+        }
+        return `${millerFocusedEntry.name} · ${formatFileSize(millerFocusedEntry.sizeBytes, false)}`;
       }
-      const deepKey = normalizeLocationKey(getMillerDeepestDir(millerTrail, leftActiveTab.path));
+      const deepDir = getMillerDeepestDir(millerTrail, leftActiveTab.path);
+      const deepKey = normalizeLocationKey(deepDir);
       const deepEntries = millerRecords[deepKey]?.listing?.entries ?? activeRawEntries;
-      return formatObjectCountRu(deepEntries.length);
+      let fCount = 0;
+      let dCount = 0;
+      let directBytes = 0;
+      for (const e of deepEntries) {
+        if (e.isDir) dCount += 1;
+        else {
+          fCount += 1;
+          directBytes += Math.max(0, e.sizeBytes || 0);
+        }
+      }
+      const base = formatObjectCountRu(deepEntries.length);
+      if (dCount === 0 && fCount > 0) {
+        return `${base} · ${formatFileSize(directBytes, false)}`;
+      }
+      return base;
     }
+
     if (activeTab.selectedPaths.length === 0) {
       if (isSubfolderSearchMode) {
         return `Найдено: ${formatObjectCountRu(activeDisplayEntries.length)}`;
       }
-      if (searchOrFilterActive && activeDisplayEntries.length !== activeRawEntries.length) {
-        return `Показано: ${activeDisplayEntries.length} из ${activeRawEntries.length}`;
+      let folderCount = 0;
+      let fileCount = 0;
+      let totalBytes = 0;
+      let knownDirs = 0;
+      let truncated = false;
+      for (const entry of activeDisplayEntries) {
+        if (entry.isDir) {
+          folderCount += 1;
+          const info = folderSizeMap[normalizeLocationKey(entry.path)];
+          if (info && !info.error) {
+            totalBytes += info.sizeBytes;
+            knownDirs += 1;
+            if (info.truncated) truncated = true;
+          }
+        } else {
+          fileCount += 1;
+          totalBytes += Math.max(0, entry.sizeBytes || 0);
+        }
       }
-      return formatObjectCountRu(activeDisplayEntries.length);
+
+      const selfFolderInfo = folderSizeMap[normalizeLocationKey(activeTab.path)];
+      if (selfFolderInfo && !selfFolderInfo.error && !searchOrFilterActive) {
+        totalBytes = selfFolderInfo.sizeBytes;
+        knownDirs = folderCount;
+        truncated = selfFolderInfo.truncated;
+      }
+
+      const prefix =
+        searchOrFilterActive && activeDisplayEntries.length !== activeRawEntries.length
+          ? `Показано: ${activeDisplayEntries.length} из ${activeRawEntries.length}`
+          : formatObjectCountRu(activeDisplayEntries.length);
+
+      const parts: string[] = [];
+      if (folderCount > 0) {
+        parts.push(formatRussianCount(folderCount, 'папка', 'папки', 'папок'));
+      }
+      if (fileCount > 0) {
+        parts.push(formatRussianCount(fileCount, 'файл', 'файла', 'файлов'));
+      }
+      const breakdown = folderCount > 0 && fileCount > 0 ? ` (${parts.join(', ')})` : '';
+      const hasKnownSize = fileCount > 0 || knownDirs > 0;
+      const sizeSuffix = hasKnownSize
+        ? ` · ${truncated ? '> ' : ''}${formatFileSize(totalBytes, false)}`
+        : '';
+      return `${prefix}${breakdown}${sizeSuffix}`;
     }
-    const selSet = new Set(activeTab.selectedPaths);
+
+    const selSet = new Set(activeTab.selectedPaths.map(normalizeLocationKey));
     let totalBytes = 0;
+    let folderCount = 0;
     let fileCount = 0;
+    let unknownFolders = 0;
+    let truncated = false;
+
     for (const entry of activeDisplayEntries) {
-      if (selSet.has(entry.path) && !entry.isDir) {
-        totalBytes += entry.sizeBytes;
+      const key = normalizeLocationKey(entry.path);
+      if (!selSet.has(key)) continue;
+      if (entry.isDir) {
+        folderCount += 1;
+        const info = folderSizeMap[key];
+        if (info && !info.error) {
+          totalBytes += info.sizeBytes;
+          if (info.truncated) truncated = true;
+        } else {
+          unknownFolders += 1;
+        }
+      } else {
         fileCount += 1;
+        totalBytes += Math.max(0, entry.sizeBytes || 0);
       }
     }
-    const base = `Выбрано: ${activeTab.selectedPaths.length}`;
-    return fileCount > 0 ? `${base} · ${formatFileSize(totalBytes, false)}` : base;
+
+    const selCount = activeTab.selectedPaths.length;
+    const base =
+      selCount === 1
+        ? `Выбран 1 из ${activeDisplayEntries.length}`
+        : `Выбрано: ${selCount} из ${activeDisplayEntries.length}`;
+
+    if (unknownFolders > 0 && selectedFolderSizesComputing && fileCount === 0 && folderCount === unknownFolders) {
+      return `${base} · Подсчёт размера…`;
+    }
+    if (unknownFolders > 0 && selectedFolderSizesComputing) {
+      return `${base} · ${truncated ? '> ' : '≥ '}${formatFileSize(totalBytes, false)}…`;
+    }
+    if (unknownFolders > 0 && (fileCount > 0 || folderCount > unknownFolders)) {
+      return `${base} · ${truncated ? '> ' : '≥ '}${formatFileSize(totalBytes, false)} (частично)`;
+    }
+    if (fileCount > 0 || folderCount > unknownFolders) {
+      return `${base} · ${truncated ? '> ' : ''}${formatFileSize(totalBytes, false)}`;
+    }
+    return base;
   }, [
     isActiveNewTab,
-    sidebarMeta.drives.length,
     isMillerView,
     isSubfolderSearchMode,
     millerFocusedEntry,
     millerTrail,
+    leftActiveTab.path,
     millerRecords,
+    activeTab.path,
     activeRawEntries,
     activeDisplayEntries,
     activeTab.selectedPaths,
     searchOrFilterActive,
+    folderSizeMap,
+    selectedFolderSizesComputing,
   ]);
 
   const activeDrive = useMemo(() => {
@@ -8901,13 +10318,85 @@ export const ExplorerView: React.FC = () => {
 
   const canNavigateBack = canGoBack(activeTab.history);
   const canNavigateForward = canGoForward(activeTab.history);
+  const canNavigateUp = useMemo(() => {
+    if (isMillerView && !isSubfolderSearchMode && millerTrail.columnPaths.length > 1) {
+      return true;
+    }
+    if (
+      !activeRecord.error &&
+      activeRecord.listing &&
+      normalizeLocationKey(activeRecord.listing.currentPath) === activePathKey
+    ) {
+      return Boolean(activeRecord.listing.parentPath);
+    }
+    return activeBreadcrumbs.length > 1;
+  }, [
+    isMillerView,
+    isSubfolderSearchMode,
+    millerTrail.columnPaths.length,
+    activeRecord.error,
+    activeRecord.listing,
+    activePathKey,
+    activeBreadcrumbs.length,
+  ]);
 
-  // Keep the deepest/current breadcrumb segment visible when drilling into deep folders or Miller Columns
-  useEffect(() => {
-    const el = crumbsRef.current;
-    if (!el || pathEditing) return;
-    el.scrollLeft = el.scrollWidth;
+  const effectiveVisibleCrumbStart = Math.min(
+    visibleCrumbStart,
+    Math.max(0, activeBreadcrumbs.length - 1),
+  );
+  const hiddenAncestorBreadcrumbs = useMemo(
+    () => activeBreadcrumbs.slice(0, effectiveVisibleCrumbStart),
+    [activeBreadcrumbs, effectiveVisibleCrumbStart],
+  );
+  const visibleBreadcrumbs = useMemo(
+    () => activeBreadcrumbs.slice(effectiveVisibleCrumbStart),
+    [activeBreadcrumbs, effectiveVisibleCrumbStart],
+  );
+
+  // Dynamically fold leading ancestor segments into `…` only when breadcrumbs actually exceed bar width
+  useLayoutEffect(() => {
+    if (pathEditing) return;
+    const crumbsEl = crumbsRef.current;
+    const measureEl = crumbsMeasureRef.current;
+    if (!crumbsEl || !measureEl) return;
+
+    const recompute = () => {
+      const cs = window.getComputedStyle(crumbsEl);
+      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const gapPx = parseFloat(cs.columnGap || cs.gap) || 1;
+      const available = Math.floor(crumbsEl.clientWidth - padX);
+      if (available <= 0) return;
+
+      const segNodes = measureEl.querySelectorAll<HTMLElement>('[data-crumb-measure-idx]');
+      const widths: number[] = [];
+      segNodes.forEach((node) => {
+        widths.push(Math.ceil(node.getBoundingClientRect().width));
+      });
+      const overflowNode = measureEl.querySelector<HTMLElement>('[data-crumb-measure-overflow]');
+      const overflowWidth = overflowNode
+        ? Math.ceil(overflowNode.getBoundingClientRect().width)
+        : 44;
+
+      const nextStart = computeVisibleBreadcrumbStartIndex(widths, available, overflowWidth, gapPx);
+      setVisibleCrumbStart((prev) => (prev === nextStart ? prev : nextStart));
+    };
+
+    recompute();
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      recompute();
+    });
+    observer.observe(crumbsEl);
+    observer.observe(measureEl);
+    return () => observer.disconnect();
   }, [activeBreadcrumbs, pathEditing]);
+
+  useEffect(() => {
+    if (crumbDropdown?.kind === 'ancestors' && effectiveVisibleCrumbStart === 0) {
+      setCrumbDropdown(null);
+    }
+  }, [crumbDropdown?.kind, effectiveVisibleCrumbStart]);
 
   // Keep the active tab scrolled into view when opening or cycling many tabs in single-pane mode
   useEffect(() => {
@@ -8949,36 +10438,11 @@ export const ExplorerView: React.FC = () => {
           aria-label="Навигация проводника"
         >
           <div
-            className="exp-sidebar-brand"
-            onMouseDown={handleDragWindowMouseDown}
-            onDoubleClick={handleChromeDoubleClick}
+            className="exp-sidebar-body"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) handleDragWindowMouseDown(e);
+            }}
           >
-            {!workspace.sidebarCollapsed && (
-              <div className="exp-brand-title-wrap">
-                <div className="exp-brand-mark" aria-hidden="true">
-                  <FolderSvg className="ic14" />
-                </div>
-                <span className="exp-brand-name">Explorer</span>
-              </div>
-            )}
-            <button
-              type="button"
-              className="exp-mini-icon-btn"
-              title={workspace.sidebarCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}
-              aria-label={workspace.sidebarCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}
-              aria-expanded={!workspace.sidebarCollapsed}
-              onClick={() =>
-                updateWorkspace((prev) => ({
-                  ...prev,
-                  sidebarCollapsed: !prev.sidebarCollapsed,
-                }))
-              }
-            >
-              <SidebarToggleGlyph />
-            </button>
-          </div>
-
-          <div className="exp-sidebar-body">
             {/* ИЗБРАННОЕ */}
             <div className="exp-nav-section">
               {!workspace.sidebarCollapsed && (
@@ -8990,6 +10454,8 @@ export const ExplorerView: React.FC = () => {
                       : ''
                   }`}
                   data-fav-pin-zone="end"
+                  onMouseDown={handleDragWindowMouseDown}
+                  onDoubleClick={handleChromeDoubleClick}
                 >
                   <span className="exp-nav-group-label">Избранное</span>
                   <button
@@ -9083,12 +10549,7 @@ export const ExplorerView: React.FC = () => {
                           e.preventDefault();
                           e.stopPropagation();
                           closeContextMenu();
-                          setCrumbDropdown(null);
-                          setMoreMenuPos(null);
-                          setFilterPopoverPos(null);
-                          setCreateMenuPos(null);
-                          setFavPlusMenuPos(null);
-                          setFavStylePopover(null);
+                          closeAllAuxMenus();
                           setFavCtxMenu({ fav, anchorX: e.clientX, anchorY: e.clientY });
                         }}
                         onMouseDown={(e) => {
@@ -9121,10 +10582,14 @@ export const ExplorerView: React.FC = () => {
                           aria-label={`Удалить ${fav.label} из избранного`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            updateWorkspace((prev) => ({
-                              ...prev,
-                              favorites: unpinFavorite(prev.favorites, fav.id),
-                            }));
+                            updateWorkspace(
+                              (prev) => ({
+                                ...prev,
+                                favorites: unpinFavorite(prev.favorites, fav.id),
+                              }),
+                              false,
+                            );
+                            commitSharedMutation({ op: 'unpinFavorite', favId: fav.id });
                           }}
                         >
                           <CloseWindowIcon className="ic12" />
@@ -9174,6 +10639,22 @@ export const ExplorerView: React.FC = () => {
                         className={`exp-drive-btn${isActive ? ' is-active' : ''}${removable && !workspace.sidebarCollapsed ? ' has-eject' : ''}${isDriveDropTarget ? ' is-drop-target' : ''}`}
                         title={`${drive.letter} ${drive.label} — свободно ${formatGigabytes(drive.freeBytes)} из ${formatGigabytes(drive.totalBytes)}`}
                         onClick={() => navigateActiveTo(drive.path)}
+                        onMouseDown={(e) => {
+                          if (e.button === 1) e.preventDefault();
+                        }}
+                        onAuxClick={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                            handleNewTabAction(activePaneId, drive.path);
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          closeContextMenu();
+                          closeAllAuxMenus();
+                          setDriveCtxMenu({ drive, anchorX: e.clientX, anchorY: e.clientY });
+                        }}
                       >
                         {workspace.sidebarCollapsed ? (
                           <DriveIcon className="ic16" />
@@ -9218,7 +10699,26 @@ export const ExplorerView: React.FC = () => {
             {/* ТЕГИ */}
             <div className="exp-nav-section" data-sidebar-tags="true">
               {!workspace.sidebarCollapsed && (
-                <div className="exp-nav-group-label">Теги</div>
+                <div className="exp-nav-group-head">
+                  <span className="exp-nav-group-label">Теги</span>
+                  <button
+                    type="button"
+                    data-tag-add-trigger="true"
+                    className="exp-mini-icon-btn"
+                    title="Создать новый тег"
+                    aria-label="Создать новый тег"
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      handleOpenTagEditor({
+                        mode: 'create',
+                        anchorX: Math.round(rect.left),
+                        anchorY: Math.round(rect.bottom + 6),
+                      });
+                    }}
+                  >
+                    <PlusIcon className="ic12" />
+                  </button>
+                </div>
               )}
               <div className="exp-nav-list">
                 {workspace.tagDefs.map((tag) => {
@@ -9240,6 +10740,13 @@ export const ExplorerView: React.FC = () => {
                           e.preventDefault();
                           handleNewTabAction(activePaneId, tagUri);
                         }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        closeContextMenu();
+                        closeAllAuxMenus();
+                        setTagCtxMenu({ tag, anchorX: e.clientX, anchorY: e.clientY });
                       }}
                     >
                       <span
@@ -9273,6 +10780,22 @@ export const ExplorerView: React.FC = () => {
                   className={`exp-sidebar-btn${activePathKey === VIRTUAL_TRASH_URI ? ' is-active' : ''}${activeDropTargetKind === 'trash' ? ' is-drop-target' : ''}`}
                   title="Корзина"
                   onClick={() => navigateActiveTo(VIRTUAL_TRASH_URI)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      handleNewTabAction(activePaneId, VIRTUAL_TRASH_URI);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closeContextMenu();
+                    closeAllAuxMenus();
+                    setSystemCtxMenu({ kind: 'trash', anchorX: e.clientX, anchorY: e.clientY });
+                  }}
                 >
                   <TrashIcon className="ic14" />
                   {!workspace.sidebarCollapsed && (
@@ -9284,6 +10807,22 @@ export const ExplorerView: React.FC = () => {
                   className={`exp-sidebar-btn${activePathKey === VIRTUAL_NETWORK_URI ? ' is-active' : ''}`}
                   title="Сеть"
                   onClick={() => navigateActiveTo(VIRTUAL_NETWORK_URI)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      handleNewTabAction(activePaneId, VIRTUAL_NETWORK_URI);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closeContextMenu();
+                    closeAllAuxMenus();
+                    setSystemCtxMenu({ kind: 'network', anchorX: e.clientX, anchorY: e.clientY });
+                  }}
                 >
                   <GlobeSvg className="ic14" />
                   {!workspace.sidebarCollapsed && (
@@ -9303,6 +10842,21 @@ export const ExplorerView: React.FC = () => {
             onMouseDown={handleDragWindowMouseDown}
             onDoubleClick={handleChromeDoubleClick}
           >
+            <button
+              type="button"
+              className="exp-icon-btn exp-sidebar-toggle-btn"
+              title={workspace.sidebarCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}
+              aria-label={workspace.sidebarCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}
+              aria-expanded={!workspace.sidebarCollapsed}
+              onClick={() =>
+                updateWorkspace((prev) => ({
+                  ...prev,
+                  sidebarCollapsed: !prev.sidebarCollapsed,
+                }))
+              }
+            >
+              <SidebarToggleGlyph />
+            </button>
             {!workspace.dualPane ? (
               <div className="exp-tab-bar-group">
                 <div
@@ -9319,7 +10873,40 @@ export const ExplorerView: React.FC = () => {
                     }
                   }}
                 >
-                  {workspace.left.tabs.map((tab) => {
+                  {interleaveTabGhosts(
+                    workspace.left.tabs,
+                    closingTabGhosts.filter((g) => g.pane === 'left'),
+                  ).map((slot) => {
+                    if (slot.kind === 'ghost') {
+                      const { ghost } = slot;
+                      return (
+                        <div
+                          key={ghost.id}
+                          className="exp-tab-wrap is-closing"
+                          aria-hidden="true"
+                        >
+                          <div
+                            className={`exp-tab${ghost.display.tagColor ? ' has-tag-color' : ''}`}
+                            style={
+                              ghost.display.tagColor
+                                ? ({ '--exp-tab-tag': ghost.display.tagColor } as React.CSSProperties)
+                                : undefined
+                            }
+                          >
+                            <span className="exp-tab-icon" aria-hidden="true">
+                              {renderExplorerTabIcon(
+                                ghost.display.iconKind,
+                                'ic13',
+                                ghost.display.tagColor,
+                                ghost.display.customIconId,
+                              )}
+                            </span>
+                            <span className="exp-tab-title">{ghost.display.label}</span>
+                          </div>
+                        </div>
+                      );
+                    }
+                    const tab = slot.tab;
                     const isTabActive = tab.id === leftActiveTab.id;
                     const display = resolveExplorerTabDisplay({
                       path: tab.path,
@@ -9377,6 +10964,7 @@ export const ExplorerView: React.FC = () => {
                             }
                           }}
                           onPointerDown={(e) => handleTabPointerDown('left', tab.id, e)}
+                          onContextMenu={(e) => handleOpenTabContextMenu('left', tab, e)}
                         >
                           <span className="exp-tab-icon" aria-hidden="true">
                             {renderExplorerTabIcon(
@@ -9515,6 +11103,16 @@ export const ExplorerView: React.FC = () => {
               <button
                 type="button"
                 className="exp-icon-btn"
+                title="На уровень вверх (Alt+↑)"
+                aria-label="На уровень вверх"
+                disabled={!canNavigateUp}
+                onClick={handleGoUp}
+              >
+                <ArrowUpIcon className="ic14" />
+              </button>
+              <button
+                type="button"
+                className="exp-icon-btn"
                 title="Обновить (F5)"
                 aria-label="Обновить"
                 onClick={handleRefreshActive}
@@ -9553,6 +11151,47 @@ export const ExplorerView: React.FC = () => {
                 ) : (
                   <>
                     <div
+                      ref={crumbsMeasureRef}
+                      className="exp-crumbs-measure"
+                      aria-hidden="true"
+                    >
+                      <span
+                        className="exp-crumb-overflow-unit"
+                        data-crumb-measure-overflow="true"
+                      >
+                        <span className="exp-crumb-btn exp-crumb-overflow-btn">
+                          <svg className="ic14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                            <circle cx="5.5" cy="12" r="1.65" />
+                            <circle cx="12" cy="12" r="1.65" />
+                            <circle cx="18.5" cy="12" r="1.65" />
+                          </svg>
+                        </span>
+                        <span className="exp-crumb-chevron">
+                          <ChevronRightIcon className="ic12" />
+                        </span>
+                      </span>
+                      {activeBreadcrumbs.map((seg, idx) => {
+                        const isLast = idx === activeBreadcrumbs.length - 1;
+                        const isVirtual = isVirtualLocation(seg.path);
+                        return (
+                          <span
+                            key={`measure:${seg.path}`}
+                            data-crumb-measure-idx={idx}
+                            className={`exp-crumb-unit${isLast ? ' is-current' : ''}`}
+                          >
+                            <span className={`exp-crumb-btn${isLast ? ' is-current' : ''}`}>
+                              {seg.name}
+                            </span>
+                            {!isVirtual && !isLast && (
+                              <span className="exp-crumb-chevron">
+                                <ChevronRightIcon className="ic12" />
+                              </span>
+                            )}
+                          </span>
+                        );
+                      })}
+                    </div>
+                    <div
                       ref={crumbsRef}
                       className="exp-crumbs"
                       role="navigation"
@@ -9564,10 +11203,64 @@ export const ExplorerView: React.FC = () => {
                         }
                       }}
                     >
-                      {activeBreadcrumbs.map((seg, idx) => {
-                        const isLast = idx === activeBreadcrumbs.length - 1;
+                      {hiddenAncestorBreadcrumbs.length > 0 && (() => {
+                        const lastHiddenParent =
+                          hiddenAncestorBreadcrumbs[hiddenAncestorBreadcrumbs.length - 1];
+                        const firstVisibleSeg = visibleBreadcrumbs[0];
+                        const isAncestorsOpen = crumbDropdown?.kind === 'ancestors';
+                        const isHiddenSiblingsOpen =
+                          crumbDropdown?.kind === 'subfolders' &&
+                          crumbDropdown.segmentPath === lastHiddenParent.path;
+                        return (
+                          <span className="exp-crumb-overflow-unit">
+                            <button
+                              type="button"
+                              className={`exp-crumb-btn exp-crumb-overflow-btn${isAncestorsOpen ? ' is-open' : ''}`}
+                              title="Папки выше"
+                              aria-label="Показать папки выше"
+                              aria-expanded={isAncestorsOpen}
+                              onClick={(e) =>
+                                handleToggleAncestorsDropdown(
+                                  hiddenAncestorBreadcrumbs,
+                                  e.currentTarget,
+                                )
+                              }
+                            >
+                              <svg className="ic14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                <circle cx="5.5" cy="12" r="1.65" />
+                                <circle cx="12" cy="12" r="1.65" />
+                                <circle cx="18.5" cy="12" r="1.65" />
+                              </svg>
+                            </button>
+                            {!isVirtualLocation(lastHiddenParent.path) && (
+                              <button
+                                type="button"
+                                className={`exp-crumb-chevron${isHiddenSiblingsOpen ? ' is-open' : ''}`}
+                                title={`Подпапки «${lastHiddenParent.name}»`}
+                                aria-label={`Показать подпапки ${lastHiddenParent.name}`}
+                                aria-expanded={isHiddenSiblingsOpen}
+                                onClick={(e) =>
+                                  void handleToggleCrumbDropdown(
+                                    lastHiddenParent.path,
+                                    e.currentTarget,
+                                    firstVisibleSeg?.path,
+                                  )
+                                }
+                              >
+                                <ChevronRightIcon className="ic12" />
+                              </button>
+                            )}
+                          </span>
+                        );
+                      })()}
+                      {visibleBreadcrumbs.map((seg, visIdx) => {
+                        const realIdx = effectiveVisibleCrumbStart + visIdx;
+                        const isLast = realIdx === activeBreadcrumbs.length - 1;
+                        const nextSeg = !isLast ? activeBreadcrumbs[realIdx + 1] : undefined;
                         const isVirtual = isVirtualLocation(seg.path);
-                        const isOpen = crumbDropdown?.segmentPath === seg.path;
+                        const isOpen =
+                          crumbDropdown?.kind === 'subfolders' &&
+                          crumbDropdown.segmentPath === seg.path;
                         return (
                           <span
                             key={seg.path}
@@ -9591,14 +11284,20 @@ export const ExplorerView: React.FC = () => {
                             >
                               {seg.name}
                             </button>
-                            {!isVirtual && (
+                            {!isVirtual && !isLast && (
                               <button
                                 type="button"
                                 className={`exp-crumb-chevron${isOpen ? ' is-open' : ''}`}
                                 title={`Подпапки «${seg.name}»`}
                                 aria-label={`Показать подпапки ${seg.name}`}
                                 aria-expanded={isOpen}
-                                onClick={(e) => void handleToggleCrumbDropdown(seg.path, e.currentTarget)}
+                                onClick={(e) =>
+                                  void handleToggleCrumbDropdown(
+                                    seg.path,
+                                    e.currentTarget,
+                                    nextSeg?.path,
+                                  )
+                                }
                               >
                                 <ChevronRightIcon className="ic12" />
                               </button>
@@ -9631,7 +11330,7 @@ export const ExplorerView: React.FC = () => {
             <div className="exp-topbar-right">
               <div className="exp-search-wrap">
                 <div
-                  className={`exp-search-box${searchOrFilterActive || filter.scope === 'subfolders' ? ' is-filtered' : ''}`}
+                  className={`exp-search-box${searchOrFilterActive || filter.scope === 'subfolders' ? ' is-filtered' : ''}${isActiveNewTab ? ' is-disabled' : ''}`}
                 >
                   <span className="exp-search-icon" aria-hidden="true">
                     <SearchIcon className="ic14" />
@@ -9641,12 +11340,49 @@ export const ExplorerView: React.FC = () => {
                     type="text"
                     className="exp-search-input"
                     aria-label="Поиск файлов (Ctrl+F)"
-                    title="Поиск файлов (Ctrl+F)"
-                    placeholder="Поиск…"
+                    title="Поиск в текущей папке (Ctrl+F)"
+                    placeholder={isActiveNewTab ? 'Поиск…' : 'Фильтр в папке…'}
+                    disabled={isActiveNewTab}
                     value={filter.query}
                     onChange={(e) => {
                       const nextQuery = e.target.value;
+                      clearTypeAhead();
                       setFilter((prev) => ({ ...prev, query: nextQuery }));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleResetSearch();
+                        searchInputRef.current?.blur();
+                        return;
+                      }
+                      if (e.key === 'Enter' || e.key === 'ArrowDown') {
+                        const first = activeDisplayEntriesRef.current[0];
+                        if (first && !isMillerView) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const ws = workspaceRef.current;
+                          const pane = ws.dualPane ? ws.activePane : 'left';
+                          const tab = getActiveTab(ws, pane);
+                          updateWorkspace(
+                            (prev) =>
+                              updateTabInPane(prev, pane, tab.id, (t) => ({
+                                ...t,
+                                selectedPaths: [first.path],
+                                anchorPath: first.path,
+                              })),
+                            false,
+                          );
+                          scrollSeqRef.current += 1;
+                          setPendingScroll({
+                            tabId: tab.id,
+                            path: first.path,
+                            seq: scrollSeqRef.current,
+                          });
+                          searchInputRef.current?.blur();
+                        }
+                      }
                     }}
                   />
                   {filter.query.length > 0 && (
@@ -9668,13 +11404,9 @@ export const ExplorerView: React.FC = () => {
                     title="Фильтры поиска (область, тип, размер, дата)"
                     aria-label="Фильтры поиска"
                     aria-expanded={Boolean(filterPopoverPos)}
+                    disabled={isActiveNewTab}
                     onClick={() => {
-                      setCrumbDropdown(null);
-                      setMoreMenuPos(null);
-                      setCreateMenuPos(null);
-                      setFavPlusMenuPos(null);
-                      setFavCtxMenu(null);
-                      setFavStylePopover(null);
+                      closeAllAuxMenus();
                       setContextMenu(null);
                       if (filterPopoverPos) {
                         setFilterPopoverPos(null);
@@ -9703,81 +11435,42 @@ export const ExplorerView: React.FC = () => {
                 </div>
               </div>
 
-              <SegmentedControl
-                compact
-                className="exp-seg-view"
-                ariaLabel="Режим отображения файлов"
-                options={VIEW_MODE_OPTIONS}
-                value={activeTab.viewMode}
-                onChange={handleViewModeChange}
-              />
-
               <button
-                ref={createBtnRef}
+                ref={viewModeBtnRef}
                 type="button"
-                data-create-trigger="true"
-                className={`exp-btn-create${createMenuPos ? ' is-active' : ''}`}
-                title="Создать папку или файл (Ctrl+Shift+N)"
-                aria-label="Создать"
-                aria-expanded={Boolean(createMenuPos)}
-                disabled={isVirtualLocation(activeSubSearchRootPath)}
+                data-view-mode-trigger="true"
+                className={`exp-btn-subtle exp-view-mode-btn${viewModeMenuPos ? ' is-active' : ''}`}
+                title={VIEW_MODE_META[activeTab.viewMode].title}
+                aria-label={VIEW_MODE_META[activeTab.viewMode].title}
+                aria-haspopup="menu"
+                aria-expanded={Boolean(viewModeMenuPos)}
                 onClick={() => {
-                  setCrumbDropdown(null);
-                  setMoreMenuPos(null);
-                  setFilterPopoverPos(null);
-                  setFavPlusMenuPos(null);
-                  setFavCtxMenu(null);
-                  setFavStylePopover(null);
-                  setContextMenu(null);
-                  if (createMenuPos) {
-                    setCreateMenuPos(null);
+                  closeContextMenu();
+                  if (viewModeMenuPos) {
+                    setViewModeMenuPos(null);
                     return;
                   }
-                  const rect = createBtnRef.current?.getBoundingClientRect();
-                  setCreateMenuPos({
-                    left: Math.round(rect?.left ?? window.innerWidth - 260),
+                  closeAllAuxMenus();
+                  const rect = viewModeBtnRef.current?.getBoundingClientRect();
+                  setViewModeMenuPos({
+                    left: Math.round((rect?.right ?? window.innerWidth - 56) - 184),
                     top: Math.round((rect?.bottom ?? 86) + 6),
                   });
                 }}
               >
-                <PlusIcon className="ic14" />
-                <span className="exp-btn-label-collapsible">Создать</span>
+                {renderViewModeGlyph(activeTab.viewMode)}
+                <ChevronDownIcon className="ic12 exp-view-mode-caret" />
               </button>
 
               <button
                 type="button"
-                className={`exp-btn-subtle${workspace.dualPane ? ' is-active' : ''}`}
-                aria-pressed={workspace.dualPane}
-                title="Двухпанельный режим (F3)"
-                onClick={handleToggleDualPane}
-              >
-                <DualPaneGlyph />
-                <span className="exp-btn-label-collapsible">2 панели</span>
-                <span className="exp-kbd-chip exp-topbar-kbd">F3</span>
-              </button>
-
-              <button
-                type="button"
-                data-quicklook-trigger="true"
-                className={`exp-btn-quicklook${quickLookEntry ? ' is-active' : ''}`}
-                aria-label="Быстрый просмотр"
-                aria-pressed={Boolean(quickLookEntry)}
-                title="Быстрый просмотр (Пробел)"
-                disabled={!quickLookEntry && !singleInspectedEntry}
-                onClick={handleToggleQuickLook}
-              >
-                <EyeIcon className="ic14" />
-              </button>
-
-              <button
-                type="button"
-                className={`exp-btn-subtle${workspace.inspectorOpen ? ' is-active' : ''}`}
+                className={`exp-btn-subtle exp-insp-toggle-btn${workspace.inspectorOpen ? ' is-active' : ''}`}
+                aria-label="Сведения о файле"
                 aria-pressed={workspace.inspectorOpen}
-                title="Боковая панель инспектора файлов"
+                title="Сведения о файле"
                 onClick={handleToggleInspector}
               >
                 <InspectorPanelGlyph />
-                <span className="exp-btn-label-collapsible">Инспектор</span>
               </button>
             </div>
           </header>
@@ -9785,6 +11478,11 @@ export const ExplorerView: React.FC = () => {
           {/* Panes / Miller Columns Workspace + Collapsible 292px File Inspector */}
           <div className="exp-work-body">
             {isMillerView && !isSubfolderSearchMode ? (
+              <div
+                key={viewModeTransitionTick > 0 ? `miller-${viewModeTransitionTick}` : 'miller'}
+                className={viewModeTransitionTick > 0 ? 'exp-view-transition-surface' : undefined}
+                style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex' }}
+              >
               <MillerColumnsView
                 trail={millerTrail}
                 columnRecords={filteredMillerRecords}
@@ -9793,6 +11491,7 @@ export const ExplorerView: React.FC = () => {
                 failedThumbKeys={failedThumbKeys}
                 thumbsEnabled={tauriEnv}
                 fileTags={workspace.fileTags}
+                tagDefs={workspace.tagDefs}
                 tagDefsMap={tagDefsMap}
                 folderSizeMap={folderSizeMap}
                 showFolderSizes={workspace.showFolderSizes}
@@ -9806,6 +11505,8 @@ export const ExplorerView: React.FC = () => {
                 sha256Error={sha256Error}
                 folderSizeComputing={inspectorFolderSizeComputing}
                 onSelectItem={handleMillerSelectItem}
+                onClearSelection={handleMillerClearSelection}
+                onToggleTag={handleToggleTagForPaths}
                 onOpenEntry={handleOpenInspectedEntry}
                 onOpenQuickLook={openQuickLookForEntry}
                 onInspectLock={isVirtualLocation(activeTab.path) ? undefined : handleInspectLock}
@@ -9837,6 +11538,7 @@ export const ExplorerView: React.FC = () => {
                 onItemContextMenu={handleMillerItemContextMenu}
                 onColumnContextMenu={handleMillerColumnContextMenu}
               />
+              </div>
             ) : (
               <>
                 <div className={`exp-panes-wrap${workspace.dualPane ? ' is-dual' : ''}`}>
@@ -9872,12 +11574,16 @@ export const ExplorerView: React.FC = () => {
                     showFolderSizes={workspace.showFolderSizes}
                     pendingScrollTarget={pendingScroll}
                     tabDrag={tabDrag}
+                    closingTabGhosts={closingTabGhosts.filter((g) => g.pane === 'left')}
+                    viewModeTransitionTick={viewModeTransitionTick}
                     onActivatePane={handleActivatePaneAction}
                     onActivateTab={handleActivateTabAction}
                     onCloseTab={handleCloseTabAction}
                     onNewTab={(p) => handleNewTabAction(p)}
                     onTabPointerDown={handleTabPointerDown}
+                    onTabContextMenu={handleOpenTabContextMenu}
                     onSelectEntry={handleSelectEntry}
+                    onClearSelection={handleClearSelection}
                     onOpenEntry={handleOpenEntry}
                     onMiddleOpenFolder={handleMiddleOpenFolder}
                     onSortColumn={handleSortColumn}
@@ -9962,12 +11668,16 @@ export const ExplorerView: React.FC = () => {
                       showFolderSizes={workspace.showFolderSizes}
                       pendingScrollTarget={pendingScroll}
                       tabDrag={tabDrag}
+                      closingTabGhosts={closingTabGhosts.filter((g) => g.pane === 'right')}
+                      viewModeTransitionTick={viewModeTransitionTick}
                       onActivatePane={handleActivatePaneAction}
                       onActivateTab={handleActivateTabAction}
                       onCloseTab={handleCloseTabAction}
                       onNewTab={(p) => handleNewTabAction(p)}
                       onTabPointerDown={handleTabPointerDown}
+                      onTabContextMenu={handleOpenTabContextMenu}
                       onSelectEntry={handleSelectEntry}
+                      onClearSelection={handleClearSelection}
                       onOpenEntry={handleOpenEntry}
                       onMiddleOpenFolder={handleMiddleOpenFolder}
                       onSortColumn={handleSortColumn}
@@ -10022,63 +11732,78 @@ export const ExplorerView: React.FC = () => {
                 </div>
 
                 {inspectorPresence.mounted && (
-                  <FileInspector
-                    variant="sidebar"
-                    phase={inspectorPresence.phase}
-                    selectedEntries={inspectorSelectedEntries}
-                    currentFolderPath={activeTab.path}
-                    details={inspectorDetails}
-                    detailsLoading={inspectorLoading}
-                    detailsError={inspectorError}
-                    previewThumbUri={inspectorThumbUri}
-                    sha256={sha256Result}
-                    sha256Computing={sha256Computing}
-                    sha256Error={sha256Error}
-                    folderSize={inspectorFolderSize}
-                    folderSizeComputing={inspectorFolderSizeComputing}
-                    folderTagColor={
-                      inspectorSelectedEntries.length === 1 && inspectorSelectedEntries[0]?.isDir
-                        ? resolveFolderTagColor(
-                            workspace.fileTags[
-                              normalizeLocationKey(inspectorSelectedEntries[0].path)
-                            ],
-                            tagDefsMap,
-                          )
-                        : undefined
-                    }
-                    onComputeSha256={handleComputeSha256}
-                    onCancelSha256={cancelActiveSha256}
-                    onCopyText={handleCopyText}
-                    onComputeFolderSize={handleComputeInspectorFolderSize}
-                    onCancelFolderSize={cancelActiveInspectorFolderSize}
-                    onOpenEntry={handleOpenInspectedEntry}
-                    onOpenQuickLook={openQuickLookForEntry}
-                    onInspectLock={isVirtualLocation(activeTab.path) ? undefined : handleInspectLock}
-                    onOpenExternalUrl={handleOpenExternalUrl}
-                    onClose={() =>
-                      updateWorkspace((prev) => ({ ...prev, inspectorOpen: false }))
-                    }
-                  />
+                  <div className="exp-inspector-slot" data-phase={inspectorPresence.phase}>
+                    <div className="exp-inspector-slot-inner">
+                      <FileInspector
+                        variant="sidebar"
+                        phase={inspectorPresence.phase}
+                        selectedEntries={inspectorSelectedEntries}
+                        currentFolderPath={activeTab.path}
+                        currentFolderEntries={activeDisplayEntries}
+                        folderSizeMap={folderSizeMap}
+                        selectedFolderSizesComputing={selectedFolderSizesComputing}
+                        details={inspectorDetails}
+                        detailsLoading={inspectorLoading}
+                        detailsError={inspectorError}
+                        previewThumbUri={inspectorThumbUri}
+                        sha256={sha256Result}
+                        sha256Computing={sha256Computing}
+                        sha256Error={sha256Error}
+                        folderSize={inspectorFolderSize}
+                        folderSizeComputing={inspectorFolderSizeComputing}
+                        folderTagColor={
+                          inspectorSelectedEntries.length === 1 && inspectorSelectedEntries[0]?.isDir
+                            ? resolveFolderTagColor(
+                                workspace.fileTags[
+                                  normalizeLocationKey(inspectorSelectedEntries[0].path)
+                                ],
+                                tagDefsMap,
+                              )
+                            : undefined
+                        }
+                        tagDefs={workspace.tagDefs}
+                        fileTags={workspace.fileTags}
+                        onToggleTag={handleToggleTagForPaths}
+                        onComputeSha256={handleComputeSha256}
+                        onCancelSha256={cancelActiveSha256}
+                        onCopyText={handleCopyText}
+                        onComputeFolderSize={handleComputeInspectorFolderSize}
+                        onCancelFolderSize={cancelActiveInspectorFolderSize}
+                        onOpenExternalUrl={handleOpenExternalUrl}
+                        onClose={() =>
+                          updateWorkspace((prev) => ({ ...prev, inspectorOpen: false }))
+                        }
+                      />
+                    </div>
+                  </div>
                 )}
               </>
             )}
+
+            {typeAheadQuery.length > 0 && (
+              <div className="exp-typeahead-pill" role="status" aria-live="polite">
+                <SearchIcon className="ic12" />
+                <span className="exp-mono">{typeAheadQuery}</span>
+              </div>
+            )}
           </div>
 
-          {/* Clean Status Footer */}
+          {/* Clean Status Footer (Zero Hidden/FolderSize/Free-Space Clutter) */}
           <footer className="exp-status-footer">
             <div className="exp-status-left">
               <span>{selectedSummary}</span>
-              {workspace.showHidden && <span>· Скрытые показаны</span>}
-              {workspace.showFolderSizes && <span>· Размеры папок</span>}
             </div>
             <div className="exp-status-right exp-mono">
-              {activeTab.viewMode === 'grid' && <span>{workspace.gridTileSize}px</span>}
-              {activeDrive && activeDrive.totalBytes > 0 && (
-                <span>
-                  Свободно {formatGigabytes(activeDrive.freeBytes)} из{' '}
-                  {formatGigabytes(activeDrive.totalBytes)}
-                </span>
+              {searchOrFilterActive && (
+                <button
+                  type="button"
+                  className="exp-status-reset-btn"
+                  onClick={handleResetSearch}
+                >
+                  Сбросить фильтр
+                </button>
               )}
+              {activeTab.viewMode === 'grid' && <span>{workspace.gridTileSize} px</span>}
             </div>
           </footer>
         </div>
@@ -10147,7 +11872,7 @@ export const ExplorerView: React.FC = () => {
         />
       )}
 
-      {/* Breadcrumb Per-Segment Subfolder Dropdown Popover (UnifiedContextMenu) */}
+      {/* Breadcrumb Per-Segment Subfolder / Collapsed Ancestors Dropdown Popover (UnifiedContextMenu) */}
       {crumbPresence.mounted && retainedCrumb && (
         <UnifiedContextMenu
           mode="floating"
@@ -10159,8 +11884,11 @@ export const ExplorerView: React.FC = () => {
           viewportBottomInset={36}
           menuWidth={256}
           className="exp-ucm-popover"
-          ariaLabel="Подпапки сегмента пути"
-          resetKey={`crumb:${retainedCrumb.segmentPath}`}
+          header={retainedCrumb.kind === 'ancestors' ? 'Папки выше' : undefined}
+          ariaLabel={
+            retainedCrumb.kind === 'ancestors' ? 'Родительские папки' : 'Подпапки сегмента пути'
+          }
+          resetKey={`crumb:${retainedCrumb.kind}:${retainedCrumb.segmentPath}`}
           onClose={() => setCrumbDropdown(null)}
           entries={
             retainedCrumb.loading
@@ -10179,14 +11907,30 @@ export const ExplorerView: React.FC = () => {
                       render: () => <div className="exp-popover-empty">Вложенных папок нет</div>,
                     },
                   ]
-                : retainedCrumb.items.map<UnifiedContextEntry>((sub) => ({
-                    kind: 'item',
-                    id: sub.path,
-                    label: sub.name,
-                    title: sub.path,
-                    icon: <FolderSvg className="ic14" />,
-                    onSelect: () => navigateActiveTo(sub.path),
-                  }))
+                : retainedCrumb.items.map<UnifiedContextEntry>((sub) => {
+                    const isDriveRoot = /^[a-zA-Z]:\\?$/.test(sub.path.trim());
+                    const isActiveBranch =
+                      retainedCrumb.kind === 'subfolders' &&
+                      Boolean(retainedCrumb.activeChildPath) &&
+                      normalizeLocationKey(sub.path) ===
+                        normalizeLocationKey(retainedCrumb.activeChildPath!);
+                    return {
+                      kind: 'item',
+                      id: sub.path,
+                      label: sub.name,
+                      title: sub.path,
+                      active: isActiveBranch,
+                      icon: isDriveRoot ? (
+                        <DriveIcon className="ic14" />
+                      ) : (
+                        <FolderSvg className="ic14" />
+                      ),
+                      onSelect: () => {
+                        setCrumbDropdown(null);
+                        navigateActiveTo(sub.path);
+                      },
+                    };
+                  })
           }
         />
       )}
@@ -10207,6 +11951,27 @@ export const ExplorerView: React.FC = () => {
           resetKey={`more:${retainedMore.left}:${retainedMore.top}`}
           onClose={() => setMoreMenuPos(null)}
           entries={[
+            {
+              kind: 'item',
+              id: 'more-new-window',
+              label: 'Новое окно',
+              icon: <ExternalWindowIcon className="ic14" />,
+              hint: 'Ctrl+N',
+              onSelect: () => {
+                setMoreMenuPos(null);
+                handleOpenInNewExplorerWindow(getEffectiveCurrentPath());
+              },
+            },
+            {
+              kind: 'item',
+              id: 'more-dual-pane',
+              label: 'Двухпанельный режим',
+              icon: workspace.dualPane ? <CheckIcon className="ic14" /> : <DualPaneGlyph />,
+              hint: 'F3',
+              checked: workspace.dualPane,
+              onSelect: handleToggleDualPane,
+            },
+            { kind: 'separator', id: 'more-sep-0' },
             {
               kind: 'item',
               id: 'more-undo',
@@ -10363,111 +12128,751 @@ export const ExplorerView: React.FC = () => {
       )}
 
       {/* Favorites Sidebar Item Right-Click Menu (UnifiedContextMenu) */}
-      {favCtxPresence.mounted && retainedFavCtx && (
+      {favCtxPresence.mounted && retainedFavCtx && (() => {
+        const fav = retainedFavCtx.fav;
+        const isRealFav = !isVirtualLocation(fav.path);
+        const favAppliedTags = isRealFav ? new Set(getTagsForPath(workspace.fileTags, fav.path)) : new Set<string>();
+        const favNativeTarget = fav.isFile
+          ? extractParentPathLocal(fav.path) ?? fav.path
+          : fav.path;
+        return (
+          <UnifiedContextMenu
+            mode="floating"
+            phase={favCtxPresence.phase}
+            keyboardEnabled={Boolean(favCtxMenu)}
+            slidingTrack
+            anchorX={retainedFavCtx.anchorX}
+            anchorY={retainedFavCtx.anchorY}
+            viewportBottomInset={36}
+            menuWidth={262}
+            className="exp-ucm-popover"
+            ariaLabel={`Действия для «${fav.label}»`}
+            resetKey={`favctx:${fav.id}:${retainedFavCtx.anchorX}:${retainedFavCtx.anchorY}`}
+            onClose={() => setFavCtxMenu(null)}
+            entries={[
+              ...(fav.isFile
+                ? [
+                    {
+                      kind: 'item' as const,
+                      id: 'fav-open-file',
+                      label: 'Открыть файл',
+                      icon: <ExternalWindowIcon className="ic14" />,
+                      onSelect: () => {
+                        if (!favCtxMenu) return;
+                        setFavCtxMenu(null);
+                        if (tauriEnv) {
+                          void fsOpenItem(fav.path).catch((err) => showToast(formatIpcError(err)));
+                        } else {
+                          showToast(`Открытие файла: ${fav.label}`);
+                        }
+                      },
+                    },
+                    {
+                      kind: 'item' as const,
+                      id: 'fav-reveal-parent',
+                      label: 'Показать в папке',
+                      icon: <FolderSvg className="ic14" />,
+                      onSelect: () => {
+                        if (!favCtxMenu) return;
+                        const parent = extractParentPathLocal(fav.path);
+                        setFavCtxMenu(null);
+                        if (parent) {
+                          navigateActiveTo(parent);
+                        }
+                      },
+                    },
+                  ]
+                : [
+                    {
+                      kind: 'item' as const,
+                      id: 'fav-open-new-tab',
+                      label: 'Открыть в новой вкладке',
+                      icon: <FolderSvg className="ic14" />,
+                      onSelect: () => {
+                        if (!favCtxMenu) return;
+                        setFavCtxMenu(null);
+                        handleNewTabAction(activePaneId, fav.path);
+                      },
+                    },
+                    {
+                      kind: 'item' as const,
+                      id: 'fav-open-new-window',
+                      label: 'Открыть в новом окне',
+                      icon: <ExternalWindowIcon className="ic14" />,
+                      onSelect: () => {
+                        if (!favCtxMenu) return;
+                        setFavCtxMenu(null);
+                        handleOpenInNewExplorerWindow(fav.path);
+                      },
+                    },
+                  ]),
+              ...(isRealFav && workspace.tagDefs.length > 0
+                ? [
+                    { kind: 'separator' as const, id: 'fav-sep-tags' },
+                    {
+                      kind: 'custom' as const,
+                      id: 'fav-tags-row',
+                      render: () => (
+                        <div className="exp-ctx-tags-row" role="group" aria-label="Теги">
+                          <span className="exp-ctx-tags-label">Теги</span>
+                          <div className="exp-ctx-tags-dots">
+                            {workspace.tagDefs.map((tag) => {
+                              const isApplied = favAppliedTags.has(tag.id);
+                              return (
+                                <button
+                                  key={tag.id}
+                                  type="button"
+                                  className={`exp-ctx-tag-btn${isApplied ? ' is-applied' : ''}`}
+                                  title={
+                                    isApplied
+                                      ? `Снять тег «${tag.label}»`
+                                      : `Назначить тег «${tag.label}»`
+                                  }
+                                  aria-label={tag.label}
+                                  aria-pressed={isApplied}
+                                  onClick={() => handleToggleTagForPaths([fav.path], tag.id)}
+                                >
+                                  <span
+                                    className="exp-ctx-tag-dot"
+                                    style={{ backgroundColor: tag.color }}
+                                    aria-hidden="true"
+                                  />
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ),
+                    },
+                  ]
+                : []),
+              { kind: 'separator', id: 'fav-sep-style' },
+              {
+                kind: 'item',
+                id: 'fav-style',
+                label: 'Настроить иконку и цвет…',
+                icon: <PaletteIcon className="ic14" />,
+                onSelect: () => {
+                  if (!favCtxMenu) return;
+                  const anchorX = retainedFavCtx.anchorX;
+                  const anchorY = retainedFavCtx.anchorY;
+                  setFavCtxMenu(null);
+                  setFavStylePopover({
+                    favId: fav.id,
+                    left: Math.max(
+                      8,
+                      Math.min(anchorX + 6, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 276),
+                    ),
+                    top: Math.max(
+                      8,
+                      Math.min(anchorY, (typeof window !== 'undefined' ? window.innerHeight : 800) - 310),
+                    ),
+                  });
+                },
+              },
+              ...(isRealFav
+                ? [
+                    {
+                      kind: 'item' as const,
+                      id: 'fav-copy-path',
+                      label: 'Копировать путь',
+                      icon: <CopyIcon className="ic14" />,
+                      onSelect: () => {
+                        setFavCtxMenu(null);
+                        handleCopyText(fav.path, 'путь');
+                      },
+                    },
+                    {
+                      kind: 'item' as const,
+                      id: 'fav-properties',
+                      label: 'Свойства',
+                      icon: <PropertiesInfoGlyph />,
+                      onSelect: () => {
+                        setFavCtxMenu(null);
+                        loadPropertiesForPaths([fav.path]);
+                      },
+                    },
+                    {
+                      kind: 'item' as const,
+                      id: 'fav-native-explorer',
+                      label: 'Открыть в штатном Проводнике',
+                      icon: <ExternalWindowIcon className="ic14" />,
+                      onSelect: () => {
+                        setFavCtxMenu(null);
+                        if (!tauriEnv) {
+                          showToast(`Штатный Проводник: ${favNativeTarget}`);
+                          return;
+                        }
+                        void fsOpenInExplorer(favNativeTarget).catch((err) =>
+                          showToast(formatIpcError(err)),
+                        );
+                      },
+                    },
+                  ]
+                : []),
+              { kind: 'separator', id: 'fav-sep-danger' },
+              {
+                kind: 'item',
+                id: 'fav-unpin',
+                label: 'Удалить из избранного',
+                icon: <CloseWindowIcon className="ic14" />,
+                danger: true,
+                onSelect: () => {
+                  if (!favCtxMenu) return;
+                  setFavCtxMenu(null);
+                  updateWorkspace(
+                    (prev) => ({
+                      ...prev,
+                      favorites: unpinFavorite(prev.favorites, fav.id),
+                    }),
+                    false,
+                  );
+                  commitSharedMutation({ op: 'unpinFavorite', favId: fav.id });
+                },
+              },
+            ]}
+          />
+        );
+      })()}
+
+      {/* Compact View Mode Dropdown Popover (Список / Сетка / Колонки) */}
+      {viewModePresence.mounted && retainedViewMode && (
         <UnifiedContextMenu
           mode="floating"
-          phase={favCtxPresence.phase}
-          keyboardEnabled={Boolean(favCtxMenu)}
+          phase={viewModePresence.phase}
+          keyboardEnabled={Boolean(viewModeMenuPos)}
           slidingTrack
-          anchorX={retainedFavCtx.anchorX}
-          anchorY={retainedFavCtx.anchorY}
+          anchorX={retainedViewMode.left}
+          anchorY={retainedViewMode.top}
           viewportBottomInset={36}
-          menuWidth={248}
+          menuWidth={192}
           className="exp-ucm-popover"
-          ariaLabel={`Действия для «${retainedFavCtx.fav.label}»`}
-          resetKey={`favctx:${retainedFavCtx.fav.id}:${retainedFavCtx.anchorX}:${retainedFavCtx.anchorY}`}
-          onClose={() => setFavCtxMenu(null)}
-          entries={[
-            {
-              kind: 'item',
-              id: 'fav-style',
-              label: 'Настроить иконку и цвет…',
-              icon: <PaletteIcon className="ic14" />,
-              onSelect: () => {
-                if (!favCtxMenu) return;
-                const targetFav = retainedFavCtx.fav;
-                const anchorX = retainedFavCtx.anchorX;
-                const anchorY = retainedFavCtx.anchorY;
-                setFavCtxMenu(null);
-                setFavStylePopover({
-                  favId: targetFav.id,
-                  left: Math.max(
-                    8,
-                    Math.min(anchorX + 6, (typeof window !== 'undefined' ? window.innerWidth : 1280) - 276),
-                  ),
-                  top: Math.max(
-                    8,
-                    Math.min(anchorY, (typeof window !== 'undefined' ? window.innerHeight : 800) - 310),
-                  ),
-                });
-              },
+          ariaLabel="Режим отображения файлов"
+          resetKey={`viewmode:${retainedViewMode.left}:${retainedViewMode.top}`}
+          onClose={() => setViewModeMenuPos(null)}
+          entries={(['list', 'grid', 'columns'] as ExplorerStandaloneViewMode[]).map((mode) => ({
+            kind: 'item' as const,
+            id: `vm-${mode}`,
+            label: VIEW_MODE_META[mode].label,
+            icon: activeTab.viewMode === mode ? <CheckIcon className="ic14" /> : renderViewModeGlyph(mode),
+            hint: VIEW_MODE_META[mode].hint,
+            checked: activeTab.viewMode === mode,
+            onSelect: () => {
+              setViewModeMenuPos(null);
+              handleViewModeChange(mode);
             },
-            ...(retainedFavCtx.fav.isFile
-              ? [
-                  {
-                    kind: 'item' as const,
-                    id: 'fav-open-file',
-                    label: 'Открыть файл',
-                    icon: <ExternalWindowIcon className="ic14" />,
-                    onSelect: () => {
-                      if (!favCtxMenu) return;
-                      const targetFav = retainedFavCtx.fav;
-                      setFavCtxMenu(null);
-                      if (tauriEnv) {
-                        void fsOpenItem(targetFav.path).catch((err) => showToast(formatIpcError(err)));
-                      } else {
-                        showToast(`Открытие файла: ${targetFav.label}`);
-                      }
-                    },
-                  },
-                  {
-                    kind: 'item' as const,
-                    id: 'fav-reveal-parent',
-                    label: 'Показать в папке',
-                    icon: <FolderSvg className="ic14" />,
-                    onSelect: () => {
-                      if (!favCtxMenu) return;
-                      const parent = extractParentPathLocal(retainedFavCtx.fav.path);
-                      setFavCtxMenu(null);
-                      if (parent) {
-                        navigateActiveTo(parent);
-                      }
-                    },
-                  },
-                ]
-              : [
-                  {
-                    kind: 'item' as const,
-                    id: 'fav-open-new-tab',
-                    label: 'Открыть в новой вкладке',
-                    icon: <ExternalWindowIcon className="ic14" />,
-                    onSelect: () => {
-                      if (!favCtxMenu) return;
-                      const targetPath = retainedFavCtx.fav.path;
-                      setFavCtxMenu(null);
-                      handleNewTabAction(activePaneId, targetPath);
-                    },
-                  },
-                ]),
-            { kind: 'separator', id: 'fav-sep-danger' },
-            {
-              kind: 'item',
-              id: 'fav-unpin',
-              label: 'Удалить из избранного',
-              icon: <CloseWindowIcon className="ic14" />,
-              danger: true,
-              onSelect: () => {
-                if (!favCtxMenu) return;
-                const targetId = retainedFavCtx.fav.id;
-                setFavCtxMenu(null);
-                updateWorkspace((prev) => ({
-                  ...prev,
-                  favorites: unpinFavorite(prev.favorites, targetId),
-                }));
-              },
-            },
-          ]}
+          }))}
         />
+      )}
+
+      {/* Tab Bar Right-Click Menu */}
+      {tabCtxPresence.mounted && retainedTabCtx && (() => {
+        const { pane, tab } = retainedTabCtx;
+        const paneTabs = getPaneState(workspace, pane).tabs;
+        const tabIdx = paneTabs.findIndex((t) => t.id === tab.id);
+        const hasLeft = tabIdx > 0;
+        const hasRight = tabIdx >= 0 && tabIdx < paneTabs.length - 1;
+        const hasOther = paneTabs.length > 1;
+        return (
+          <UnifiedContextMenu
+            mode="floating"
+            phase={tabCtxPresence.phase}
+            keyboardEnabled={Boolean(tabCtxMenu)}
+            slidingTrack
+            anchorX={retainedTabCtx.anchorX}
+            anchorY={retainedTabCtx.anchorY}
+            viewportBottomInset={36}
+            menuWidth={248}
+            className="exp-ucm-popover"
+            ariaLabel={`Действия для вкладки «${tab.label}»`}
+            resetKey={`tabctx:${pane}:${tab.id}:${retainedTabCtx.anchorX}:${retainedTabCtx.anchorY}`}
+            onClose={() => setTabCtxMenu(null)}
+            entries={[
+              {
+                kind: 'item',
+                id: 'tab-new',
+                label: 'Новая вкладка',
+                icon: <PlusIcon className="ic14" />,
+                hint: 'Ctrl+T',
+                onSelect: () => {
+                  setTabCtxMenu(null);
+                  handleNewTabAction(pane);
+                },
+              },
+              {
+                kind: 'item',
+                id: 'tab-dup',
+                label: 'Дублировать вкладку',
+                icon: <CopyIcon className="ic14" />,
+                onSelect: () => {
+                  setTabCtxMenu(null);
+                  updateWorkspace((prev) => duplicateTab(prev, pane, tab.id));
+                },
+              },
+              {
+                kind: 'item',
+                id: 'tab-new-win',
+                label: 'Открыть в новом окне',
+                icon: <ExternalWindowIcon className="ic14" />,
+                onSelect: () => {
+                  setTabCtxMenu(null);
+                  handleOpenInNewExplorerWindow(tab.path);
+                },
+              },
+              { kind: 'separator', id: 'tab-sep-close' },
+              {
+                kind: 'item',
+                id: 'tab-close',
+                label: 'Закрыть вкладку',
+                icon: <CloseWindowIcon className="ic14" />,
+                hint: 'Ctrl+W',
+                onSelect: () => {
+                  setTabCtxMenu(null);
+                  handleCloseTabAction(pane, tab.id);
+                },
+              },
+              {
+                kind: 'item',
+                id: 'tab-close-others',
+                label: 'Закрыть другие вкладки',
+                disabled: !hasOther,
+                onSelect: () => {
+                  setTabCtxMenu(null);
+                  updateWorkspace((prev) => closeOtherTabs(prev, pane, tab.id));
+                },
+              },
+              {
+                kind: 'item',
+                id: 'tab-close-left',
+                label: 'Закрыть вкладки слева',
+                disabled: !hasLeft,
+                onSelect: () => {
+                  setTabCtxMenu(null);
+                  updateWorkspace((prev) => closeTabsToLeft(prev, pane, tab.id));
+                },
+              },
+              {
+                kind: 'item',
+                id: 'tab-close-right',
+                label: 'Закрыть вкладки справа',
+                disabled: !hasRight,
+                onSelect: () => {
+                  setTabCtxMenu(null);
+                  updateWorkspace((prev) => closeTabsToRight(prev, pane, tab.id));
+                },
+              },
+            ]}
+          />
+        );
+      })()}
+
+      {/* Drive Sidebar Right-Click Menu */}
+      {driveCtxPresence.mounted && retainedDriveCtx && (() => {
+        const drive = retainedDriveCtx.drive;
+        return (
+          <UnifiedContextMenu
+            mode="floating"
+            phase={driveCtxPresence.phase}
+            keyboardEnabled={Boolean(driveCtxMenu)}
+            slidingTrack
+            anchorX={retainedDriveCtx.anchorX}
+            anchorY={retainedDriveCtx.anchorY}
+            viewportBottomInset={36}
+            menuWidth={256}
+            className="exp-ucm-popover"
+            ariaLabel={`Действия для диска ${drive.letter}`}
+            resetKey={`drivectx:${drive.path}:${retainedDriveCtx.anchorX}:${retainedDriveCtx.anchorY}`}
+            onClose={() => setDriveCtxMenu(null)}
+            entries={[
+              {
+                kind: 'item',
+                id: 'drive-open-tab',
+                label: 'Открыть в новой вкладке',
+                icon: <FolderSvg className="ic14" />,
+                onSelect: () => {
+                  setDriveCtxMenu(null);
+                  handleNewTabAction(activePaneId, drive.path);
+                },
+              },
+              {
+                kind: 'item',
+                id: 'drive-open-win',
+                label: 'Открыть в новом окне',
+                icon: <ExternalWindowIcon className="ic14" />,
+                onSelect: () => {
+                  setDriveCtxMenu(null);
+                  handleOpenInNewExplorerWindow(drive.path);
+                },
+              },
+              { kind: 'separator', id: 'drive-sep-1' },
+              {
+                kind: 'item',
+                id: 'drive-copy-path',
+                label: 'Копировать путь',
+                icon: <CopyIcon className="ic14" />,
+                onSelect: () => {
+                  setDriveCtxMenu(null);
+                  handleCopyText(drive.path, 'путь диска');
+                },
+              },
+              {
+                kind: 'item',
+                id: 'drive-props',
+                label: 'Свойства',
+                icon: <PropertiesInfoGlyph />,
+                onSelect: () => {
+                  setDriveCtxMenu(null);
+                  loadPropertiesForPaths([drive.path]);
+                },
+              },
+              ...(drive.isRemovable
+                ? [
+                    {
+                      kind: 'item' as const,
+                      id: 'drive-eject',
+                      label: `Безопасное извлечение ${drive.letter}`,
+                      icon: <EjectGlyph />,
+                      disabled: ejectingDrive === drive.path,
+                      onSelect: () => {
+                        setDriveCtxMenu(null);
+                        void handleEjectDrive(drive, {
+                          stopPropagation: () => {},
+                        } as React.MouseEvent);
+                      },
+                    },
+                  ]
+                : []),
+              { kind: 'separator', id: 'drive-sep-2' },
+              {
+                kind: 'item',
+                id: 'drive-native',
+                label: 'Открыть в штатном Проводнике',
+                icon: <ExternalWindowIcon className="ic14" />,
+                onSelect: () => {
+                  setDriveCtxMenu(null);
+                  if (!tauriEnv) {
+                    showToast(`Штатный Проводник: ${drive.path}`);
+                    return;
+                  }
+                  void fsOpenInExplorer(drive.path).catch((err) => showToast(formatIpcError(err)));
+                },
+              },
+            ]}
+          />
+        );
+      })()}
+
+      {/* System Sidebar Right-Click Menu (Корзина & Сеть) */}
+      {systemCtxPresence.mounted && retainedSystemCtx && (() => {
+        const isTrash = retainedSystemCtx.kind === 'trash';
+        const targetUri = isTrash ? VIRTUAL_TRASH_URI : VIRTUAL_NETWORK_URI;
+        return (
+          <UnifiedContextMenu
+            mode="floating"
+            phase={systemCtxPresence.phase}
+            keyboardEnabled={Boolean(systemCtxMenu)}
+            slidingTrack
+            anchorX={retainedSystemCtx.anchorX}
+            anchorY={retainedSystemCtx.anchorY}
+            viewportBottomInset={36}
+            menuWidth={236}
+            className="exp-ucm-popover"
+            ariaLabel={isTrash ? 'Действия для Корзины' : 'Действия для Сети'}
+            resetKey={`sysctx:${retainedSystemCtx.kind}:${retainedSystemCtx.anchorX}:${retainedSystemCtx.anchorY}`}
+            onClose={() => setSystemCtxMenu(null)}
+            entries={[
+              {
+                kind: 'item',
+                id: 'sys-open',
+                label: 'Открыть',
+                icon: isTrash ? <TrashIcon className="ic14" /> : <GlobeSvg className="ic14" />,
+                onSelect: () => {
+                  setSystemCtxMenu(null);
+                  navigateActiveTo(targetUri);
+                },
+              },
+              {
+                kind: 'item',
+                id: 'sys-open-tab',
+                label: 'Открыть в новой вкладке',
+                icon: <FolderSvg className="ic14" />,
+                onSelect: () => {
+                  setSystemCtxMenu(null);
+                  handleNewTabAction(activePaneId, targetUri);
+                },
+              },
+              {
+                kind: 'item',
+                id: 'sys-open-win',
+                label: 'Открыть в новом окне',
+                icon: <ExternalWindowIcon className="ic14" />,
+                onSelect: () => {
+                  setSystemCtxMenu(null);
+                  handleOpenInNewExplorerWindow(targetUri);
+                },
+              },
+              ...(isTrash
+                ? [
+                    { kind: 'separator' as const, id: 'sys-sep-trash' },
+                    {
+                      kind: 'item' as const,
+                      id: 'sys-empty-trash',
+                      label: 'Очистить корзину…',
+                      icon: <TrashIcon className="ic14" />,
+                      danger: true,
+                      onSelect: () => {
+                        setSystemCtxMenu(null);
+                        setEmptyTrashConfirmOpen(true);
+                      },
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        );
+      })()}
+
+      {/* Tag Sidebar Right-Click Menu */}
+      {tagCtxPresence.mounted && retainedTagCtx && (() => {
+        const tag = retainedTagCtx.tag;
+        const tagUri = makeTagLocation(tag.id);
+        return (
+          <UnifiedContextMenu
+            mode="floating"
+            phase={tagCtxPresence.phase}
+            keyboardEnabled={Boolean(tagCtxMenu)}
+            slidingTrack
+            anchorX={retainedTagCtx.anchorX}
+            anchorY={retainedTagCtx.anchorY}
+            viewportBottomInset={36}
+            menuWidth={256}
+            className="exp-ucm-popover"
+            ariaLabel={`Действия для тега «${tag.label}»`}
+            resetKey={`tagctx:${tag.id}:${retainedTagCtx.anchorX}:${retainedTagCtx.anchorY}`}
+            onClose={() => setTagCtxMenu(null)}
+            entries={[
+              {
+                kind: 'item',
+                id: 'tag-open-tab',
+                label: 'Открыть в новой вкладке',
+                icon: <FolderSvg className="ic14" />,
+                onSelect: () => {
+                  setTagCtxMenu(null);
+                  handleNewTabAction(activePaneId, tagUri);
+                },
+              },
+              {
+                kind: 'item',
+                id: 'tag-open-win',
+                label: 'Открыть в новом окне',
+                icon: <ExternalWindowIcon className="ic14" />,
+                onSelect: () => {
+                  setTagCtxMenu(null);
+                  handleOpenInNewExplorerWindow(tagUri);
+                },
+              },
+              { kind: 'separator', id: 'tag-sep-edit' },
+              {
+                kind: 'item',
+                id: 'tag-edit',
+                label: 'Переименовать и изменить цвет…',
+                icon: <RenameIcon className="ic14" />,
+                onSelect: () => {
+                  const ax = retainedTagCtx.anchorX + 6;
+                  const ay = retainedTagCtx.anchorY;
+                  setTagCtxMenu(null);
+                  handleOpenTagEditor({ mode: 'edit', tag, anchorX: ax, anchorY: ay });
+                },
+              },
+              {
+                kind: 'item',
+                id: 'tag-create',
+                label: 'Новый тег…',
+                icon: <PlusIcon className="ic14" />,
+                onSelect: () => {
+                  const ax = retainedTagCtx.anchorX + 6;
+                  const ay = retainedTagCtx.anchorY;
+                  setTagCtxMenu(null);
+                  handleOpenTagEditor({ mode: 'create', anchorX: ax, anchorY: ay });
+                },
+              },
+              { kind: 'separator', id: 'tag-sep-danger' },
+              {
+                kind: 'item',
+                id: 'tag-delete',
+                label: 'Удалить тег',
+                icon: <TrashIcon className="ic14" />,
+                danger: true,
+                disabled: workspace.tagDefs.length <= 1,
+                onSelect: () => {
+                  setTagCtxMenu(null);
+                  handleDeleteTag(tag);
+                },
+              },
+            ]}
+          />
+        );
+      })()}
+
+      {/* Tag Create / Rename & Recolor Popover */}
+      {tagEditorPresence.mounted && retainedTagEditor && (() => {
+        const isClosing =
+          !tagEditorPopover ||
+          tagEditorPresence.phase === 'closing' ||
+          tagEditorPresence.phase === 'hidden';
+        const cur = tagEditorPopover ?? retainedTagEditor;
+        return (
+          <div
+            className="exp-popover exp-tag-editor-popover"
+            data-phase={tagEditorPresence.phase}
+            inert={isClosing || undefined}
+            role="dialog"
+            aria-label={cur.mode === 'create' ? 'Новый тег' : 'Изменить тег'}
+            style={{ left: `${cur.left}px`, top: `${cur.top}px` }}
+          >
+            <div className="exp-fav-style-head">
+              <span className="exp-fav-style-title">
+                {cur.mode === 'create' ? 'Новый тег' : 'Изменить тег'}
+              </span>
+              <button
+                type="button"
+                className="exp-mini-icon-btn"
+                aria-label="Закрыть"
+                disabled={isClosing}
+                onClick={() => setTagEditorPopover(null)}
+              >
+                <CloseWindowIcon className="ic12" />
+              </button>
+            </div>
+
+            <div className="exp-fav-style-section">
+              <div className="exp-fav-style-label">Название</div>
+              <input
+                ref={tagEditorInputRef}
+                type="text"
+                className="exp-tag-editor-input"
+                maxLength={32}
+                placeholder="Например: Проекты"
+                value={cur.label}
+                disabled={isClosing}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTagEditorPopover((prev) => (prev ? { ...prev, label: val } : prev));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleSaveTagEditor();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTagEditorPopover(null);
+                  }
+                }}
+              />
+            </div>
+
+            <div className="exp-fav-style-section">
+              <div className="exp-fav-style-label">Цвет</div>
+              <div className="exp-fav-color-row">
+                {FAVORITE_COLOR_SWATCHES.map((swatch) => (
+                  <button
+                    key={swatch.id}
+                    type="button"
+                    className={`exp-fav-color-dot${cur.color.toLowerCase() === swatch.color.toLowerCase() ? ' is-active' : ''}`}
+                    style={{ backgroundColor: swatch.color }}
+                    title={swatch.label}
+                    aria-label={swatch.label}
+                    aria-pressed={cur.color.toLowerCase() === swatch.color.toLowerCase()}
+                    disabled={isClosing}
+                    onClick={() =>
+                      setTagEditorPopover((prev) =>
+                        prev ? { ...prev, color: swatch.color } : prev,
+                      )
+                    }
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="exp-tag-editor-foot">
+              <button
+                type="button"
+                className="exp-btn-subtle"
+                disabled={isClosing}
+                onClick={() => setTagEditorPopover(null)}
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                className="exp-btn-primary"
+                disabled={isClosing || cur.label.trim().length === 0}
+                onClick={handleSaveTagEditor}
+              >
+                {cur.mode === 'create' ? 'Создать' : 'Сохранить'}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Empty Recycle Bin Confirmation Modal */}
+      {emptyTrashPresence.mounted && (
+        <div
+          className="exp-modal-backdrop"
+          data-phase={emptyTrashPresence.phase}
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !emptyingTrash) {
+              setEmptyTrashConfirmOpen(false);
+            }
+          }}
+        >
+          <div
+            className="exp-modal-card exp-confirm-trash-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="Очистить корзину"
+          >
+            <div className="exp-modal-head">
+              <div className="exp-modal-title">Очистить корзину?</div>
+              <button
+                type="button"
+                className="exp-mini-icon-btn"
+                aria-label="Закрыть"
+                disabled={emptyingTrash}
+                onClick={() => setEmptyTrashConfirmOpen(false)}
+              >
+                <CloseWindowIcon className="ic12" />
+              </button>
+            </div>
+            <div className="exp-modal-body">
+              <p className="exp-modal-desc">
+                Все файлы и папки в корзине будут удалены безвозвратно.
+              </p>
+            </div>
+            <div className="exp-modal-foot">
+              <button
+                type="button"
+                className="exp-btn-subtle"
+                autoFocus
+                disabled={emptyingTrash}
+                onClick={() => setEmptyTrashConfirmOpen(false)}
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                className="exp-btn-danger"
+                disabled={emptyingTrash}
+                onClick={handleConfirmEmptyTrash}
+              >
+                {emptyingTrash ? 'Очистка…' : 'Очистить корзину'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Favorites Icon & Color Customizer Popover */}
@@ -10526,12 +12931,20 @@ export const ExplorerView: React.FC = () => {
                   disabled={isFavStyleClosing}
                   onClick={() => {
                     if (!favStylePopover) return;
-                    updateWorkspace((prev) => ({
-                      ...prev,
-                      favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
-                        color: null,
+                    updateWorkspace(
+                      (prev) => ({
+                        ...prev,
+                        favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
+                          color: null,
+                        }),
                       }),
-                    }));
+                      false,
+                    );
+                    commitSharedMutation({
+                      op: 'updateFavoriteStyle',
+                      favId: editingFav.id,
+                      clearColor: true,
+                    });
                   }}
                 >
                   Авто
@@ -10548,12 +12961,20 @@ export const ExplorerView: React.FC = () => {
                     disabled={isFavStyleClosing}
                     onClick={() => {
                       if (!favStylePopover) return;
-                      updateWorkspace((prev) => ({
-                        ...prev,
-                        favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
-                          color: swatch.color,
+                      updateWorkspace(
+                        (prev) => ({
+                          ...prev,
+                          favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
+                            color: swatch.color,
+                          }),
                         }),
-                      }));
+                        false,
+                      );
+                      commitSharedMutation({
+                        op: 'updateFavoriteStyle',
+                        favId: editingFav.id,
+                        color: swatch.color,
+                      });
                     }}
                   />
                 ))}
@@ -10574,12 +12995,20 @@ export const ExplorerView: React.FC = () => {
                     disabled={isFavStyleClosing}
                     onClick={() => {
                       if (!favStylePopover) return;
-                      updateWorkspace((prev) => ({
-                        ...prev,
-                        favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
-                          icon: opt.id,
+                      updateWorkspace(
+                        (prev) => ({
+                          ...prev,
+                          favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
+                            icon: opt.id,
+                          }),
                         }),
-                      }));
+                        false,
+                      );
+                      commitSharedMutation({
+                        op: 'updateFavoriteStyle',
+                        favId: editingFav.id,
+                        icon: opt.id,
+                      });
                     }}
                   >
                     {renderFavoriteIcon(opt.id, 'ic14', activeColor)}
@@ -10595,13 +13024,22 @@ export const ExplorerView: React.FC = () => {
                 disabled={isFavStyleClosing}
                 onClick={() => {
                   if (!favStylePopover) return;
-                  updateWorkspace((prev) => ({
-                    ...prev,
-                    favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
-                      icon: null,
-                      color: null,
+                  updateWorkspace(
+                    (prev) => ({
+                      ...prev,
+                      favorites: updateFavoriteStyle(prev.favorites, editingFav.id, {
+                        icon: null,
+                        color: null,
+                      }),
                     }),
-                  }));
+                    false,
+                  );
+                  commitSharedMutation({
+                    op: 'updateFavoriteStyle',
+                    favId: editingFav.id,
+                    clearIcon: true,
+                    clearColor: true,
+                  });
                 }}
               >
                 Сбросить оформление

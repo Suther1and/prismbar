@@ -69,8 +69,26 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
       'osd',
       'clipboard',
     ];
+    const expectedCapabilityLabels = [
+      'taskbar',
+      'taskbar-secondary',
+      'start',
+      'flyout',
+      'explorer',
+      'explorer-2',
+      'explorer-3',
+      'explorer-4',
+      'explorer-5',
+      'explorer-6',
+      'explorer-7',
+      'explorer-8',
+      'task_manager',
+      'alttab',
+      'osd',
+      'clipboard',
+    ];
     expect(tauriConf.app.windows.map((w) => w.label)).toEqual(expectedLabels);
-    expect(capConf.windows).toEqual(expectedLabels);
+    expect(capConf.windows).toEqual(expectedCapabilityLabels);
     expect(capConf.permissions).toContain('core:window:allow-start-dragging');
     expect(capConf.permissions).toContain('core:window:allow-set-always-on-top');
 

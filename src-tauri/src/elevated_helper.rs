@@ -70,8 +70,8 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    SetNamedPipeHandleState, WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_MESSAGE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    GetNamedPipeServerProcessId, SetNamedPipeHandleState, WaitNamedPipeW, NAMED_PIPE_MODE,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
@@ -329,6 +329,13 @@ pub fn normalize_canonical_exe_path(raw: &str) -> String {
     stripped.to_lowercase()
 }
 
+pub fn task_exec_path_matches_current(task_path: &str, current_exe: &str) -> bool {
+    let cleaned_task = task_path.trim().trim_matches('"');
+    let norm_task = normalize_canonical_exe_path(cleaned_task);
+    let norm_cur = normalize_canonical_exe_path(current_exe);
+    !norm_task.is_empty() && !norm_cur.is_empty() && norm_task == norm_cur
+}
+
 pub fn verify_client_identity_values(
     client_sid: &str,
     expected_sid: &str,
@@ -538,6 +545,20 @@ pub enum HelperRpcRequest {
         hotkey_mask: u32,
         #[serde(rename = "alttabSessionActive")]
         alttab_session_active: bool,
+    },
+    InvokeTrayCallback {
+        hwnd: isize,
+        #[serde(default, rename = "expectedPid")]
+        expected_pid: u32,
+        #[serde(rename = "callbackMsg")]
+        callback_msg: u32,
+        uid: u32,
+        version: u32,
+        #[serde(rename = "cursorX")]
+        cursor_x: i32,
+        #[serde(rename = "cursorY")]
+        cursor_y: i32,
+        action: crate::tray_spy::TrayClickAction,
     },
 }
 
@@ -842,6 +863,24 @@ impl HelperSessionState {
 
 // ======================= STATUS SNAPSHOT FOR UI =======================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperTaskRegistrationState {
+    Absent,
+    RegisteredMatches,
+    RegisteredPathMismatch,
+    RegisteredUnknown,
+}
+
+impl HelperTaskRegistrationState {
+    pub fn is_registered(self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+
+    pub fn is_path_mismatch(self) -> bool {
+        matches!(self, Self::RegisteredPathMismatch)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HelperStatusSnapshot {
@@ -849,6 +888,8 @@ pub struct HelperStatusSnapshot {
     /// `"none"` | `"scheduled"` | `"once"`
     pub mode: String,
     pub task_registered: bool,
+    #[serde(default)]
+    pub task_path_mismatch: bool,
     pub helper_pid: Option<u32>,
     pub helper_version: Option<String>,
     pub app_version: String,
@@ -868,6 +909,7 @@ impl HelperStatusSnapshot {
                 "none".to_string()
             },
             task_registered,
+            task_path_mismatch: false,
             helper_pid: None,
             helper_version: None,
             app_version: app_version.into(),
@@ -876,6 +918,15 @@ impl HelperStatusSnapshot {
             elevated_relay_active: false,
             last_error: None,
         }
+    }
+
+    pub fn disconnected_with_task_state(
+        app_version: impl Into<String>,
+        task_state: HelperTaskRegistrationState,
+    ) -> Self {
+        let mut snap = Self::disconnected(app_version, task_state.is_registered());
+        snap.task_path_mismatch = task_state.is_path_mismatch();
+        snap
     }
 }
 
@@ -4372,208 +4423,355 @@ fn format_helper_exec_path(exe_path: &Path) -> Result<(String, Option<String>), 
     Ok((trimmed.to_string(), wd))
 }
 
-/// Checks whether `\PrismBar\ElevatedHelper` exists in Windows Task Scheduler (works at Medium IL).
-pub fn query_helper_task_registered() -> bool {
+/// Checks whether `\PrismBar\ElevatedHelper` exists in Windows Task Scheduler (works at Medium IL)
+/// and verifies whether its configured executable path matches the running PrismBar binary.
+pub fn query_helper_task_state() -> HelperTaskRegistrationState {
     let com = crate::windows_tracker::ComGuard::init_sta();
     if !com.is_usable() {
-        return false;
+        return HelperTaskRegistrationState::Absent;
     }
-    let registered = (|| -> bool {
+    let current_exe = current_module_exe_path().ok();
+    let state = (|| -> HelperTaskRegistrationState {
         unsafe {
             let Ok(service): Result<ITaskService, _> =
                 CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
             else {
-                return false;
+                return HelperTaskRegistrationState::Absent;
             };
             let empty = VARIANT::default();
             if service.Connect(&empty, &empty, &empty, &empty).is_err() {
-                return false;
+                return HelperTaskRegistrationState::Absent;
             }
             let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
                 Ok(f) => f,
-                Err(err) => return is_task_access_denied(err.code()),
-            };
-            let found = match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
-                Ok(task) => {
-                    drop(task);
-                    true
+                Err(err) => {
+                    return if is_task_access_denied(err.code()) {
+                        HelperTaskRegistrationState::RegisteredUnknown
+                    } else {
+                        HelperTaskRegistrationState::Absent
+                    };
                 }
-                Err(err) => is_task_access_denied(err.code()),
             };
-            found
+            let task = match folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+                Ok(t) => t,
+                Err(err) => {
+                    return if is_task_access_denied(err.code()) {
+                        HelperTaskRegistrationState::RegisteredUnknown
+                    } else {
+                        HelperTaskRegistrationState::Absent
+                    };
+                }
+            };
+            let Some(ref cur_exe) = current_exe else {
+                return HelperTaskRegistrationState::RegisteredUnknown;
+            };
+            let Ok(def) = task.Definition() else {
+                return HelperTaskRegistrationState::RegisteredUnknown;
+            };
+            let Ok(actions) = def.Actions() else {
+                return HelperTaskRegistrationState::RegisteredUnknown;
+            };
+            let mut count: i32 = 0;
+            if actions.Count(&mut count).is_err() {
+                return HelperTaskRegistrationState::RegisteredUnknown;
+            }
+            if count < 1 {
+                return HelperTaskRegistrationState::RegisteredPathMismatch;
+            }
+            let Ok(action) = actions.get_Item(1) else {
+                return HelperTaskRegistrationState::RegisteredUnknown;
+            };
+            let Ok(exec) = action.cast::<IExecAction>() else {
+                return HelperTaskRegistrationState::RegisteredPathMismatch;
+            };
+            let mut path_bstr = BSTR::new();
+            if exec.Path(&mut path_bstr).is_err() {
+                return HelperTaskRegistrationState::RegisteredUnknown;
+            }
+            let path_str = path_bstr.to_string();
+            if task_exec_path_matches_current(&path_str, cur_exe) {
+                HelperTaskRegistrationState::RegisteredMatches
+            } else {
+                HelperTaskRegistrationState::RegisteredPathMismatch
+            }
         }
     })();
     drop(com);
-    registered
+    state
+}
+
+/// Checks whether `\PrismBar\ElevatedHelper` exists in Windows Task Scheduler (works at Medium IL).
+pub fn query_helper_task_registered() -> bool {
+    query_helper_task_state().is_registered()
+}
+
+fn is_prismbar_helper_exe_name(exe_path: &str) -> bool {
+    let file_name = Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        file_name.as_deref(),
+        Some("prismbar.exe") | Some("testbar.exe")
+    )
+}
+
+/// Terminates a stale PrismBar Elevated Helper that still owns `pipe_name` for `user_sid`
+/// after graceful shutdown / Task Scheduler `Stop(0)` failed (e.g. a helper launched from a
+/// different executable path that rejects our `Shutdown` RPC under `verify_pipe_client_identity`).
+/// Must only be called from elevated `--register-helper` / `--unregister-helper`.
+fn terminate_stale_pipe_owner_for_user(pipe_name: &str, user_sid: &str) {
+    let pipe_w = wide(pipe_name);
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let server_pid = unsafe {
+        let mut handle = HANDLE::default();
+        for _ in 0..3 {
+            match CreateFileW(
+                PCWSTR(pipe_w.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                HANDLE::default(),
+            ) {
+                Ok(h) if !h.is_invalid() => {
+                    handle = h;
+                    break;
+                }
+                Err(e) if WIN32_ERROR::from_error(&e) == Some(ERROR_PIPE_BUSY) => {
+                    let _ = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 250);
+                }
+                _ => break,
+            }
+        }
+        let Some(pipe_guard) = OwnedHandle::from_raw(handle) else {
+            return;
+        };
+        let mut pid = 0u32;
+        if GetNamedPipeServerProcessId(pipe_guard.raw(), &mut pid).is_err() {
+            return;
+        }
+        pid
+    };
+
+    if server_pid == 0 || server_pid == self_pid {
+        return;
+    }
+    let Ok((owner_sid, owner_exe)) = query_process_sid_and_exe(server_pid) else {
+        return;
+    };
+    if !owner_sid.eq_ignore_ascii_case(user_sid) || !is_prismbar_helper_exe_name(&owner_exe) {
+        return;
+    }
+
+    unsafe {
+        if let Ok(proc_h) = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            false,
+            server_pid,
+        ) {
+            let _proc_guard = OwnedHandle::from_raw(proc_h);
+            let _ = TerminateProcess(proc_h, 1);
+            let _ = WaitForSingleObject(proc_h, 2_000);
+        }
+    }
+    let _ = wait_for_helper_exit(pipe_name, Some(server_pid), Duration::from_secs(2));
 }
 
 /// Registers `\PrismBar\ElevatedHelper` with `TASK_TRIGGER_LOGON` (current user SID),
 /// `TASK_RUNLEVEL_HIGHEST`, `DisallowStartIfOnBatteries = false`, `ExecutionTimeLimit = PT0S`,
 /// 3 restart retries, and launches it immediately (`AD-11` §1).
 pub fn register_helper_scheduled_task() -> Result<(), String> {
-    let com = crate::windows_tracker::ComGuard::init_sta();
-    if !com.is_usable() {
-        return Err("COM initialization failed for Task Scheduler".to_string());
-    }
     let user_sid = current_user_sid_string()?;
+    let pipe_name = build_pipe_name(&user_sid)?;
     let exe_path = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let (exec_path, working_dir) = format_helper_exec_path(&exe_path)?;
 
     // Gracefully stop any stale running helper binary before re-registering/starting.
-    let _ = shutdown_helper_and_wait(Duration::from_secs(2));
-
-    unsafe {
-        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
-        let empty = VARIANT::default();
-        service
-            .Connect(&empty, &empty, &empty, &empty)
-            .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
-
-        let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
-            Ok(f) => f,
-            Err(err) if is_task_not_found(err.code()) => {
-                let root = service
-                    .GetFolder(&BSTR::from("\\"))
-                    .map_err(|e| format!("ITaskService::GetFolder(\\) failed: {e}"))?;
-                root.CreateFolder(&BSTR::from("PrismBar"), &empty)
-                    .map_err(|e| format!("ITaskFolder::CreateFolder(PrismBar) failed: {e}"))?
-            }
-            Err(err) => {
-                return Err(format!("ITaskService::GetFolder({HELPER_TASK_FOLDER}) failed: {err}"));
-            }
-        };
-
-        let td = service
-            .NewTask(0)
-            .map_err(|e| format!("ITaskService::NewTask failed: {e}"))?;
-
-        let principal = td
-            .Principal()
-            .map_err(|e| format!("ITaskDefinition::Principal failed: {e}"))?;
-        principal
-            .SetUserId(&BSTR::from(&user_sid))
-            .map_err(|e| format!("IPrincipal::SetUserId failed: {e}"))?;
-        principal
-            .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
-            .map_err(|e| format!("IPrincipal::SetLogonType failed: {e}"))?;
-        principal
-            .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
-            .map_err(|e| format!("IPrincipal::SetRunLevel failed: {e}"))?;
-
-        let settings = td
-            .Settings()
-            .map_err(|e| format!("ITaskDefinition::Settings failed: {e}"))?;
-        settings
-            .SetEnabled(VARIANT_TRUE)
-            .map_err(|e| format!("ITaskSettings::SetEnabled failed: {e}"))?;
-        settings
-            .SetDisallowStartIfOnBatteries(VARIANT_FALSE)
-            .map_err(|e| format!("ITaskSettings::SetDisallowStartIfOnBatteries failed: {e}"))?;
-        settings
-            .SetStopIfGoingOnBatteries(VARIANT_FALSE)
-            .map_err(|e| format!("ITaskSettings::SetStopIfGoingOnBatteries failed: {e}"))?;
-        settings
-            .SetExecutionTimeLimit(&BSTR::from("PT0S"))
-            .map_err(|e| format!("ITaskSettings::SetExecutionTimeLimit failed: {e}"))?;
-        settings
-            .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
-            .map_err(|e| format!("ITaskSettings::SetMultipleInstances failed: {e}"))?;
-        settings
-            .SetRestartCount(3)
-            .map_err(|e| format!("ITaskSettings::SetRestartCount failed: {e}"))?;
-        settings
-            .SetRestartInterval(&BSTR::from("PT1M"))
-            .map_err(|e| format!("ITaskSettings::SetRestartInterval failed: {e}"))?;
-
-        let triggers = td
-            .Triggers()
-            .map_err(|e| format!("ITaskDefinition::Triggers failed: {e}"))?;
-        let trig = triggers
-            .Create(TASK_TRIGGER_LOGON)
-            .map_err(|e| format!("ITriggerCollection::Create(LOGON) failed: {e}"))?;
-        let logon_trig: ILogonTrigger = trig
-            .cast()
-            .map_err(|e| format!("ITrigger -> ILogonTrigger cast failed: {e}"))?;
-        logon_trig
-            .SetUserId(&BSTR::from(&user_sid))
-            .map_err(|e| format!("ILogonTrigger::SetUserId failed: {e}"))?;
-
-        let actions = td
-            .Actions()
-            .map_err(|e| format!("ITaskDefinition::Actions failed: {e}"))?;
-        let action = actions
-            .Create(TASK_ACTION_EXEC)
-            .map_err(|e| format!("IActionCollection::Create(EXEC) failed: {e}"))?;
-        let exec: IExecAction = action
-            .cast()
-            .map_err(|e| format!("IAction -> IExecAction cast failed: {e}"))?;
-        exec.SetPath(&BSTR::from(&exec_path))
-            .map_err(|e| format!("IExecAction::SetPath failed: {e}"))?;
-        exec.SetArguments(&BSTR::from("--elevated-helper"))
-            .map_err(|e| format!("IExecAction::SetArguments failed: {e}"))?;
-        if let Some(wd) = working_dir {
-            let _ = exec.SetWorkingDirectory(&BSTR::from(&wd));
-        }
-
-        if let Ok(existing) = folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
-            let _ = existing.Stop(0);
-        }
-
-        let reg_task = folder
-            .RegisterTaskDefinition(
-                &BSTR::from(HELPER_TASK_NAME),
-                &td,
-                TASK_CREATE_OR_UPDATE.0,
-                &empty,
-                &empty,
-                TASK_LOGON_INTERACTIVE_TOKEN,
-                &empty,
-            )
-            .map_err(|e| format!("ITaskFolder::RegisterTaskDefinition failed: {e}"))?;
-
-        let _ = reg_task.Run(&empty);
-        Ok(())
-    }
-}
-
-/// Stops any running Elevated Helper over its pipe and deletes `\PrismBar\ElevatedHelper` (`AD-11` §1).
-pub fn unregister_helper_scheduled_task() -> Result<(), String> {
-    let _ = shutdown_helper_and_wait(Duration::from_secs(2));
+    let _ = shutdown_helper_and_wait(Duration::from_millis(800));
 
     let com = crate::windows_tracker::ComGuard::init_sta();
     if !com.is_usable() {
         return Err("COM initialization failed for Task Scheduler".to_string());
     }
-    unsafe {
-        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
-        let empty = VARIANT::default();
-        service
-            .Connect(&empty, &empty, &empty, &empty)
-            .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        unsafe {
+            let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
+            let empty = VARIANT::default();
+            service
+                .Connect(&empty, &empty, &empty, &empty)
+                .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
 
-        match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
-            Ok(folder) => {
-                if let Ok(existing) = folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
-                    let _ = existing.Stop(0);
+            let folder = match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+                Ok(f) => f,
+                Err(err) if is_task_not_found(err.code()) => {
+                    let root = service
+                        .GetFolder(&BSTR::from("\\"))
+                        .map_err(|e| format!("ITaskService::GetFolder(\\) failed: {e}"))?;
+                    root.CreateFolder(&BSTR::from("PrismBar"), &empty)
+                        .map_err(|e| format!("ITaskFolder::CreateFolder(PrismBar) failed: {e}"))?
                 }
-                if let Err(err) = folder.DeleteTask(&BSTR::from(HELPER_TASK_NAME), 0) {
-                    if !is_task_not_found(err.code()) {
-                        return Err(format!("DeleteTask({HELPER_TASK_FULL_PATH}) failed: {err}"));
+                Err(err) => {
+                    return Err(format!(
+                        "ITaskService::GetFolder({HELPER_TASK_FOLDER}) failed: {err}"
+                    ));
+                }
+            };
+
+            let td = service
+                .NewTask(0)
+                .map_err(|e| format!("ITaskService::NewTask failed: {e}"))?;
+
+            let principal = td
+                .Principal()
+                .map_err(|e| format!("ITaskDefinition::Principal failed: {e}"))?;
+            principal
+                .SetUserId(&BSTR::from(&user_sid))
+                .map_err(|e| format!("IPrincipal::SetUserId failed: {e}"))?;
+            principal
+                .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
+                .map_err(|e| format!("IPrincipal::SetLogonType failed: {e}"))?;
+            principal
+                .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
+                .map_err(|e| format!("IPrincipal::SetRunLevel failed: {e}"))?;
+
+            let settings = td
+                .Settings()
+                .map_err(|e| format!("ITaskDefinition::Settings failed: {e}"))?;
+            settings
+                .SetEnabled(VARIANT_TRUE)
+                .map_err(|e| format!("ITaskSettings::SetEnabled failed: {e}"))?;
+            settings
+                .SetDisallowStartIfOnBatteries(VARIANT_FALSE)
+                .map_err(|e| format!("ITaskSettings::SetDisallowStartIfOnBatteries failed: {e}"))?;
+            settings
+                .SetStopIfGoingOnBatteries(VARIANT_FALSE)
+                .map_err(|e| format!("ITaskSettings::SetStopIfGoingOnBatteries failed: {e}"))?;
+            settings
+                .SetExecutionTimeLimit(&BSTR::from("PT0S"))
+                .map_err(|e| format!("ITaskSettings::SetExecutionTimeLimit failed: {e}"))?;
+            settings
+                .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
+                .map_err(|e| format!("ITaskSettings::SetMultipleInstances failed: {e}"))?;
+            settings
+                .SetRestartCount(3)
+                .map_err(|e| format!("ITaskSettings::SetRestartCount failed: {e}"))?;
+            settings
+                .SetRestartInterval(&BSTR::from("PT1M"))
+                .map_err(|e| format!("ITaskSettings::SetRestartInterval failed: {e}"))?;
+
+            let triggers = td
+                .Triggers()
+                .map_err(|e| format!("ITaskDefinition::Triggers failed: {e}"))?;
+            let trig = triggers
+                .Create(TASK_TRIGGER_LOGON)
+                .map_err(|e| format!("ITriggerCollection::Create(LOGON) failed: {e}"))?;
+            let logon_trig: ILogonTrigger = trig
+                .cast()
+                .map_err(|e| format!("ITrigger -> ILogonTrigger cast failed: {e}"))?;
+            logon_trig
+                .SetUserId(&BSTR::from(&user_sid))
+                .map_err(|e| format!("ILogonTrigger::SetUserId failed: {e}"))?;
+
+            let actions = td
+                .Actions()
+                .map_err(|e| format!("ITaskDefinition::Actions failed: {e}"))?;
+            let action = actions
+                .Create(TASK_ACTION_EXEC)
+                .map_err(|e| format!("IActionCollection::Create(EXEC) failed: {e}"))?;
+            let exec: IExecAction = action
+                .cast()
+                .map_err(|e| format!("IAction -> IExecAction cast failed: {e}"))?;
+            exec.SetPath(&BSTR::from(&exec_path))
+                .map_err(|e| format!("IExecAction::SetPath failed: {e}"))?;
+            exec.SetArguments(&BSTR::from("--elevated-helper"))
+                .map_err(|e| format!("IExecAction::SetArguments failed: {e}"))?;
+            if let Some(wd) = working_dir {
+                let _ = exec.SetWorkingDirectory(&BSTR::from(&wd));
+            }
+
+            if let Ok(existing) = folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+                let _ = existing.Stop(0);
+            }
+
+            // Ensure the old helper process has released the pipe & single-instance mutex
+            // before starting the updated task; otherwise the new helper may silently exit.
+            if !wait_for_helper_exit(&pipe_name, None, Duration::from_secs(2)) {
+                terminate_stale_pipe_owner_for_user(&pipe_name, &user_sid);
+            }
+
+            let reg_task = folder
+                .RegisterTaskDefinition(
+                    &BSTR::from(HELPER_TASK_NAME),
+                    &td,
+                    TASK_CREATE_OR_UPDATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )
+                .map_err(|e| format!("ITaskFolder::RegisterTaskDefinition failed: {e}"))?;
+
+            let _ = reg_task.Run(&empty);
+            Ok(())
+        }
+    })();
+    drop(com);
+    result
+}
+
+/// Stops any running Elevated Helper over its pipe and deletes `\PrismBar\ElevatedHelper` (`AD-11` §1).
+pub fn unregister_helper_scheduled_task() -> Result<(), String> {
+    let _ = shutdown_helper_and_wait(Duration::from_millis(800));
+    let user_sid_and_pipe = current_user_sid_string()
+        .ok()
+        .and_then(|sid| build_pipe_name(&sid).ok().map(|p| (sid, p)));
+
+    let com = crate::windows_tracker::ComGuard::init_sta();
+    if !com.is_usable() {
+        return Err("COM initialization failed for Task Scheduler".to_string());
+    }
+    let result = (|| -> Result<(), String> {
+        unsafe {
+            let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
+            let empty = VARIANT::default();
+            service
+                .Connect(&empty, &empty, &empty, &empty)
+                .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
+
+            match service.GetFolder(&BSTR::from(HELPER_TASK_FOLDER)) {
+                Ok(folder) => {
+                    if let Ok(existing) = folder.GetTask(&BSTR::from(HELPER_TASK_NAME)) {
+                        let _ = existing.Stop(0);
+                    }
+                    if let Err(err) = folder.DeleteTask(&BSTR::from(HELPER_TASK_NAME), 0) {
+                        if !is_task_not_found(err.code()) {
+                            return Err(format!("DeleteTask({HELPER_TASK_FULL_PATH}) failed: {err}"));
+                        }
+                    }
+                    if let Ok(root) = service.GetFolder(&BSTR::from("\\")) {
+                        let _ = root.DeleteFolder(&BSTR::from("PrismBar"), 0);
                     }
                 }
-                if let Ok(root) = service.GetFolder(&BSTR::from("\\")) {
-                    let _ = root.DeleteFolder(&BSTR::from("PrismBar"), 0);
+                Err(err) if is_task_not_found(err.code()) => {}
+                Err(err) => {
+                    return Err(format!("GetFolder({HELPER_TASK_FOLDER}) failed: {err}"));
                 }
             }
-            Err(err) if is_task_not_found(err.code()) => {}
-            Err(err) => {
-                return Err(format!("GetFolder({HELPER_TASK_FOLDER}) failed: {err}"));
-            }
+        }
+        Ok(())
+    })();
+    drop(com);
+
+    if let Some((user_sid, pipe_name)) = user_sid_and_pipe {
+        if !wait_for_helper_exit(&pipe_name, None, Duration::from_secs(1)) {
+            terminate_stale_pipe_owner_for_user(&pipe_name, &user_sid);
         }
     }
-    Ok(())
+    result
 }
 
 /// Launches the current PrismBar binary elevated (`runas`) with explicit helper CLI args.
@@ -4999,6 +5197,83 @@ fn dispatch_rpc_request(
                 result: HelperRpcResult::Ack { helper_pid: None },
             }
         }
+        HelperRpcRequest::InvokeTrayCallback {
+            hwnd,
+            expected_pid,
+            callback_msg,
+            uid,
+            version,
+            cursor_x,
+            cursor_y,
+            action,
+        } => {
+            if callback_msg < 0x0400 || callback_msg > 0xFFFF || version > 4 {
+                return HelperRpcResponse::Err {
+                    error: HelperError::InvalidRequest(
+                        "Недопустимые параметры callback-сообщения значка трея".to_string(),
+                    ),
+                };
+            }
+            let mut target_pid = 0u32;
+            unsafe {
+                let h = HWND(hwnd as *mut _);
+                if hwnd != 0 && IsWindow(h).as_bool() {
+                    GetWindowThreadProcessId(h, Some(&mut target_pid));
+                }
+            }
+            if target_pid == 0 || (expected_pid != 0 && target_pid != expected_pid) {
+                return HelperRpcResponse::Err {
+                    error: HelperError::InvalidRequest(
+                        "Окно приложения в трее не найдено или сменило владельца".to_string(),
+                    ),
+                };
+            }
+            if let Err(err) = validate_target_pid(
+                target_pid,
+                session.helper_pid,
+                session.ui_pid(),
+                session.watchdog_pid(),
+            ) {
+                return HelperRpcResponse::Err { error: err };
+            }
+            let Some(exe) = crate::windows_tracker::process_exe_path(target_pid) else {
+                return HelperRpcResponse::Err {
+                    error: HelperError::AccessDenied(
+                        "Не удалось подтвердить исполняемый файл процесса трея".to_string(),
+                    ),
+                };
+            };
+            if is_protected_tray_callback_exe(&exe) {
+                return HelperRpcResponse::Err {
+                    error: HelperError::SelfProtected(
+                        "Прямые callback-сообщения в системные процессы запрещены".to_string(),
+                    ),
+                };
+            }
+            if !crate::system_widgets::is_exe_registered_in_notify_icon_settings(&exe) {
+                return HelperRpcResponse::Err {
+                    error: HelperError::AccessDenied(
+                        "Процесс не подтверждён как зарегистрированное приложение трея".to_string(),
+                    ),
+                };
+            }
+            match crate::tray_spy::invoke_tray_callback_direct(
+                hwnd,
+                callback_msg,
+                uid,
+                version,
+                cursor_x,
+                cursor_y,
+                action,
+            ) {
+                Ok(()) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::Ack { helper_pid: None },
+                },
+                Err(msg) => HelperRpcResponse::Err {
+                    error: HelperError::IoError(msg),
+                },
+            }
+        }
     }
 }
 
@@ -5287,12 +5562,20 @@ pub fn run_helper_cli(cli: HelperCli) -> i32 {
             let Ok(mutex_name) = build_helper_mutex_name(&user_sid) else {
                 return 1;
             };
-            let _mutex_guard = match SingleInstanceGuard::acquire_named(&mutex_name) {
-                Ok(Some(g)) => g,
-                Ok(None) => return 0, // Another helper instance is already serving
-                Err(e) => {
-                    eprintln!("Elevated helper mutex error: {e}");
-                    return 1;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let _mutex_guard = loop {
+                match SingleInstanceGuard::acquire_named(&mutex_name) {
+                    Ok(Some(g)) => break g,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            return 0; // Another helper instance is steadily serving
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(e) => {
+                        eprintln!("Elevated helper mutex error: {e}");
+                        return 1;
+                    }
                 }
             };
             let Ok(pipe_name) = build_pipe_name(&user_sid) else {
@@ -5701,12 +5984,12 @@ fn compute_reconnect_wait_decision(
 impl HelperRuntime {
     pub fn new(app_version: impl Into<String>, initial_hotkey_mask: u32) -> Arc<Self> {
         let ver = app_version.into();
-        let task_registered = query_helper_task_registered();
+        let task_state = query_helper_task_state();
         Arc::new(Self {
             app_version: ver.clone(),
             inner: Arc::new(Mutex::new(HelperRuntimeInner {
                 client: None,
-                status: HelperStatusSnapshot::disconnected(ver, task_registered),
+                status: HelperStatusSnapshot::disconnected_with_task_state(ver, task_state),
                 desired_hotkey_mask: initial_hotkey_mask,
                 desired_alttab_active: false,
                 desired_etw_active: false,
@@ -5855,13 +6138,13 @@ impl HelperRuntime {
                     let decision = compute_reconnect_wait_decision(
                         guard.stopped,
                         connected_alive,
-                        guard.status.task_registered,
+                        guard.status.task_registered && !guard.status.task_path_mismatch,
                         backoff_ms,
                     );
                     match decision {
                         ReconnectWaitDecision::Stop => break,
                         ReconnectWaitDecision::ParkIndefinitely => {
-                            // Zero CPU / zero COM polling while connected or when helper is not installed.
+                            // Zero CPU / zero COM polling while connected, absent, or mismatched task path.
                             backoff_ms = PIPE_CONNECT_RETRY_MS;
                             let next_guard = rt.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
                             if next_guard.stopped {
@@ -5871,7 +6154,8 @@ impl HelperRuntime {
                                 .client
                                 .as_ref()
                                 .is_some_and(|c| c.is_alive())
-                                && next_guard.status.task_registered;
+                                && next_guard.status.task_registered
+                                && !next_guard.status.task_path_mismatch;
                             drop(next_guard);
                             if should_probe {
                                 let st = rt.try_connect_with_task_flag(false);
@@ -5895,9 +6179,10 @@ impl HelperRuntime {
                                 .client
                                 .as_ref()
                                 .is_some_and(|c| c.is_alive());
-                            let still_registered = next_guard.status.task_registered;
+                            let still_reconnectable = next_guard.status.task_registered
+                                && !next_guard.status.task_path_mismatch;
                             drop(next_guard);
-                            if already_alive || !still_registered {
+                            if already_alive || !still_reconnectable {
                                 backoff_ms = PIPE_CONNECT_RETRY_MS;
                                 continue;
                             }
@@ -5930,10 +6215,22 @@ impl HelperRuntime {
             self.wake_reconnect();
             return initial;
         }
+        if initial.task_path_mismatch {
+            let mut next = HelperStatusSnapshot::disconnected_with_task_state(
+                self.app_version.clone(),
+                HelperTaskRegistrationState::RegisteredPathMismatch,
+            );
+            next.last_error = Some(
+                "Задача помощника привязана к другой копии PrismBar. Нажмите «Обновить задачу помощника (UAC)»."
+                    .to_string(),
+            );
+            self.wake_reconnect();
+            return self.emit_status_if_changed(next);
+        }
 
         match trigger_helper_scheduled_task() {
             Ok(true) => {
-                let deadline = Instant::now() + Duration::from_millis(2500);
+                let deadline = Instant::now() + Duration::from_millis(4000);
                 while Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(120));
                     let st = self.try_connect_with_task_flag_locked(false);
@@ -5951,10 +6248,14 @@ impl HelperRuntime {
                     self.app_version.clone(),
                     final_st.task_registered,
                 );
-                next.last_error = Some(
+                next.task_path_mismatch = final_st.task_path_mismatch;
+                next.last_error = Some(if final_st.task_path_mismatch {
+                    "Задача помощника привязана к другой копии PrismBar. Нажмите «Обновить задачу помощника (UAC)»."
+                        .to_string()
+                } else {
                     "Задача помощника запущена, но канал не ответил вовремя. Попробуйте «Обновить задачу помощника (UAC)»."
-                        .to_string(),
-                );
+                        .to_string()
+                });
                 self.wake_reconnect();
                 self.emit_status_if_changed(next)
             }
@@ -5976,6 +6277,7 @@ impl HelperRuntime {
                     self.app_version.clone(),
                     retry_st.task_registered,
                 );
+                next.task_path_mismatch = retry_st.task_path_mismatch;
                 next.last_error = Some(reason);
                 self.wake_reconnect();
                 self.emit_status_if_changed(next)
@@ -6001,32 +6303,44 @@ impl HelperRuntime {
         };
         if already_live {
             if refresh_task_registered {
-                let tr = query_helper_task_registered();
-                return self.update_status_field(|st| st.task_registered = tr);
+                let ts = query_helper_task_state();
+                return self.update_status_field(|st| {
+                    st.task_registered = ts.is_registered();
+                    st.task_path_mismatch = ts.is_path_mismatch();
+                });
             }
             return self.status();
         }
 
-        let task_registered = if refresh_task_registered {
-            query_helper_task_registered()
+        let task_state = if refresh_task_registered {
+            query_helper_task_state()
         } else {
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .status
-                .task_registered
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.status.task_registered {
+                HelperTaskRegistrationState::Absent
+            } else if g.status.task_path_mismatch {
+                HelperTaskRegistrationState::RegisteredPathMismatch
+            } else {
+                HelperTaskRegistrationState::RegisteredMatches
+            }
         };
+        let task_registered = task_state.is_registered();
+        let task_path_mismatch = task_state.is_path_mismatch();
         let Ok(sid) = current_user_sid_string() else {
-            return self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
-                self.app_version.clone(),
-                task_registered,
-            ));
+            return self.emit_status_if_changed(
+                HelperStatusSnapshot::disconnected_with_task_state(
+                    self.app_version.clone(),
+                    task_state,
+                ),
+            );
         };
         let Ok(pipe_name) = build_pipe_name(&sid) else {
-            return self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
-                self.app_version.clone(),
-                task_registered,
-            ));
+            return self.emit_status_if_changed(
+                HelperStatusSnapshot::disconnected_with_task_state(
+                    self.app_version.clone(),
+                    task_state,
+                ),
+            );
         };
 
         let external_push_cb = self.on_push.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -6055,12 +6369,15 @@ impl HelperRuntime {
             g.client = None;
             let prev_registered = g.status.task_registered;
             drop(g);
-            let tr = if prev_registered {
-                query_helper_task_registered()
+            let ts = if prev_registered {
+                query_helper_task_state()
             } else {
-                false
+                HelperTaskRegistrationState::Absent
             };
-            let next = HelperStatusSnapshot::disconnected(rt_disc.app_version.clone(), tr);
+            let next = HelperStatusSnapshot::disconnected_with_task_state(
+                rt_disc.app_version.clone(),
+                ts,
+            );
             let _ = rt_disc.emit_status_if_changed(next);
             rt_disc.wake.notify_all();
         });
@@ -6073,10 +6390,12 @@ impl HelperRuntime {
                     g.client = None;
                 }
                 drop(g);
-                return self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
-                    self.app_version.clone(),
-                    task_registered,
-                ));
+                return self.emit_status_if_changed(
+                    HelperStatusSnapshot::disconnected_with_task_state(
+                        self.app_version.clone(),
+                        task_state,
+                    ),
+                );
             }
         };
 
@@ -6121,6 +6440,7 @@ impl HelperRuntime {
                         "scheduled".to_string()
                     },
                     task_registered,
+                    task_path_mismatch,
                     helper_pid: Some(helper_pid),
                     helper_version: Some(helper_version),
                     app_version: self.app_version.clone(),
@@ -6146,6 +6466,7 @@ impl HelperRuntime {
                         "once".to_string()
                     },
                     task_registered,
+                    task_path_mismatch,
                     helper_pid: None,
                     helper_version: Some(helper_version.clone()),
                     app_version: app_version.clone(),
@@ -6164,17 +6485,21 @@ impl HelperRuntime {
             }
             Err(err) => {
                 client.close();
-                let mut next =
-                    HelperStatusSnapshot::disconnected(self.app_version.clone(), task_registered);
+                let mut next = HelperStatusSnapshot::disconnected_with_task_state(
+                    self.app_version.clone(),
+                    task_state,
+                );
                 next.last_error = Some(err.to_russian_message());
                 self.emit_status_if_changed(next)
             }
             Ok(_) => {
                 client.close();
-                self.emit_status_if_changed(HelperStatusSnapshot::disconnected(
-                    self.app_version.clone(),
-                    task_registered,
-                ))
+                self.emit_status_if_changed(
+                    HelperStatusSnapshot::disconnected_with_task_state(
+                        self.app_version.clone(),
+                        task_state,
+                    ),
+                )
             }
         }
     }
@@ -6512,6 +6837,37 @@ impl HelperRuntime {
         }
     }
 
+    pub fn invoke_tray_callback(
+        &self,
+        hwnd: isize,
+        expected_pid: u32,
+        callback_msg: u32,
+        uid: u32,
+        version: u32,
+        cursor_x: i32,
+        cursor_y: i32,
+        action: crate::tray_spy::TrayClickAction,
+    ) -> Result<(), HelperError> {
+        match self.call_with_timeout(
+            HelperRpcRequest::InvokeTrayCallback {
+                hwnd,
+                expected_pid,
+                callback_msg,
+                uid,
+                version,
+                cursor_x,
+                cursor_y,
+                action,
+            },
+            Duration::from_millis(1200),
+        )? {
+            HelperRpcResult::Ack { .. } => Ok(()),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для InvokeTrayCallback: {other:?}"
+            ))),
+        }
+    }
+
     /// Stops elevated relay & closes client pipe cleanly on PrismBar exit or `Ctrl+Alt+Shift+Esc`.
     pub fn detach_and_stop_relay(&self) {
         self.clear_etw_net_rates();
@@ -6638,7 +6994,7 @@ impl HelperRuntime {
             return Err(e.to_russian_message());
         }
         // Wait briefly for the newly started scheduled task helper pipe to accept connections
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        let deadline = Instant::now() + Duration::from_millis(4500);
         while Instant::now() < deadline {
             let st = self.try_connect_with_task_flag_locked(true);
             if st.connected {
@@ -6690,9 +7046,9 @@ impl HelperRuntime {
         }
         // Clean up any remaining ephemeral --once helper if still running
         let _ = self.shutdown_active_client_and_wait(Duration::from_secs(1));
-        let next = HelperStatusSnapshot::disconnected(
+        let next = HelperStatusSnapshot::disconnected_with_task_state(
             self.app_version.clone(),
-            query_helper_task_registered(),
+            query_helper_task_state(),
         );
         self.wake_reconnect();
         Ok(self.emit_status_if_changed(next))
@@ -8582,11 +8938,90 @@ mod tests {
         // Fresh OS thread guarantees ComGuard owns the sole STA apartment refcount and
         // invokes CoUninitialize on Drop; any COM temporary outliving ComGuard would AV (0xC0000005).
         std::thread::spawn(|| {
-            let first = query_helper_task_registered();
-            let second = query_helper_task_registered();
+            let first = query_helper_task_state();
+            let second = query_helper_task_state();
             assert_eq!(first, second);
+            assert_eq!(first.is_registered(), query_helper_task_registered());
         })
         .join()
-        .expect("query_helper_task_registered must not crash on STA CoUninitialize");
+        .expect("query_helper_task_state must not crash on STA CoUninitialize");
     }
+
+    #[test]
+    fn task_exec_path_matches_current_normalizes_quotes_prefixes_and_case() {
+        assert!(task_exec_path_matches_current(
+            r#""C:\Users\loki2\AppData\Local\PrismBar\prismbar.exe""#,
+            r"\\?\c:\users\loki2\appdata\local\prismbar\prismbar.exe",
+        ));
+        assert!(!task_exec_path_matches_current(
+            r"C:\Users\loki2\Documents\testbar\src-tauri\target\release\prismbar.exe",
+            r"C:\Users\loki2\AppData\Local\PrismBar\prismbar.exe",
+        ));
+        assert!(!task_exec_path_matches_current("", r"C:\PrismBar\prismbar.exe"));
+        assert!(is_prismbar_helper_exe_name(
+            r"C:\Users\loki2\AppData\Local\PrismBar\PrismBar.exe"
+        ));
+        assert!(is_prismbar_helper_exe_name(r"C:\dev\testbar.exe"));
+        assert!(!is_prismbar_helper_exe_name(r"C:\Windows\System32\notepad.exe"));
+    }
+
+    #[test]
+    fn invoke_tray_callback_rpc_validates_protocol_and_rejects_low_messages() {
+        let req = HelperRpcRequest::InvokeTrayCallback {
+            hwnd: 0x1234,
+            expected_pid: 4242,
+            callback_msg: 0x0405,
+            uid: 2,
+            version: 4,
+            cursor_x: 1500,
+            cursor_y: 980,
+            action: crate::tray_spy::TrayClickAction::RightClick,
+        };
+        let raw = serde_json::to_string(&req).expect("serialize InvokeTrayCallback");
+        let parsed: HelperRpcRequest =
+            serde_json::from_str(&raw).expect("deserialize InvokeTrayCallback");
+        assert_eq!(parsed, req);
+
+        assert!(is_protected_tray_callback_exe(r"C:\Windows\explorer.exe"));
+        assert!(is_protected_tray_callback_exe(r"C:\Windows\System32\consent.exe"));
+        assert!(is_protected_tray_callback_exe(r"C:\Windows\System32\lsass.exe"));
+        assert!(!is_protected_tray_callback_exe(r"C:\Program Files\ExitLag\ExitLag.exe"));
+
+        // Callback messages below WM_USER (0x0400) must be rejected by direct helper invocation.
+        let err = crate::tray_spy::invoke_tray_callback_direct(
+            0x1234,
+            0x0100,
+            1,
+            4,
+            100,
+            100,
+            crate::tray_spy::TrayClickAction::RightClick,
+        );
+        assert!(err.is_err());
+    }
+}
+
+fn is_protected_tray_callback_exe(exe_path: &str) -> bool {
+    let base = std::path::Path::new(exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        base.as_str(),
+        "" | "explorer.exe"
+            | "lsass.exe"
+            | "csrss.exe"
+            | "winlogon.exe"
+            | "consent.exe"
+            | "svchost.exe"
+            | "dwm.exe"
+            | "services.exe"
+            | "smss.exe"
+            | "wininit.exe"
+            | "sihost.exe"
+            | "taskmgr.exe"
+            | "prismbar.exe"
+            | "testbar.exe"
+    )
 }

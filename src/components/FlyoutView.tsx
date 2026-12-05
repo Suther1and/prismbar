@@ -55,6 +55,7 @@ import {
   animateSurfaceIn,
   animateSurfaceOut,
   applyConfigUpdate,
+  dismissMediaSession,
   fetchIconsBatch,
   getAudioPeaks,
   getNetworkSnapshot,
@@ -68,6 +69,7 @@ import {
   launchNewWindow,
   minimizeOtherWindows,
   onEvent,
+  openNewExplorerWindow,
   openTaskManager,
   openTrayAppNativeMenu,
   refreshPeripheralBatteries,
@@ -337,6 +339,7 @@ export const FlyoutView: React.FC = () => {
   const previewCloseTimersRef = useRef<Map<number, number>>(new Map());
   const thumbCacheRef = useRef<Map<number, string>>(new Map());
   const lastTrayCtxRef = useRef<TrayAppItem | null>(null);
+  const nativeTrayMenuReqGenRef = useRef(0);
 
   const renderSeqRef = useRef<number>(0);
   const activeKindRef = useRef<string>('');
@@ -495,6 +498,7 @@ export const FlyoutView: React.FC = () => {
 
         setAnim((prev) => reduceFlyoutShow(prev, r));
 
+        nativeTrayMenuReqGenRef.current += 1;
         setTrayCtxItem((prev) => (prev === null ? prev : null));
         setTrayHover((prev) => (prev === '' ? prev : ''));
         setDevMenuOpen((prev) => (prev ? false : prev));
@@ -780,6 +784,7 @@ export const FlyoutView: React.FC = () => {
           setEnterReady(false);
           setJumpListReady(true);
           setAnim((prev) => reduceFlyoutHideComplete(prev, hideSeq));
+          nativeTrayMenuReqGenRef.current += 1;
           setTrayCtxItem(null);
           setDevMenuOpen(false);
           setWeatherCityOpen(false);
@@ -801,6 +806,7 @@ export const FlyoutView: React.FC = () => {
         setPreviewGroupKey('');
         setEnterReady(false);
         setJumpListReady(true);
+        nativeTrayMenuReqGenRef.current += 1;
         setTrayCtxItem(null);
         setDevMenuOpen(false);
         setWeatherCityOpen(false);
@@ -1392,32 +1398,52 @@ export const FlyoutView: React.FC = () => {
     const activeCtxTray = trayCtxItem ?? lastTrayCtxRef.current;
 
     const triggerNativeTrayMenu = (item: TrayAppItem) => {
+      const myGen = nativeTrayMenuReqGenRef.current + 1;
+      nativeTrayMenuReqGenRef.current = myGen;
       setActionError(null);
       openTrayAppNativeMenu({
         name: item.name,
         initialTooltip: item.initialTooltip ?? null,
         exePath: item.exePath ?? '',
         pid: item.pid ?? 0,
+        trayIconId: item.trayIconId ?? null,
       })
-        .then(() => {
-          setTrayCtxItem(null);
+        .then((matched) => {
+          if (nativeTrayMenuReqGenRef.current !== myGen) return;
+          if (matched) {
+            setTrayCtxItem(null);
+          } else {
+            // No live TraySpy callback -> seamlessly open PrismBar menu with zero Windows tray flash
+            setTrayCtxItem(item);
+          }
         })
-        .catch((err) => {
+        .catch(() => {
+          if (nativeTrayMenuReqGenRef.current !== myGen) return;
           setTrayCtxItem(item);
-          setActionError(formatIpcError(err));
         });
     };
 
     const trayCtxEntries: UnifiedContextEntry[] = activeCtxTray
       ? [
-          {
-            kind: 'item',
-            id: 'native-menu',
-            label: 'Меню приложения',
-            hint: 'Shift+ПКМ',
-            icon: <NativeTrayIcon className="ic14" />,
-            onSelect: () => triggerNativeTrayMenu(activeCtxTray),
-          },
+          ...(activeCtxTray.trayIconId
+            ? [
+                {
+                  kind: 'item' as const,
+                  id: 'native-menu',
+                  label: 'Меню приложения',
+                  icon: <NativeTrayIcon className="ic14" />,
+                  onSelect: () => triggerNativeTrayMenu(activeCtxTray),
+                },
+              ]
+            : [
+                {
+                  kind: 'item' as const,
+                  id: 'native-tray',
+                  label: 'Системный трей Windows',
+                  icon: <NativeTrayIcon className="ic14" />,
+                  onSelect: () => runActionAndClose(ipc('open_native_windows_tray')),
+                },
+              ]),
           {
             kind: 'item',
             id: 'open',
@@ -1428,6 +1454,10 @@ export const FlyoutView: React.FC = () => {
               ipc('activate_tray_app', {
                 hwnd: activeCtxTray.hwnd ?? null,
                 exePath: activeCtxTray.exePath,
+                trayIconId: activeCtxTray.trayIconId ?? null,
+                pid: activeCtxTray.pid ?? 0,
+                name: activeCtxTray.name,
+                doubleClick: false,
               }).catch((err) => setActionError(formatIpcError(err)));
             },
           },
@@ -1533,16 +1563,30 @@ export const FlyoutView: React.FC = () => {
                       ipc('activate_tray_app', {
                         hwnd: t.hwnd ?? null,
                         exePath: t.exePath,
+                        trayIconId: t.trayIconId ?? null,
+                        pid: t.pid ?? 0,
+                        name: t.name,
+                        doubleClick: false,
+                      }).catch((err) => setActionError(formatIpcError(err)));
+                    }}
+                    onDoubleClick={() => {
+                      ipc('activate_tray_app', {
+                        hwnd: t.hwnd ?? null,
+                        exePath: t.exePath,
+                        trayIconId: t.trayIconId ?? null,
+                        pid: t.pid ?? 0,
+                        name: t.name,
+                        doubleClick: true,
                       }).catch((err) => setActionError(formatIpcError(err)));
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       if (e.shiftKey) {
-                        triggerNativeTrayMenu(t);
+                        setActionError(null);
+                        setTrayCtxItem(t);
                         return;
                       }
-                      setActionError(null);
-                      setTrayCtxItem(t);
+                      triggerNativeTrayMenu(t);
                     }}
                   >
                     {iconUri ? (
@@ -1864,6 +1908,22 @@ export const FlyoutView: React.FC = () => {
                     }
                   >
                     <NextTrackIcon className="ic12" />
+                  </button>
+                  <button
+                    type="button"
+                    className="m-btn m-dismiss-btn"
+                    title="Закрыть и остановить плеер"
+                    aria-label="Закрыть и остановить плеер"
+                    onClick={() =>
+                      dismissMediaSession(media.activeSessionId)
+                        .then((next) => {
+                          setMedia(next);
+                          setScrubOverrideSec(null);
+                        })
+                        .catch((err) => setActionError(formatIpcError(err)))
+                    }
+                  >
+                    <CloseWindowIcon className="ic10" />
                   </button>
                 </div>
               </div>
@@ -3242,9 +3302,15 @@ export const FlyoutView: React.FC = () => {
     const primaryWin = p.windows.find((w) => w.isActive) ?? p.windows[0] ?? null;
     const launchTarget = p.target || (p.aumid ? `shell:AppsFolder\\${p.aumid}` : '');
     const launchTargetLow = launchTarget.trim().toLowerCase();
+    const winEEnabled = config?.hotkeys?.winE !== false;
     const isPrismBarExplorer =
       launchTargetLow === OBSIDIAN_EXPLORER_GROUP_KEY ||
-      p.id === `run-${OBSIDIAN_EXPLORER_GROUP_KEY}`;
+      p.id === `run-${OBSIDIAN_EXPLORER_GROUP_KEY}` ||
+      (winEEnabled &&
+        (p.id === 'explorer' ||
+          p.id === 'tb-explorer' ||
+          launchTargetLow === 'explorer.exe' ||
+          launchTargetLow.endsWith('\\explorer.exe')));
     const isPrismBarTaskMgr =
       launchTargetLow === OBSIDIAN_TASK_MANAGER_GROUP_KEY ||
       p.id === `run-${OBSIDIAN_TASK_MANAGER_GROUP_KEY}`;
@@ -3332,7 +3398,15 @@ export const FlyoutView: React.FC = () => {
                     }),
           ),
       });
-      if (!isPrismBarShellWindow) {
+      if (isPrismBarExplorer) {
+        entries.push({
+          kind: 'item',
+          id: 'new-window',
+          label: 'Новое окно',
+          icon: <ExternalWindowIcon />,
+          onSelect: () => runActionAndClose(openNewExplorerWindow()),
+        });
+      } else if (!isPrismBarShellWindow) {
         entries.push({
           kind: 'item',
           id: 'new-window',

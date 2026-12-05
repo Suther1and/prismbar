@@ -29,7 +29,9 @@ use crate::windows_tracker::ComGuard;
 
 const MEDIA_CHANNEL_CAPACITY: usize = 32;
 const MEDIA_DISPATCH_TIMEOUT: Duration = Duration::from_millis(650);
+const MEDIA_DISMISS_TIMEOUT: Duration = Duration::from_millis(1_250);
 const WINRT_OP_TIMEOUT: Duration = Duration::from_millis(450);
+const DISMISS_WINRT_OP_TIMEOUT: Duration = Duration::from_millis(200);
 const MEDIA_POLL_MIN_INTERVAL: Duration = Duration::from_millis(750);
 const MAX_THUMBNAIL_BYTES: usize = 4 * 1024 * 1024;
 const THUMBNAIL_DOWNSCALE_THRESHOLD_BYTES: usize = 160 * 1024;
@@ -124,6 +126,35 @@ pub enum MediaCommand {
     Prev,
     Seek(f64),
     SelectSession(String),
+    DismissSession(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DismissedSessionStamp {
+    pub title: String,
+    pub artist: String,
+    pub seen_not_playing: bool,
+}
+
+/// Pure rule deciding whether a user-dismissed SMTC session should remain hidden.
+/// - While not playing (`!is_playing`): stays hidden even if Electron/Chromium apps rewrite
+///   the SMTC title as the user switches windows or tabs; records `seen_not_playing = true`.
+/// - When playing (`is_playing`): stays hidden if the exact same stuck track never stopped,
+///   and un-dismisses cleanly once playback stops & resumes or switches to a genuinely new track.
+pub fn should_keep_session_dismissed(
+    stamp: &mut DismissedSessionStamp,
+    title: &str,
+    artist: &str,
+    is_playing: bool,
+) -> bool {
+    if !is_playing {
+        stamp.seen_not_playing = true;
+        return true;
+    }
+    if stamp.seen_not_playing {
+        return false;
+    }
+    stamp.title == title && stamp.artist == artist
 }
 
 /// Decision returned by `should_trigger_media_osd` for SMTC track-change OSD (`AD-13`).
@@ -135,16 +166,18 @@ pub enum MediaOsdDecision {
 }
 
 /// Pure SMTC Media OSD detector (`AD-13`):
-/// - Skips initial startup baseline (`!baseline_ready`) and empty/idle sessions (`!next.has_session`).
-/// - Fires `ShowTrack` when a real track starts after idle or `(active_session_id, title, artist)` changes.
-/// - Fires `UpdateThumbnailInPlace` when cover art arrives late for the exact same active track.
+/// - Skips initial startup baseline (`!baseline_ready`), empty/idle sessions (`!next.has_session`),
+///   and paused/stopped zombie sessions (`!next.is_playing` — prevents Electron/Chromium window
+///   switches or thread-title updates from spuriously popping the Media OSD overlay).
+/// - Fires `ShowTrack` when a real actively-playing track starts after idle or `(active_session_id, title, artist)` changes.
+/// - Fires `UpdateThumbnailInPlace` when cover art arrives late for the exact same actively-playing track.
 /// - Ignores timeline ticks, play/pause-only flips, and duplicate events.
 pub fn should_trigger_media_osd(
     baseline_ready: bool,
     prev: &MediaState,
     next: &MediaState,
 ) -> MediaOsdDecision {
-    if !baseline_ready || !next.has_session {
+    if !baseline_ready || !next.has_session || !next.is_playing {
         return MediaOsdDecision::Ignore;
     }
     if next.title.trim().is_empty() && next.artist.trim().is_empty() {
@@ -214,6 +247,10 @@ pub fn clean_source_name(raw: &str) -> String {
         "Edge".to_string()
     } else if low.contains("telegram") {
         "Telegram".to_string()
+    } else if low.contains("t3code") || low.contains("t3tools") {
+        "T3 Code".to_string()
+    } else if low.contains("kapsula") {
+        "Kapsula".to_string()
     } else {
         let tail = raw.rsplit(['\\', '!']).next().unwrap_or(raw).trim();
         let stripped = if tail.to_ascii_lowercase().ends_with(".exe") {
@@ -1051,6 +1088,7 @@ struct WinrtSmtcBackend {
     event_push_pending: Option<Arc<AtomicBool>>,
     baseline_ready: bool,
     selected_session_id: Option<String>,
+    dismissed_sessions: HashMap<String, DismissedSessionStamp>,
     thumbnails: BoundedThumbnailCache,
     source_name_cache: HashMap<String, String>,
     last_poll_at: Option<Instant>,
@@ -1080,6 +1118,7 @@ impl WinrtSmtcBackend {
             event_push_pending,
             baseline_ready: false,
             selected_session_id: None,
+            dismissed_sessions: HashMap::new(),
             thumbnails: BoundedThumbnailCache::default(),
             source_name_cache: HashMap::new(),
             last_poll_at: None,
@@ -1469,38 +1508,32 @@ impl WinrtSmtcBackend {
         };
         if enumerated.is_empty() {
             self.selected_session_id = None;
+            self.dismissed_sessions.clear();
             self.unsubscribe_session();
             return Ok(MediaState::default());
         }
 
-        let session_ids: Vec<String> = enumerated.iter().map(|e| e.id.clone()).collect();
-        let playing_flags: Vec<bool> = enumerated.iter().map(|e| e.is_playing).collect();
-        let Some(active_idx) = resolve_active_session_index(
-            &session_ids,
-            &mut self.selected_session_id,
-            os_current_idx,
-            &playing_flags,
-        ) else {
-            self.unsubscribe_session();
-            return Ok(MediaState::default());
-        };
+        // Drop dismissed stamps for sessions that have exited Windows SMTC completely.
+        self.dismissed_sessions
+            .retain(|id, _| enumerated.iter().any(|e| e.id == *id));
 
-        let active_id_for_sub = enumerated[active_idx].id.clone();
-        let active_sess_for_sub = enumerated[active_idx].session.clone();
-        self.sync_active_session_subscription(&active_id_for_sub, &active_sess_for_sub);
+        let os_current_id = os_current_idx
+            .and_then(|idx| enumerated.get(idx))
+            .map(|e| e.id.clone());
 
-        let mut summaries: Vec<MediaSessionSummary> = Vec::with_capacity(enumerated.len());
-        let mut active_props: Option<GlobalSystemMediaTransportControlsSessionMediaProperties> =
-            None;
-        let mut active_title = String::new();
-        let mut active_artist = String::new();
+        // Read metadata & filter out user-dismissed sessions cleanly.
+        let mut live_entries: Vec<(
+            EnumeratedSession,
+            Result<GlobalSystemMediaTransportControlsSessionMediaProperties, String>,
+            String,
+            String,
+        )> = Vec::with_capacity(enumerated.len());
 
-        for (idx, item) in enumerated.iter().enumerate() {
-            let is_current = idx == active_idx;
-            let props_opt =
-                resolve_session_media_props(is_current, self.read_media_props(&item.session))?;
-            let (title, artist) = props_opt
+        for item in enumerated {
+            let props_res = self.read_media_props(&item.session);
+            let (title, artist) = props_res
                 .as_ref()
+                .ok()
                 .map(|p| {
                     let t = p.Title().map(|s| s.to_string()).unwrap_or_default();
                     let a = p.Artist().map(|s| s.to_string()).unwrap_or_default();
@@ -1508,6 +1541,50 @@ impl WinrtSmtcBackend {
                 })
                 .unwrap_or_default();
 
+            if let Some(stamp) = self.dismissed_sessions.get_mut(&item.id) {
+                if should_keep_session_dismissed(stamp, &title, &artist, item.is_playing) {
+                    continue;
+                }
+                self.dismissed_sessions.remove(&item.id);
+            }
+
+            live_entries.push((item, props_res, title, artist));
+        }
+
+        if live_entries.is_empty() {
+            self.selected_session_id = None;
+            self.unsubscribe_session();
+            return Ok(MediaState::default());
+        }
+
+        let session_ids: Vec<String> = live_entries.iter().map(|(e, _, _, _)| e.id.clone()).collect();
+        let playing_flags: Vec<bool> = live_entries.iter().map(|(e, _, _, _)| e.is_playing).collect();
+        let filtered_os_current_idx = os_current_id
+            .as_deref()
+            .and_then(|cur| session_ids.iter().position(|id| id == cur));
+        let Some(active_idx) = resolve_active_session_index(
+            &session_ids,
+            &mut self.selected_session_id,
+            filtered_os_current_idx,
+            &playing_flags,
+        ) else {
+            self.unsubscribe_session();
+            return Ok(MediaState::default());
+        };
+
+        let active_id_for_sub = live_entries[active_idx].0.id.clone();
+        let active_sess_for_sub = live_entries[active_idx].0.session.clone();
+        self.sync_active_session_subscription(&active_id_for_sub, &active_sess_for_sub);
+
+        let mut summaries: Vec<MediaSessionSummary> = Vec::with_capacity(live_entries.len());
+        let mut active_props: Option<GlobalSystemMediaTransportControlsSessionMediaProperties> =
+            None;
+        let mut active_title = String::new();
+        let mut active_artist = String::new();
+
+        for (idx, (item, props_res, title, artist)) in live_entries.iter().enumerate() {
+            let is_current = idx == active_idx;
+            let props_opt = resolve_session_media_props(is_current, props_res.clone())?;
             if is_current {
                 active_title = title.clone();
                 active_artist = artist.clone();
@@ -1518,15 +1595,15 @@ impl WinrtSmtcBackend {
                 summaries.push(MediaSessionSummary {
                     id: item.id.clone(),
                     app_name: item.app_name.clone(),
-                    title,
-                    artist,
+                    title: title.clone(),
+                    artist: artist.clone(),
                     is_playing: item.is_playing,
                     is_current,
                 });
             }
         }
 
-        let active = &enumerated[active_idx];
+        let active = &live_entries[active_idx].0;
         let source = active.app_name.clone();
         let is_playing = active.is_playing;
 
@@ -1593,16 +1670,26 @@ impl WinrtSmtcBackend {
         &mut self,
     ) -> Result<GlobalSystemMediaTransportControlsSession, String> {
         let (enumerated, os_current_idx) = self.collect_sessions()?;
-        let session_ids: Vec<String> = enumerated.iter().map(|e| e.id.clone()).collect();
-        let playing_flags: Vec<bool> = enumerated.iter().map(|e| e.is_playing).collect();
+        let os_current_id = os_current_idx
+            .and_then(|i| enumerated.get(i))
+            .map(|e| e.id.clone());
+        let live: Vec<EnumeratedSession> = enumerated
+            .into_iter()
+            .filter(|e| !self.dismissed_sessions.contains_key(&e.id))
+            .collect();
+        let session_ids: Vec<String> = live.iter().map(|e| e.id.clone()).collect();
+        let playing_flags: Vec<bool> = live.iter().map(|e| e.is_playing).collect();
+        let filtered_os_idx = os_current_id
+            .as_deref()
+            .and_then(|cur| session_ids.iter().position(|id| id == cur));
         let active_idx = resolve_active_session_index(
             &session_ids,
             &mut self.selected_session_id,
-            os_current_idx,
+            filtered_os_idx,
             &playing_flags,
         )
         .ok_or_else(|| "Нет активного медиа-плеера".to_string())?;
-        Ok(enumerated[active_idx].session.clone())
+        Ok(live[active_idx].session.clone())
     }
 
     fn execute(&mut self, cmd: MediaCommand, prev: &MediaState) -> Result<MediaState, String> {
@@ -1638,10 +1725,133 @@ impl WinrtSmtcBackend {
                 if trimmed.is_empty() {
                     self.selected_session_id = None;
                 } else {
+                    self.dismissed_sessions.remove(&trimmed);
                     self.selected_session_id = Some(trimmed);
                 }
                 let state = self.read_state_checked(false)?;
                 self.last_poll_at = Some(Instant::now());
+                self.last_state = Some(state.clone());
+                return Ok(state);
+            }
+            MediaCommand::DismissSession(session_id) => {
+                let requested = session_id.trim().to_ascii_lowercase();
+                let target_id = if !requested.is_empty() {
+                    requested
+                } else if !prev.active_session_id.trim().is_empty() {
+                    prev.active_session_id.trim().to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+
+                let mut dismissed_id = target_id.clone();
+                if let Ok((enumerated, os_current_idx)) = self.collect_sessions() {
+                    let target = if !target_id.is_empty() {
+                        enumerated.iter().find(|e| e.id == target_id)
+                    } else {
+                        os_current_idx
+                            .and_then(|i| enumerated.get(i))
+                            .or_else(|| enumerated.first())
+                    };
+                    if let Some(entry) = target {
+                        dismissed_id = entry.id.clone();
+                        let cached_summary = prev.sessions.iter().find(|s| s.id == entry.id);
+                        let (title, artist) = if prev.active_session_id == entry.id
+                            && !prev.title.is_empty()
+                        {
+                            (prev.title.clone(), prev.artist.clone())
+                        } else if let Some(s) = cached_summary {
+                            (s.title.clone(), s.artist.clone())
+                        } else {
+                            (prev.title.clone(), prev.artist.clone())
+                        };
+
+                        if entry.is_playing {
+                            if let Ok(op) = entry.session.TryPauseAsync() {
+                                let _ = await_async_op(&op, DISMISS_WINRT_OP_TIMEOUT);
+                            }
+                        }
+                        if let Ok(op) = entry.session.TryStopAsync() {
+                            let _ = await_async_op(&op, DISMISS_WINRT_OP_TIMEOUT);
+                        }
+
+                        self.dismissed_sessions.insert(
+                            entry.id.clone(),
+                            DismissedSessionStamp {
+                                title,
+                                artist,
+                                seen_not_playing: !entry.is_playing,
+                            },
+                        );
+                        if self.selected_session_id.as_deref() == Some(entry.id.as_str()) {
+                            self.selected_session_id = None;
+                        }
+                    } else if !target_id.is_empty() {
+                        self.dismissed_sessions.insert(
+                            target_id.clone(),
+                            DismissedSessionStamp {
+                                title: prev.title.clone(),
+                                artist: prev.artist.clone(),
+                                seen_not_playing: !prev.is_playing,
+                            },
+                        );
+                        if self.selected_session_id.as_deref() == Some(target_id.as_str()) {
+                            self.selected_session_id = None;
+                        }
+                    }
+                } else if !target_id.is_empty() {
+                    self.dismissed_sessions.insert(
+                        target_id.clone(),
+                        DismissedSessionStamp {
+                            title: prev.title.clone(),
+                            artist: prev.artist.clone(),
+                            seen_not_playing: !prev.is_playing,
+                        },
+                    );
+                }
+
+                // Project immediate state from `prev` without blocking on a full multi-session
+                // SMTC WinRT re-poll (which could exceed the dispatch timeout when several
+                // paused sessions exist). `dismiss_media_session()` triggers an async poll right after.
+                let mut remaining: Vec<MediaSessionSummary> = prev
+                    .sessions
+                    .iter()
+                    .filter(|s| s.id != dismissed_id && !self.dismissed_sessions.contains_key(&s.id))
+                    .cloned()
+                    .collect();
+                let state = if let Some(next_active) = remaining
+                    .iter()
+                    .position(|s| s.is_playing)
+                    .or(if remaining.is_empty() { None } else { Some(0) })
+                {
+                    for (idx, s) in remaining.iter_mut().enumerate() {
+                        s.is_current = idx == next_active;
+                    }
+                    let chosen = remaining[next_active].clone();
+                    if chosen.id == prev.active_session_id {
+                        let mut kept = prev.clone();
+                        kept.sessions = remaining;
+                        kept
+                    } else {
+                        MediaState {
+                            has_session: true,
+                            title: chosen.title,
+                            artist: chosen.artist,
+                            source: chosen.app_name,
+                            is_playing: chosen.is_playing,
+                            position_sec: 0.0,
+                            duration_sec: 0.0,
+                            can_seek: false,
+                            last_updated_ms: now_unix_ms(),
+                            thumbnail: None,
+                            sessions: remaining,
+                            active_session_id: chosen.id,
+                        }
+                    }
+                } else {
+                    MediaState::default()
+                };
+
+                self.last_poll_at = None;
                 self.last_state = Some(state.clone());
                 return Ok(state);
             }
@@ -1714,7 +1924,8 @@ impl WinrtSmtcBackend {
             MediaCommand::InitSubscriptions
             | MediaCommand::EventPush
             | MediaCommand::Poll
-            | MediaCommand::SelectSession(_) => true,
+            | MediaCommand::SelectSession(_)
+            | MediaCommand::DismissSession(_) => true,
         };
 
         let mut updated = self
@@ -1790,6 +2001,20 @@ pub fn seek_media(position_sec: f64) -> Result<MediaState, String> {
 /// and immediately returns the switched `MediaState`. Pass empty string to reset to OS default.
 pub fn select_media_session(session_id: String) -> Result<MediaState, String> {
     worker().dispatch_command(MediaCommand::SelectSession(session_id), MEDIA_DISPATCH_TIMEOUT)
+}
+
+/// Stops/pauses and suppresses a stuck or unwanted SMTC session until it genuinely starts playing
+/// a new track or resumes after stopping, immediately returning the updated `MediaState`.
+pub fn dismiss_media_session(session_id: Option<String>) -> Result<MediaState, String> {
+    let w = worker();
+    let res = w.dispatch_command(
+        MediaCommand::DismissSession(session_id.unwrap_or_default()),
+        MEDIA_DISMISS_TIMEOUT,
+    );
+    if res.is_ok() {
+        w.request_poll();
+    }
+    res
 }
 
 #[cfg(test)]
@@ -2056,6 +2281,77 @@ mod tests {
             should_trigger_media_osd(true, &track1_with_art, &track2),
             MediaOsdDecision::ShowTrack
         );
+        // Paused zombie Electron/Chromium session changing window title must NEVER pop Media OSD
+        let paused_zombie_1 = MediaState {
+            has_session: true,
+            title: "No project / Диагностика".into(),
+            artist: "".into(),
+            source: "T3 Code".into(),
+            is_playing: false,
+            active_session_id: "com.t3tools.t3code".into(),
+            ..MediaState::default()
+        };
+        let paused_zombie_2 = MediaState {
+            title: "The game / Движение героя".into(),
+            ..paused_zombie_1.clone()
+        };
+        assert_eq!(
+            should_trigger_media_osd(true, &idle, &paused_zombie_1),
+            MediaOsdDecision::Ignore
+        );
+        assert_eq!(
+            should_trigger_media_osd(true, &paused_zombie_1, &paused_zombie_2),
+            MediaOsdDecision::Ignore
+        );
+        assert_eq!(
+            should_trigger_media_osd(true, &track1_with_art, &paused_zombie_2),
+            MediaOsdDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn dismissed_session_stays_hidden_across_paused_title_changes_and_resumes_on_new_playback() {
+        let mut stamp = DismissedSessionStamp {
+            title: "No project / Диагностика".into(),
+            artist: String::new(),
+            seen_not_playing: true,
+        };
+        // Window/thread switches while paused keep the session dismissed
+        assert!(should_keep_session_dismissed(
+            &mut stamp,
+            "The game / Движение героя",
+            "",
+            false
+        ));
+        assert!(stamp.seen_not_playing);
+        // Real resumed playback un-dismisses cleanly
+        assert!(!should_keep_session_dismissed(
+            &mut stamp,
+            "The game / Движение героя",
+            "",
+            true
+        ));
+
+        // Dismissed while stuck playing: stays suppressed for same track until it stops or changes
+        let mut playing_stamp = DismissedSessionStamp {
+            title: "Stuck clip".into(),
+            artist: "App".into(),
+            seen_not_playing: false,
+        };
+        assert!(should_keep_session_dismissed(
+            &mut playing_stamp,
+            "Stuck clip",
+            "App",
+            true
+        ));
+        assert!(!should_keep_session_dismissed(
+            &mut playing_stamp,
+            "New Track",
+            "Artist",
+            true
+        ));
+        assert_eq!(clean_source_name("com.t3tools.t3code"), "T3 Code");
+        assert_eq!(clean_source_name("kapsula-notes-plus"), "Kapsula");
     }
 
     #[test]
@@ -2140,6 +2436,9 @@ mod tests {
                 }
                 MediaCommand::SelectSession(id) => {
                     *sel.lock().unwrap() = id;
+                }
+                MediaCommand::DismissSession(_) => {
+                    return Ok(MediaState::default());
                 }
                 MediaCommand::InitSubscriptions | MediaCommand::EventPush => {}
             }

@@ -343,6 +343,23 @@ export function deriveHelperViewModel(
 ): HelperViewModel {
   if (!status || !status.connected) {
     const taskReg = Boolean(status?.taskRegistered);
+    const pathMismatch = taskReg && Boolean(status?.taskPathMismatch);
+    if (pathMismatch) {
+      return {
+        roleLabel: 'Обновить',
+        roleTone: 'warn',
+        sidebarTitle: 'Помощник от другой копии',
+        sidebarSubtitle: 'Обновите задачу планировщика (UAC)',
+        elevatedReady: false,
+        showRegisterButton: false,
+        showRunOnceButton: true,
+        showReconnectButton: false,
+        showRefreshVersionButton: true,
+        showUnregisterButton: true,
+        bannerText:
+          'Задача помощника привязана к другой копии PrismBar. Обновите задачу в один клик (UAC).',
+      };
+    }
     return {
       roleLabel: 'Обычный',
       roleTone: 'user',
@@ -707,7 +724,8 @@ export type MockHelperPreset =
   | 'admin_scheduled'
   | 'admin_once'
   | 'version_mismatch'
-  | 'disconnected_registered';
+  | 'disconnected_registered'
+  | 'task_path_mismatch';
 
 export function createMockHelperStatus(
   preset: MockHelperPreset = 'non_admin',
@@ -718,6 +736,7 @@ export function createMockHelperStatus(
         connected: true,
         mode: 'scheduled',
         taskRegistered: true,
+        taskPathMismatch: false,
         helperPid: 4820,
         helperVersion: '3.3.2',
         appVersion: '3.3.2',
@@ -731,6 +750,7 @@ export function createMockHelperStatus(
         connected: true,
         mode: 'once',
         taskRegistered: false,
+        taskPathMismatch: false,
         helperPid: 6104,
         helperVersion: '3.3.2',
         appVersion: '3.3.2',
@@ -744,6 +764,7 @@ export function createMockHelperStatus(
         connected: true,
         mode: 'scheduled',
         taskRegistered: true,
+        taskPathMismatch: false,
         helperPid: 4820,
         helperVersion: '3.3.1',
         appVersion: '3.3.2',
@@ -753,11 +774,27 @@ export function createMockHelperStatus(
         lastError:
           'Версия помощника (3.3.1) отличается от PrismBar (3.3.2). Обновите задачу помощника.',
       };
+    case 'task_path_mismatch':
+      return {
+        connected: false,
+        mode: 'scheduled',
+        taskRegistered: true,
+        taskPathMismatch: true,
+        helperPid: null,
+        helperVersion: null,
+        appVersion: '3.3.2',
+        versionMismatch: false,
+        etwActive: false,
+        elevatedRelayActive: false,
+        lastError:
+          'Задача помощника привязана к другой копии PrismBar. Нажмите «Обновить задачу помощника (UAC)».',
+      };
     case 'disconnected_registered':
       return {
         connected: false,
         mode: 'none',
         taskRegistered: true,
+        taskPathMismatch: false,
         helperPid: null,
         helperVersion: null,
         appVersion: '3.3.2',
@@ -772,6 +809,7 @@ export function createMockHelperStatus(
         connected: false,
         mode: 'none',
         taskRegistered: false,
+        taskPathMismatch: false,
         helperPid: null,
         helperVersion: null,
         appVersion: '3.3.2',
@@ -1233,14 +1271,42 @@ export function createMockPerformanceHistory(
 
 // ======================= STORY 3.2: PROCESSES WORKSPACE DOMAIN ENGINE =======================
 
-export type ProcessFilterChip = 'all' | 'apps' | 'background' | 'hung' | 'gpu';
-export type ProcessSortColumn = 'name' | 'pid' | 'cpu' | 'ram' | 'gpu' | 'disk' | 'net';
+export type ProcessCategory = 'games' | 'apps' | 'background' | 'system';
+export type ProcessFilterChip =
+  | 'all'
+  | 'games'
+  | 'apps'
+  | 'background'
+  | 'system'
+  | 'hung'
+  | 'gpu';
+export type ProcessSortColumn =
+  | 'category'
+  | 'name'
+  | 'pid'
+  | 'cpu'
+  | 'ram'
+  | 'gpu'
+  | 'disk'
+  | 'net';
 export type ProcessSortDir = 'asc' | 'desc';
+
+export const PROCESS_CATEGORY_META: Record<
+  ProcessCategory,
+  { label: string; sectionLabel: string; rank: number }
+> = {
+  games: { label: 'Игра', sectionLabel: 'Игры', rank: 0 },
+  apps: { label: 'Приложение', sectionLabel: 'Приложения', rank: 1 },
+  background: { label: 'Фоновый', sectionLabel: 'Фоновые процессы', rank: 2 },
+  system: { label: 'Системный', sectionLabel: 'Системные процессы', rank: 3 },
+};
 
 export const PROCESS_FILTER_CHIPS: ReadonlyArray<{ id: ProcessFilterChip; label: string }> = [
   { id: 'all', label: 'Все' },
+  { id: 'games', label: 'Игры' },
   { id: 'apps', label: 'Приложения' },
   { id: 'background', label: 'Фоновые' },
+  { id: 'system', label: 'Системные' },
   { id: 'hung', label: 'Зависшие' },
   { id: 'gpu', label: 'GPU' },
 ];
@@ -1294,6 +1360,338 @@ const CRITICAL_OS_SET = new Set([
   'dwm',
 ]);
 
+const SYSTEM_OS_SET = new Set([
+  'system',
+  'registry',
+  'idle',
+  'system idle process',
+  'memory compression',
+  'ntoskrnl',
+  'csrss',
+  'lsass',
+  'lsaiso',
+  'wininit',
+  'smss',
+  'services',
+  'winlogon',
+  'dwm',
+  'svchost',
+  'sihost',
+  'ctfmon',
+  'runtimebroker',
+  'searchhost',
+  'searchindexer',
+  'searchapp',
+  'searchprotocolhost',
+  'searchfilterhost',
+  'startmenuexperiencehost',
+  'shellexperiencehost',
+  'shellhost',
+  'textinputhost',
+  'lockapp',
+  'fontdrvhost',
+  'spoolsv',
+  'msmpeng',
+  'nissrv',
+  'securityhealthservice',
+  'securityhealthsystray',
+  'audiodg',
+  'dllhost',
+  'taskhostw',
+  'conhost',
+  'wmiprvse',
+  'wmiadap',
+  'wlanext',
+  'dashost',
+  'smartscreen',
+  'applicationframehost',
+  'systemsettings',
+  'widgetservice',
+  'widgets',
+  'phoneexperiencehost',
+  'explorer',
+  'vmmem',
+  'vmmemwsl',
+  'tiworker',
+  'trustedinstaller',
+  'wuauclt',
+  'usocoreworker',
+  'mousocoreworker',
+  'compkgsrv',
+  'useroobebroker',
+  'backgroundtaskhost',
+  'taskmgr',
+  'mmc',
+  'msiexec',
+  'wudfhost',
+  'werfault',
+  'sppsvc',
+  'SgrmBroker'.toLowerCase(),
+  'aggregatorhost',
+  'crossdeviceresume',
+]);
+
+const USER_SYSTEM32_APPS = new Set([
+  'notepad',
+  'mspaint',
+  'calc',
+  'calculatorapp',
+  'snippingtool',
+  'mstsc',
+  'wordpad',
+  'windowsterminal',
+  'wt',
+  'cmd',
+  'powershell',
+]);
+
+const NON_GAME_EXCLUDED_SET = new Set([
+  'steam',
+  'steamwebhelper',
+  'steamservice',
+  'steamerrorreporter',
+  'epicgameslauncher',
+  'epicwebhelper',
+  'eadesktop',
+  'eabackgroundservice',
+  'ealocalhostsvc',
+  'upc',
+  'ubisoftconnect',
+  'ubisoftgamelauncher',
+  'battle.net',
+  'agent',
+  'riotclientservices',
+  'riotclientux',
+  'riotclientuxrender',
+  'galaxyclient',
+  'galaxyclientservice',
+  'playnite.desktopapp',
+  'playnite.fullscreenapp',
+  'chrome',
+  'msedge',
+  'firefox',
+  'opera',
+  'brave',
+  'vivaldi',
+  'yandex',
+  'arc',
+  'code',
+  'devenv',
+  'rider64',
+  'idea64',
+  'webstorm64',
+  'pycharm64',
+  'clion64',
+  'cursor',
+  'windsurf',
+  'premiere',
+  'afterfx',
+  'photoshop',
+  'illustrator',
+  'lightroom',
+  'resolve',
+  'davinciresolve',
+  'blender',
+  'maya',
+  'houdini',
+  'cinema 4d',
+  'obs64',
+  'obs32',
+  'discord',
+  'telegram',
+  'kapsula',
+  'prismbar',
+  'testbar',
+  't3code',
+  'antigravity',
+  'vgc',
+  'vgtray',
+  'beservice',
+  'easyanticheat',
+  'easyanticheat_eos',
+  'nvcontainer',
+  'nvidia overlay',
+  'nvidia share',
+  'geforce experience',
+  'radeonsoftware',
+  'rtss',
+  'msiafterburner',
+]);
+
+const KNOWN_GAME_STEMS = new Set([
+  'cs2',
+  'csgo',
+  'dota2',
+  'cyberpunk2077',
+  'eldenring',
+  'witcher3',
+  'gta5',
+  'gtav',
+  'rdr2',
+  'bg3',
+  'bg3_dx11',
+  'helldivers2',
+  'r5apex',
+  'overwatch',
+  'wow',
+  'wowclassic',
+  'hearthstone',
+  'tslgame',
+  'destiny2',
+  'warframe.x64',
+  'warframe',
+  'pathofexile',
+  'pathofexilesteam',
+  'pathofexile_x64',
+  'pathofexile2',
+  'diablo iv',
+  'factorio',
+  'rimworldwin64',
+  'terraria',
+  'rustclient',
+  'escapefromtarkov',
+  'deadlock',
+  'bf2042',
+  'cod',
+  'aces',
+  'worldoftanks',
+  'genshinimpact',
+  'starrail',
+  'zenlesszonezero',
+  'balatro',
+  'hades',
+  'hades2',
+  'hollow_knight',
+  'sekiro',
+  'darksoulsiii',
+  'armoredcore6',
+  'valheim',
+  'subnautica',
+  'eurotrucks2',
+  'forzahorizon5',
+  'flightsimulator',
+  'starfield',
+  'skyrimse',
+  'fallout4',
+  'doometernalx64vk',
+  'league of legends',
+  'valorant',
+  'minecraft',
+  'robloxplayerbeta',
+  'wotblitz',
+]);
+
+const GAME_PATH_MARKERS = [
+  '\\steamapps\\common\\',
+  '\\epic games\\',
+  '\\gog galaxy\\games\\',
+  '\\gog games\\',
+  '\\riot games\\',
+  '\\xboxgames\\',
+  '\\ubisoft game launcher\\games\\',
+  '\\ea games\\',
+  '\\origin games\\',
+  '\\rockstar games\\',
+  '\\battlenet\\',
+  '\\hoyoverse\\',
+  '\\mihoyo\\',
+  '\\games\\',
+];
+
+const GAME_HELPER_SUBSTRINGS = [
+  'launcher',
+  'updater',
+  'crashhandler',
+  'crashreporter',
+  'crashpad',
+  'anticheat',
+  'vcredist',
+  'dxsetup',
+  'redist',
+  'webhelper',
+  'cefprocess',
+  'unins',
+  'setup',
+];
+
+/**
+ * Classifies a Windows process into 4 intuitive categories (`games`, `apps`, `background`, `system`)
+ * using stable executable identity (path markers, known stems, shipping binaries) and Windows OS rules.
+ */
+export function classifyProcessCategory(entry: ProcessEntry): ProcessCategory {
+  const stem = normalizeExeStem(entry.rawName || entry.name);
+  const pathLow = (entry.exePath ?? '').trim().replace(/\//g, '\\').toLowerCase();
+
+  // 1. Critical & Windows OS system processes
+  if (entry.isCritical || CRITICAL_OS_SET.has(stem)) {
+    return 'system';
+  }
+  if (SYSTEM_OS_SET.has(stem)) {
+    return 'system';
+  }
+  if (
+    pathLow &&
+    (pathLow.startsWith('c:\\windows\\system32\\') ||
+      pathLow.startsWith('c:\\windows\\syswow64\\') ||
+      pathLow.startsWith('c:\\windows\\systemapps\\') ||
+      pathLow.startsWith('c:\\windows\\winsxs\\') ||
+      pathLow.startsWith('c:\\windows\\servicing\\') ||
+      pathLow.startsWith('c:\\windows\\immersivecontrolpanel\\') ||
+      pathLow.startsWith('c:\\programdata\\microsoft\\windows defender\\'))
+  ) {
+    if (entry.hasVisibleWindow && USER_SYSTEM32_APPS.has(stem)) {
+      return 'apps';
+    }
+    return 'system';
+  }
+
+  // 2. Games (strictly excluding launchers, browsers, IDEs, creative tools, and anti-cheat daemons)
+  const isExcludedNonGame =
+    NON_GAME_EXCLUDED_SET.has(stem) ||
+    entry.isSelfProtected ||
+    entry.isPpl ||
+    isUngroupedCliProcess(entry.rawName);
+
+  if (!isExcludedNonGame) {
+    const looksLikeHelper = GAME_HELPER_SUBSTRINGS.some((tok) => stem.includes(tok));
+    if (!looksLikeHelper) {
+      if (
+        KNOWN_GAME_STEMS.has(stem) ||
+        stem.endsWith('-win64-shipping') ||
+        stem.endsWith('-win32-shipping') ||
+        stem.endsWith('-wingdk-shipping')
+      ) {
+        return 'games';
+      }
+      if (pathLow && GAME_PATH_MARKERS.some((marker) => pathLow.includes(marker))) {
+        return 'games';
+      }
+    }
+  }
+
+  // 3. Regular user applications with visible windows
+  if (entry.hasVisibleWindow) {
+    return 'apps';
+  }
+
+  // 4. Everything else -> user/3rd-party background processes
+  return 'background';
+}
+
+export function classifyProcessGroupCategory(members: readonly ProcessEntry[]): ProcessCategory {
+  let hasApp = false;
+  let allSystem = members.length > 0;
+  for (const m of members) {
+    const cat = classifyProcessCategory(m);
+    if (cat === 'games') return 'games';
+    if (cat === 'apps') hasApp = true;
+    if (cat !== 'system') allSystem = false;
+  }
+  if (hasApp) return 'apps';
+  if (allSystem) return 'system';
+  return 'background';
+}
+
 function normalizeExeStem(rawName: string | null | undefined): string {
   const low = (rawName ?? '').trim().toLowerCase();
   return low.endsWith('.exe') ? low.slice(0, -4) : low;
@@ -1315,7 +1713,7 @@ export function isCriticalOsProcess(rawName: string | null | undefined): boolean
 }
 
 export function defaultProcessSortDir(col: ProcessSortColumn): ProcessSortDir {
-  return col === 'name' || col === 'pid' ? 'asc' : 'desc';
+  return col === 'category' || col === 'name' || col === 'pid' ? 'asc' : 'desc';
 }
 
 export function formatPriorityLabelRu(priority: string | null | undefined): string {
@@ -1425,7 +1823,7 @@ export function formatProcessActionErrorRu(
 export interface ProcessSectionRow {
   kind: 'section';
   id: string;
-  section: 'apps' | 'background';
+  section: ProcessCategory;
   label: string;
   count: number;
   collapsible: boolean;
@@ -1436,7 +1834,7 @@ export interface ProcessGroupRow {
   kind: 'group';
   id: string;
   groupKey: string;
-  category: 'apps' | 'background';
+  category: ProcessCategory;
   name: string;
   rawName: string;
   primaryPid: number;
@@ -1468,7 +1866,7 @@ export interface ProcessItemRow {
   kind: 'process';
   id: string;
   parentGroupKey: string | null;
-  category: 'apps' | 'background';
+  category: ProcessCategory;
   isChild: boolean;
   entry: ProcessEntry;
   exited: boolean;
@@ -1485,6 +1883,7 @@ export interface BuildProcessRowsInput {
   sortDir: ProcessSortDir;
   expandedGroups: ReadonlySet<string>;
   backgroundCollapsed: boolean;
+  systemCollapsed?: boolean;
 }
 
 export interface BuildProcessRowsResult {
@@ -1533,6 +1932,7 @@ export function matchesProcessQuery(entry: ProcessEntry, rawQuery: string): bool
 }
 
 interface SortableItemMetrics {
+  category: ProcessCategory;
   name: string;
   pid: number;
   cpuPct: number;
@@ -1551,6 +1951,17 @@ function compareMetrics(
 ): number {
   let cmp = 0;
   switch (sortBy) {
+    case 'category': {
+      const rankDiff =
+        PROCESS_CATEGORY_META[a.category].rank - PROCESS_CATEGORY_META[b.category].rank;
+      if (rankDiff !== 0) {
+        return sortDir === 'asc' ? rankDiff : -rankDiff;
+      }
+      // Within the same category, surface highest resource usage first
+      if (b.cpuPct !== a.cpuPct) return b.cpuPct - a.cpuPct;
+      if (b.memBytes !== a.memBytes) return b.memBytes - a.memBytes;
+      return a.name.localeCompare(b.name, 'ru', { sensitivity: 'base' });
+    }
     case 'name':
       cmp = a.name.localeCompare(b.name, 'ru', { sensitivity: 'base' });
       break;
@@ -1633,16 +2044,20 @@ export function computeGroupKeyForProcess(entry: ProcessEntry): string {
 }
 
 function matchesChip(
-  category: 'apps' | 'background',
+  category: ProcessCategory,
   isHung: boolean,
   usesGpu: boolean,
   chip: ProcessFilterChip,
 ): boolean {
   switch (chip) {
+    case 'games':
+      return category === 'games';
     case 'apps':
       return category === 'apps';
     case 'background':
       return category === 'background';
+    case 'system':
+      return category === 'system';
     case 'hung':
       return isHung;
     case 'gpu':
@@ -1655,10 +2070,10 @@ function matchesChip(
 
 /**
  * Pure Processes table builder supporting:
- * - Grouped (`Приложения` + collapsible `Фоновые процессы`) vs Flat list
+ * - Categorized Grouped mode (`Игры`, `Приложения`, collapsible `Фоновые процессы`, collapsible `Системные процессы`) vs Flat list
  * - Multi-process app aggregation (`Chrome (N)`) while keeping CLI/scripts ungrouped
  * - Fast `:port` / PID / title / path / name search with child-match group auto-expand
- * - 7-column sorting and filter chip counters (`Все`, `Приложения`, `Фоновые`, `Зависшие`, `GPU`).
+ * - Category + 7-column sorting and filter chip counters (`Все`, `Игры`, `Приложения`, `Фоновые`, `Системные`, `Зависшие`, `GPU`).
  */
 export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRowsResult {
   const {
@@ -1670,14 +2085,17 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
     sortDir,
     expandedGroups,
     backgroundCollapsed,
+    systemCollapsed = false,
   } = input;
 
   const qTrim = searchQuery.trim();
   const hasSearch = qTrim.length > 0;
   const chipCounts: Record<ProcessFilterChip, number> = {
     all: 0,
+    games: 0,
     apps: 0,
     background: 0,
+    system: 0,
     hung: 0,
     gpu: 0,
   };
@@ -1687,22 +2105,24 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
       ? processes.filter((p) => matchesProcessQuery(p, qTrim))
       : [...processes];
 
+    const categoryByPid = new Map<number, ProcessCategory>();
     for (const p of searchMatched) {
-      const cat = p.hasVisibleWindow ? 'apps' : 'background';
+      const cat = classifyProcessCategory(p);
+      categoryByPid.set(p.pid, cat);
       chipCounts.all += 1;
-      if (cat === 'apps') chipCounts.apps += 1;
-      else chipCounts.background += 1;
+      chipCounts[cat] += 1;
       if (p.isHung) chipCounts.hung += 1;
       if (p.usesGpu) chipCounts.gpu += 1;
     }
 
     const chipMatched = searchMatched.filter((p) =>
-      matchesChip(p.hasVisibleWindow ? 'apps' : 'background', p.isHung, p.usesGpu, filterChip),
+      matchesChip(categoryByPid.get(p.pid) ?? 'background', p.isHung, p.usesGpu, filterChip),
     );
 
     chipMatched.sort((a, b) =>
       compareMetrics(
         {
+          category: categoryByPid.get(a.pid) ?? 'background',
           name: a.name,
           pid: a.pid,
           cpuPct: a.cpuPct,
@@ -1713,6 +2133,7 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
           netBytesPerSec: a.netBytesPerSec,
         },
         {
+          category: categoryByPid.get(b.pid) ?? 'background',
           name: b.name,
           pid: b.pid,
           cpuPct: b.cpuPct,
@@ -1731,7 +2152,7 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
       kind: 'process',
       id: `proc:${entry.pid}`,
       parentGroupKey: null,
-      category: entry.hasVisibleWindow ? 'apps' : 'background',
+      category: categoryByPid.get(entry.pid) ?? 'background',
       isChild: false,
       entry,
       exited: false,
@@ -1753,8 +2174,12 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
     | { kind: 'group'; row: ProcessGroupRow; visibleChildren: ProcessEntry[]; metrics: SortableItemMetrics }
     | { kind: 'process'; row: ProcessItemRow; metrics: SortableItemMetrics };
 
-  const appsNodes: LogicalNode[] = [];
-  const bgNodes: LogicalNode[] = [];
+  const nodesByCategory: Record<ProcessCategory, LogicalNode[]> = {
+    games: [],
+    apps: [],
+    background: [],
+    system: [],
+  };
   let totalMatchedProcesses = 0;
 
   for (const [groupKey, members] of buckets) {
@@ -1763,10 +2188,9 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
       if (hasSearch && !matchesProcessQuery(entry, qTrim)) {
         continue;
       }
-      const category: 'apps' | 'background' = entry.hasVisibleWindow ? 'apps' : 'background';
+      const category = classifyProcessCategory(entry);
       chipCounts.all += 1;
-      if (category === 'apps') chipCounts.apps += 1;
-      else chipCounts.background += 1;
+      chipCounts[category] += 1;
       if (entry.isHung) chipCounts.hung += 1;
       if (entry.usesGpu) chipCounts.gpu += 1;
 
@@ -1784,6 +2208,7 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
         exited: false,
       };
       const metrics: SortableItemMetrics = {
+        category,
         name: entry.name,
         pid: entry.pid,
         cpuPct: entry.cpuPct,
@@ -1793,16 +2218,13 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
         diskBytesPerSec: entry.diskReadBytesPerSec + entry.diskWriteBytesPerSec,
         netBytesPerSec: entry.netBytesPerSec,
       };
-      if (category === 'apps') appsNodes.push({ kind: 'process', row, metrics });
-      else bgNodes.push({ kind: 'process', row, metrics });
+      nodesByCategory[category].push({ kind: 'process', row, metrics });
       continue;
     }
 
     // Multi-process app group
     const primary = pickPrimaryMember(members);
-    const category: 'apps' | 'background' = members.some((m) => m.hasVisibleWindow)
-      ? 'apps'
-      : 'background';
+    const category = classifyProcessGroupCategory(members);
 
     const matchedChildren = hasSearch
       ? members.filter((m) => matchesProcessQuery(m, qTrim))
@@ -1850,8 +2272,7 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
     }
 
     chipCounts.all += 1;
-    if (category === 'apps') chipCounts.apps += 1;
-    else chipCounts.background += 1;
+    chipCounts[category] += 1;
     if (isHung) chipCounts.hung += 1;
     if (usesGpu) chipCounts.gpu += 1;
 
@@ -1872,6 +2293,7 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
     const sortedChildren = [...visibleChildren].sort((a, b) =>
       compareMetrics(
         {
+          category,
           name: a.windowTitle || a.name,
           pid: a.pid,
           cpuPct: a.cpuPct,
@@ -1882,6 +2304,7 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
           netBytesPerSec: a.netBytesPerSec,
         },
         {
+          category,
           name: b.windowTitle || b.name,
           pid: b.pid,
           cpuPct: b.cpuPct,
@@ -1929,6 +2352,7 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
     };
 
     const metrics: SortableItemMetrics = {
+      category,
       name: groupRow.name,
       pid: groupRow.primaryPid,
       cpuPct: groupRow.cpuPct,
@@ -1939,18 +2363,17 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
       netBytesPerSec: groupRow.netBytesPerSec,
     };
 
-    const node: LogicalNode = {
+    nodesByCategory[category].push({
       kind: 'group',
       row: groupRow,
       visibleChildren: sortedChildren,
       metrics,
-    };
-    if (category === 'apps') appsNodes.push(node);
-    else bgNodes.push(node);
+    });
   }
 
-  appsNodes.sort((a, b) => compareMetrics(a.metrics, b.metrics, sortBy, sortDir));
-  bgNodes.sort((a, b) => compareMetrics(a.metrics, b.metrics, sortBy, sortDir));
+  for (const cat of ['games', 'apps', 'background', 'system'] as ProcessCategory[]) {
+    nodesByCategory[cat].sort((a, b) => compareMetrics(a.metrics, b.metrics, sortBy, sortDir));
+  }
 
   const rows: ProcessVirtualRow[] = [];
 
@@ -1977,33 +2400,33 @@ export function buildProcessRows(input: BuildProcessRowsInput): BuildProcessRows
     }
   };
 
-  if (appsNodes.length > 0) {
-    rows.push({
-      kind: 'section',
-      id: 'sec:apps',
-      section: 'apps',
-      label: 'Приложения',
-      count: appsNodes.length,
-      collapsible: false,
-      collapsed: false,
-    });
-    appendNodes(appsNodes);
-  }
+  const sectionOrder: ProcessCategory[] =
+    sortBy === 'category' && sortDir === 'desc'
+      ? ['system', 'background', 'apps', 'games']
+      : ['games', 'apps', 'background', 'system'];
 
-  if (bgNodes.length > 0) {
-    const effectiveBgCollapsed =
-      backgroundCollapsed && !hasSearch && filterChip === 'all';
+  for (const cat of sectionOrder) {
+    const nodes = nodesByCategory[cat];
+    if (nodes.length === 0) continue;
+    const isBg = cat === 'background';
+    const isSys = cat === 'system';
+    const collapsible = isBg || isSys;
+    const collapsed =
+      collapsible &&
+      !hasSearch &&
+      filterChip === 'all' &&
+      (isBg ? backgroundCollapsed : systemCollapsed);
     rows.push({
       kind: 'section',
-      id: 'sec:background',
-      section: 'background',
-      label: 'Фоновые процессы',
-      count: bgNodes.length,
-      collapsible: true,
-      collapsed: effectiveBgCollapsed,
+      id: `sec:${cat}`,
+      section: cat,
+      label: PROCESS_CATEGORY_META[cat].sectionLabel,
+      count: nodes.length,
+      collapsible,
+      collapsed,
     });
-    if (!effectiveBgCollapsed) {
-      appendNodes(bgNodes);
+    if (!collapsed) {
+      appendNodes(nodes);
     }
   }
 
@@ -2110,14 +2533,14 @@ export function reconcileFrozenProcessRows(
 
 export interface FocusProcessResolution {
   found: boolean;
-  category: 'apps' | 'background';
+  category: ProcessCategory;
   expandGroupKey: string | null;
   rowId: string | null;
 }
 
 /**
  * Resolves a `focus_process(pid)` handoff target (from Performance Top-3 or Story 3.4 Lock Inspector):
- * determines whether `pid` exists, whether Background must be uncollapsed, and which Process Group
+ * determines whether `pid` exists, whether Background/System must be uncollapsed, and which Process Group
  * must be expanded before scrolling the virtualized list to `rowId`.
  */
 export function resolveProcessTargetForFocus(
@@ -2132,16 +2555,14 @@ export function resolveProcessTargetForFocus(
   if (viewMode === 'flat') {
     return {
       found: true,
-      category: target.hasVisibleWindow ? 'apps' : 'background',
+      category: classifyProcessCategory(target),
       expandGroupKey: null,
       rowId: `proc:${pid}`,
     };
   }
   const groupKey = computeGroupKeyForProcess(target);
   const peers = processes.filter((p) => computeGroupKeyForProcess(p) === groupKey);
-  const category: 'apps' | 'background' = peers.some((p) => p.hasVisibleWindow)
-    ? 'apps'
-    : 'background';
+  const category = classifyProcessGroupCategory(peers);
   if (peers.length > 1) {
     return {
       found: true,
@@ -2227,6 +2648,36 @@ export function createMockProcessesSnapshot(
   const nowSec = Math.floor(Date.now() / 1000);
   const net = (bps: number): number | null => (elevatedReady ? bps : null);
   const list: ProcessEntry[] = [];
+
+  // 0. Active Game (Steam library)
+  list.push({
+    pid: 19420,
+    parentPid: 4120,
+    name: 'Cyberpunk 2077',
+    rawName: 'Cyberpunk2077.exe',
+    exePath: 'D:\\SteamLibrary\\steamapps\\common\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe',
+    iconKey: null,
+    windowTitle: 'Cyberpunk 2077 (C) 2020 by CD Projekt RED',
+    hwnd: 0x6060,
+    hasVisibleWindow: true,
+    isHung: false,
+    isSuspended: false,
+    isCritical: false,
+    isPpl: false,
+    isSelfProtected: false,
+    cpuPct: 24.6,
+    memBytes: 6_420 * 1024 * 1024,
+    gpuPct: 68.4,
+    vramBytes: 7_240 * 1024 * 1024,
+    usesGpu: true,
+    diskReadBytesPerSec: 12_800_000,
+    diskWriteBytesPerSec: 620_000,
+    netBytesPerSec: net(18_000),
+    threads: 96,
+    handles: 2840,
+    startTimeSecs: nowSec - 4200,
+    ports: [],
+  });
 
   // 1. Hung Adobe Premiere Pro (single app with visible window)
   list.push({

@@ -93,17 +93,23 @@ export function resolveShellView(search: string): ShellViewKind {
   }
 }
 
-export function isDesktopWindowView(view: ShellViewKind): view is DesktopWindowLabel {
+export function isDesktopWindowView(view: ShellViewKind): view is 'explorer' | 'task_manager' {
   return view === 'explorer' || view === 'task_manager';
 }
 
 /**
  * Determines the initial `data-window-hidden` flag on boot (AD-9 §5).
  * In Tauri runtime, all pre-warmed hidden windows start paused until Rust emits
- * `window-visibility` (`visible: true`); in browser preview, all views render active.
+ * `window-visibility` (`visible: true`); dynamically spawned secondary Explorer
+ * windows (`explorer-2..8`) are created visible on-demand and start active immediately.
  */
-export function initialWindowHiddenForView(view: ShellViewKind, tauriEnv: boolean): boolean {
+export function initialWindowHiddenForView(
+  view: ShellViewKind,
+  tauriEnv: boolean,
+  windowLabel?: string,
+): boolean {
   if (!tauriEnv) return false;
+  if (windowLabel && /^explorer-\d+$/.test(windowLabel)) return false;
   return view !== 'taskbar';
 }
 

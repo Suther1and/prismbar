@@ -363,9 +363,9 @@ describe('Story 2.5 SSR rendering, live triggers & Architectural Obsidian anti-s
     expect(folderHtml).toContain('Подсчитать');
     expect(folderHtml).not.toContain('SHA-256');
 
-    // Live triggers in ExplorerView header, FileInspector, and Context Menu
+    // Clean ExplorerView header (QuickLook eye button moved out of toolbar; QuickLook stays live via Space & context menu)
     const explorerHtml = renderToStaticMarkup(React.createElement(ExplorerView));
-    expect(explorerHtml).toContain('data-quicklook-trigger="true"');
+    expect(explorerHtml).not.toContain('data-quicklook-trigger="true"');
     expect(explorerHtml).not.toContain('Кто держит файл?');
 
     const inspectorHtml = renderToStaticMarkup(
@@ -386,11 +386,10 @@ describe('Story 2.5 SSR rendering, live triggers & Architectural Obsidian anti-s
         onCopyText: noop,
         onComputeFolderSize: noop,
         onCancelFolderSize: noop,
-        onOpenEntry: noop,
-        onOpenQuickLook: noop,
       }),
     );
-    expect(inspectorHtml).toContain('Быстрый просмотр');
+    expect(inspectorHtml).not.toContain('Открыть');
+    expect(inspectorHtml).not.toContain('Быстрый просмотр');
     expect(inspectorHtml).not.toContain('Кто держит файл?');
 
     const ctxItems = buildExplorerContextMenuItems({

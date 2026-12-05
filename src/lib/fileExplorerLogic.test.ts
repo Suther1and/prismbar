@@ -4,6 +4,7 @@ import {
   canGoForward,
   computeScrollTopForGridIndex,
   computeScrollTopForListIndex,
+  computeVisibleBreadcrumbStartIndex,
   computeVirtualGridRange,
   computeVirtualListRange,
   createHistoryState,
@@ -401,5 +402,25 @@ describe('Russian count & folder-size formatters and Start explorer.css invarian
     expect(sepMatch).not.toBeNull();
     expect(sepMatch?.[1]).toContain('color: var(--t3)');
     expect(sepMatch?.[1]).not.toContain('var(--t4)');
+  });
+
+  it('collapses leading ancestor breadcrumbs only when segments exceed available width', () => {
+    // Everything fits: C: (42), Users (68), loki2 (62), .t3 (46), projects (78), app (52) => 348 + 5*1 = 353
+    const widths = [42, 68, 62, 46, 78, 52];
+    expect(computeVisibleBreadcrumbStartIndex(widths, 400, 44, 1)).toBe(0);
+    expect(computeVisibleBreadcrumbStartIndex(widths, 353, 44, 1)).toBe(0);
+
+    // Tighter width: budget = 220 - 44 - 1 = 175 => fits app (52) + 1 + projects (78) = 131; + 1 + .t3 (46) = 178 > 175
+    expect(computeVisibleBreadcrumbStartIndex(widths, 220, 44, 1)).toBe(4);
+
+    // Medium width: budget = 240 - 44 - 1 = 195 => fits .t3 (46) + projects (78) + app (52) + 2 = 178 <= 195
+    expect(computeVisibleBreadcrumbStartIndex(widths, 240, 44, 1)).toBe(3);
+
+    // Narrow width where even current folder exceeds budget: always keeps current (last) segment
+    expect(computeVisibleBreadcrumbStartIndex(widths, 80, 44, 1)).toBe(5);
+
+    // Single-segment and empty paths never collapse
+    expect(computeVisibleBreadcrumbStartIndex([120], 80, 44, 1)).toBe(0);
+    expect(computeVisibleBreadcrumbStartIndex([], 80, 44, 1)).toBe(0);
   });
 });

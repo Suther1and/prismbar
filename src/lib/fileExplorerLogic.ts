@@ -493,3 +493,55 @@ export function computeScrollTopForGridIndex(
   const rowIndex = Math.floor(sanitizeNonNegInt(index, 0) / safeCols);
   return computeScrollTopForListIndex(rowIndex, currentScrollTop, viewportHeight, rowHeight);
 }
+
+/**
+ * Computes the index of the first breadcrumb segment that fits inside `availableWidth`
+ * without clipping the current (last) folder segment.
+ *
+ * - Returns `0` when all segments fit (no overflow button needed).
+ * - Otherwise reserves `overflowTriggerWidth + gapPx` on the left for the collapsed-ancestors
+ *   trigger (`… >`) and keeps as many trailing parent segments + the current folder as fit.
+ * - Always returns at most `segmentWidths.length - 1` so the current folder stays visible
+ *   (truncating via CSS ellipsis if even the single current folder exceeds `availableWidth`).
+ */
+export function computeVisibleBreadcrumbStartIndex(
+  segmentWidths: readonly number[],
+  availableWidth: number,
+  overflowTriggerWidth: number,
+  gapPx = 1,
+): number {
+  const count = segmentWidths.length;
+  if (count <= 1) return 0;
+
+  const safeAvailable = sanitizeNonNeg(availableWidth, 0);
+  if (safeAvailable <= 0) return 0;
+
+  const safeGap = sanitizeNonNeg(gapPx, 0);
+  const safeOverflow = sanitizeNonNeg(overflowTriggerWidth, 0);
+
+  let totalWidth = 0;
+  for (let i = 0; i < count; i += 1) {
+    totalWidth += sanitizeNonNeg(segmentWidths[i] ?? 0, 0);
+  }
+  totalWidth += Math.max(0, count - 1) * safeGap;
+
+  if (totalWidth <= safeAvailable) {
+    return 0;
+  }
+
+  const budget = Math.max(0, safeAvailable - safeOverflow - safeGap);
+  let start = count - 1;
+  let used = sanitizeNonNeg(segmentWidths[count - 1] ?? 0, 0);
+
+  for (let i = count - 2; i >= 1; i -= 1) {
+    const segWidth = sanitizeNonNeg(segmentWidths[i] ?? 0, 0);
+    if (used + safeGap + segWidth <= budget) {
+      used += safeGap + segWidth;
+      start = i;
+    } else {
+      break;
+    }
+  }
+
+  return start;
+}

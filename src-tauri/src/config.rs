@@ -1851,6 +1851,342 @@ pub fn set_explorer_session(cfg: &mut TestBarConfig, patch: ExplorerSessionPatch
     cfg.explorer != before
 }
 
+/// Command-scoped atomic mutations for shared Obsidian Explorer collections (`favorites`,
+/// `tag_defs`, `file_tags`) so multiple simultaneous Explorer windows never overwrite each
+/// other's edits (`AD-4`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum ExplorerSharedMutation {
+    SeedFavoritesIfUnseeded {
+        favorites: Vec<ExplorerFavorite>,
+    },
+    RestoreDefaultFavorites {
+        favorites: Vec<ExplorerFavorite>,
+    },
+    PinFavorites {
+        items: Vec<ExplorerFavorite>,
+        #[serde(default, rename = "overId")]
+        over_id: Option<String>,
+        #[serde(default)]
+        position: Option<String>,
+    },
+    UnpinFavorite {
+        #[serde(rename = "favId")]
+        fav_id: String,
+    },
+    ReorderFavorites {
+        #[serde(rename = "fromId")]
+        from_id: String,
+        #[serde(rename = "overId")]
+        over_id: String,
+        position: String,
+    },
+    UpdateFavoriteStyle {
+        #[serde(rename = "favId")]
+        fav_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, rename = "clearIcon")]
+        clear_icon: bool,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default, rename = "clearColor")]
+        clear_color: bool,
+    },
+    AddTagDef {
+        tag: ExplorerTagDef,
+    },
+    UpdateTagDef {
+        #[serde(rename = "tagId")]
+        tag_id: String,
+        label: String,
+        color: String,
+    },
+    DeleteTagDef {
+        #[serde(rename = "tagId")]
+        tag_id: String,
+    },
+    ToggleFileTag {
+        paths: Vec<String>,
+        #[serde(rename = "tagId")]
+        tag_id: String,
+        assign: bool,
+    },
+    RewriteFileTagsForRenames {
+        renames: Vec<(String, String)>,
+    },
+    RemoveFileTagsForPaths {
+        paths: Vec<String>,
+    },
+}
+
+pub fn apply_explorer_shared_mutation(
+    cfg: &mut TestBarConfig,
+    mutation: ExplorerSharedMutation,
+) -> bool {
+    let before = cfg.explorer.clone();
+    match mutation {
+        ExplorerSharedMutation::SeedFavoritesIfUnseeded { favorites } => {
+            if !cfg.explorer.favorites_seeded {
+                cfg.explorer.favorites = favorites;
+                cfg.explorer.favorites_seeded = true;
+            }
+        }
+        ExplorerSharedMutation::RestoreDefaultFavorites { favorites } => {
+            let mut existing_keys: HashSet<String> = cfg
+                .explorer
+                .favorites
+                .iter()
+                .filter_map(|f| normalize_explorer_location_key(&f.path))
+                .collect();
+            for item in favorites {
+                if let Some(key) = normalize_explorer_location_key(&item.path) {
+                    if existing_keys.insert(key) {
+                        cfg.explorer.favorites.push(item);
+                    }
+                }
+            }
+            cfg.explorer.favorites_seeded = true;
+        }
+        ExplorerSharedMutation::PinFavorites {
+            items,
+            over_id,
+            position,
+        } => {
+            let mut existing_keys: HashSet<String> = cfg
+                .explorer
+                .favorites
+                .iter()
+                .filter_map(|f| normalize_explorer_location_key(&f.path))
+                .collect();
+            let mut to_insert = Vec::new();
+            for item in items {
+                if let Some(key) = normalize_explorer_location_key(&item.path) {
+                    if existing_keys.insert(key) {
+                        to_insert.push(item);
+                    }
+                }
+            }
+            if !to_insert.is_empty() {
+                if let Some(target_id) = over_id.as_deref() {
+                    if let Some(idx) = cfg.explorer.favorites.iter().position(|f| f.id == target_id)
+                    {
+                        let insert_at = if position.as_deref() == Some("after") {
+                            idx + 1
+                        } else {
+                            idx
+                        };
+                        for (offset, item) in to_insert.into_iter().enumerate() {
+                            cfg.explorer.favorites.insert(insert_at + offset, item);
+                        }
+                    } else {
+                        cfg.explorer.favorites.extend(to_insert);
+                    }
+                } else {
+                    cfg.explorer.favorites.extend(to_insert);
+                }
+                cfg.explorer.favorites_seeded = true;
+            }
+        }
+        ExplorerSharedMutation::UnpinFavorite { fav_id } => {
+            cfg.explorer.favorites.retain(|f| f.id != fav_id);
+            cfg.explorer.favorites_seeded = true;
+        }
+        ExplorerSharedMutation::ReorderFavorites {
+            from_id,
+            over_id,
+            position,
+        } => {
+            if from_id != over_id {
+                if let Some(from_idx) = cfg.explorer.favorites.iter().position(|f| f.id == from_id)
+                {
+                    let moving = cfg.explorer.favorites.remove(from_idx);
+                    if let Some(over_idx) =
+                        cfg.explorer.favorites.iter().position(|f| f.id == over_id)
+                    {
+                        let insert_at = if position == "after" {
+                            over_idx + 1
+                        } else {
+                            over_idx
+                        };
+                        cfg.explorer.favorites.insert(insert_at, moving);
+                    } else {
+                        cfg.explorer.favorites.insert(from_idx, moving);
+                    }
+                }
+            }
+        }
+        ExplorerSharedMutation::UpdateFavoriteStyle {
+            fav_id,
+            label,
+            icon,
+            clear_icon,
+            color,
+            clear_color,
+        } => {
+            if let Some(fav) = cfg.explorer.favorites.iter_mut().find(|f| f.id == fav_id) {
+                if let Some(lbl) = label {
+                    let trimmed = lbl.trim();
+                    if !trimmed.is_empty() {
+                        fav.label = trimmed.to_string();
+                    }
+                }
+                if clear_icon {
+                    fav.icon = None;
+                } else if icon.is_some() {
+                    fav.icon = icon;
+                }
+                if clear_color {
+                    fav.color = None;
+                } else if color.is_some() {
+                    fav.color = color;
+                }
+            }
+        }
+        ExplorerSharedMutation::AddTagDef { mut tag } => {
+            if cfg.explorer.tag_defs.len() < MAX_EXPLORER_TAG_DEFS {
+                let base_id = tag.id.trim().to_ascii_lowercase();
+                let base_id = if base_id.is_empty() || base_id.contains(':') || base_id.contains('\0') {
+                    "tag".to_string()
+                } else {
+                    base_id
+                };
+                let mut candidate = base_id.clone();
+                let mut suffix = 2usize;
+                while cfg
+                    .explorer
+                    .tag_defs
+                    .iter()
+                    .any(|t| t.id.eq_ignore_ascii_case(&candidate))
+                {
+                    candidate = format!("{base_id}-{suffix}");
+                    suffix += 1;
+                }
+                tag.id = candidate;
+                cfg.explorer.tag_defs.push(tag);
+            }
+        }
+        ExplorerSharedMutation::UpdateTagDef {
+            tag_id,
+            label,
+            color,
+        } => {
+            if let Some(tag) = cfg
+                .explorer
+                .tag_defs
+                .iter_mut()
+                .find(|t| t.id.eq_ignore_ascii_case(&tag_id))
+            {
+                let trimmed = label.trim();
+                if !trimmed.is_empty() {
+                    tag.label = trimmed.to_string();
+                }
+                tag.color = color;
+            }
+        }
+        ExplorerSharedMutation::DeleteTagDef { tag_id } => {
+            let norm_id = tag_id.trim().to_ascii_lowercase();
+            if cfg.explorer.tag_defs.len() > 1 {
+                cfg.explorer
+                    .tag_defs
+                    .retain(|t| !t.id.eq_ignore_ascii_case(&norm_id));
+                cfg.explorer.file_tags.retain(|_, tags| {
+                    tags.retain(|tid| !tid.eq_ignore_ascii_case(&norm_id));
+                    !tags.is_empty()
+                });
+            }
+        }
+        ExplorerSharedMutation::ToggleFileTag {
+            paths,
+            tag_id,
+            assign,
+        } => {
+            let norm_tag = tag_id.trim().to_ascii_lowercase();
+            if cfg
+                .explorer
+                .tag_defs
+                .iter()
+                .any(|t| t.id.eq_ignore_ascii_case(&norm_tag))
+            {
+                for raw_path in paths {
+                    let Some(key) = normalize_explorer_location_key(&raw_path) else {
+                        continue;
+                    };
+                    if assign {
+                        let entry = cfg.explorer.file_tags.entry(key).or_default();
+                        if !entry.iter().any(|t| t.eq_ignore_ascii_case(&norm_tag)) {
+                            entry.push(norm_tag.clone());
+                        }
+                    } else if let Some(entry) = cfg.explorer.file_tags.get_mut(&key) {
+                        entry.retain(|t| !t.eq_ignore_ascii_case(&norm_tag));
+                        if entry.is_empty() {
+                            cfg.explorer.file_tags.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        ExplorerSharedMutation::RewriteFileTagsForRenames { renames } => {
+            for (old_raw, new_raw) in renames {
+                let (Some(old_key), Some(new_key)) = (
+                    normalize_explorer_location_key(&old_raw),
+                    normalize_explorer_location_key(&new_raw),
+                ) else {
+                    continue;
+                };
+                if old_key == new_key {
+                    continue;
+                }
+                let old_prefix = format!("{old_key}\\");
+                let updates: Vec<(String, String, Vec<String>)> = cfg
+                    .explorer
+                    .file_tags
+                    .iter()
+                    .filter_map(|(k, tags)| {
+                        if k == &old_key {
+                            Some((k.clone(), new_key.clone(), tags.clone()))
+                        } else if k.starts_with(&old_prefix) {
+                            Some((
+                                k.clone(),
+                                format!("{new_key}{}", &k[old_key.len()..]),
+                                tags.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for (from_k, _, _) in &updates {
+                    cfg.explorer.file_tags.remove(from_k);
+                }
+                for (_, to_k, tags) in updates {
+                    cfg.explorer.file_tags.insert(to_k, tags);
+                }
+            }
+        }
+        ExplorerSharedMutation::RemoveFileTagsForPaths { paths } => {
+            let deleted_keys: Vec<String> = paths
+                .iter()
+                .filter_map(|p| normalize_explorer_location_key(p))
+                .collect();
+            if !deleted_keys.is_empty() {
+                cfg.explorer.file_tags.retain(|k, _| {
+                    !deleted_keys.iter().any(|dk| {
+                        k == dk
+                            || (k.len() > dk.len()
+                                && k.starts_with(dk.as_str())
+                                && k.as_bytes().get(dk.len()) == Some(&b'\\'))
+                    })
+                });
+            }
+        }
+    }
+    normalize_explorer_session(&mut cfg.explorer);
+    cfg.explorer != before
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HotkeySettingsPatch {
