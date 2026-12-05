@@ -1714,7 +1714,8 @@ impl ExplorerSearchManager {
                 .map(|t| {
                     let low = t.to_lowercase();
                     let sw = swap_ru_en_layout(&low);
-                    (low, (sw != low).then_some(sw))
+                    let swapped = (sw != low).then_some(sw);
+                    (low, swapped)
                 })
                 .collect(),
         );
@@ -2386,12 +2387,13 @@ impl ExplorerRuntimeServices {
         if is_dir {
             let direct_child_count = fs::read_dir(p).ok().map(|it| it.take(50_000).count());
             let cached_folder_size = self.folder_sizes.get_cached(&norm, modified_ms);
+            let is_hidden = is_hidden_posix_name(&name);
             return Ok(ItemInspectorDetails {
                 name,
                 path: norm,
                 parent_path,
                 is_dir: true,
-                is_hidden: is_hidden_posix_name(&name),
+                is_hidden,
                 is_readonly: meta.permissions().readonly(),
                 size_bytes: 0,
                 created_ms,
@@ -2415,12 +2417,13 @@ impl ExplorerRuntimeServices {
             } else {
                 (None, false, true)
             };
+        let is_hidden = is_hidden_posix_name(&name);
         Ok(ItemInspectorDetails {
             name,
             path: norm,
             parent_path,
             is_dir: false,
-            is_hidden: is_hidden_posix_name(&name),
+            is_hidden,
             is_readonly: meta.permissions().readonly(),
             size_bytes,
             created_ms,

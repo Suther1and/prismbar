@@ -134,9 +134,7 @@ function Invoke-Uninstall {
     Start-Sleep -Seconds 8
 }
 
-function Uninstall-AndAssertClean {
-    Invoke-Uninstall
-    Assert-SystemRestored 'Uninstall'
+function Assert-NothingRegistered {
     $leftovers = @()
     if (Test-Path $exe) { $leftovers += 'prismbar.exe still on disk' }
     if (Test-Path $uninstallKey) { $leftovers += 'still listed in Installed apps' }
@@ -147,6 +145,12 @@ function Uninstall-AndAssertClean {
     }
     if ($leftovers.Count) { throw "Uninstall left traces:`n - $($leftovers -join "`n - ")" }
     Write-Host 'Uninstall is clean.'
+}
+
+function Uninstall-AndAssertClean {
+    Invoke-Uninstall
+    Assert-SystemRestored 'Uninstall'
+    Assert-NothingRegistered
 }
 
 Write-Host '=== 1. Fresh install, run, turn off without uninstalling ==='
@@ -200,6 +204,7 @@ Uninstall-AndAssertClean
 Write-Host '=== 6. Damaged install: executable deleted (antivirus), then uninstall ==='
 Invoke-Setup $NewSetup @('/S')
 Start-PrismBar
+Enable-OptionalHooks
 $saved = @{}
 foreach ($key in $folderCommandKeys) { $saved[$key] = Get-DefaultValue $key }
 Get-Process prismbar -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -210,8 +215,12 @@ foreach ($key in $folderCommandKeys) {
     Set-Item -LiteralPath $key -Value $saved[$key]
 }
 Invoke-Uninstall
-$hooks = Get-FolderHooks
-if ($hooks.Count) { throw "Damaged uninstall left folder commands:`n - $($hooks -join "`n - ")" }
-Write-Host 'Damaged install still releases folder opening.'
+Start-Sleep -Seconds 5
+Assert-SystemRestored 'Uninstall of a damaged install'
+Assert-NothingRegistered
+
+if ($trayBaseline -eq 'absent') {
+    Write-Warning 'This runner has no native taskbar: taskbar restoration was NOT verified here.'
+}
 
 Write-Host 'All install, turn-off, upgrade and uninstall checks passed.'

@@ -1,3 +1,6 @@
+// The macOS system snapshot builds one large `serde_json::json!` literal.
+#![recursion_limit = "256"]
+
 #[cfg(target_os = "windows")]
 pub mod apps_indexer;
 #[cfg(target_os = "windows")]

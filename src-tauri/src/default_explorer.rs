@@ -492,10 +492,17 @@ fn delete_hkcu_key_if_empty(subkey: &str) {
 
 fn backup_hkcu_shell_default(backup_root: &str, slot: &str, shell_subkey: &str) {
     let backup_subkey = format!("{backup_root}\\{slot}");
-    if read_hkcu_string_value(&backup_subkey, Some("owned")).is_some() {
+    let prev = read_hkcu_default_string(shell_subkey);
+    let owned = read_hkcu_string_value(&backup_subkey, Some("owned")).is_some();
+    if owned
+        && prev
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("open"))
+    {
         return;
     }
-    let prev = read_hkcu_default_string(shell_subkey);
+    // The verb is no longer ours, so an older snapshot is stale.
+    delete_hkcu_value(&backup_subkey, Some("prev_default"));
     let _ = write_hkcu_string_value(&backup_subkey, Some("owned"), "1");
     if let Some(val) = prev.filter(|s| !s.is_empty()) {
         let _ = write_hkcu_string_value(&backup_subkey, Some("prev_default"), &val);
@@ -2294,6 +2301,23 @@ mod tests {
             &shell_key
         ));
         assert_eq!(read_hkcu_default_string(&shell_key), None);
+
+        // A verb chosen AFTER an earlier snapshot must win over the stale one.
+        write_hkcu_string_value(&shell_key, None, "old_verb").expect("seed old verb");
+        backup_hkcu_shell_default(&backup, "folder_shell_default", &shell_key);
+        write_hkcu_string_value(&shell_key, None, "newer_verb").expect("newer verb");
+        backup_hkcu_shell_default(&backup, "folder_shell_default", &shell_key);
+        write_hkcu_string_value(&shell_key, None, "open").expect("prismbar takes back");
+        assert!(restore_or_remove_hkcu_shell_default(
+            &backup,
+            "folder_shell_default",
+            &shell_key
+        ));
+        assert_eq!(
+            read_hkcu_default_string(&shell_key).as_deref(),
+            Some("newer_verb")
+        );
+        delete_hkcu_value(&shell_key, None);
 
         // Verify Directory\shell default verb restores a pre-existing custom verb and preserves sibling subkeys
         let dir_shell_key = format!(r"{base}\dir_shell");

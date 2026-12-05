@@ -38,6 +38,13 @@
       ${If} $R0 = 2
         MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "PrismBar's administrator helper task is still registered because the permission request was not approved.$\n$\nRetry to remove it, or Cancel to finish uninstalling and leave it." /SD IDCANCEL IDRETRY prismbar_cleanup
       ${EndIf}
+    ${Else}
+      ; Damaged install: nothing can run the cleanup, so remove the elevated task directly.
+      nsExec::Exec 'schtasks.exe /Query /TN "\PrismBar\ElevatedHelper"'
+      Pop $R0
+      ${If} $R0 = 0
+        ExecShell "runas" "schtasks.exe" '/Delete /TN "\PrismBar\ElevatedHelper" /F' SW_HIDE
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 !macroend
@@ -57,6 +64,12 @@
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
     SetShellVarContext current
+    ; NSIS has now stopped every PrismBar process, so nothing can hide the taskbar again.
+    ; Show it even if the cleanup never ran (5 = SW_SHOW).
+    FindWindow $R0 "Shell_TrayWnd"
+    ShowWindow $R0 5
+    FindWindow $R0 "Shell_SecondaryTrayWnd"
+    ShowWindow $R0 5
     ; Safety net for a missing or failing prismbar.exe (e.g. quarantined by antivirus):
     ; folder opening must never stay pointed at a deleted executable.
     !insertmacro PRISMBAR_DROP_FOLDER_COMMAND "Software\Classes\Folder\shell\open" '--open-folder "%1"'
@@ -64,6 +77,9 @@
     !insertmacro PRISMBAR_DROP_FOLDER_COMMAND "Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow" "--open-folder"
     ReadEnvStr $R0 USERNAME
     nsExec::Exec 'schtasks.exe /Delete /TN "PrismBar_Autorun_$R0" /F'
+    Pop $R0
+    ; User names without Latin characters get the unsuffixed task name.
+    nsExec::Exec 'schtasks.exe /Delete /TN "PrismBar_Autorun" /F'
     Pop $R0
     ; Remove legacy TestBar Run entry and empty PrismBar registry container if present.
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TestBar"

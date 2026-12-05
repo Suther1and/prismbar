@@ -1248,11 +1248,7 @@ fn open_task_manager(
 
 #[tauri::command]
 fn open_native_task_manager() -> Result<(), String> {
-    let _ = launcher::launch_item(
-        "/System/Applications/Utilities/Activity Monitor.app",
-        None,
-        false,
-    );
+    let _ = launcher::launch_item("/System/Applications/Utilities/Activity Monitor.app", None);
     Ok(())
 }
 
