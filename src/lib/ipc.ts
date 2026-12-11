@@ -1,7 +1,11 @@
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { ThemePatch, ThemeProfile, ThemeRecoveryNotice } from './theme';
+import type { ScreenshotSettings, WindowSnapSettings } from './toolsIpc';
+
+export * from './toolsIpc';
 
 export type TileSize = 'small' | 'hero' | 'compact';
 export type TileSection = 'main' | 'bottom';
@@ -171,11 +175,17 @@ export type ShellWindowLabel =
   | 'flyout'
   | ExplorerWindowLabel
   | 'task_manager'
+  | 'screenshot_editor'
+  | 'settings'
   | 'alttab'
   | 'osd'
   | 'clipboard';
 
-export type DesktopWindowLabel = ExplorerWindowLabel | 'task_manager';
+export type DesktopWindowLabel =
+  | ExplorerWindowLabel
+  | 'task_manager'
+  | 'screenshot_editor'
+  | 'settings';
 export type OverlayWindowLabel = 'alttab' | 'osd' | 'clipboard';
 export type ShellViewKind =
   | 'taskbar'
@@ -183,6 +193,8 @@ export type ShellViewKind =
   | 'flyout'
   | 'explorer'
   | 'task_manager'
+  | 'screenshot_editor'
+  | 'settings'
   | 'alttab'
   | 'osd'
   | 'clipboard';
@@ -423,6 +435,7 @@ export interface ExplorerSessionConfig {
   sidebarCollapsed: boolean;
   showHidden: boolean;
   gridTileSize: number;
+  listZoomPct?: number;
   inspectorOpen?: boolean;
   showFolderSizes?: boolean;
   favorites: ExplorerFavorite[];
@@ -430,6 +443,7 @@ export interface ExplorerSessionConfig {
   folderSortPrefs?: Record<string, FolderSortPref>;
   tagDefs?: ExplorerTagDef[];
   fileTags?: Record<string, string[]>;
+  restoreTabsOnOpen?: boolean;
 }
 
 export interface ExplorerSessionPatch {
@@ -440,6 +454,7 @@ export interface ExplorerSessionPatch {
   sidebarCollapsed?: boolean;
   showHidden?: boolean;
   gridTileSize?: number;
+  listZoomPct?: number;
   inspectorOpen?: boolean;
   showFolderSizes?: boolean;
   favorites?: ExplorerFavorite[];
@@ -447,6 +462,7 @@ export interface ExplorerSessionPatch {
   folderSortPrefs?: Record<string, FolderSortPref>;
   tagDefs?: ExplorerTagDef[];
   fileTags?: Record<string, string[]>;
+  restoreTabsOnOpen?: boolean;
 }
 
 export type TaskManagerPollIntervalMs = 0 | 500 | 1000 | 2000;
@@ -706,7 +722,10 @@ export interface TestBarConfig {
   macTerminalApp?: MacTerminalApp;
   quickNotes?: QuickNotesState;
   hiddenTrayKeys?: string[];
+  trayPinnedKeys?: string[];
+  trayUnpinnedKeys?: string[];
   hiddenBatteryIds?: string[];
+  ignoredMediaApps?: string[];
   frecency?: Record<string, FrecencyEntry>;
   shellWindows?: Record<string, SavedWindowBounds>;
   hotkeys?: HotkeySettings;
@@ -715,6 +734,8 @@ export interface TestBarConfig {
   clipboard?: ClipboardSettings;
   explorer?: ExplorerSessionConfig;
   taskManager?: TaskManagerSettings;
+  windowSnap?: WindowSnapSettings;
+  screenshots?: ScreenshotSettings;
   taskbarPins: PinItem[];
   spaces: SpaceConfig[];
   taskbarWidgets?: TaskbarWidgetSettings;
@@ -864,6 +885,7 @@ export interface MediaState {
   thumbnail?: string | null;
   sessions?: MediaSessionSummary[];
   activeSessionId?: string;
+  sourceAppId?: string;
 }
 
 export interface DiskHeadroomInfo {
@@ -1311,6 +1333,8 @@ export interface TrayAppItem {
   iconData?: string | null;
   initialTooltip?: string | null;
   trayIconId?: string | null;
+  /** Windows itself keeps this icon next to its clock. */
+  promoted?: boolean;
 }
 
 export interface SessionAlert {
@@ -2134,15 +2158,124 @@ export interface OpenTaskManagerSectionHandoff {
   subsystem?: TaskManagerSubsystem | string | null;
 }
 
+export interface OpenScreenshotHandoff {
+  kind: 'open_screenshot';
+  sessionId: string;
+}
+
+export interface OpenScreenshotsGalleryHandoff {
+  kind: 'open_screenshots_gallery';
+}
+
+export interface OpenSettingsSectionHandoff {
+  kind: 'open_settings_section';
+  section: string;
+}
+
 export type PendingHandoff =
   | OpenStyleStudioHandoff
   | OpenLocationHandoff
   | FocusProcessHandoff
   | InspectLockHandoff
-  | OpenTaskManagerSectionHandoff;
+  | OpenTaskManagerSectionHandoff
+  | OpenScreenshotHandoff
+  | OpenScreenshotsGalleryHandoff
+  | OpenSettingsSectionHandoff;
 
-export function openStyleStudio(origin?: string): Promise<void> {
-  return ipc<void>('open_style_studio', { origin: origin ?? null });
+export type StartSurfaceModeKind = 'spaces' | 'settings' | 'style_studio';
+
+export interface StartSurfaceState {
+  open: boolean;
+  mode: StartSurfaceModeKind;
+  settingsSection: string | null;
+}
+
+export const DEFAULT_START_SURFACE_STATE: StartSurfaceState = {
+  open: false,
+  mode: 'spaces',
+  settingsSection: null,
+};
+
+function normalizeStartSurfaceState(raw: unknown): StartSurfaceState {
+  if (!raw || typeof raw !== 'object') return DEFAULT_START_SURFACE_STATE;
+  const rec = raw as Record<string, unknown>;
+  const open = Boolean(rec.open);
+  const rawMode = rec.mode;
+  const mode: StartSurfaceModeKind =
+    rawMode === 'settings' || rawMode === 'style_studio' ? rawMode : 'spaces';
+  const rawSection = rec.settingsSection ?? rec.settings_section;
+  const settingsSection =
+    typeof rawSection === 'string' && rawSection.trim().length > 0 ? rawSection.trim() : null;
+  return { open, mode, settingsSection };
+}
+
+export async function getStartSurfaceState(): Promise<StartSurfaceState> {
+  if (!isTauri()) return DEFAULT_START_SURFACE_STATE;
+  try {
+    const raw = await ipc<StartSurfaceState>('get_start_surface_state');
+    return normalizeStartSurfaceState(raw);
+  } catch {
+    return DEFAULT_START_SURFACE_STATE;
+  }
+}
+
+export function syncStartSurfaceMode(
+  mode: StartSurfaceModeKind,
+  settingsSection?: string | null,
+): Promise<void> {
+  if (!isTauri()) return Promise.resolve();
+  return ipc<void>('sync_start_surface_mode', {
+    mode,
+    settingsSection: settingsSection ?? null,
+  });
+}
+
+export interface SettingsNavigateEvent {
+  section?: string | null;
+  nonce: number;
+}
+
+export function settingsReadyAck(nonce: number): Promise<void> {
+  if (!isTauri()) return Promise.resolve();
+  return ipc<void>('settings_ready_ack', { nonce });
+}
+
+export function openStartSettings(toggle?: boolean): Promise<void> {
+  if (!isTauri()) return Promise.resolve();
+  return toggle !== undefined
+    ? ipc<void>('open_start_settings', { toggle })
+    : ipc<void>('open_start_settings');
+}
+
+export function openStyleStudio(origin?: string, toggle?: boolean): Promise<void> {
+  return toggle !== undefined
+    ? ipc<void>('open_style_studio', { origin: origin ?? null, toggle })
+    : ipc<void>('open_style_studio', { origin: origin ?? null });
+}
+
+export function useStartSurfaceState(): StartSurfaceState {
+  const [state, setState] = useState<StartSurfaceState>(DEFAULT_START_SURFACE_STATE);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    void getStartSurfaceState().then((next) => {
+      if (active) setState(next);
+    });
+    let unlisten: UnlistenFn | null = null;
+    void onEvent<StartSurfaceState>('start-surface-state', (payload) => {
+      if (active) setState(normalizeStartSurfaceState(payload));
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  return state;
 }
 
 export function consumePendingHandoff(label: string): Promise<PendingHandoff | null> {
@@ -2500,6 +2633,14 @@ export function selectMediaSession(sessionId: string): Promise<MediaState> {
 
 export function dismissMediaSession(sessionId?: string | null): Promise<MediaState> {
   return ipc<MediaState>('dismiss_media_session', { sessionId: sessionId ?? null });
+}
+
+export async function ignoreMediaApp(appId: string): Promise<string[]> {
+  return ipc<string[]>('ignore_media_app', { appId });
+}
+
+export async function unignoreMediaApp(appId: string): Promise<string[]> {
+  return ipc<string[]>('unignore_media_app', { appId });
 }
 
 export function snapWindow(hwnd: number, zone: SnapZone): Promise<void> {
@@ -3014,6 +3155,14 @@ export function saveExplorerSession(patch: ExplorerSessionPatch): Promise<TestBa
   return ipc<TestBarConfig>('save_explorer_session', { patch });
 }
 
+export async function setExplorerRestoreTabs(enabled: boolean): Promise<void> {
+  return ipc<void>('set_explorer_restore_tabs', { enabled });
+}
+
+export async function searchUserPaths(query: string, limit = 30): Promise<IndexedFile[]> {
+  return ipc<IndexedFile[]>('search_user_paths', { query, limit });
+}
+
 export function mutateExplorerSharedState(
   mutation: ExplorerSharedMutation,
 ): Promise<TestBarConfig> {
@@ -3181,12 +3330,20 @@ export function deleteGameCombo(id: string): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('delete_game_combo', { id });
 }
 
+export interface TrayIconLocalRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export function openTrayAppNativeMenu(params: {
   name: string;
   initialTooltip?: string | null;
   exePath: string;
   pid: number;
   trayIconId?: string | null;
+  iconLocalRect?: TrayIconLocalRect | null;
 }): Promise<boolean> {
   return ipc<boolean>('open_tray_app_native_menu', {
     name: params.name,
@@ -3194,6 +3351,7 @@ export function openTrayAppNativeMenu(params: {
     exePath: params.exePath,
     pid: params.pid,
     trayIconId: params.trayIconId ?? null,
+    iconLocalRect: params.iconLocalRect ?? null,
   });
 }
 
@@ -3327,6 +3485,18 @@ export function restoreTrayApp(key: string): Promise<TestBarConfig> {
 
 export function restoreAllTrayApps(): Promise<TestBarConfig> {
   return ipc<TestBarConfig>('restore_all_tray_apps');
+}
+
+export function pinTrayIcon(key: string, order: string[]): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('pin_tray_icon', { key, order });
+}
+
+export function unpinTrayIcon(key: string): Promise<TestBarConfig> {
+  return ipc<TestBarConfig>('unpin_tray_icon', { key });
+}
+
+export function trayDragToTaskbar(key: string, phase: 'hover' | 'drop' | 'cancel'): Promise<boolean> {
+  return ipc<boolean>('tray_drag_to_taskbar', { key, phase });
 }
 
 export function hideBatteryDevice(id: string): Promise<TestBarConfig> {

@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::lock_unpoisoned;
-use windows::core::{Interface, HRESULT, PCWSTR, PWSTR};
+use windows::core::{Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
     ERROR_SUCCESS, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, SIZE, STILL_ACTIVE, S_FALSE,
@@ -26,9 +26,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STGM,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, STGM,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ,
@@ -39,6 +40,10 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW,
     ShellExecuteW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK,
@@ -46,15 +51,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, DrawIconEx, EnumChildWindows,
-    EnumWindows, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    ShowWindowAsync, ASFW_ANY, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICON_SMALL2,
-    MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_GETICON,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_VISIBLE,
+    EnumWindows, GetAncestor, GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetIconInfo,
+    GetLastActivePopup, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SwitchToThisWindow, ASFW_ANY,
+    DI_NORMAL, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICON_SMALL2, MONITORINFOF_PRIMARY,
+    SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_GETICON, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_VISIBLE,
 };
 
 use crate::coordinator::PixelRect;
@@ -79,6 +84,22 @@ static STABLE_WINDOW_ORDER: OnceLock<Mutex<HashMap<String, Vec<isize>>>> = OnceL
 /// on a secondary display (which Win32 parks at `(-32000, -32000)`) keeps it attributed to
 /// its true monitor instead of snapping to primary.
 static LAST_WINDOW_MONITOR: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+/// Cached resolved child identity for `ApplicationFrameHost.exe` UWP host HWNDs so minimizing
+/// (which detaches `Windows.UI.Core.CoreWindow`) preserves the canonical AUMID, child exe,
+/// friendly name, PID, and icon without splitting into a duplicate taskbar button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedUwpIdentity {
+    child_pid: u32,
+    exe_path: String,
+    aumid: Option<String>,
+}
+static UWP_HOST_IDENTITY_CACHE: OnceLock<Mutex<HashMap<isize, CachedUwpIdentity>>> =
+    OnceLock::new();
+/// `PKEY_AppUserModel_ID` (`{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}`, pid 5).
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C_2855_9F79_4B39_A8D0_E1D4_2DE1_D5F3),
+    pid: 5,
+};
 /// True MRU window foreground activation history (index `0` = most recently focused HWND),
 /// fed by `EVENT_SYSTEM_FOREGROUND` (`win_shell.rs`) and own-desktop focus/show (`lib.rs`).
 static MRU_WINDOW_HISTORY: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
@@ -188,6 +209,29 @@ pub fn should_minimize_on_taskbar_toggle(hwnd_raw: isize, toggle_minimize: bool)
             is_taskbar_chrome_hwnd(fg_raw),
             last_desktop_foreground_hwnd(),
         )
+    }
+}
+
+/// Canonical synthetic taskbar/Alt+Tab group keys for PrismBar's own desktop windows (`AD-9`).
+pub const OWN_EXPLORER_GROUP_KEY: &str = "prismbar:explorer";
+pub const OWN_TASK_MANAGER_GROUP_KEY: &str = "prismbar:task_manager";
+pub const OWN_SCREENSHOT_EDITOR_GROUP_KEY: &str = "prismbar:screenshot_editor";
+pub const OWN_SETTINGS_GROUP_KEY: &str = "prismbar:settings";
+
+/// Resolves `(group_key, display_name)` for PrismBar's own desktop window labels
+/// (`explorer*`, `task_manager`, `screenshot_editor`, `settings`).
+pub fn own_desktop_window_meta_for_label(label: &str) -> Option<(&'static str, &'static str)> {
+    let trimmed = label.trim();
+    if crate::coordinator::is_explorer_window_label(trimmed) {
+        Some((OWN_EXPLORER_GROUP_KEY, "Obsidian Explorer"))
+    } else if trimmed == "task_manager" {
+        Some((OWN_TASK_MANAGER_GROUP_KEY, "Obsidian Task Manager"))
+    } else if trimmed == crate::coordinator::SCREENSHOT_EDITOR_LABEL {
+        Some((OWN_SCREENSHOT_EDITOR_GROUP_KEY, "Скриншоты"))
+    } else if trimmed == crate::coordinator::SETTINGS_WINDOW_LABEL {
+        Some((OWN_SETTINGS_GROUP_KEY, "Настройки PrismBar"))
+    } else {
+        None
     }
 }
 
@@ -662,6 +706,163 @@ pub fn resolve_uwp_core_window_hwnd(host_hwnd: HWND, host_pid: u32) -> Option<(H
 
 fn resolve_uwp_child_pid(host_hwnd: HWND, host_pid: u32) -> Option<u32> {
     resolve_uwp_core_window_hwnd(host_hwnd, host_pid).map(|(_, pid)| pid)
+}
+
+fn uwp_host_identity_cache() -> &'static Mutex<HashMap<isize, CachedUwpIdentity>> {
+    UWP_HOST_IDENTITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_uwp_host_identity_cache(live_hwnds: &HashSet<isize>) {
+    let mut cache = lock_unpoisoned(uwp_host_identity_cache());
+    cache.retain(|hwnd_raw, _| live_hwnds.contains(hwnd_raw));
+}
+
+struct CoTaskMemPwstr(PWSTR);
+
+impl Drop for CoTaskMemPwstr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0 .0 as *const _));
+            }
+        }
+    }
+}
+
+/// Reads `PKEY_AppUserModel_ID` directly from a window's shell property store (`AD-5` COM-safe).
+/// Used as L3 cold-cache fallback when a UWP app hosted in `ApplicationFrameHost.exe` was already
+/// minimized before PrismBar started (so `Windows.UI.Core.CoreWindow` is detached).
+fn read_window_aumid_from_property_store(hwnd: HWND) -> Option<String> {
+    let _com = ComGuard::init_sta();
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let pv = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let pstr = PropVariantToStringAlloc(&pv).ok()?;
+        let guard = CoTaskMemPwstr(pstr);
+        if guard.0.is_null() {
+            return None;
+        }
+        let s = guard.0.to_string().ok()?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+/// Pure 3-layer UWP host identity resolver (testable without Win32):
+/// - **L1 (live `CoreWindow` child):** resolves `(child_pid, child_exe, child_aumid.or(host_prop_aumid))` and upserts cache.
+/// - **L2 (minimized/detached, seen before):** reuses cached `{ child_pid, exe_path, aumid }`.
+/// - **L3 (cold-cache miss — minimized before PrismBar launched):** queries `PKEY_AppUserModel_ID`
+///   from host HWND property store and caches the result so subsequent polls make zero COM calls.
+fn resolve_uwp_host_identity_with<FLive, FProp>(
+    hwnd_raw: isize,
+    host_pid: u32,
+    host_exe: &str,
+    cache: &mut HashMap<isize, CachedUwpIdentity>,
+    resolve_live_child: FLive,
+    read_host_prop_aumid: FProp,
+) -> (u32, String, Option<String>)
+where
+    FLive: FnOnce() -> Option<(u32, String, Option<String>)>,
+    FProp: FnOnce() -> Option<String>,
+{
+    // L1: live CoreWindow child
+    if let Some((child_pid, child_exe_raw, child_aumid)) = resolve_live_child() {
+        let exe_path = if child_exe_raw.is_empty() {
+            host_exe.to_string()
+        } else {
+            child_exe_raw
+        };
+        let aumid = child_aumid.or_else(read_host_prop_aumid);
+        cache.insert(
+            hwnd_raw,
+            CachedUwpIdentity {
+                child_pid,
+                exe_path: exe_path.clone(),
+                aumid: aumid.clone(),
+            },
+        );
+        return (child_pid, exe_path, aumid);
+    }
+
+    // L2: cached identity when CoreWindow is detached (minimized/suspended)
+    if let Some(cached) = cache.get(&hwnd_raw) {
+        return (
+            cached.child_pid,
+            cached.exe_path.clone(),
+            cached.aumid.clone(),
+        );
+    }
+
+    // L3: cold-cache fallback reading PKEY_AppUserModel_ID directly from host HWND
+    let host_aumid = read_host_prop_aumid();
+    cache.insert(
+        hwnd_raw,
+        CachedUwpIdentity {
+            child_pid: host_pid,
+            exe_path: host_exe.to_string(),
+            aumid: host_aumid.clone(),
+        },
+    );
+    (host_pid, host_exe.to_string(), host_aumid)
+}
+
+fn resolve_uwp_host_identity(
+    hwnd: HWND,
+    host_pid: u32,
+    host_exe: &str,
+    active_pids: Option<&mut HashSet<u32>>,
+) -> (u32, String, Option<String>) {
+    let hwnd_raw = hwnd.0 as isize;
+    // Fast-path: check live CoreWindow child outside the cache lock to keep lock duration tiny.
+    let live_child = resolve_uwp_child_pid(hwnd, host_pid).map(|child_pid| {
+        let (child_exe_raw, child_aumid) = cached_process_exe_and_aumid(child_pid);
+        (child_pid, child_exe_raw, child_aumid)
+    });
+
+    let result = if let Some((child_pid, child_exe_raw, child_aumid)) = live_child {
+        let aumid = child_aumid.or_else(|| read_window_aumid_from_property_store(hwnd));
+        let mut cache = lock_unpoisoned(uwp_host_identity_cache());
+        resolve_uwp_host_identity_with(
+            hwnd_raw,
+            host_pid,
+            host_exe,
+            &mut cache,
+            || Some((child_pid, child_exe_raw, aumid)),
+            || None,
+        )
+    } else {
+        // Check L2 cache before touching COM property store.
+        let cached_hit = {
+            let cache = lock_unpoisoned(uwp_host_identity_cache());
+            cache.get(&hwnd_raw).cloned()
+        };
+        if let Some(cached) = cached_hit {
+            (cached.child_pid, cached.exe_path, cached.aumid)
+        } else {
+            // L3 cold-cache miss: query COM outside the mutex, then store.
+            let host_aumid = read_window_aumid_from_property_store(hwnd);
+            let mut cache = lock_unpoisoned(uwp_host_identity_cache());
+            resolve_uwp_host_identity_with(
+                hwnd_raw,
+                host_pid,
+                host_exe,
+                &mut cache,
+                || None,
+                || host_aumid,
+            )
+        }
+    };
+
+    if let Some(pids) = active_pids {
+        if result.0 != 0 {
+            pids.insert(result.0);
+        }
+    }
+    result
 }
 
 fn known_friendly_exe_name(stem_lower: &str) -> Option<&'static str> {
@@ -2065,18 +2266,7 @@ pub fn list_open_window_groups_cached_with_sources(
                 let is_uwp_host = is_application_frame_host(&host_exe);
 
                 let (effective_pid, exe_path, aumid) = if is_uwp_host {
-                    if let Some(child_pid) = resolve_uwp_child_pid(hwnd, host_pid) {
-                        ctx.active_pids.insert(child_pid);
-                        let (child_exe_raw, child_aumid) = cached_process_exe_and_aumid(child_pid);
-                        let child_exe = if child_exe_raw.is_empty() {
-                            host_exe.clone()
-                        } else {
-                            child_exe_raw
-                        };
-                        (child_pid, child_exe, child_aumid)
-                    } else {
-                        (host_pid, host_exe, None)
-                    }
+                    resolve_uwp_host_identity(hwnd, host_pid, &host_exe, Some(&mut ctx.active_pids))
                 } else {
                     (host_pid, host_exe, host_aumid)
                 };
@@ -2168,6 +2358,7 @@ pub fn list_open_window_groups_cached_with_sources(
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
     }
     prune_pid_meta_cache(&ctx.active_pids);
+    prune_uwp_host_identity_cache(&ctx.live_hwnds);
     {
         let mut cache_map = lock_unpoisoned(last_window_monitor());
         for (hwnd_raw, hmon_raw) in ctx.updated_monitors {
@@ -2304,7 +2495,7 @@ pub fn enumerate_window_process_meta() -> HashMap<u32, WindowProcessMeta> {
             } else {
                 let (host_exe, _) = cached_process_exe_and_aumid(host_pid);
                 if is_application_frame_host(&host_exe) {
-                    resolve_uwp_child_pid(hwnd, host_pid).unwrap_or(host_pid)
+                    resolve_uwp_host_identity(hwnd, host_pid, &host_exe, None).0
                 } else {
                     host_pid
                 }
@@ -2353,71 +2544,209 @@ pub fn enumerate_window_process_meta() -> HashMap<u32, WindowProcessMeta> {
     ctx.by_pid.into_iter().map(|(k, (v, _))| (k, v)).collect()
 }
 
-pub fn focus_or_toggle_window(hwnd_raw: isize, toggle_minimize: bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusWindowOutcome {
+    Invalid,
+    Minimized,
+    Activated,
+    Failed,
+}
+
+/// Pure helper deciding whether `last_active_popup` should be raised instead of `base_hwnd`
+/// (e.g. when the target app has an open modal dialog).
+pub fn resolve_popup_target(
+    base_raw: isize,
+    popup_raw: isize,
+    popup_valid_visible_enabled: bool,
+) -> isize {
+    if popup_raw != 0 && popup_raw != base_raw && popup_valid_visible_enabled {
+        popup_raw
+    } else {
+        base_raw
+    }
+}
+
+/// Pure foreground verification helper (`145ff4bb`): returns `true` only when `fg_raw` matches
+/// `target_raw` or `base_raw` directly, OR `fg_raw` is an owned popup/dialog whose `GA_ROOTOWNER`
+/// IS `base_raw` (never matching two unrelated sibling windows that merely share an owner `M`).
+pub fn is_foreground_matching_target(
+    fg_raw: isize,
+    target_raw: isize,
+    base_raw: isize,
+    fg_root_owner: isize,
+) -> bool {
+    if fg_raw == 0 || (target_raw == 0 && base_raw == 0) {
+        return false;
+    }
+    if fg_raw == target_raw || fg_raw == base_raw {
+        return true;
+    }
+    fg_root_owner != 0 && base_raw != 0 && fg_root_owner == base_raw
+}
+
+unsafe fn resolve_live_popup_hwnd(base: HWND) -> HWND {
+    let popup = GetLastActivePopup(base);
+    let popup_ok = !popup.0.is_null()
+        && IsWindow(popup).as_bool()
+        && IsWindowVisible(popup).as_bool()
+        && IsWindowEnabled(popup).as_bool();
+    let chosen = resolve_popup_target(base.0 as isize, popup.0 as isize, popup_ok);
+    HWND(chosen as *mut _)
+}
+
+unsafe fn is_hwnd_effectively_foreground(target: HWND, base: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    let fg_raw = fg.0 as isize;
+    if fg_raw == 0 {
+        return false;
+    }
+    let fg_root = GetAncestor(fg, GA_ROOTOWNER).0 as isize;
+    is_foreground_matching_target(fg_raw, target.0 as isize, base.0 as isize, fg_root)
+}
+
+/// Focuses or toggles minimize on a top-level window with modal-popup resolution, synchronous
+/// restore, `AttachThreadInput` + `SwitchToThisWindow` fallbacks, optional Elevated Helper UIPI
+/// relay, and strict post-activation `GetForegroundWindow()` verification so failed activation
+/// NEVER poisons `LAST_DESKTOP_FOREGROUND` (`145ff4bb`).
+pub fn focus_or_toggle_window_ex(
+    hwnd_raw: isize,
+    toggle_minimize: bool,
+    elevated_focus_relay: Option<&dyn Fn(isize) -> bool>,
+) -> FocusWindowOutcome {
     if hwnd_raw == 0 {
-        return;
+        return FocusWindowOutcome::Invalid;
     }
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
         if !IsWindow(hwnd).as_bool() {
-            return;
+            return FocusWindowOutcome::Invalid;
         }
+        let mut target = resolve_live_popup_hwnd(hwnd);
         let fg = GetForegroundWindow();
         let fg_raw = fg.0 as isize;
         let is_iconic = IsIconic(hwnd).as_bool();
+        let fg_matches_base = is_hwnd_effectively_foreground(target, hwnd);
+        let effective_fg_for_toggle = if fg_matches_base { hwnd_raw } else { fg_raw };
         if should_toggle_minimize_window(
             hwnd_raw,
             toggle_minimize,
             is_iconic,
-            fg_raw,
-            is_taskbar_chrome_hwnd(fg_raw),
+            effective_fg_for_toggle,
+            !fg_matches_base && is_taskbar_chrome_hwnd(fg_raw),
             last_desktop_foreground_hwnd(),
         ) {
             clear_last_desktop_foreground_if(hwnd_raw);
             let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
-            return;
+            return FocusWindowOutcome::Minimized;
+        }
+
+        let mut target_pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut target_pid));
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
         }
         let _ = AllowSetForegroundWindow(ASFW_ANY);
+
         if is_iconic {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            if !IsHungAppWindow(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            // Restoring an iconic app may expose an owned modal dialog; re-resolve popup target.
+            target = resolve_live_popup_hwnd(hwnd);
+        } else if !IsWindowVisible(target).as_bool() {
+            if !IsHungAppWindow(target).as_bool() {
+                let _ = ShowWindow(target, SW_SHOW);
+            } else {
+                let _ = ShowWindowAsync(target, SW_SHOW);
+            }
         }
 
-        let cur_tid = GetCurrentThreadId();
-        let fg_tid = if !fg.0.is_null()
-            && IsWindow(fg).as_bool()
-            && !IsHungAppWindow(fg).as_bool()
-        {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let target_tid = if !IsHungAppWindow(hwnd).as_bool() {
-            GetWindowThreadProcessId(hwnd, None)
-        } else {
-            0
-        };
-
-        let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
-        let attach_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
-        let fg_attached = attach_fg && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let target_attached =
-            attach_target && AttachThreadInput(cur_tid, target_tid, true).as_bool();
-
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        if !is_own_process_hwnd(hwnd_raw) || lookup_own_desktop_window(hwnd_raw).is_some() {
-            LAST_DESKTOP_FOREGROUND.store(hwnd_raw, Ordering::SeqCst);
+        // Step A: Direct activation
+        let _ = BringWindowToTop(target);
+        let direct_ok = SetForegroundWindow(target).as_bool();
+        let mut verified = direct_ok && is_hwnd_effectively_foreground(target, hwnd);
+        if !verified {
+            verified = is_hwnd_effectively_foreground(target, hwnd);
         }
 
-        if target_attached {
-            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        // Step B: AttachThreadInput fallback
+        if !verified {
+            let cur_tid = GetCurrentThreadId();
+            let cur_fg = GetForegroundWindow();
+            let fg_tid = if !cur_fg.0.is_null()
+                && IsWindow(cur_fg).as_bool()
+                && !IsHungAppWindow(cur_fg).as_bool()
+            {
+                GetWindowThreadProcessId(cur_fg, None)
+            } else {
+                0
+            };
+            let target_tid = if !IsHungAppWindow(target).as_bool() {
+                GetWindowThreadProcessId(target, None)
+            } else {
+                0
+            };
+
+            let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
+            let attach_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+            let fg_attached = attach_fg && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let target_attached =
+                attach_target && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+
+            if target_attached {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            if fg_attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+
+            verified = is_hwnd_effectively_foreground(target, hwnd);
         }
-        if fg_attached {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+
+        // Step C: Alt-Tab semantic SwitchToThisWindow fallback (works reliably from WS_EX_NOACTIVATE taskbar)
+        if !verified {
+            SwitchToThisWindow(target, BOOL(1));
+            verified = is_hwnd_effectively_foreground(target, hwnd);
+            if !verified {
+                std::thread::sleep(Duration::from_millis(15));
+                verified = is_hwnd_effectively_foreground(target, hwnd);
+            }
+        }
+
+        // Step D: Elevated Helper UIPI focus relay (when foreground or target is elevated)
+        if !verified {
+            if let Some(relay) = elevated_focus_relay {
+                if relay(target.0 as isize) {
+                    verified = is_hwnd_effectively_foreground(target, hwnd);
+                    if !verified {
+                        std::thread::sleep(Duration::from_millis(15));
+                        verified = is_hwnd_effectively_foreground(target, hwnd);
+                    }
+                }
+            }
+        }
+
+        if verified {
+            if !is_own_process_hwnd(hwnd_raw) || lookup_own_desktop_window(hwnd_raw).is_some() {
+                LAST_DESKTOP_FOREGROUND.store(hwnd_raw, Ordering::SeqCst);
+            }
+            FocusWindowOutcome::Activated
+        } else {
+            // CRITICAL (`145ff4bb`): NEVER poison LAST_DESKTOP_FOREGROUND when activation failed,
+            // otherwise Click 2 falsely interprets the window as foreground and minimizes it!
+            clear_last_desktop_foreground_if(hwnd_raw);
+            FocusWindowOutcome::Failed
         }
     }
+}
+
+pub fn focus_or_toggle_window(hwnd_raw: isize, toggle_minimize: bool) {
+    let _ = focus_or_toggle_window_ex(hwnd_raw, toggle_minimize, None);
 }
 
 pub fn close_window(hwnd_raw: isize) {
@@ -2711,19 +3040,12 @@ pub fn list_alttab_windows_mru_with_sources(
                     let is_uwp_host = is_application_frame_host(&host_exe);
 
                     let (effective_pid, exe_path, aumid) = if is_uwp_host {
-                        if let Some(child_pid) = resolve_uwp_child_pid(hwnd, host_pid) {
-                            ctx.active_pids.insert(child_pid);
-                            let (child_exe_raw, child_aumid) =
-                                cached_process_exe_and_aumid(child_pid);
-                            let child_exe = if child_exe_raw.is_empty() {
-                                host_exe.clone()
-                            } else {
-                                child_exe_raw
-                            };
-                            (child_pid, child_exe, child_aumid)
-                        } else {
-                            (host_pid, host_exe, None)
-                        }
+                        resolve_uwp_host_identity(
+                            hwnd,
+                            host_pid,
+                            &host_exe,
+                            Some(&mut ctx.active_pids),
+                        )
                     } else {
                         (host_pid, host_exe, host_aumid)
                     };
@@ -2823,6 +3145,7 @@ pub fn list_alttab_windows_mru_with_sources(
     }
 
     prune_pid_meta_cache(&ctx.active_pids);
+    prune_uwp_host_identity_cache(&ctx.live_hwnds);
     {
         let mut cache_map = lock_unpoisoned(last_window_monitor());
         for (hwnd_raw, hmon_raw) in ctx.updated_monitors {
@@ -6372,5 +6695,196 @@ mod tests {
             false,
             explorer_hwnd,
         ));
+    }
+
+    #[test]
+    fn popup_resolution_and_foreground_verification_prevent_false_foreground_poisoning() {
+        let base = 0x1000_isize;
+        let modal = 0x1002_isize;
+        let other = 0x9000_isize;
+
+        // Valid visible enabled modal popup is chosen over its disabled owner window
+        assert_eq!(resolve_popup_target(base, modal, true), modal);
+        // Hidden/disabled or self popup falls back cleanly to base window
+        assert_eq!(resolve_popup_target(base, modal, false), base);
+        assert_eq!(resolve_popup_target(base, base, true), base);
+        assert_eq!(resolve_popup_target(base, 0, true), base);
+
+        // Foreground verification matches direct target, direct base, or dialog owned BY base
+        assert!(is_foreground_matching_target(modal, modal, base, base));
+        assert!(is_foreground_matching_target(base, modal, base, base));
+        assert!(is_foreground_matching_target(0x1003, modal, base, base));
+
+        // Sibling/owner regression (MEDIUM-3): when owner M (0x2000) or sibling S (0x2002) is
+        // foreground while clicking owned taskbar window W (0x2001, whose GA_ROOTOWNER == M),
+        // fg_root_owner == M != W -> MUST return false so W is activated instead of minimized!
+        let owner_m = 0x2000_isize;
+        let owned_w = 0x2001_isize;
+        let sibling_s = 0x2002_isize;
+        assert!(!is_foreground_matching_target(owner_m, owned_w, owned_w, owner_m));
+        assert!(!is_foreground_matching_target(sibling_s, owned_w, owned_w, owner_m));
+
+        // Unrelated foreground (activation failed!) MUST return false so LAST_DESKTOP_FOREGROUND is not poisoned
+        assert!(!is_foreground_matching_target(other, modal, base, other));
+        assert!(!is_foreground_matching_target(0, modal, base, 0));
+
+        // Invalid HWND 0 returns Invalid without modifying LAST_DESKTOP_FOREGROUND
+        assert_eq!(
+            focus_or_toggle_window_ex(0, true, None),
+            FocusWindowOutcome::Invalid
+        );
+    }
+
+    #[test]
+    fn screenshot_editor_registers_as_distinct_own_desktop_window() {
+        assert_eq!(
+            own_desktop_window_meta_for_label("screenshot_editor"),
+            Some((OWN_SCREENSHOT_EDITOR_GROUP_KEY, "Скриншоты"))
+        );
+
+        let fake_shot_hwnd: isize = 0x5052_4999;
+        register_own_desktop_window(
+            fake_shot_hwnd,
+            "screenshot_editor",
+            OWN_SCREENSHOT_EDITOR_GROUP_KEY,
+            "Скриншоты",
+        );
+        let entry = lookup_own_desktop_window(fake_shot_hwnd)
+            .expect("screenshot_editor should resolve");
+        assert_eq!(entry.label, "screenshot_editor");
+        assert_eq!(entry.group_key, "prismbar:screenshot_editor");
+        assert_eq!(entry.display_name, "Скриншоты");
+
+        let key = compute_window_group_key(
+            "prismbar:screenshot_editor",
+            None,
+            std::process::id(),
+            "Скриншоты",
+        );
+        assert_eq!(key, "prismbar:screenshot_editor");
+
+        let own_win = OpenWindowInfo {
+            hwnd: fake_shot_hwnd,
+            pid: std::process::id(),
+            title: "Скриншоты".to_string(),
+            exe_path: "prismbar:screenshot_editor".to_string(),
+            exe_name: "Скриншоты".to_string(),
+            aumid: None,
+            is_active: false,
+            is_minimized: false,
+            is_topmost: false,
+            monitor: "primary".to_string(),
+        };
+        assert!(icon_source_for_window(&own_win).is_some());
+
+        unregister_own_desktop_window(fake_shot_hwnd);
+        assert!(lookup_own_desktop_window(fake_shot_hwnd).is_none());
+    }
+
+    #[test]
+    fn uwp_host_identity_preserves_aumid_and_child_exe_when_minimized_and_cold_fallback() {
+        let host_exe = r"C:\Windows\System32\ApplicationFrameHost.exe";
+        let settings_exe = r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe";
+        let settings_aumid =
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+        let hwnd1: isize = 0x10_0A01;
+        let hwnd2: isize = 0x10_0A02;
+        let mut cache: HashMap<isize, CachedUwpIdentity> = HashMap::new();
+
+        // L1: Live CoreWindow child resolves SystemSettings.exe + AUMID and populates cache.
+        let mut prop_calls = 0usize;
+        let (pid, exe, aumid) = resolve_uwp_host_identity_with(
+            hwnd1,
+            4000,
+            host_exe,
+            &mut cache,
+            || {
+                Some((
+                    9001,
+                    settings_exe.to_string(),
+                    Some(settings_aumid.to_string()),
+                ))
+            },
+            || {
+                prop_calls += 1;
+                None
+            },
+        );
+        assert_eq!(pid, 9001);
+        assert_eq!(exe, settings_exe);
+        assert_eq!(aumid.as_deref(), Some(settings_aumid));
+        assert_eq!(prop_calls, 0);
+
+        // L2: Minimized (CoreWindow detached) reuses cached child_pid, exe_path, and AUMID ->
+        // keeps exact canonical group key `aumid:...` and never falls back to `uwp:настройки`!
+        let (pid_min, exe_min, aumid_min) = resolve_uwp_host_identity_with(
+            hwnd1,
+            4000,
+            host_exe,
+            &mut cache,
+            || None,
+            || {
+                prop_calls += 1;
+                Some("should-not-be-queried".to_string())
+            },
+        );
+        assert_eq!(pid_min, 9001);
+        assert_eq!(exe_min, settings_exe);
+        assert_eq!(aumid_min.as_deref(), Some(settings_aumid));
+        assert_eq!(prop_calls, 0);
+        assert_eq!(
+            compute_window_group_key(&exe_min, aumid_min.as_deref(), pid_min, "Настройки"),
+            format!("aumid:{settings_aumid}")
+        );
+
+        // L3: Cold-cache miss (window already minimized before PrismBar started) reads
+        // PKEY_AppUserModel_ID from host HWND property store and caches it (zero repeat COM calls).
+        let (pid_cold, exe_cold, aumid_cold) = resolve_uwp_host_identity_with(
+            hwnd2,
+            4000,
+            host_exe,
+            &mut cache,
+            || None,
+            || {
+                prop_calls += 1;
+                Some(settings_aumid.to_string())
+            },
+        );
+        assert_eq!(pid_cold, 4000);
+        assert_eq!(exe_cold, host_exe);
+        assert_eq!(aumid_cold.as_deref(), Some(settings_aumid));
+        assert_eq!(prop_calls, 1);
+        assert_eq!(
+            compute_window_group_key(&exe_cold, aumid_cold.as_deref(), pid_cold, "Настройки"),
+            format!("aumid:{settings_aumid}")
+        );
+
+        // Second poll while still minimized hits cache (0 extra COM property store calls).
+        let (_, _, aumid_cold2) = resolve_uwp_host_identity_with(
+            hwnd2,
+            4000,
+            host_exe,
+            &mut cache,
+            || None,
+            || {
+                prop_calls += 1;
+                Some("unexpected".to_string())
+            },
+        );
+        assert_eq!(aumid_cold2.as_deref(), Some(settings_aumid));
+        assert_eq!(prop_calls, 1);
+
+        // Once restored, L1 overwrites the cold entry with the live child_pid & child exe_path.
+        let (pid_restored, exe_restored, aumid_restored) = resolve_uwp_host_identity_with(
+            hwnd2,
+            4000,
+            host_exe,
+            &mut cache,
+            || Some((9002, settings_exe.to_string(), None)),
+            || Some(settings_aumid.to_string()),
+        );
+        assert_eq!(pid_restored, 9002);
+        assert_eq!(exe_restored, settings_exe);
+        assert_eq!(aumid_restored.as_deref(), Some(settings_aumid));
     }
 }

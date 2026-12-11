@@ -9,6 +9,24 @@ pub type TbMacVoidCallback = extern "C" fn(*mut c_void);
 
 extern "C" {
     pub fn tb_mac_configure_start_window(ns_window_ptr: *mut c_void);
+    pub fn tb_mac_configure_desktop_window(
+        ns_window_ptr: *mut c_void,
+        corner_radius: f64,
+        blur_enabled: bool,
+    );
+    pub fn tb_mac_set_desktop_window_blur(
+        ns_window_ptr: *mut c_void,
+        enabled: bool,
+        corner_radius: f64,
+    );
+    pub fn tb_mac_show_desktop_window(
+        ns_window_ptr: *mut c_void,
+        blur_enabled: bool,
+        corner_radius: f64,
+        always_on_top: bool,
+    );
+    pub fn tb_mac_set_desktop_window_topmost(ns_window_ptr: *mut c_void, always_on_top: bool);
+    pub fn tb_mac_center_desktop_window(ns_window_ptr: *mut c_void, width: f64, height: f64);
     pub fn tb_mac_set_blur_enabled(ns_window_ptr: *mut c_void, enabled: bool);
     pub fn tb_mac_show_and_focus_window(ns_window_ptr: *mut c_void, blur_enabled: bool);
     pub fn tb_mac_hide_window(ns_window_ptr: *mut c_void, yield_app_focus: bool);
@@ -93,6 +111,61 @@ pub fn configure_start_window(ns_window_ptr: *mut c_void) {
     }
     unsafe {
         tb_mac_configure_start_window(ns_window_ptr);
+    }
+}
+
+/// Configures a resizable frameless desktop window (`explorer`, `settings`) on macOS.
+pub fn configure_desktop_window(ns_window_ptr: *mut c_void, corner_radius: f64, blur_enabled: bool) {
+    if ns_window_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        tb_mac_configure_desktop_window(ns_window_ptr, corner_radius, blur_enabled);
+    }
+}
+
+/// Updates blur state and rounded corner mask on a macOS desktop window.
+pub fn set_desktop_window_blur(ns_window_ptr: *mut c_void, enabled: bool, corner_radius: f64) {
+    if ns_window_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        tb_mac_set_desktop_window_blur(ns_window_ptr, enabled, corner_radius);
+    }
+}
+
+/// Shows and focuses a macOS desktop window with optional always-on-top floating level.
+pub fn show_desktop_window(
+    ns_window_ptr: *mut c_void,
+    blur_enabled: bool,
+    corner_radius: f64,
+    always_on_top: bool,
+) {
+    if ns_window_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        tb_mac_show_desktop_window(ns_window_ptr, blur_enabled, corner_radius, always_on_top);
+    }
+}
+
+/// Toggles floating always-on-top level for a macOS desktop window.
+pub fn set_desktop_window_topmost(ns_window_ptr: *mut c_void, always_on_top: bool) {
+    if ns_window_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        tb_mac_set_desktop_window_topmost(ns_window_ptr, always_on_top);
+    }
+}
+
+/// Centers a macOS desktop window on the screen under the mouse pointer.
+pub fn center_desktop_window(ns_window_ptr: *mut c_void, width: f64, height: f64) {
+    if ns_window_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        tb_mac_center_desktop_window(ns_window_ptr, width, height);
     }
 }
 

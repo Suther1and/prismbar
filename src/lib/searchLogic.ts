@@ -100,7 +100,49 @@ export interface RankedSearchResult {
 }
 
 function normKey(v: string | null | undefined): string {
-  return (v ?? '').trim().replace(/\//g, '\\').toLowerCase();
+  const clean = (v ?? '').trim().replace(/\//g, '\\').toLowerCase();
+  if (!clean) return '';
+  if (clean === '\\') return '\\';
+  if (/^[a-z]:\\+$/.test(clean)) return `${clean[0]}:\\`;
+  return clean.replace(/\\+$/, '');
+}
+
+/**
+ * Merges static indexed files with on-demand `search_user_paths` results, deduplicating by
+ * case-insensitive normalized Windows path while preserving static ordering and appending new
+ * live filesystem matches cleanly.
+ */
+export function mergeIndexedFiles(
+  baseFiles: readonly IndexedFile[],
+  liveFiles: readonly IndexedFile[],
+): IndexedFile[] {
+  if (liveFiles.length === 0) return baseFiles as IndexedFile[];
+  if (baseFiles.length === 0) {
+    const out: IndexedFile[] = [];
+    const seen = new Set<string>();
+    for (const f of liveFiles) {
+      const key = normKey(f.target);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(f);
+    }
+    return out;
+  }
+  const out: IndexedFile[] = [];
+  const seen = new Set<string>();
+  for (const f of baseFiles) {
+    const key = normKey(f.target);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(f);
+  }
+  for (const f of liveFiles) {
+    const key = normKey(f.target);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(f);
+  }
+  return out;
 }
 
 function resolveCachedIconData(
@@ -686,13 +728,16 @@ export function buildSearchCorpus({
     const tKey = item.kind === 'combo'
       ? `combo:${(item.comboTargets ?? []).map(normKey).join('|')}`
       : `${item.kind}:${normKey(cleanTarget)}`;
+    const isFsEntry = item.source === 'file' || item.source === 'folder';
     const nkKey = `${item.kind}:${cleanName.toLowerCase()}`;
 
-    if (seenTargets.has(tKey) || seenNameKind.has(nkKey)) {
+    if (seenTargets.has(tKey) || (!isFsEntry && seenNameKind.has(nkKey))) {
       return;
     }
     seenTargets.add(tKey);
-    seenNameKind.add(nkKey);
+    if (!isFsEntry) {
+      seenNameKind.add(nkKey);
+    }
     pool.push(item);
   };
 
@@ -1104,6 +1149,14 @@ function parseClipboardPrefixQuery(rawQuery: string): { active: boolean; subQuer
   }
 
   return { active: false, subQuery: '', swappedPrefix: null };
+}
+
+/**
+ * Returns true when the query explicitly targets a web bang (`g `, `yt `, `gh `) or
+ * clipboard prefix (`clip`, `буфер`), so live filesystem `search_user_paths` IPC can be skipped.
+ */
+export function isSpecialSearchPrefixQuery(rawQuery: string): boolean {
+  return Boolean(parseWebBangQuery(rawQuery)) || parseClipboardPrefixQuery(rawQuery).active;
 }
 
 interface ScoreTermOutcome {

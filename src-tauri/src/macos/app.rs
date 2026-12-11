@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -185,6 +185,7 @@ pub enum LockTarget {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingHandoff {
     OpenStyleStudio { origin: String },
+    OpenSettingsSection { section: String },
     OpenLocation {
         path: String,
         #[serde(rename = "selectFile", default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +204,30 @@ pub enum PendingHandoff {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct MacSettingsNavigateEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    pub nonce: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MacWindowVisibilityEvent {
+    pub label: String,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MacStartSurfaceStateDto {
+    pub open: bool,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_section: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct MacShellWindowState {
     pub label: String,
     pub visible: bool,
@@ -216,6 +241,10 @@ pub struct MacAppState {
     pub theme: Arc<Mutex<ThemeService>>,
     pub theme_watcher: Mutex<Option<ThemeWatcherHandle>>,
     pub pending_handoffs: Mutex<HashMap<String, PendingHandoff>>,
+    pub desktop_windows: Mutex<HashMap<String, MacShellWindowState>>,
+    pub centered_windows: Mutex<HashSet<String>>,
+    pub explorer_handoff_seq: AtomicU64,
+    pub settings_nav_nonce: AtomicU64,
     pub icon_cache: Mutex<IconCache>,
     pub icon_sources: Mutex<HashMap<String, String>>,
     pub installed_apps: Mutex<Vec<IndexedApp>>,
@@ -236,6 +265,16 @@ pub struct MacAppState {
 impl MacAppState {
     fn current_backdrop_depth(&self) -> String {
         lock_unpoisoned(&self.theme).backdrop_depth_key().to_string()
+    }
+
+    fn current_desktop_radius_and_blur(&self) -> (f64, bool) {
+        let profile = lock_unpoisoned(&self.theme).snapshot();
+        let blur_enabled = !profile
+            .backdrop_depth_key()
+            .trim()
+            .eq_ignore_ascii_case("solid");
+        let radius = (profile.resolved_tokens.radius_chassis_px as f64).clamp(0.0, 32.0);
+        (radius, blur_enabled)
     }
 
     fn register_icon_sources(&self, sources: Vec<(String, String)>) {
@@ -400,6 +439,53 @@ where
     Ok((candidate, true))
 }
 
+fn is_mac_explorer_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed == "explorer" || trimmed.starts_with("explorer-")
+}
+
+fn is_mac_desktop_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    is_mac_explorer_label(trimmed) || trimmed == "settings"
+}
+
+fn emit_to_all_explorers<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: &S) {
+    let mut targets: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|lbl| is_mac_explorer_label(lbl))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        targets.push("explorer".to_string());
+    }
+    for lbl in targets {
+        let _ = app.emit_to(&lbl, event, payload.clone());
+    }
+}
+
+fn default_desktop_window_state(label: &str) -> MacShellWindowState {
+    MacShellWindowState {
+        label: label.to_string(),
+        visible: false,
+        maximized: false,
+        always_on_top: false,
+        idle_suspended: true,
+    }
+}
+
+fn emit_mac_shell_window_state(app: &AppHandle, ws: &MacShellWindowState) {
+    let _ = app.emit_to(&ws.label, "shell-window-state", ws);
+    let _ = app.emit_to(
+        &ws.label,
+        "window-visibility",
+        MacWindowVisibilityEvent {
+            label: ws.label.clone(),
+            visible: ws.visible,
+        },
+    );
+}
+
 fn sync_window_blur(app: &AppHandle, glass_depth: &str) {
     let blur_enabled = !glass_depth.trim().eq_ignore_ascii_case("solid");
     if let Some(win) = app.get_webview_window("start") {
@@ -407,6 +493,220 @@ fn sync_window_blur(app: &AppHandle, glass_depth: &str) {
             bridge_ffi::set_blur_enabled(ns_win, blur_enabled);
         }
     }
+    let st = app.state::<MacAppState>();
+    let (chassis_radius, _) = st.current_desktop_radius_and_blur();
+    let states = lock_unpoisoned(&st.desktop_windows).clone();
+    for (lbl, win) in app.webview_windows() {
+        if !is_mac_desktop_label(&lbl) {
+            continue;
+        }
+        let maximized = states.get(&lbl).map(|s| s.maximized).unwrap_or(false)
+            || win.is_maximized().unwrap_or(false);
+        let eff_radius = if maximized { 0.0 } else { chassis_radius };
+        if let Ok(ns_win) = win.ns_window() {
+            bridge_ffi::set_desktop_window_blur(ns_win, blur_enabled, eff_radius);
+        }
+    }
+}
+
+fn attach_mac_desktop_window_events(app: &AppHandle, win: &tauri::WebviewWindow, label: String) {
+    let h = app.clone();
+    let lbl = label.clone();
+    win.on_window_event(move |ev| match ev {
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let h_hide = h.clone();
+            let lbl_hide = lbl.clone();
+            let _ = h.run_on_main_thread(move || {
+                let _ = hide_mac_desktop_window_main(&h_hide, &lbl_hide);
+            });
+        }
+        tauri::WindowEvent::Resized(_) => {
+            let st = h.state::<MacAppState>();
+            let Some(w) = h.get_webview_window(&lbl) else {
+                return;
+            };
+            let is_max = w.is_maximized().unwrap_or(false);
+            let mut changed = None;
+            {
+                let mut map = lock_unpoisoned(&st.desktop_windows);
+                if let Some(entry) = map.get_mut(&lbl) {
+                    if entry.maximized != is_max {
+                        entry.maximized = is_max;
+                        changed = Some(entry.clone());
+                    }
+                }
+            }
+            if let Some(ws) = changed {
+                let (chassis_radius, blur_enabled) = st.current_desktop_radius_and_blur();
+                let eff_radius = if ws.maximized { 0.0 } else { chassis_radius };
+                if let Ok(ns_win) = w.ns_window() {
+                    bridge_ffi::set_desktop_window_blur(ns_win, blur_enabled, eff_radius);
+                }
+                emit_mac_shell_window_state(&h, &ws);
+            }
+        }
+        _ => {}
+    });
+}
+
+fn show_mac_desktop_window_main(
+    app: &AppHandle,
+    label: &str,
+) -> Result<MacShellWindowState, String> {
+    let norm = label.trim();
+    if !is_mac_desktop_label(norm) {
+        return Err(format!("Окно «{norm}» не поддерживается на macOS"));
+    }
+    let Some(win) = app.get_webview_window(norm) else {
+        return Err(format!("Окно «{norm}» не найдено"));
+    };
+    let st = app.state::<MacAppState>();
+    let (chassis_radius, blur_enabled) = st.current_desktop_radius_and_blur();
+    let (was_visible, always_on_top, maximized) = {
+        let mut map = lock_unpoisoned(&st.desktop_windows);
+        let entry = map
+            .entry(norm.to_string())
+            .or_insert_with(|| default_desktop_window_state(norm));
+        let prev_vis = entry.visible;
+        entry.visible = true;
+        entry.idle_suspended = false;
+        (prev_vis, entry.always_on_top, entry.maximized)
+    };
+
+    if is_mac_explorer_label(norm) {
+        st.explorer_services.resume();
+    }
+
+    let eff_radius = if maximized { 0.0 } else { chassis_radius };
+    if let Ok(ns_win) = win.ns_window() {
+        if !was_visible {
+            let (def_w, def_h) = if norm == "settings" {
+                (1060.0, 700.0)
+            } else {
+                (1180.0, 760.0)
+            };
+            bridge_ffi::configure_desktop_window(ns_win, eff_radius, blur_enabled);
+            let first_reveal = lock_unpoisoned(&st.centered_windows).insert(norm.to_string());
+            if first_reveal && !maximized {
+                bridge_ffi::center_desktop_window(ns_win, def_w, def_h);
+            }
+        }
+        let _ = win.show();
+        bridge_ffi::show_desktop_window(ns_win, blur_enabled, eff_radius, always_on_top);
+    } else {
+        let _ = win.show();
+    }
+    let _ = win.set_focus();
+
+    let theme_snap = lock_unpoisoned(&st.theme).snapshot();
+    let cfg_snap = lock_unpoisoned(&st.config).clone();
+    let _ = app.emit_to(norm, "theme-updated", &theme_snap);
+    let _ = app.emit_to(norm, "config-updated", &cfg_snap);
+
+    let ws = lock_unpoisoned(&st.desktop_windows)
+        .get(norm)
+        .cloned()
+        .unwrap_or_else(|| MacShellWindowState {
+            label: norm.to_string(),
+            visible: true,
+            maximized,
+            always_on_top,
+            idle_suspended: false,
+        });
+    emit_mac_shell_window_state(app, &ws);
+    Ok(ws)
+}
+
+fn hide_mac_desktop_window_main(
+    app: &AppHandle,
+    label: &str,
+) -> Result<MacShellWindowState, String> {
+    let norm = label.trim();
+    if !is_mac_desktop_label(norm) {
+        return Err(format!("Окно «{norm}» не поддерживается на macOS"));
+    }
+    let st = app.state::<MacAppState>();
+    let is_extra_explorer = norm.starts_with("explorer-");
+    let ws = {
+        let mut map = lock_unpoisoned(&st.desktop_windows);
+        let entry = map
+            .entry(norm.to_string())
+            .or_insert_with(|| default_desktop_window_state(norm));
+        entry.visible = false;
+        entry.idle_suspended = true;
+        let snap = entry.clone();
+        if is_extra_explorer {
+            map.remove(norm);
+        }
+        snap
+    };
+    if is_extra_explorer {
+        lock_unpoisoned(&st.centered_windows).remove(norm);
+    }
+
+    if let Some(win) = app.get_webview_window(norm) {
+        if let Ok(ns_win) = win.ns_window() {
+            bridge_ffi::hide_window(ns_win, true);
+        }
+        let _ = win.hide();
+        if is_extra_explorer {
+            let _ = win.destroy();
+        }
+    }
+
+    if is_mac_explorer_label(norm) {
+        let any_explorer_visible = lock_unpoisoned(&st.desktop_windows)
+            .iter()
+            .any(|(lbl, s)| is_mac_explorer_label(lbl) && s.visible);
+        if !any_explorer_visible {
+            st.explorer_services.suspend_all();
+        }
+    }
+
+    emit_mac_shell_window_state(app, &ws);
+    Ok(ws)
+}
+
+fn show_mac_settings_window_main(app: &AppHandle, section: Option<String>, toggle: bool) {
+    let st = app.state::<MacAppState>();
+    let clean_section = section
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let currently_visible = app
+        .get_webview_window("settings")
+        .and_then(|w| w.ns_window().ok())
+        .map(bridge_ffi::is_window_visible)
+        .unwrap_or(false);
+
+    if toggle && currently_visible && clean_section.is_none() {
+        let _ = hide_mac_desktop_window_main(app, "settings");
+        return;
+    }
+
+    // Dismiss floating Start overlay cleanly without hiding our app so Settings stays frontmost.
+    if st.start_open.load(Ordering::Acquire) {
+        hide_start(app, true, false);
+    }
+
+    let nonce = st.settings_nav_nonce.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(ref sec) = clean_section {
+        let handoff = PendingHandoff::OpenSettingsSection {
+            section: sec.clone(),
+        };
+        lock_unpoisoned(&st.pending_handoffs).insert("settings".to_string(), handoff.clone());
+        let _ = app.emit_to("settings", "settings-section-open", &handoff);
+    }
+    let _ = show_mac_desktop_window_main(app, "settings");
+    let _ = app.emit_to(
+        "settings",
+        "settings-navigate",
+        MacSettingsNavigateEvent {
+            section: clean_section,
+            nonce,
+        },
+    );
 }
 
 fn position_start_window(app: &AppHandle, position_mode: &str) {
@@ -1113,30 +1413,55 @@ fn toggle_start(app: AppHandle, force: Option<bool>, _monitor: Option<String>) {
 }
 
 #[tauri::command]
-fn open_start_settings(app: AppHandle) {
+fn open_start_settings(app: AppHandle, toggle: Option<bool>) {
+    let should_toggle = toggle.unwrap_or(true);
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
-        show_start(&h);
-        let _ = h.emit_to("start", "open-start-settings", ());
+        show_mac_settings_window_main(&h, None, should_toggle);
     });
 }
 
 #[tauri::command]
-fn open_style_studio(app: AppHandle, state: State<MacAppState>, origin: Option<String>) {
-    let resolved_origin = origin
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "settings".to_string());
-    let handoff = PendingHandoff::OpenStyleStudio {
-        origin: resolved_origin,
-    };
-    lock_unpoisoned(&state.pending_handoffs).insert("start".to_string(), handoff.clone());
+fn open_settings_section(
+    app: AppHandle,
+    section: String,
+    toggle: Option<bool>,
+) -> Result<(), String> {
+    let should_toggle = toggle.unwrap_or(true);
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
-        show_start(&h);
-        let _ = h.emit_to("start", "style-studio-open", &handoff);
+        show_mac_settings_window_main(&h, Some(section), should_toggle);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn settings_ready_ack(_nonce: u64) {}
+
+#[tauri::command]
+fn open_style_studio(
+    app: AppHandle,
+    _origin: Option<String>,
+    toggle: Option<bool>,
+) {
+    let should_toggle = toggle.unwrap_or(true);
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_mac_settings_window_main(&h, Some("appearance".to_string()), should_toggle);
     });
 }
+
+#[tauri::command]
+fn get_start_surface_state(state: State<MacAppState>) -> MacStartSurfaceStateDto {
+    MacStartSurfaceStateDto {
+        open: state.start_open.load(Ordering::Acquire),
+        mode: "spaces".to_string(),
+        settings_section: None,
+    }
+}
+
+#[tauri::command]
+fn sync_start_surface_mode(_mode: String, _settings_section: Option<String>) {}
 
 #[tauri::command]
 fn consume_pending_handoff(state: State<MacAppState>, label: String) -> Option<PendingHandoff> {
@@ -1148,82 +1473,365 @@ fn ack_explorer_handoff(_request_id: String, _ok: bool) {}
 
 #[tauri::command]
 fn start_frameless_resize(_label: String, _edge: String) -> Result<(), String> {
+    // macOS desktop windows have native `resizable: true` borders handled directly by AppKit.
     Ok(())
 }
 
 #[tauri::command]
-fn show_shell_window(
-    state: State<MacAppState>,
+async fn show_shell_window(
+    app: AppHandle,
     label: String,
 ) -> Result<MacShellWindowState, String> {
-    if label == "explorer" {
-        state.explorer_services.resume();
-    }
-    Ok(MacShellWindowState {
-        label,
-        visible: true,
-        maximized: false,
-        always_on_top: false,
-        idle_suspended: false,
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<MacShellWindowState, String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        if h.state::<MacAppState>().start_open.load(Ordering::Acquire) {
+            hide_start(&h, true, false);
+        }
+        let _ = tx.send(show_mac_desktop_window_main(&h, &label));
     })
+    .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .map_err(|_| "show_shell_window interrupted".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn hide_shell_window(
-    state: State<MacAppState>,
+async fn hide_shell_window(
+    app: AppHandle,
     label: String,
 ) -> Result<MacShellWindowState, String> {
-    if label == "explorer" {
-        state.explorer_services.suspend_all();
-    }
-    Ok(MacShellWindowState {
-        label,
-        visible: false,
-        maximized: false,
-        always_on_top: false,
-        idle_suspended: true,
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<MacShellWindowState, String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(hide_mac_desktop_window_main(&h, &label));
     })
-}
-
-#[tauri::command]
-fn minimize_shell_window(_label: String) -> Result<(), String> {
-    Ok(())
-}
-
-#[tauri::command]
-fn toggle_maximize_shell_window(label: String) -> Result<MacShellWindowState, String> {
-    Ok(MacShellWindowState {
-        label,
-        visible: true,
-        maximized: false,
-        always_on_top: false,
-        idle_suspended: false,
+    .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .map_err(|_| "hide_shell_window interrupted".to_string())?
     })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn set_shell_window_always_on_top(
+fn minimize_shell_window(app: AppHandle, label: String) -> Result<(), String> {
+    let norm = label.trim().to_string();
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(win) = h.get_webview_window(&norm) {
+            let _ = win.minimize();
+        }
+    })
+    .map_err(|e| format!("Не удалось свернуть окно: {e}"))
+}
+
+#[tauri::command]
+async fn toggle_maximize_shell_window(
+    app: AppHandle,
+    label: String,
+) -> Result<MacShellWindowState, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<MacShellWindowState, String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let norm = label.trim();
+        let res = (|| {
+            if !is_mac_desktop_label(norm) {
+                return Err(format!("Окно «{norm}» не поддерживается на macOS"));
+            }
+            let Some(win) = h.get_webview_window(norm) else {
+                return Err(format!("Окно «{norm}» не найдено"));
+            };
+            let was_max = win.is_maximized().unwrap_or(false);
+            if was_max {
+                let _ = win.unmaximize();
+            } else {
+                let _ = win.maximize();
+            }
+            let next_max = !was_max;
+            let st = h.state::<MacAppState>();
+            let ws = {
+                let mut map = lock_unpoisoned(&st.desktop_windows);
+                let entry = map
+                    .entry(norm.to_string())
+                    .or_insert_with(|| default_desktop_window_state(norm));
+                entry.visible = true;
+                entry.maximized = next_max;
+                entry.idle_suspended = false;
+                entry.clone()
+            };
+            let (chassis_radius, blur_enabled) = st.current_desktop_radius_and_blur();
+            let eff_radius = if next_max { 0.0 } else { chassis_radius };
+            if let Ok(ns_win) = win.ns_window() {
+                bridge_ffi::set_desktop_window_blur(ns_win, blur_enabled, eff_radius);
+            }
+            emit_mac_shell_window_state(&h, &ws);
+            Ok(ws)
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .map_err(|_| "toggle_maximize interrupted".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn set_shell_window_always_on_top(
+    app: AppHandle,
     label: String,
     enabled: bool,
 ) -> Result<MacShellWindowState, String> {
-    Ok(MacShellWindowState {
-        label,
-        visible: true,
-        maximized: false,
-        always_on_top: enabled,
-        idle_suspended: false,
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<MacShellWindowState, String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let norm = label.trim();
+        let res = (|| {
+            if !is_mac_desktop_label(norm) {
+                return Err(format!("Окно «{norm}» не поддерживается на macOS"));
+            }
+            let Some(win) = h.get_webview_window(norm) else {
+                return Err(format!("Окно «{norm}» не найдено"));
+            };
+            let _ = win.set_always_on_top(enabled);
+            if let Ok(ns_win) = win.ns_window() {
+                bridge_ffi::set_desktop_window_topmost(ns_win, enabled);
+            }
+            let st = h.state::<MacAppState>();
+            let ws = {
+                let mut map = lock_unpoisoned(&st.desktop_windows);
+                let entry = map
+                    .entry(norm.to_string())
+                    .or_insert_with(|| default_desktop_window_state(norm));
+                entry.always_on_top = enabled;
+                entry.clone()
+            };
+            emit_mac_shell_window_state(&h, &ws);
+            Ok(ws)
+        })();
+        let _ = tx.send(res);
     })
+    .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .map_err(|_| "set_always_on_top interrupted".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn get_shell_window_state(label: String) -> Result<MacShellWindowState, String> {
-    Ok(MacShellWindowState {
-        label,
-        visible: false,
-        maximized: false,
-        always_on_top: false,
-        idle_suspended: true,
+fn get_shell_window_state(
+    app: AppHandle,
+    state: State<MacAppState>,
+    label: String,
+) -> Result<MacShellWindowState, String> {
+    let norm = label.trim();
+    let mut ws = lock_unpoisoned(&state.desktop_windows)
+        .get(norm)
+        .cloned()
+        .unwrap_or_else(|| default_desktop_window_state(norm));
+    if let Some(win) = app.get_webview_window(norm) {
+        if let Ok(ns_win) = win.ns_window() {
+            ws.visible = bridge_ffi::is_window_visible(ns_win);
+            ws.idle_suspended = !ws.visible;
+        }
+        ws.maximized = win.is_maximized().unwrap_or(ws.maximized);
+    }
+    Ok(ws)
+}
+
+#[tauri::command]
+async fn open_new_explorer_window(
+    app: AppHandle,
+    path: Option<String>,
+    select_file: Option<String>,
+) -> Result<String, String> {
+    let st = app.state::<MacAppState>();
+    let open_req_id = format!(
+        "open-{}",
+        st.explorer_handoff_seq.fetch_add(1, Ordering::Relaxed)
+    );
+    let handoff = if let Some(raw_path) = path.filter(|p| !p.trim().is_empty()) {
+        let (dir_path, sel) =
+            file_explorer::resolve_open_location_target(&raw_path, select_file.as_deref())?;
+        Some(PendingHandoff::OpenLocation {
+            path: dir_path,
+            select_file: sel,
+            request_id: Some(open_req_id),
+        })
+    } else {
+        None
+    };
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+    let h = app.clone();
+    app.run_on_main_thread(move || {
+        let res = (|| {
+            // Allocate lowest free authorized capability slot in `explorer-2..=explorer-8`.
+            let Some(slot_num) = (2..=8).find(|n| {
+                let candidate = format!("explorer-{n}");
+                h.get_webview_window(&candidate).is_none()
+            }) else {
+                return Err(
+                    "Открыто максимальное число окон Obsidian Explorer (8)".to_string(),
+                );
+            };
+            let slot = format!("explorer-{slot_num}");
+            let st_inner = h.state::<MacAppState>();
+            if let Some(h_item) = handoff {
+                lock_unpoisoned(&st_inner.pending_handoffs).insert(slot.clone(), h_item);
+            }
+
+            // Do not call `.transparent(true)` here (gated by `macos-private-api` feature);
+            // `bridge_ffi::configure_desktop_window` configures native NSWindow/WKWebView
+            // transparency and `NSVisualEffectView` immediately before showing.
+            let win = match tauri::WebviewWindowBuilder::new(
+                &h,
+                &slot,
+                tauri::WebviewUrl::App("index.html?view=explorer&platform=macos".into()),
+            )
+            .title("Obsidian Explorer")
+            .inner_size(1180.0, 760.0)
+            .min_inner_size(760.0, 480.0)
+            .decorations(false)
+            .shadow(true)
+            .resizable(true)
+            .visible(false)
+            .focused(true)
+            .skip_taskbar(false)
+            .build()
+            {
+                Ok(w) => w,
+                Err(e) => {
+                    lock_unpoisoned(&st_inner.pending_handoffs).remove(&slot);
+                    return Err(format!("Не удалось создать новое окно Obsidian Explorer: {e}"));
+                }
+            };
+
+            attach_mac_desktop_window_events(&h, &win, slot.clone());
+            if let Err(err) = show_mac_desktop_window_main(&h, &slot) {
+                lock_unpoisoned(&st_inner.pending_handoffs).remove(&slot);
+                let _ = win.destroy();
+                return Err(err);
+            }
+            Ok(slot)
+        })();
+        let _ = tx.send(res);
     })
+    .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .map_err(|_| "open_new_explorer_window interrupted".to_string())?
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn set_explorer_restore_tabs(
+    app: AppHandle,
+    state: State<MacAppState>,
+    enabled: bool,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_explorer_restore_tabs(cfg, enabled)
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn set_osd_settings(
+    app: AppHandle,
+    state: State<MacAppState>,
+    patch: config::OsdSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_osd_settings(cfg, patch.clone())
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn set_alttab_settings(
+    app: AppHandle,
+    state: State<MacAppState>,
+    patch: config::AltTabSettingsPatch,
+) -> Result<TestBarConfig, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::set_alttab_settings(cfg, patch.clone())
+    })?;
+    Ok(updated)
+}
+
+#[tauri::command]
+fn ignore_media_app(
+    app: AppHandle,
+    state: State<MacAppState>,
+    app_id: String,
+) -> Result<Vec<String>, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::ignore_media_app(cfg, &app_id)
+    })?;
+    Ok(updated.ignored_media_apps)
+}
+
+#[tauri::command]
+fn unignore_media_app(
+    app: AppHandle,
+    state: State<MacAppState>,
+    app_id: String,
+) -> Result<Vec<String>, String> {
+    let (updated, _) = mutate_config_and_emit(&app, &state, move |cfg| {
+        config::unignore_media_app(cfg, &app_id)
+    })?;
+    Ok(updated.ignored_media_apps)
+}
+
+#[tauri::command]
+async fn list_tagged_entries(
+    paths: Vec<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
+    tag_label: Option<String>,
+    show_hidden: Option<bool>,
+) -> Result<DirectoryListing, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_explorer::list_entries_by_paths(
+            paths,
+            sort_by.as_deref().unwrap_or("name"),
+            sort_dir.as_deref().unwrap_or("asc"),
+            tag_label.as_deref().unwrap_or("Тег"),
+            show_hidden.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn search_user_paths(
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<IndexedFile>, String> {
+    let lim = limit.unwrap_or(30).clamp(1, 100);
+    tauri::async_runtime::spawn_blocking(move || apps_indexer::search_user_paths(&query, lim))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || file_explorer::open_external_url(&url))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -2599,25 +3207,44 @@ async fn open_location(
     path: String,
     select_file: Option<String>,
 ) -> Result<(), String> {
-    let target = match select_file
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(sel) => {
-            let sel_path = std::path::Path::new(&sel);
-            if sel_path.is_absolute() || sel.starts_with('~') {
-                sel
-            } else {
-                std::path::Path::new(path.trim())
-                    .join(sel_path)
-                    .to_string_lossy()
-                    .into_owned()
+    let (dir_path, sel_file) =
+        file_explorer::resolve_open_location_target(&path, select_file.as_deref())?;
+
+    if app.get_webview_window("explorer").is_some() {
+        let st = app.state::<MacAppState>();
+        let open_req_id = format!(
+            "open-{}",
+            st.explorer_handoff_seq.fetch_add(1, Ordering::Relaxed)
+        );
+        let handoff = PendingHandoff::OpenLocation {
+            path: dir_path,
+            select_file: sel_file,
+            request_id: Some(open_req_id),
+        };
+        lock_unpoisoned(&st.pending_handoffs).insert("explorer".to_string(), handoff.clone());
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let h = app.clone();
+        app.run_on_main_thread(move || {
+            if h.state::<MacAppState>().start_open.load(Ordering::Acquire) {
+                hide_start(&h, true, false);
             }
-        }
-        None => path,
-    };
+            let res = show_mac_desktop_window_main(&h, "explorer").map(|_| ());
+            let _ = h.emit_to("explorer", "explorer-open-location", &handoff);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("main thread dispatch failed: {e}"))?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            rx.recv()
+                .map_err(|_| "open_location interrupted".to_string())?
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?;
+    }
+
+    let fallback_target = sel_file.unwrap_or(dir_path);
     hide_start_and_wait(&app, false).await;
-    tauri::async_runtime::spawn_blocking(move || launcher::open_location(&target))
+    tauri::async_runtime::spawn_blocking(move || launcher::open_location(&fallback_target))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -2989,7 +3616,7 @@ fn fs_start_transfer(
         .explorer_services
         .transfers
         .start_transfer(request, move |ev| {
-            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+            emit_to_all_explorers(&h, "explorer-transfer-progress", &ev);
         })
 }
 
@@ -3079,7 +3706,7 @@ fn fs_compress_to_zip(
         .explorer_services
         .transfers
         .start_zip_compress(request, move |ev| {
-            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+            emit_to_all_explorers(&h, "explorer-transfer-progress", &ev);
         })
 }
 
@@ -3094,7 +3721,7 @@ fn fs_extract_zip(
         .explorer_services
         .transfers
         .start_zip_extract(request, move |ev| {
-            let _ = h.emit_to("explorer", "explorer-transfer-progress", &ev);
+            emit_to_all_explorers(&h, "explorer-transfer-progress", &ev);
         })
 }
 
@@ -3248,7 +3875,7 @@ async fn explorer_set_watched_paths(
     let h = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         services.set_watched_paths(paths, move |ev| {
-            let _ = h.emit_to("explorer", "explorer-fs-changed", &ev);
+            emit_to_all_explorers(&h, "explorer-fs-changed", &ev);
         })
     })
     .await
@@ -3268,7 +3895,7 @@ fn explorer_start_search(
         .explorer_services
         .search
         .start_search(&root_path, filter, search_id, move |batch| {
-            let _ = h.emit_to("explorer", "explorer-search-batch", &batch);
+            emit_to_all_explorers(&h, "explorer-search-batch", &batch);
         })
 }
 
@@ -3293,7 +3920,7 @@ fn explorer_compute_folder_sizes(
         .explorer_services
         .folder_sizes
         .start_compute(paths, request_id, move |update| {
-            let _ = h.emit_to("explorer", "explorer-folder-size", &update);
+            emit_to_all_explorers(&h, "explorer-folder-size", &update);
         })
 }
 
@@ -3464,6 +4091,10 @@ pub fn run() {
         theme: theme_service,
         theme_watcher: Mutex::new(None),
         pending_handoffs: Mutex::new(HashMap::new()),
+        desktop_windows: Mutex::new(HashMap::new()),
+        centered_windows: Mutex::new(HashSet::new()),
+        explorer_handoff_seq: AtomicU64::new(1),
+        settings_nav_nonce: AtomicU64::new(1),
         icon_cache: Mutex::new(IconCache::default()),
         icon_sources: Mutex::new(HashMap::new()),
         installed_apps: Mutex::new(Vec::new()),
@@ -3542,7 +4173,11 @@ pub fn run() {
             set_appearance_settings,
             toggle_start,
             open_start_settings,
+            open_settings_section,
+            settings_ready_ack,
             open_style_studio,
+            get_start_surface_state,
+            sync_start_surface_mode,
             consume_pending_handoff,
             ack_explorer_handoff,
             start_frameless_resize,
@@ -3552,6 +4187,15 @@ pub fn run() {
             toggle_maximize_shell_window,
             set_shell_window_always_on_top,
             get_shell_window_state,
+            open_new_explorer_window,
+            set_explorer_restore_tabs,
+            set_osd_settings,
+            set_alttab_settings,
+            ignore_media_app,
+            unignore_media_app,
+            list_tagged_entries,
+            search_user_paths,
+            open_external_url,
             set_hotkey_settings,
             open_task_manager,
             open_native_task_manager,
@@ -3736,6 +4380,13 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let explorer_item = MenuItem::with_id(
+                app,
+                "tray-explorer",
+                "Открыть Проводник",
+                true,
+                None::<&str>,
+            )?;
             let settings_item =
                 MenuItem::with_id(app, "tray-settings", "Настройки", true, None::<&str>)?;
             let ax_item = MenuItem::with_id(
@@ -3747,8 +4398,17 @@ pub fn run() {
             )?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "tray-quit", "Выход", true, None::<&str>)?;
-            let tray_menu =
-                Menu::with_items(app, &[&open_item, &settings_item, &ax_item, &sep, &quit_item])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &open_item,
+                    &explorer_item,
+                    &settings_item,
+                    &ax_item,
+                    &sep,
+                    &quit_item,
+                ],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::with_id("prismbar-tray")
                 .menu(&tray_menu)
@@ -3759,20 +4419,26 @@ pub fn run() {
                         let h = app.clone();
                         let _ = app.run_on_main_thread(move || show_start(&h));
                     }
+                    "tray-explorer" => {
+                        let h = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if h.state::<MacAppState>().start_open.load(Ordering::Acquire) {
+                                hide_start(&h, true, false);
+                            }
+                            let _ = show_mac_desktop_window_main(&h, "explorer");
+                        });
+                    }
                     "tray-settings" => {
                         let h = app.clone();
                         let _ = app.run_on_main_thread(move || {
-                            show_start(&h);
-                            let _ = h.emit_to("start", "open-start-settings", ());
+                            show_mac_settings_window_main(&h, None, false);
                         });
                     }
                     "tray-accessibility" => {
                         let trusted = bridge_ffi::is_accessibility_trusted(true);
-                        let _ = app.emit_to(
-                            "start",
-                            "accessibility-status-updated",
-                            serde_json::json!({ "trusted": trusted }),
-                        );
+                        let payload = serde_json::json!({ "trusted": trusted });
+                        let _ = app.emit_to("start", "accessibility-status-updated", &payload);
+                        let _ = app.emit_to("settings", "accessibility-status-updated", &payload);
                         if !trusted {
                             bridge_ffi::open_accessibility_settings();
                         }
@@ -3845,6 +4511,32 @@ pub fn run() {
                 });
             }
 
+            // Configure pre-warmed standalone macOS desktop windows (`explorer`, `settings`)
+            {
+                let st_setup = app.state::<MacAppState>();
+                let (chassis_radius, blur_enabled) = st_setup.current_desktop_radius_and_blur();
+                for desktop_label in ["explorer", "settings"] {
+                    if let Some(dwin) = app.get_webview_window(desktop_label) {
+                        if let Ok(ns_win) = dwin.ns_window() {
+                            bridge_ffi::configure_desktop_window(
+                                ns_win,
+                                chassis_radius,
+                                blur_enabled,
+                            );
+                        }
+                        lock_unpoisoned(&st_setup.desktop_windows).insert(
+                            desktop_label.to_string(),
+                            default_desktop_window_state(desktop_label),
+                        );
+                        attach_mac_desktop_window_events(
+                            &handle,
+                            &dwin,
+                            desktop_label.to_string(),
+                        );
+                    }
+                }
+            }
+
             let _ = RESIGN_OBSERVER_APP.set(handle.clone());
             bridge_ffi::register_resign_active_observer(on_app_resign_active, std::ptr::null_mut());
 
@@ -3886,11 +4578,9 @@ pub fn run() {
                     }
                     if now_trusted != was_trusted {
                         was_trusted = now_trusted;
-                        let _ = h_ax.emit_to(
-                            "start",
-                            "accessibility-status-updated",
-                            serde_json::json!({ "trusted": now_trusted }),
-                        );
+                        let payload = serde_json::json!({ "trusted": now_trusted });
+                        let _ = h_ax.emit_to("start", "accessibility-status-updated", &payload);
+                        let _ = h_ax.emit_to("settings", "accessibility-status-updated", &payload);
                     }
                 }
             });

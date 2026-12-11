@@ -65,6 +65,7 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
       'flyout',
       'explorer',
       'task_manager',
+      'settings',
       'alttab',
       'osd',
       'clipboard',
@@ -83,6 +84,8 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
       'explorer-7',
       'explorer-8',
       'task_manager',
+      'screenshot_editor',
+      'settings',
       'alttab',
       'osd',
       'clipboard',
@@ -109,6 +112,11 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
       expect(w.dragDropEnabled).toBe(true);
       expect(w.url).toBe(`index.html?view=${desktop}`);
     }
+    const settingsWin = byLabel.get('settings')!;
+    expect(settingsWin.alwaysOnTop).toBe(false);
+    expect(settingsWin.skipTaskbar).toBe(false);
+    expect(settingsWin.dragDropEnabled).toBe(false);
+    expect(settingsWin.url).toBe('index.html?view=settings');
     for (const overlay of ['alttab', 'osd', 'clipboard']) {
       const w = byLabel.get(overlay)!;
       expect(w.alwaysOnTop).toBe(true);
@@ -117,13 +125,18 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
       expect(w.url).toBe(`index.html?view=${overlay}`);
     }
 
-    // AD-10 §4 strict local CSP: permits only 'self' + local token-gated prismql protocol (zero external origins)
+    // AD-10 §4 strict local CSP: permits only 'self' + local token-gated prismql protocol + local Tauri binary IPC (zero external origins)
     expect(tauriConf.app.security.csp).toBe(
-      "default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'",
+      "default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql: http://ipc.localhost https://ipc.localhost ipc:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'",
     );
+    const allowedCspHttpOrigins = new Set([
+      'http://prismql.localhost',
+      'http://ipc.localhost',
+      'https://ipc.localhost',
+    ]);
     const urlsInCsp = tauriConf.app.security.csp.match(/https?:\/\/[^\s;]+/gi) ?? [];
     for (const u of urlsInCsp) {
-      expect(u.toLowerCase()).toBe('http://prismql.localhost');
+      expect(allowedCspHttpOrigins.has(u.toLowerCase()), `Unexpected CSP URL: ${u}`).toBe(true);
     }
   });
 
@@ -154,9 +167,9 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
     expect(classifyResizeEdge(0, 0, 0, 0)).toBeNull();
   });
 
-  it('routes all 8 unique ?view= targets, pauses hidden pre-warmed windows in CSS, and matches visibility events', async () => {
+  it('routes all 10 unique ?view= targets, pauses hidden pre-warmed windows in CSS, and matches visibility events', async () => {
     const themesCss = await readTextAsset('../styles/themes.css');
-    expect(SHELL_VIEW_KINDS).toHaveLength(8);
+    expect(SHELL_VIEW_KINDS).toHaveLength(10);
     expect(resolveShellView('')).toBe('taskbar');
     expect(resolveShellView('?view=unknown')).toBe('taskbar');
     for (const kind of SHELL_VIEW_KINDS) {
@@ -165,6 +178,8 @@ describe('PrismBar 2.0 multi-window frameless shell host & hotkey router UI', ()
 
     expect(isDesktopWindowView('explorer')).toBe(true);
     expect(isDesktopWindowView('task_manager')).toBe(true);
+    expect(isDesktopWindowView('screenshot_editor')).toBe(true);
+    expect(isDesktopWindowView('settings')).toBe(true);
     expect(isDesktopWindowView('alttab')).toBe(false);
 
     // Pre-warmed hidden windows boot paused in Tauri runtime, active in browser preview

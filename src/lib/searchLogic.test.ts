@@ -15,7 +15,9 @@ import {
   buildSearchCorpus,
   getPrimaryActionLabel,
   isPrintableSearchTrigger,
+  isSpecialSearchPrefixQuery,
   matchSubsequence,
+  mergeIndexedFiles,
   rankSearchResults,
   resolveSearchLaunchPayload,
   resolveSearchSecondaryAction,
@@ -918,5 +920,90 @@ describe('searchLogic corpus, Raycast ranking, open windows, commands, clipboard
 
     const macPin = buildPinFromSearchItem(safari, 'pin-safari', 'macos');
     expect(macPin?.altAction).toBe('');
+  });
+
+  it('merges live searchUserPaths hits without duplicates and ranks Home folder matches across EN and RU layout', () => {
+    const baseFiles: IndexedFile[] = [
+      {
+        id: 'f-existing',
+        name: 'windropper',
+        kind: 'folder',
+        location: 'Домашняя папка',
+        target: 'C:\\Users\\loki2\\windropper',
+        modifiedTs: 1_700_000_000,
+      },
+      {
+        id: 'f-docs',
+        name: 'notes',
+        kind: 'folder',
+        location: 'Документы',
+        target: 'C:\\Users\\loki2\\Documents\\notes',
+        modifiedTs: 1_700_000_100,
+      },
+    ];
+    const liveHits: IndexedFile[] = [
+      {
+        id: 'live-dup-slash',
+        name: 'windropper',
+        kind: 'folder',
+        location: 'C:\\Users\\loki2',
+        target: 'c:/users/loki2/windropper/',
+        modifiedTs: 1_700_000_200,
+      },
+      {
+        id: 'live-desktop-notes',
+        name: 'notes',
+        kind: 'folder',
+        location: 'Рабочий стол',
+        target: 'C:\\Users\\loki2\\Desktop\\notes',
+        modifiedTs: 1_700_000_300,
+      },
+      {
+        id: 'live-new-folder',
+        name: 'windropper-pro',
+        kind: 'folder',
+        location: 'Домашняя папка',
+        target: 'C:\\Users\\loki2\\windropper-pro',
+        modifiedTs: 1_700_000_400,
+      },
+    ];
+
+    const merged = mergeIndexedFiles(baseFiles, liveHits);
+    expect(merged).toHaveLength(4);
+    expect(merged.filter((f) => f.name.toLowerCase() === 'windropper')).toHaveLength(1);
+
+    const corpus = buildSearchCorpus({
+      config: null,
+      apps: [],
+      games: [],
+      files: merged,
+      iconMap: {},
+      groups: [],
+      audio: null,
+      clips: [],
+      platform: 'windows',
+    });
+
+    // Distinct folders sharing the same basename in different parents are both retained
+    const noteFolders = corpus.filter((c) => c.source === 'folder' && c.name === 'notes');
+    expect(noteFolders).toHaveLength(2);
+
+    // Direct prefix query finds C:\Users\loki2\windropper first
+    const enRanked = rankSearchResults(corpus, 'windropp', 10);
+    expect(enRanked.items[0]?.name).toBe('windropper');
+    expect(enRanked.items[0]?.target).toBe('C:\\Users\\loki2\\windropper');
+    expect(enRanked.items[0]?.kind).toBe('folder');
+
+    // Wrong RU keyboard layout ("цштвкщзз" -> "windropp") also finds C:\Users\loki2\windropper
+    const ruRanked = rankSearchResults(corpus, 'цштвкщзз', 10);
+    expect(ruRanked.items[0]?.name).toBe('windropper');
+    expect(ruRanked.swappedHint).toBe('windropp');
+
+    // Prefix guard skips live filesystem search for web bangs & clipboard queries
+    expect(isSpecialSearchPrefixQuery('g windropper')).toBe(true);
+    expect(isSpecialSearchPrefixQuery('yt music')).toBe(true);
+    expect(isSpecialSearchPrefixQuery('clip token')).toBe(true);
+    expect(isSpecialSearchPrefixQuery('буфер тест')).toBe(true);
+    expect(isSpecialSearchPrefixQuery('windropp')).toBe(false);
   });
 });

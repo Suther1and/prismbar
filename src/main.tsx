@@ -10,6 +10,8 @@ import { StartView } from './components/StartView';
 import { FlyoutView } from './components/FlyoutView';
 import { ExplorerView } from './components/explorer/ExplorerView';
 import { TaskManagerView } from './components/taskmanager/TaskManagerView';
+import { ScreenshotEditorView } from './components/screenshot/ScreenshotEditorView';
+import { SettingsView } from './components/settings/SettingsView';
 import { AltTabView } from './components/overlays/AltTabView';
 import { OsdView } from './components/overlays/OsdView';
 import { ClipboardView } from './components/overlays/ClipboardView';
@@ -122,6 +124,8 @@ if (typeof document !== 'undefined') {
     } else if (view === 'clipboard') {
       void onEvent<unknown>('clipboard-show', () => setDocumentWindowHidden(false));
       void onEvent<unknown>('clipboard-hide', () => setDocumentWindowHidden(true));
+    } else if (view === 'settings') {
+      void onEvent<unknown>('settings-navigate', () => setDocumentWindowHidden(false));
     }
   }
 }
@@ -136,6 +140,10 @@ const Root: React.FC = () => {
       return <ExplorerView />;
     case 'task_manager':
       return <TaskManagerView />;
+    case 'screenshot_editor':
+      return <ScreenshotEditorView />;
+    case 'settings':
+      return <SettingsView />;
     case 'alttab':
       return <AltTabView />;
     case 'osd':

@@ -3,7 +3,7 @@ import {
   type ExplorerSortDir,
   type ExplorerStandaloneViewMode,
 } from './fileExplorerLogic';
-import { isVirtualLocation } from './explorerSessionLogic';
+import { isVirtualLocation, normalizeLocationKey } from './explorerSessionLogic';
 import type { ContextMenuExtras, ContextShellVerb, FileEntry, OpenWithApp } from './ipc';
 
 export type ContextMenuTargetKind = 'item' | 'canvas';
@@ -93,6 +93,8 @@ export interface ExplorerContextMenuBuildContext {
   supportsLockInspector?: boolean;
   /** Optional Finder-style colored tag picker row — strictly omitted unless opted in. */
   supportsTags?: boolean;
+  /** True when the active listing is an aggregated subfolder search result set. */
+  isSearchResults?: boolean;
 }
 
 export interface ClampMenuInput {
@@ -172,6 +174,29 @@ export function isRealFsPath(path: string | null | undefined): boolean {
 export function isDriveRootPath(path: string | null | undefined): boolean {
   const clean = (path ?? '').trim();
   return /^[a-zA-Z]:\\?$/.test(clean) || clean === '/';
+}
+
+export function getParentDir(path: string | null | undefined): string | null {
+  const raw = (path ?? '').trim();
+  if (!raw || isVirtualLocation(raw) || isDriveRootPath(raw)) return null;
+  if (raw.startsWith('\\\\') || raw.includes('\\') || /^[a-zA-Z]:/.test(raw)) {
+    const clean = raw.replace(/\//g, '\\').replace(/\\+$/, '');
+    if (/^[a-zA-Z]:$/.test(clean)) return null;
+    if (clean.startsWith('\\\\')) {
+      const parts = clean.slice(2).split('\\').filter(Boolean);
+      if (parts.length <= 2) return null;
+      return `\\\\${parts.slice(0, -1).join('\\')}`;
+    }
+    const idx = clean.lastIndexOf('\\');
+    if (idx <= 0) return null;
+    const parent = clean.slice(0, idx);
+    return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+  }
+  const cleanPosix = raw.replace(/\/+$/, '');
+  if (!cleanPosix || cleanPosix === '/') return null;
+  const idx = cleanPosix.lastIndexOf('/');
+  if (idx < 0) return null;
+  return idx === 0 ? '/' : cleanPosix.slice(0, idx);
 }
 
 function resolveExtension(entry: Pick<FileEntry, 'extension' | 'name'>): string {
@@ -523,6 +548,26 @@ export function buildExplorerContextMenuItems(
       id: 'open-new-window',
       label: 'Открыть в новом окне',
       icon: 'open',
+    });
+  }
+
+  const singleParentDir = single ? getParentDir(single.path) : null;
+  const isAggregatedParentMismatch = Boolean(
+    singleParentDir &&
+      isRealFsPath(ctx.dirPath) &&
+      normalizeLocationKey(singleParentDir) !== normalizeLocationKey(ctx.dirPath),
+  );
+  if (
+    entries.length === 1 &&
+    allReal &&
+    Boolean(singleParentDir) &&
+    (isVirtualLocation(ctx.dirPath) || Boolean(ctx.isSearchResults) || isAggregatedParentMismatch)
+  ) {
+    items.push({
+      kind: 'action',
+      id: 'open-location',
+      label: 'Открыть расположение',
+      icon: 'tab',
     });
   }
 

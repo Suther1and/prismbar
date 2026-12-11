@@ -343,15 +343,32 @@ export function computeBatchRenamePlan(
   };
 }
 
+function isPosixPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.startsWith('/') && !trimmed.startsWith('//');
+}
+
 function normalizePathForCompare(raw: string): string {
-  const s = raw.trim().replace(/\//g, '\\').toLowerCase();
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (isPosixPath(trimmed)) {
+    const collapsed = trimmed.replace(/\/+/g, '/');
+    if (collapsed === '/') return '/';
+    return collapsed.replace(/\/+$/, '').toLowerCase();
+  }
+  const s = trimmed.replace(/\//g, '\\').toLowerCase();
   if (/^[a-z]:\\+$/.test(s)) return `${s[0]}:\\`;
   return s.replace(/\\+$/, '');
 }
 
 function extractParentDir(raw: string): string {
   const norm = normalizePathForCompare(raw);
-  if (!norm || /^[a-z]:\\$/.test(norm)) return '';
+  if (!norm || norm === '/' || /^[a-z]:\\$/.test(norm)) return '';
+  if (norm.startsWith('/')) {
+    const idx = norm.lastIndexOf('/');
+    if (idx <= 0) return '/';
+    return norm.slice(0, idx);
+  }
   const idx = norm.lastIndexOf('\\');
   if (idx < 0) return '';
   if (idx === 2 && norm[1] === ':') return `${norm.slice(0, 2)}\\`;
@@ -360,6 +377,14 @@ function extractParentDir(raw: string): string {
 
 function extractDriveRoot(raw: string): string {
   const norm = normalizePathForCompare(raw);
+  if (!norm) return '';
+  if (norm.startsWith('/')) {
+    if (norm.startsWith('/volumes/')) {
+      const parts = norm.slice('/volumes/'.length).split('/').filter(Boolean);
+      if (parts.length >= 1) return `/volumes/${parts[0]}`;
+    }
+    return '/';
+  }
   if (/^[a-z]:/.test(norm)) return norm.slice(0, 2);
   if (norm.startsWith('\\\\')) {
     const parts = norm.slice(2).split('\\').filter(Boolean);
@@ -376,6 +401,10 @@ export function isSameOrDescendantPath(sourcePath: string, targetDir: string): b
   const dst = normalizePathForCompare(targetDir);
   if (!src || !dst) return false;
   if (src === dst) return true;
+  if (src.startsWith('/')) {
+    const prefix = src === '/' ? '/' : `${src}/`;
+    return dst.startsWith(prefix);
+  }
   const prefix = src.endsWith('\\') ? src : `${src}\\`;
   return dst.startsWith(prefix);
 }

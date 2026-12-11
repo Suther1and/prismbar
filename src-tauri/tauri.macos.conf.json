@@ -16,6 +16,42 @@
         "dragDropEnabled": false,
         "visible": false,
         "focus": true
+      },
+      {
+        "label": "explorer",
+        "title": "Obsidian Explorer",
+        "url": "index.html?view=explorer&platform=macos",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 760,
+        "minHeight": 480,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "alwaysOnTop": false,
+        "skipTaskbar": false,
+        "resizable": true,
+        "dragDropEnabled": true,
+        "visible": false,
+        "focus": true
+      },
+      {
+        "label": "settings",
+        "title": "Настройки PrismBar",
+        "url": "index.html?view=settings&platform=macos",
+        "width": 1060,
+        "height": 700,
+        "minWidth": 820,
+        "minHeight": 560,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "alwaysOnTop": false,
+        "skipTaskbar": false,
+        "resizable": true,
+        "dragDropEnabled": false,
+        "visible": false,
+        "focus": true
       }
     ]
   },

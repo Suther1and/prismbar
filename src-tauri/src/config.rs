@@ -1309,8 +1309,11 @@ pub fn set_task_manager_settings(
 }
 
 pub const EXPLORER_GRID_TILE_MIN_PX: u32 = 92;
-pub const EXPLORER_GRID_TILE_MAX_PX: u32 = 156;
+pub const EXPLORER_GRID_TILE_MAX_PX: u32 = 252;
 pub const EXPLORER_GRID_TILE_DEFAULT_PX: u32 = 124;
+pub const EXPLORER_LIST_ZOOM_MIN_PCT: u32 = 80;
+pub const EXPLORER_LIST_ZOOM_MAX_PCT: u32 = 200;
+pub const EXPLORER_LIST_ZOOM_DEFAULT_PCT: u32 = 100;
 pub const MAX_EXPLORER_TABS_PER_PANE: usize = 64;
 pub const MAX_EXPLORER_FAVORITES: usize = 64;
 pub const MAX_EXPLORER_FOLDER_SORT_PREFS: usize = 250;
@@ -1351,6 +1354,10 @@ fn default_explorer_sort_dir() -> String {
 
 fn default_explorer_active_pane() -> String {
     "left".to_string()
+}
+
+fn default_explorer_list_zoom_pct() -> u32 {
+    EXPLORER_LIST_ZOOM_DEFAULT_PCT
 }
 
 fn default_explorer_grid_tile_size() -> u32 {
@@ -1405,6 +1412,28 @@ fn normalize_explorer_location_key(raw: &str) -> Option<String> {
     let low = trimmed.to_ascii_lowercase();
     if low.starts_with("explorer://") || low.starts_with("tag:") {
         return Some(low.trim_end_matches('/').to_string());
+    }
+    // Preserve POSIX paths (e.g. `/Users/pavel/Downloads`) cleanly matching frontend
+    // `normalizeHistoryPath`, while still routing Windows UNC (`//server/share`) and
+    // drive paths (`C:\...`) through the Windows case-insensitive backslash path below.
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        let mut norm = String::with_capacity(trimmed.len());
+        let mut prev_slash = false;
+        for ch in trimmed.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    norm.push('/');
+                }
+                prev_slash = true;
+            } else {
+                norm.push(ch);
+                prev_slash = false;
+            }
+        }
+        while norm.len() > 1 && norm.ends_with('/') {
+            norm.pop();
+        }
+        return if norm.is_empty() { None } else { Some(norm) };
     }
     let mut norm = trimmed.replace('/', "\\").to_lowercase();
     while norm.len() > 3 && norm.ends_with('\\') {
@@ -1526,6 +1555,8 @@ pub struct ExplorerSessionConfig {
     pub show_hidden: bool,
     #[serde(default = "default_explorer_grid_tile_size")]
     pub grid_tile_size: u32,
+    #[serde(default = "default_explorer_list_zoom_pct")]
+    pub list_zoom_pct: u32,
     #[serde(default)]
     pub inspector_open: bool,
     #[serde(default)]
@@ -1540,6 +1571,8 @@ pub struct ExplorerSessionConfig {
     pub tag_defs: Vec<ExplorerTagDef>,
     #[serde(default)]
     pub file_tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub restore_tabs_on_open: bool,
 }
 
 impl Default for ExplorerSessionConfig {
@@ -1552,6 +1585,7 @@ impl Default for ExplorerSessionConfig {
             sidebar_collapsed: false,
             show_hidden: false,
             grid_tile_size: default_explorer_grid_tile_size(),
+            list_zoom_pct: default_explorer_list_zoom_pct(),
             inspector_open: false,
             show_folder_sizes: false,
             favorites: Vec::new(),
@@ -1559,6 +1593,7 @@ impl Default for ExplorerSessionConfig {
             folder_sort_prefs: HashMap::new(),
             tag_defs: default_explorer_tag_defs(),
             file_tags: HashMap::new(),
+            restore_tabs_on_open: false,
         }
     }
 }
@@ -1573,6 +1608,7 @@ pub struct ExplorerSessionPatch {
     pub sidebar_collapsed: Option<bool>,
     pub show_hidden: Option<bool>,
     pub grid_tile_size: Option<u32>,
+    pub list_zoom_pct: Option<u32>,
     pub inspector_open: Option<bool>,
     pub show_folder_sizes: Option<bool>,
     pub favorites: Option<Vec<ExplorerFavorite>>,
@@ -1580,6 +1616,7 @@ pub struct ExplorerSessionPatch {
     pub folder_sort_prefs: Option<HashMap<String, FolderSortPref>>,
     pub tag_defs: Option<Vec<ExplorerTagDef>>,
     pub file_tags: Option<HashMap<String, Vec<String>>>,
+    pub restore_tabs_on_open: Option<bool>,
 }
 
 fn normalize_explorer_pane(pane: &mut ExplorerPaneSession) -> bool {
@@ -1653,6 +1690,13 @@ pub fn normalize_explorer_session(session: &mut ExplorerSessionConfig) -> bool {
         .clamp(EXPLORER_GRID_TILE_MIN_PX, EXPLORER_GRID_TILE_MAX_PX);
     if session.grid_tile_size != clamped_tile {
         session.grid_tile_size = clamped_tile;
+        changed = true;
+    }
+    let clamped_zoom = session
+        .list_zoom_pct
+        .clamp(EXPLORER_LIST_ZOOM_MIN_PCT, EXPLORER_LIST_ZOOM_MAX_PCT);
+    if session.list_zoom_pct != clamped_zoom {
+        session.list_zoom_pct = clamped_zoom;
         changed = true;
     }
 
@@ -1826,6 +1870,9 @@ pub fn set_explorer_session(cfg: &mut TestBarConfig, patch: ExplorerSessionPatch
     if let Some(tile_size) = patch.grid_tile_size {
         cfg.explorer.grid_tile_size = tile_size;
     }
+    if let Some(zoom_pct) = patch.list_zoom_pct {
+        cfg.explorer.list_zoom_pct = zoom_pct;
+    }
     if let Some(inspector_open) = patch.inspector_open {
         cfg.explorer.inspector_open = inspector_open;
     }
@@ -1847,8 +1894,19 @@ pub fn set_explorer_session(cfg: &mut TestBarConfig, patch: ExplorerSessionPatch
     if let Some(file_tags) = patch.file_tags {
         cfg.explorer.file_tags = file_tags;
     }
+    if let Some(restore_tabs_on_open) = patch.restore_tabs_on_open {
+        cfg.explorer.restore_tabs_on_open = restore_tabs_on_open;
+    }
     normalize_explorer_session(&mut cfg.explorer);
     cfg.explorer != before
+}
+
+pub fn set_explorer_restore_tabs(cfg: &mut TestBarConfig, enabled: bool) -> bool {
+    if cfg.explorer.restore_tabs_on_open == enabled {
+        return false;
+    }
+    cfg.explorer.restore_tabs_on_open = enabled;
+    true
 }
 
 /// Command-scoped atomic mutations for shared Obsidian Explorer collections (`favorites`,
@@ -2204,9 +2262,12 @@ pub fn set_shell_window_bounds(
     mut bounds: SavedWindowBounds,
 ) -> Result<bool, String> {
     let norm = label.trim();
-    if !matches!(norm, "explorer" | "task_manager") {
+    if !matches!(
+        norm,
+        "explorer" | "task_manager" | "settings" | "screenshot_editor"
+    ) {
         return Err(format!(
-            "Сохранение геометрии доступно только для explorer и task_manager (получено: '{label}')"
+            "Сохранение геометрии недоступно для окна '{label}'"
         ));
     }
     if !bounds.offset_x_logical.is_finite() {
@@ -2415,8 +2476,16 @@ pub struct TestBarConfig {
     pub quick_notes: QuickNotesState,
     #[serde(default)]
     pub hidden_tray_keys: Vec<String>,
+    /// Tray icons the user put on the panel, in panel order (lowercase executable names).
+    #[serde(default)]
+    pub tray_pinned_keys: Vec<String>,
+    /// Icons the user took off the panel although Windows shows them next to its clock.
+    #[serde(default)]
+    pub tray_unpinned_keys: Vec<String>,
     #[serde(default)]
     pub hidden_battery_ids: Vec<String>,
+    #[serde(default)]
+    pub ignored_media_apps: Vec<String>,
     #[serde(default)]
     pub frecency: HashMap<String, FrecencyEntry>,
     #[serde(default)]
@@ -2469,6 +2538,10 @@ pub struct TestBarConfig {
     pub explorer: ExplorerSessionConfig,
     #[serde(default)]
     pub task_manager: TaskManagerSettings,
+    #[serde(default)]
+    pub window_snap: crate::tools_config::WindowSnapSettings,
+    #[serde(default)]
+    pub screenshots: crate::tools_config::ScreenshotSettings,
 }
 
 fn find_first_existing(candidates: &[PathBuf]) -> Option<String> {
@@ -3881,6 +3954,14 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
         changed = true;
     }
 
+    if cfg.window_snap.normalize() {
+        changed = true;
+    }
+
+    if cfg.screenshots.normalize() {
+        changed = true;
+    }
+
     for list in [
         &mut cfg.taskbar_pins,
         &mut cfg.personal_pins,
@@ -4030,6 +4111,24 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
     }
     if cleaned_bats != cfg.hidden_battery_ids {
         cfg.hidden_battery_ids = cleaned_bats;
+        changed = true;
+    }
+
+    // Deduplicate and normalize ignored_media_apps (case-insensitive)
+    let mut seen_media = HashSet::new();
+    let mut cleaned_media = Vec::with_capacity(cfg.ignored_media_apps.len());
+    for entry in &cfg.ignored_media_apps {
+        if let Some(norm) = normalize_ignored_media_app_id(entry) {
+            if seen_media.insert(norm.clone()) {
+                cleaned_media.push(norm);
+                if cleaned_media.len() >= MAX_IGNORED_MEDIA_APPS {
+                    break;
+                }
+            }
+        }
+    }
+    if cleaned_media != cfg.ignored_media_apps {
+        cfg.ignored_media_apps = cleaned_media;
         changed = true;
     }
 
@@ -4847,7 +4946,10 @@ impl Default for TestBarConfig {
             default_tile_size: default_tile_size(),
             quick_notes: QuickNotesState::default(),
             hidden_tray_keys: vec![],
+            tray_pinned_keys: vec![],
+            tray_unpinned_keys: vec![],
             hidden_battery_ids: vec![],
+            ignored_media_apps: vec![],
             frecency: HashMap::new(),
             taskbar_pins: default_taskbar_pins_for_platform(),
             spaces: default_modular_spaces(),
@@ -4874,6 +4976,8 @@ impl Default for TestBarConfig {
             clipboard: ClipboardSettings::default(),
             explorer: ExplorerSessionConfig::default(),
             task_manager: TaskManagerSettings::default(),
+            window_snap: crate::tools_config::WindowSnapSettings::default(),
+            screenshots: crate::tools_config::ScreenshotSettings::default(),
         }
     }
 }
@@ -6554,6 +6658,130 @@ pub fn restore_all_tray_keys(cfg: &mut TestBarConfig) -> bool {
     true
 }
 
+const MAX_IGNORED_MEDIA_APPS: usize = 64;
+
+pub fn normalize_ignored_media_app_id(raw: &str) -> Option<String> {
+    let mut norm = raw.trim().to_ascii_lowercase();
+    if let Some((base, suffix)) = norm.rsplit_once('#') {
+        if !base.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            norm = base.trim_end().to_string();
+        }
+    }
+    if norm.is_empty() || norm.len() > 260 || norm.contains('\0') {
+        return None;
+    }
+    Some(norm)
+}
+
+pub fn ignore_media_app(cfg: &mut TestBarConfig, app_id: &str) -> bool {
+    let Some(norm) = normalize_ignored_media_app_id(app_id) else {
+        return false;
+    };
+    if cfg
+        .ignored_media_apps
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&norm))
+    {
+        return false;
+    }
+    cfg.ignored_media_apps.push(norm);
+    let overflow = cfg
+        .ignored_media_apps
+        .len()
+        .saturating_sub(MAX_IGNORED_MEDIA_APPS);
+    if overflow > 0 {
+        cfg.ignored_media_apps.drain(..overflow);
+    }
+    true
+}
+
+pub fn unignore_media_app(cfg: &mut TestBarConfig, app_id: &str) -> bool {
+    let Some(norm) = normalize_ignored_media_app_id(app_id) else {
+        return false;
+    };
+    let before = cfg.ignored_media_apps.len();
+    cfg.ignored_media_apps
+        .retain(|k| !k.eq_ignore_ascii_case(&norm));
+    cfg.ignored_media_apps.len() != before
+}
+
+const MAX_TRAY_PIN_KEYS: usize = 64;
+
+fn normalize_tray_pin_key(key: &str) -> Option<String> {
+    let norm = key.trim().to_ascii_lowercase();
+    (!norm.is_empty() && norm.len() <= 260 && !norm.contains(['\\', '/', '\0'])).then_some(norm)
+}
+
+/// Puts `key` on the panel. `order` is the panel order the user sees after the drop; pins of apps
+/// that are not running right now keep their entry behind it.
+pub fn pin_tray_key(cfg: &mut TestBarConfig, key: &str, order: &[String]) -> bool {
+    let Some(key) = normalize_tray_pin_key(key) else {
+        return false;
+    };
+    let mut next: Vec<String> = Vec::with_capacity(order.len() + cfg.tray_pinned_keys.len() + 1);
+    for candidate in order
+        .iter()
+        .chain(std::iter::once(&key))
+        .chain(cfg.tray_pinned_keys.iter())
+    {
+        if let Some(norm) = normalize_tray_pin_key(candidate) {
+            if !next.contains(&norm) {
+                next.push(norm);
+            }
+        }
+    }
+    next.truncate(MAX_TRAY_PIN_KEYS);
+    let before = (cfg.tray_pinned_keys.clone(), cfg.tray_unpinned_keys.clone());
+    cfg.tray_unpinned_keys.retain(|k| !next.contains(k));
+    cfg.tray_pinned_keys = next;
+    before != (cfg.tray_pinned_keys.clone(), cfg.tray_unpinned_keys.clone())
+}
+
+/// Sends `key` back behind the `^` chevron and remembers that choice.
+pub fn unpin_tray_key(cfg: &mut TestBarConfig, key: &str) -> bool {
+    let Some(key) = normalize_tray_pin_key(key) else {
+        return false;
+    };
+    let had_pin = cfg.tray_pinned_keys.contains(&key);
+    cfg.tray_pinned_keys.retain(|k| k != &key);
+    let newly_unpinned = !cfg.tray_unpinned_keys.contains(&key);
+    if newly_unpinned {
+        cfg.tray_unpinned_keys.push(key);
+        let overflow = cfg.tray_unpinned_keys.len().saturating_sub(MAX_TRAY_PIN_KEYS);
+        cfg.tray_unpinned_keys.drain(..overflow);
+    }
+    had_pin || newly_unpinned
+}
+
+/// Mirrors `MAX_PANEL_TRAY_PINS` in the frontend.
+const MAX_PANEL_TRAY_PINS: usize = 12;
+
+/// How many tray icons stay behind the `^` chevron once the ones shown on the panel are taken
+/// out. Mirrors the frontend split so the window opens at its final height.
+pub fn tray_overflow_count<'a>(
+    cfg: &TestBarConfig,
+    apps: impl Iterator<Item = (&'a str, bool)>,
+) -> usize {
+    let mut total = 0usize;
+    let mut on_panel_count = 0usize;
+    for (exe_path, promoted) in apps {
+        total += 1;
+        let key = exe_path
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        if !key.is_empty()
+            && (cfg.tray_pinned_keys.contains(&key)
+                || (promoted && !cfg.tray_unpinned_keys.contains(&key)))
+        {
+            on_panel_count += 1;
+        }
+    }
+    total - on_panel_count.min(MAX_PANEL_TRAY_PINS)
+}
+
 pub fn hide_battery_device(cfg: &mut TestBarConfig, id: &str) -> bool {
     let norm = id.trim().to_ascii_lowercase();
     if norm.is_empty() {
@@ -7851,7 +8079,8 @@ mod tests {
                 active_pane: Some("right".into()),
                 sidebar_collapsed: Some(true),
                 show_hidden: Some(true),
-                grid_tile_size: Some(300), // clamps to 156
+                grid_tile_size: Some(300), // clamps to 252
+                list_zoom_pct: Some(900), // clamps to 200
                 inspector_open: None,
                 show_folder_sizes: None,
                 favorites: Some(vec![
@@ -7907,6 +8136,7 @@ mod tests {
             ExplorerSessionPatch {
                 dual_pane: Some(false),
                 grid_tile_size: Some(12), // clamps to 92
+                list_zoom_pct: Some(1), // clamps to 80
                 ..Default::default()
             }
         ));
@@ -8873,6 +9103,38 @@ mod tests {
         assert!(normalize_pin(&mut other, false));
         assert_eq!(other.args, None);
         assert_eq!(other.match_exe.as_deref(), Some("update.exe"));
+    }
+
+    #[test]
+    fn tray_pins_keep_user_order_and_remember_removed_icons() {
+        let mut cfg = TestBarConfig::default();
+        assert!(pin_tray_key(&mut cfg, "Steam.exe", &[]));
+        let order = vec!["discord.exe".to_string(), "steam.exe".to_string()];
+        assert!(pin_tray_key(&mut cfg, "discord.exe", &order));
+        assert_eq!(cfg.tray_pinned_keys, vec!["discord.exe", "steam.exe"]);
+
+        // The `^` window sizes itself by what is left behind the chevron.
+        let running = [
+            (r"C:\Apps\Discord.exe", false),
+            (r"C:\Apps\Steam.exe", true),
+            (r"C:\Apps\Telegram.exe", false),
+            ("", true),
+        ];
+        assert_eq!(tray_overflow_count(&cfg, running.into_iter()), 2);
+
+        // A pin of an app that is not running (absent from `order`) is not lost.
+        assert!(pin_tray_key(&mut cfg, "telegram.exe", &["telegram.exe".to_string()]));
+        assert_eq!(cfg.tray_pinned_keys, vec!["telegram.exe", "discord.exe", "steam.exe"]);
+
+        assert!(unpin_tray_key(&mut cfg, "DISCORD.EXE"));
+        assert_eq!(cfg.tray_pinned_keys, vec!["telegram.exe", "steam.exe"]);
+        assert_eq!(cfg.tray_unpinned_keys, vec!["discord.exe"]);
+        assert!(!unpin_tray_key(&mut cfg, "discord.exe"));
+
+        assert!(pin_tray_key(&mut cfg, "discord.exe", &[]));
+        assert!(cfg.tray_unpinned_keys.is_empty());
+        assert!(!pin_tray_key(&mut cfg, "   ", &[]));
+        assert!(!pin_tray_key(&mut cfg, r"C:\Apps\x.exe", &[]));
     }
 
     #[test]
@@ -11100,5 +11362,86 @@ mod tests {
         assert!(dirty.featured_games[0].cover_path.is_none());
         assert!(dirty.featured_games[0].cover_data.is_none());
         assert!(dirty.featured_games[1].cover_data.is_none());
+    }
+
+    #[test]
+    fn explorer_restore_tabs_and_ignored_media_apps_defaults_mutations_and_serde() {
+        let mut cfg = TestBarConfig::default();
+        assert!(!cfg.explorer.restore_tabs_on_open);
+        assert!(cfg.ignored_media_apps.is_empty());
+
+        // Toggle restore_tabs_on_open idempotently
+        assert!(!set_explorer_restore_tabs(&mut cfg, false));
+        assert!(set_explorer_restore_tabs(&mut cfg, true));
+        assert!(cfg.explorer.restore_tabs_on_open);
+        assert!(!set_explorer_restore_tabs(&mut cfg, true));
+
+        // ignore_media_app normalizes lowercase, trims, strips `#\d+` session suffixes, dedupes, rejects empty/NUL
+        assert!(!ignore_media_app(&mut cfg, "   "));
+        assert!(!ignore_media_app(&mut cfg, "bad\0app"));
+        assert!(ignore_media_app(&mut cfg, "  Com.T3Tools.T3Code#2  "));
+        assert!(!ignore_media_app(&mut cfg, "com.t3tools.t3code"));
+        assert!(!ignore_media_app(&mut cfg, "com.t3tools.t3code#3"));
+        assert!(ignore_media_app(&mut cfg, "WisprFlow.exe"));
+        assert_eq!(
+            cfg.ignored_media_apps,
+            vec!["com.t3tools.t3code", "wisprflow.exe"]
+        );
+
+        // CamelCase JSON serialization matches frontend IPC contracts 100%
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        assert!(json.contains("\"restoreTabsOnOpen\":true"));
+        assert!(json.contains("\"ignoredMediaApps\":[\"com.t3tools.t3code\",\"wisprflow.exe\"]"));
+
+        let parsed: TestBarConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert!(parsed.explorer.restore_tabs_on_open);
+        assert_eq!(parsed.ignored_media_apps, cfg.ignored_media_apps);
+
+        // unignore_media_app removes case-insensitively
+        assert!(unignore_media_app(&mut cfg, "COM.T3TOOLS.T3CODE"));
+        assert!(!unignore_media_app(&mut cfg, "com.t3tools.t3code"));
+        assert_eq!(cfg.ignored_media_apps, vec!["wisprflow.exe"]);
+
+        // normalize_and_migrate dedupes and lowercases dirty entries
+        cfg.ignored_media_apps = vec![
+            "  Foo.App ".to_string(),
+            "".to_string(),
+            "foo.app".to_string(),
+            "BAR".to_string(),
+        ];
+        assert!(normalize_and_migrate(&mut cfg));
+        assert_eq!(cfg.ignored_media_apps, vec!["foo.app", "bar"]);
+    }
+
+    #[test]
+    fn normalize_explorer_location_key_preserves_posix_and_windows_paths() {
+        assert_eq!(
+            normalize_explorer_location_key("/Users/Pavel/Downloads/"),
+            Some("/Users/Pavel/Downloads".to_string())
+        );
+        assert_eq!(
+            normalize_explorer_location_key("/Users//Pavel///Desktop/"),
+            Some("/Users/Pavel/Desktop".to_string())
+        );
+        assert_eq!(
+            normalize_explorer_location_key("/"),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            normalize_explorer_location_key("C:/Users/Pavel/Downloads/"),
+            Some("c:\\users\\pavel\\downloads".to_string())
+        );
+        assert_eq!(
+            normalize_explorer_location_key("//server/share/docs/"),
+            Some("\\\\server\\share\\docs".to_string())
+        );
+        assert_eq!(
+            normalize_explorer_location_key("explorer://Trash/"),
+            Some("explorer://trash".to_string())
+        );
+        assert_eq!(
+            normalize_explorer_location_key("tag:Purple"),
+            Some("tag:purple".to_string())
+        );
     }
 }

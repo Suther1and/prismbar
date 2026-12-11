@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import '../styles/shell-host.css';
 import {
@@ -11,19 +11,29 @@ import {
   setShellWindowAlwaysOnTop,
   startFramelessResize,
   toggleMaximizeShellWindow,
+  toggleStart,
+  useStartSurfaceState,
   type DesktopWindowLabel,
   type ResizeEdge,
   type ShellWindowState,
 } from '../lib/ipc';
 import { DESKTOP_HOST_META, RESIZE_HANDLES } from '../lib/shellHostLogic';
-import { CloseWindowIcon, PaletteIcon } from './Icons';
+import { CloseWindowIcon, PaletteIcon, SettingsGearIcon } from './Icons';
+
+export interface ShellWindowChromeContext {
+  onDragMouseDown: (event: React.MouseEvent<HTMLDivElement>) => void;
+  onDoubleClickMaximize: () => void;
+  windowControls: React.ReactNode;
+}
 
 export interface ShellHostFrameProps {
   label: DesktopWindowLabel;
   title?: string;
   hotkeyHint?: string;
   supportsAlwaysOnTop?: boolean;
+  hideOnEscape?: boolean;
   headerExtras?: React.ReactNode;
+  renderBody?: (chrome: ShellWindowChromeContext) => React.ReactNode;
   children?: React.ReactNode;
 }
 
@@ -37,6 +47,8 @@ const ShellBrandGlyph: React.FC<{ label: DesktopWindowLabel }> = ({ label }) =>
         strokeLinejoin="round"
       />
     </svg>
+  ) : label === 'settings' ? (
+    <SettingsGearIcon className="ic14" />
   ) : (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path
@@ -87,7 +99,9 @@ export const ShellHostFrame: React.FC<ShellHostFrameProps> = ({
   title,
   hotkeyHint,
   supportsAlwaysOnTop,
+  hideOnEscape = true,
   headerExtras,
+  renderBody,
   children,
 }) => {
   const meta = DESKTOP_HOST_META[label];
@@ -102,6 +116,9 @@ export const ShellHostFrame: React.FC<ShellHostFrameProps> = ({
     alwaysOnTop: false,
     idleSuspended: false,
   });
+  const startSurface = useStartSurfaceState();
+  const styleStudioActive = startSurface.open && startSurface.mode === 'style_studio';
+  const styleStudioActiveOnDownRef = useRef(false);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -202,6 +219,7 @@ export const ShellHostFrame: React.FC<ShellHostFrameProps> = ({
   );
 
   useEffect(() => {
+    if (!hideOnEscape) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !event.defaultPrevented) {
         handleHide();
@@ -209,7 +227,41 @@ export const ShellHostFrame: React.FC<ShellHostFrameProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleHide]);
+  }, [handleHide, hideOnEscape]);
+
+  const windowControlButtons = (
+    <>
+      <button
+        type="button"
+        className="shell-win-btn"
+        title="Свернуть"
+        aria-label="Свернуть окно"
+        onClick={handleMinimize}
+      >
+        <MinimizeGlyph />
+      </button>
+
+      <button
+        type="button"
+        className="shell-win-btn"
+        title={winState.maximized ? 'Восстановить размер' : 'Развернуть'}
+        aria-label={winState.maximized ? 'Восстановить размер' : 'Развернуть окно'}
+        onClick={() => void handleToggleMaximize()}
+      >
+        <MaximizeGlyph maximized={winState.maximized} />
+      </button>
+
+      <button
+        type="button"
+        className="shell-win-btn is-close"
+        title="Скрыть окно"
+        aria-label="Скрыть окно"
+        onClick={handleHide}
+      >
+        <CloseWindowIcon className="ic12" />
+      </button>
+    </>
+  );
 
   return (
     <div className="shell-host-root" data-shell-window={label}>
@@ -230,82 +282,74 @@ export const ShellHostFrame: React.FC<ShellHostFrameProps> = ({
         data-maximized={winState.maximized ? 'true' : 'false'}
         data-always-on-top={winState.alwaysOnTop ? 'true' : 'false'}
       >
-        <header className="shell-host-header">
-          <div
-            className="shell-host-drag"
-            onMouseDown={handleHeaderMouseDown}
-            onDoubleClick={() => void handleToggleMaximize()}
-          >
-            <span className="shell-host-mark">
-              <ShellBrandGlyph label={label} />
-            </span>
-            <span className="shell-host-title">{resolvedTitle}</span>
-            {resolvedHotkey && <span className="shell-host-kbd">{resolvedHotkey}</span>}
-          </div>
-
-          {headerExtras && <div className="shell-host-extras">{headerExtras}</div>}
-
-          <div className="shell-host-actions">
-            <button
-              type="button"
-              className="shell-win-btn"
-              title="Открыть Студию стиля"
-              aria-label="Студия стиля"
-              onClick={() => void openStyleStudio(label).catch(() => {})}
+        {!renderBody && (
+          <header className="shell-host-header">
+            <div
+              className="shell-host-drag"
+              onMouseDown={handleHeaderMouseDown}
+              onDoubleClick={() => void handleToggleMaximize()}
             >
-              <PaletteIcon className="ic14" />
-              <span>Студия стиля</span>
-            </button>
+              <span className="shell-host-mark">
+                <ShellBrandGlyph label={label} />
+              </span>
+              <span className="shell-host-title">{resolvedTitle}</span>
+              {resolvedHotkey && <span className="shell-host-kbd">{resolvedHotkey}</span>}
+            </div>
 
-            {showPinToggle && (
-              <button
-                type="button"
-                className={`shell-win-btn${winState.alwaysOnTop ? ' is-active' : ''}`}
-                aria-pressed={winState.alwaysOnTop}
-                title="Поверх всех окон"
-                aria-label="Поверх всех окон"
-                onClick={() => void handleToggleAlwaysOnTop()}
-              >
-                <PinGlyph />
-              </button>
-            )}
+            {headerExtras && <div className="shell-host-extras">{headerExtras}</div>}
 
-            <span className="shell-win-divider" aria-hidden="true" />
+            <div className="shell-host-actions">
+              {label !== 'settings' && (
+                <button
+                  type="button"
+                  className={`shell-win-btn${styleStudioActive ? ' is-active' : ''}`}
+                  aria-pressed={styleStudioActive}
+                  title="Открыть Студию стиля"
+                  aria-label="Студия стиля"
+                  onMouseDown={() => {
+                    styleStudioActiveOnDownRef.current = styleStudioActive;
+                  }}
+                  onMouseLeave={() => {
+                    styleStudioActiveOnDownRef.current = false;
+                  }}
+                  onClick={() => {
+                    styleStudioActiveOnDownRef.current = false;
+                    void openStyleStudio(label, false).catch(() => {});
+                  }}
+                >
+                  <PaletteIcon className="ic14" />
+                  <span>Студия стиля</span>
+                </button>
+              )}
 
-            <button
-              type="button"
-              className="shell-win-btn"
-              title="Свернуть"
-              aria-label="Свернуть окно"
-              onClick={handleMinimize}
-            >
-              <MinimizeGlyph />
-            </button>
+              {showPinToggle && (
+                <button
+                  type="button"
+                  className={`shell-win-btn${winState.alwaysOnTop ? ' is-active' : ''}`}
+                  aria-pressed={winState.alwaysOnTop}
+                  title="Поверх всех окон"
+                  aria-label="Поверх всех окон"
+                  onClick={() => void handleToggleAlwaysOnTop()}
+                >
+                  <PinGlyph />
+                </button>
+              )}
 
-            <button
-              type="button"
-              className="shell-win-btn"
-              title={winState.maximized ? 'Восстановить размер' : 'Развернуть'}
-              aria-label={winState.maximized ? 'Восстановить размер' : 'Развернуть окно'}
-              onClick={() => void handleToggleMaximize()}
-            >
-              <MaximizeGlyph maximized={winState.maximized} />
-            </button>
+              {label !== 'settings' && <span className="shell-win-divider" aria-hidden="true" />}
 
-            <button
-              type="button"
-              className="shell-win-btn is-close"
-              title="Скрыть окно"
-              aria-label="Скрыть окно"
-              onClick={handleHide}
-            >
-              <CloseWindowIcon className="ic12" />
-            </button>
-          </div>
-        </header>
+              {windowControlButtons}
+            </div>
+          </header>
+        )}
 
         <main className="shell-host-body obs-scrim-surface">
-          {children ?? (
+          {renderBody
+            ? renderBody({
+                onDragMouseDown: handleHeaderMouseDown,
+                onDoubleClickMaximize: () => void handleToggleMaximize(),
+                windowControls: windowControlButtons,
+              })
+            : (children ?? (
             <div className="shell-host-stage">
               <div className="shell-host-summary">
                 <div className="shell-host-eyebrow">PRISMBAR 2.0 · FRAMELESS HOST</div>
@@ -339,7 +383,7 @@ export const ShellHostFrame: React.FC<ShellHostFrameProps> = ({
                 <span>Esc · скрыть</span>
               </div>
             </div>
-          )}
+          ))}
         </main>
       </div>
     </div>

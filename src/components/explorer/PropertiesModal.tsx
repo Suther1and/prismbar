@@ -6,6 +6,7 @@ import {
   getEntryTypeLabel,
 } from '../../lib/fileExplorerLogic';
 import type { FolderSizeUpdate, ItemPropertiesDetails, Sha256Result } from '../../lib/ipc';
+import { detectPlatform } from '../../lib/platform';
 import type { PresencePhase } from '../../lib/useAnimatedPresence';
 import { CloseWindowIcon, CopyIcon, ExternalWindowIcon, FileSvg, FolderSvg } from '../Icons';
 
@@ -355,7 +356,9 @@ export const PropertiesModal: React.FC<PropertiesModalProps> = ({
             }}
           >
             <ExternalWindowIcon className="ic14" />
-            <span>Системные свойства Windows…</span>
+            <span>
+              {detectPlatform() === 'macos' ? 'Сведения в Finder…' : 'Системные свойства Windows…'}
+            </span>
           </button>
 
           <button

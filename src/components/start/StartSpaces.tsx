@@ -13,6 +13,7 @@ import {
   getClipboardPaused,
   hideBatteryDevice,
   iconCache,
+  ignoreMediaApp,
   ipc,
   isCacheIconKey,
   isTauri,
@@ -54,6 +55,7 @@ import {
   type TileSize,
   type TopProcessInfo,
   type WeatherSnapshot,
+  type WindowVisibilityEvent,
 } from '../../lib/ipc';
 import {
   detectPlatform,
@@ -284,6 +286,22 @@ function isActivateKey(e: React.KeyboardEvent): boolean {
   return e.key === 'Enter' || e.key === ' ';
 }
 
+function blurFocusedSlider(): void {
+  if (typeof document === 'undefined') return;
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active.matches('[role="slider"], .obs-slider')) {
+    active.blur();
+  }
+}
+
+function normalizeMediaIgnoreAppId(raw: string | null | undefined): string {
+  return (raw ?? '').trim().replace(/#\d+$/, '');
+}
+
+function resolveMediaSourceAppId(media: MediaState | null | undefined): string {
+  return normalizeMediaIgnoreAppId(media?.sourceAppId || media?.activeSessionId);
+}
+
 function toSafeCssImageUri(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -503,10 +521,42 @@ function useSpaceWidgetCards({
   const audioThrottleTimersRef = useRef<Map<string, number>>(new Map());
   const audioPendingSendRef = useRef<Map<string, () => void>>(new Map());
 
+  const clearPendingAudioThrottle = useCallback((key?: string) => {
+    if (key !== undefined) {
+      const existing = audioThrottleTimersRef.current.get(key);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        audioThrottleTimersRef.current.delete(key);
+      }
+      audioPendingSendRef.current.delete(key);
+      return;
+    }
+    audioThrottleTimersRef.current.forEach((id) => window.clearTimeout(id));
+    audioThrottleTimersRef.current.clear();
+    audioPendingSendRef.current.clear();
+    draggingAudioKeysRef.current.clear();
+  }, []);
+
   // Album-art ambient RGB & smooth 500ms media timeline interpolation
   const [mediaAmbientRgb, setMediaAmbientRgb] = useState<string | null>(null);
   const [mediaNowMs, setMediaNowMs] = useState<number>(() => Date.now());
   const [scrubOverrideSec, setScrubOverrideSec] = useState<number | null>(null);
+  const [mediaCtx, setMediaCtx] = useState<{
+    x: number;
+    y: number;
+    sessionId: string;
+    appId: string;
+    label: string;
+  } | null>(null);
+  const lastMediaCtxRef = useRef<{
+    x: number;
+    y: number;
+    sessionId: string;
+    appId: string;
+    label: string;
+  } | null>(null);
+  if (mediaCtx) lastMediaCtxRef.current = mediaCtx;
+  const mediaCtxPresence = useAnimatedPresence(Boolean(mediaCtx), 105);
 
   // Lossless Clipboard Vault search & pause capture state
   const [clipSearchOpen, setClipSearchOpen] = useState(false);
@@ -540,7 +590,40 @@ function useSpaceWidgetCards({
     setArmedComboDeleteId(null);
     setDevOverflowOpen(false);
     setComboBuilderOpen(false);
-  }, [space, startVisible]);
+    setMediaCtx(null);
+    clearPendingAudioThrottle();
+    if (!startVisible) {
+      blurFocusedSlider();
+    }
+  }, [space, startVisible, clearPendingAudioThrottle]);
+
+  // Also blur any focused slider & drop pending throttled audio writes when Start hides via window-visibility
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void onEvent<WindowVisibilityEvent>('window-visibility', (payload) => {
+      if (!active) return;
+      if ((!payload?.label || payload.label === 'start') && !payload?.visible) {
+        blurFocusedSlider();
+        clearPendingAudioThrottle();
+        setMediaCtx(null);
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [clearPendingAudioThrottle]);
+
+  useEffect(() => {
+    if (!media?.hasSession) {
+      setMediaCtx(null);
+    }
+  }, [media?.hasSession]);
 
   // Suppress segmented-pill & slider mount/hydration glide on space switch, Start open, or first audio hydration
   useEffect(() => {
@@ -578,11 +661,9 @@ function useSpaceWidgetCards({
     return () => {
       if (armedKillTimerRef.current !== null) window.clearTimeout(armedKillTimerRef.current);
       if (armedComboTimerRef.current !== null) window.clearTimeout(armedComboTimerRef.current);
-      audioThrottleTimersRef.current.forEach((id) => window.clearTimeout(id));
-      audioThrottleTimersRef.current.clear();
-      audioPendingSendRef.current.clear();
+      clearPendingAudioThrottle();
     };
-  }, []);
+  }, [clearPendingAudioThrottle]);
 
   // Dismiss audio output dropdown on outside pointerdown (Escape handled by UnifiedContextMenu)
   useEffect(() => {
@@ -1077,6 +1158,8 @@ function useSpaceWidgetCards({
       draggingAudioKeysRef.current.add(sliderKey);
     } else {
       draggingAudioKeysRef.current.delete(sliderKey);
+      // Cancel any un-flushed 36ms throttle send if the drag aborted without committing
+      clearPendingAudioThrottle(sliderKey);
     }
     onAudioDragStateChange?.(sliderKey, dragging);
   };
@@ -1196,7 +1279,10 @@ function useSpaceWidgetCards({
                 className="mix-mute"
                 title={masterMuted ? 'Включить общий звук' : 'Выключить общий звук'}
                 aria-label={masterMuted ? 'Включить общий звук' : 'Выключить общий звук'}
-                onClick={() => updateMaster(masterVol, !masterMuted, true)}
+                onClick={() => {
+                  if (!audio) return;
+                  updateMaster(audio.masterVolume, !audio.masterMuted, true);
+                }}
               >
                 <VolIcon muted={masterMuted} level={masterVol} />
               </button>
@@ -1207,6 +1293,8 @@ function useSpaceWidgetCards({
                 value={masterVol}
                 muted={masterMuted}
                 peak={liveMasterPeak}
+                allowWheel={false}
+                allowHomeEnd={false}
                 noTransition={!sliderAnimReady}
                 ariaLabel="Общий звук"
                 onDragStateChange={(d) => handleSliderDragToggle('__master__', d)}
@@ -1248,6 +1336,8 @@ function useSpaceWidgetCards({
                         value={s.volume}
                         muted={s.muted}
                         peak={livePeak}
+                        allowWheel={false}
+                        allowHomeEnd={false}
                         noTransition={!sliderAnimReady}
                         ariaLabel={`Громкость ${s.name}`}
                         onDragStateChange={(d) => handleSliderDragToggle(s.id, d)}
@@ -1276,7 +1366,60 @@ function useSpaceWidgetCards({
     const canSeek = Boolean(hasSession && media?.canSeek && durationSec > 0);
     const progressRatio = durationSec > 0 ? Math.min(1, Math.max(0, displayedPosSec / durationSec)) : 0;
 
+    const activeMediaCtx = mediaCtx ?? lastMediaCtxRef.current;
+    const mediaCtxEntries: UnifiedContextEntry[] = activeMediaCtx
+      ? [
+          {
+            kind: 'item',
+            id: 'dismiss-media',
+            label: 'Закрыть плеер',
+            icon: <CloseWindowIcon className="ic14" />,
+            dataAction: 'dismiss-media-session',
+            onSelect: () => {
+              const targetSessionId = activeMediaCtx.sessionId || media?.activeSessionId;
+              setMediaCtx(null);
+              dismissMediaSession(targetSessionId)
+                .then((next) => {
+                  onSetMedia(next);
+                  setScrubOverrideSec(null);
+                })
+                .catch((err) => {
+                  if (typeof err === 'string' && err.trim()) onShowToast(err);
+                });
+            },
+          },
+          ...(activeMediaCtx.appId
+            ? [
+                { kind: 'separator' as const, id: 'sep-media-source' },
+                {
+                  kind: 'item' as const,
+                  id: 'ignore-media-source',
+                  label: 'Скрыть источник',
+                  icon: <EyeOffIcon className="ic14" />,
+                  danger: true,
+                  dataAction: 'ignore-media-app',
+                  onSelect: () => {
+                    const targetAppId = activeMediaCtx.appId;
+                    const targetLabel = activeMediaCtx.label;
+                    setMediaCtx(null);
+                    ignoreMediaApp(targetAppId)
+                      .then(() => {
+                        setScrubOverrideSec(null);
+                        onShowToast(`Источник «${targetLabel}» скрыт`);
+                        return ipc<MediaState>('get_media_state')
+                          .then(onSetMedia)
+                          .catch(() => {});
+                      })
+                      .catch((err) => onShowToast(formatIpcError(err)));
+                  },
+                },
+              ]
+            : []),
+        ]
+      : [];
+
     return (
+      <>
       <BentoSpotCard
         bentoIndex={bentoIndex}
         className={`media-card ${hasSession ? 'playing' : 'idle'} ${!isPlaying ? 'paused' : ''}`}
@@ -1285,6 +1428,20 @@ function useSpaceWidgetCards({
             ? ({ ['--media-ambient-rgb' as string]: mediaAmbientRgb } as React.CSSProperties)
             : undefined
         }
+        onContextMenu={(e) => {
+          if (!hasSession) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const sessionId = (media?.activeSessionId || '').trim();
+          const appId = resolveMediaSourceAppId(media);
+          setMediaCtx({
+            x: e.clientX,
+            y: e.clientY,
+            sessionId,
+            appId,
+            label: media?.source || appId || 'Медиа',
+          });
+        }}
       >
         {hasSession && sessions.length > 1 && (
           <div className="media-sessions" role="tablist" aria-label="Источники воспроизведения">
@@ -1300,6 +1457,19 @@ function useSpaceWidgetCards({
                   selectMediaSession(s.id)
                     .then(onSetMedia)
                     .catch(() => onShowToast('Не удалось переключить источник'));
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const sessionId = (s.id || '').trim();
+                  const appId = normalizeMediaIgnoreAppId(s.id);
+                  setMediaCtx({
+                    x: e.clientX,
+                    y: e.clientY,
+                    sessionId,
+                    appId,
+                    label: s.appName || appId || 'Медиа',
+                  });
                 }}
               >
                 {s.appName}
@@ -1405,6 +1575,8 @@ function useSpaceWidgetCards({
                 max={durationSec}
                 step={1}
                 wheelStep={5}
+                allowWheel={false}
+                allowHomeEnd={false}
                 value={displayedPosSec}
                 magneticDetents={[]}
                 showCenterNotch={false}
@@ -1435,6 +1607,33 @@ function useSpaceWidgetCards({
           </div>
         )}
       </BentoSpotCard>
+      {mediaCtxPresence.mounted && activeMediaCtx && typeof document !== 'undefined'
+        ? createPortal(
+            <UnifiedContextMenu
+              mode="floating"
+              phase={mediaCtxPresence.phase}
+              resetKey={`start-media:${activeMediaCtx.sessionId || activeMediaCtx.appId || activeMediaCtx.label}`}
+              header={activeMediaCtx.label}
+              entries={mediaCtxEntries}
+              anchorX={activeMediaCtx.x}
+              anchorY={activeMediaCtx.y}
+              menuWidth={216}
+              viewportMargin={12}
+              slidingTrack
+              closeOnOutsideClick
+              keyboardEnabled={Boolean(mediaCtx)}
+              style={{ zIndex: 96, width: 216, minWidth: 216 }}
+              onClose={() => setMediaCtx(null)}
+              onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+            />,
+            document.body,
+          )
+        : null}
+      </>
     );
   };
 

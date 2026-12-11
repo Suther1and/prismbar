@@ -14,10 +14,10 @@ TestBar-macOS-arm64.dmg
 *.app/
 release/
 
-# BMAD local render cache & ephemeral scratch
-_bmad/render/
-_bmad-output/**/reviews/
-_bmad-output/**/.working/
+# Local planning and agent files: kept on the developer's machine, not in the repository
+_bmad/
+_bmad-output/
+AGENTS.md
 
 # OS & editor files
 .DS_Store

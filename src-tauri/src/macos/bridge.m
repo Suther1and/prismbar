@@ -112,7 +112,12 @@ static NSVisualEffectView *tb_find_blur_view(NSView *content_view) {
     return nil;
 }
 
-static void tb_ensure_visual_effect_view(NSWindow *win, bool blur_enabled) {
+static void tb_ensure_visual_effect_view_ex(
+    NSWindow *win,
+    bool blur_enabled,
+    CGFloat inset,
+    CGFloat corner_radius
+) {
     if (!win) {
         return;
     }
@@ -120,7 +125,9 @@ static void tb_ensure_visual_effect_view(NSWindow *win, bool blur_enabled) {
     if (!content) {
         return;
     }
-    NSRect frame = NSInsetRect([content bounds], 24.0, 24.0);
+    CGFloat safe_inset = inset > 0.0 ? inset : 0.0;
+    CGFloat safe_radius = corner_radius > 0.0 ? corner_radius : 0.0;
+    NSRect frame = safe_inset > 0.0 ? NSInsetRect([content bounds], safe_inset, safe_inset) : [content bounds];
     if (frame.size.width <= 0.0 || frame.size.height <= 0.0) {
         frame = [content bounds];
     }
@@ -140,22 +147,189 @@ static void tb_ensure_visual_effect_view(NSWindow *win, bool blur_enabled) {
         if (dark) {
             [vev setAppearance:dark];
         }
-        [vev setMaskImage:tb_rounded_mask_image(26.0)];
         [vev setWantsLayer:YES];
-        CALayer *vev_layer = [vev layer];
-        if (vev_layer) {
-            [vev_layer setCornerRadius:26.0];
-            [vev_layer setMasksToBounds:YES];
-        }
         [content addSubview:vev positioned:NSWindowBelow relativeTo:nil];
     } else {
         [vev setFrame:frame];
+    }
+
+    if (safe_radius >= 1.0) {
+        [vev setMaskImage:tb_rounded_mask_image(safe_radius)];
+    } else {
+        [vev setMaskImage:nil];
+    }
+    CALayer *vev_layer = [vev layer];
+    if (vev_layer) {
+        [vev_layer setCornerRadius:safe_radius];
+        [vev_layer setMasksToBounds:safe_radius >= 1.0 ? YES : NO];
     }
 
     [vev setMaterial:NSVisualEffectMaterialHUDWindow];
     [vev setBlendingMode:NSVisualEffectBlendingModeBehindWindow];
     [vev setState:NSVisualEffectStateActive];
     [vev setHidden:blur_enabled ? NO : YES];
+}
+
+static void tb_ensure_visual_effect_view(NSWindow *win, bool blur_enabled) {
+    tb_ensure_visual_effect_view_ex(win, blur_enabled, 24.0, 26.0);
+}
+
+static BOOL tb_has_other_visible_window(NSWindow *excluding) {
+    for (NSWindow *w in [[NSApplication sharedApplication] windows]) {
+        if (w == excluding || ![w isVisible] || [w alphaValue] <= 0.01) {
+            continue;
+        }
+        // Exclude system menu bar status item windows (`NSStatusBarWindow`,
+        // `level == NSStatusWindowLevel`, `canBecomeKeyWindow == NO`) so dismissing
+        // Start / Explorer / Settings still yields focus back to the previous app.
+        if (![w canBecomeKeyWindow] || [w level] >= NSStatusWindowLevel) {
+            continue;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+void tb_mac_configure_desktop_window(void *ns_window_ptr, double corner_radius, bool blur_enabled) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    CGFloat radius = corner_radius > 0.0 ? (CGFloat)corner_radius : 18.0;
+    tb_run_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+            if (!win) {
+                return;
+            }
+            [win setOpaque:NO];
+            [win setBackgroundColor:[NSColor clearColor]];
+            [win setHasShadow:YES];
+            [win setLevel:NSNormalWindowLevel];
+            [win setHidesOnDeactivate:NO];
+            [win setMovable:YES];
+            [win setMovableByWindowBackground:NO];
+            [win setCollectionBehavior:(
+                NSWindowCollectionBehaviorMoveToActiveSpace |
+                NSWindowCollectionBehaviorFullScreenAuxiliary
+            )];
+            NSAppearance *dark = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+            if (dark) {
+                [win setAppearance:dark];
+            }
+            tb_clear_webview_backgrounds([win contentView]);
+            tb_ensure_visual_effect_view_ex(win, blur_enabled, 0.0, radius);
+            [win invalidateShadow];
+        }
+    });
+}
+
+void tb_mac_set_desktop_window_blur(void *ns_window_ptr, bool enabled, double corner_radius) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    CGFloat radius = corner_radius > 0.0 ? (CGFloat)corner_radius : 0.0;
+    tb_run_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+            if (!win) {
+                return;
+            }
+            tb_clear_webview_backgrounds([win contentView]);
+            tb_ensure_visual_effect_view_ex(win, enabled, 0.0, radius);
+            [win invalidateShadow];
+        }
+    });
+}
+
+void tb_mac_show_desktop_window(
+    void *ns_window_ptr,
+    bool blur_enabled,
+    double corner_radius,
+    bool always_on_top
+) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    CGFloat radius = corner_radius > 0.0 ? (CGFloat)corner_radius : 0.0;
+    tb_run_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+            if (!win) {
+                return;
+            }
+            tb_clear_webview_backgrounds([win contentView]);
+            tb_ensure_visual_effect_view_ex(win, blur_enabled, 0.0, radius);
+            [win setOpaque:NO];
+            [win setBackgroundColor:[NSColor clearColor]];
+            [win setHasShadow:YES];
+            [win setLevel:always_on_top ? NSFloatingWindowLevel : NSNormalWindowLevel];
+            [[NSApplication sharedApplication] unhideWithoutActivation];
+            [win setAlphaValue:1.0];
+            if ([win isMiniaturized]) {
+                [win deminiaturize:nil];
+            }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+            [win makeKeyAndOrderFront:nil];
+            [win invalidateShadow];
+        }
+    });
+}
+
+void tb_mac_set_desktop_window_topmost(void *ns_window_ptr, bool always_on_top) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    tb_run_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+            if (!win) {
+                return;
+            }
+            [win setLevel:always_on_top ? NSFloatingWindowLevel : NSNormalWindowLevel];
+        }
+    });
+}
+
+void tb_mac_center_desktop_window(void *ns_window_ptr, double width, double height) {
+    if (!ns_window_ptr) {
+        return;
+    }
+    double w = width > 0.0 ? width : 1120.0;
+    double h = height > 0.0 ? height : 720.0;
+    tb_run_on_main_sync(^{
+        @autoreleasepool {
+            NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+            if (!win) {
+                return;
+            }
+            NSPoint mouse_loc = [NSEvent mouseLocation];
+            NSScreen *target_screen = nil;
+            for (NSScreen *scr in [NSScreen screens]) {
+                if (NSPointInRect(mouse_loc, [scr frame])) {
+                    target_screen = scr;
+                    break;
+                }
+            }
+            if (!target_screen) {
+                target_screen = [NSScreen mainScreen];
+            }
+            if (!target_screen && [[NSScreen screens] count] > 0) {
+                target_screen = [[NSScreen screens] firstObject];
+            }
+            if (!target_screen) {
+                return;
+            }
+            NSRect vis = [target_screen visibleFrame];
+            double cw = w < vis.size.width ? w : vis.size.width;
+            double ch = h < vis.size.height ? h : vis.size.height;
+            double x = vis.origin.x + (vis.size.width - cw) * 0.5;
+            double y = vis.origin.y + (vis.size.height - ch) * 0.5;
+            [win setFrame:NSMakeRect(x, y, cw, ch) display:YES];
+        }
+    });
 }
 
 void tb_mac_configure_start_window(void *ns_window_ptr) {
@@ -245,7 +419,7 @@ void tb_mac_hide_window(void *ns_window_ptr, bool yield_app_focus) {
                 [win setAlphaValue:0.0];
                 [win orderOut:nil];
             }
-            if (yield_app_focus) {
+            if (yield_app_focus && !tb_has_other_visible_window(win)) {
                 [[NSApplication sharedApplication] hide:nil];
             }
         }

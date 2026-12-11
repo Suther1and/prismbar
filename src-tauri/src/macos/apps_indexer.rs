@@ -564,6 +564,174 @@ pub fn scan_user_files() -> Vec<IndexedFile> {
     out
 }
 
+/// Searches user directories and files on macOS for Explorer quick-jump / NewTabHub suggestions.
+pub fn search_user_paths(query: &str, limit: usize) -> Vec<IndexedFile> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let q_low = trimmed.to_lowercase();
+    let home = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let roots = [
+        (
+            "Дом",
+            home.clone(),
+            2usize,
+        ),
+        (
+            "Рабочий стол",
+            dirs::desktop_dir().or_else(|| home.as_ref().map(|h| h.join("Desktop"))),
+            3usize,
+        ),
+        (
+            "Документы",
+            dirs::document_dir().or_else(|| home.as_ref().map(|h| h.join("Documents"))),
+            3usize,
+        ),
+        (
+            "Загрузки",
+            dirs::download_dir().or_else(|| home.as_ref().map(|h| h.join("Downloads"))),
+            3usize,
+        ),
+    ];
+
+    let mut matches: Vec<(u8, IndexedFile)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut visited = 0usize;
+    let max_visited = 3_000usize;
+
+    fn visit(
+        dir: &Path,
+        loc_label: &str,
+        depth: usize,
+        max_depth: usize,
+        q_low: &str,
+        visited: &mut usize,
+        max_visited: usize,
+        seen: &mut HashSet<String>,
+        matches: &mut Vec<(u8, IndexedFile)>,
+    ) {
+        if depth > max_depth || *visited >= max_visited {
+            return;
+        }
+        let Ok(read_iter) = fs::read_dir(dir) else {
+            return;
+        };
+        for item in read_iter.flatten() {
+            if *visited >= max_visited {
+                break;
+            }
+            *visited += 1;
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let path = item.path();
+            let ft = match item.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir() && !name.to_ascii_lowercase().ends_with(".app");
+            if is_dir && is_excluded_user_dir_name(&name) {
+                continue;
+            }
+            if !is_dir && is_excluded_user_file_name(&name) {
+                continue;
+            }
+            let target = path.to_string_lossy().to_string();
+            let name_low = name.to_lowercase();
+            let target_low = target.to_lowercase();
+            let score = if name_low == q_low {
+                Some(0u8)
+            } else if name_low.starts_with(q_low) {
+                Some(1u8)
+            } else if name_low.contains(q_low) {
+                Some(2u8)
+            } else if target_low.contains(q_low) {
+                Some(3u8)
+            } else {
+                None
+            };
+            if let Some(sc) = score {
+                if seen.insert(target.clone()) {
+                    let modified_ts = fs::metadata(&path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    matches.push((
+                        sc,
+                        IndexedFile {
+                            id: String::new(),
+                            name,
+                            kind: if is_dir { "folder" } else { "file" }.to_string(),
+                            location: loc_label.to_string(),
+                            target,
+                            modified_ts,
+                        },
+                    ));
+                }
+            }
+            if is_dir && depth < max_depth {
+                visit(
+                    &path,
+                    loc_label,
+                    depth + 1,
+                    max_depth,
+                    q_low,
+                    visited,
+                    max_visited,
+                    seen,
+                    matches,
+                );
+            }
+        }
+    }
+
+    for (label, root_opt, max_depth) in roots {
+        if let Some(root) = root_opt {
+            if root.is_dir() {
+                visit(
+                    &root,
+                    label,
+                    0,
+                    max_depth,
+                    &q_low,
+                    &mut visited,
+                    max_visited,
+                    &mut seen,
+                    &mut matches,
+                );
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| {
+                let a_dir = a.1.kind == "folder";
+                let b_dir = b.1.kind == "folder";
+                b_dir.cmp(&a_dir)
+            })
+            .then_with(|| b.1.modified_ts.cmp(&a.1.modified_ts))
+            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+    });
+
+    matches
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(idx, (_, mut item))| {
+            item.id = format!("path-{idx}");
+            item
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

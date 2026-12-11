@@ -33,8 +33,11 @@
   border-color: transparent;
 }
 
-/* 8 Borderless Resize Hit Zones: 6px edges, 10px corners (AD-9 §1) */
+/* 8 Borderless Resize Hit Zones: 6px edges, corners follow the rounded chassis (AD-9 §1).
+   The window region cuts everything outside the corner arc away, so each corner zone is an 8px
+   band along the inside of that arc; a plain square in the corner would be almost unreachable. */
 .shell-resize-handle {
+  --shell-corner: max(var(--radius-chassis, 20px), 12px);
   position: fixed;
   z-index: 95;
   background: transparent;
@@ -46,65 +49,79 @@
 
 .shell-resize-handle[data-edge="n"] {
   top: 0;
-  left: 10px;
-  right: 10px;
+  left: var(--shell-corner);
+  right: var(--shell-corner);
   height: 6px;
   cursor: ns-resize;
 }
 
 .shell-resize-handle[data-edge="s"] {
   bottom: 0;
-  left: 10px;
-  right: 10px;
+  left: var(--shell-corner);
+  right: var(--shell-corner);
   height: 6px;
   cursor: ns-resize;
 }
 
 .shell-resize-handle[data-edge="w"] {
   left: 0;
-  top: 10px;
-  bottom: 10px;
+  top: var(--shell-corner);
+  bottom: var(--shell-corner);
   width: 6px;
   cursor: ew-resize;
 }
 
 .shell-resize-handle[data-edge="e"] {
   right: 0;
-  top: 10px;
-  bottom: 10px;
+  top: var(--shell-corner);
+  bottom: var(--shell-corner);
   width: 6px;
   cursor: ew-resize;
+}
+
+/* One band shape drawn for the top-left corner, mirrored for the other three. */
+.shell-resize-handle[data-edge="nw"],
+.shell-resize-handle[data-edge="ne"],
+.shell-resize-handle[data-edge="sw"],
+.shell-resize-handle[data-edge="se"] {
+  width: var(--shell-corner);
+  height: var(--shell-corner);
+  clip-path: polygon(
+    0 0,
+    100% 0,
+    100% 8px,
+    calc(100% - (100% - 8px) * 0.3827) calc(100% - (100% - 8px) * 0.9239),
+    calc(100% - (100% - 8px) * 0.7071) calc(100% - (100% - 8px) * 0.7071),
+    calc(100% - (100% - 8px) * 0.9239) calc(100% - (100% - 8px) * 0.3827),
+    8px 100%,
+    0 100%
+  );
 }
 
 .shell-resize-handle[data-edge="nw"] {
   top: 0;
   left: 0;
-  width: 10px;
-  height: 10px;
   cursor: nwse-resize;
 }
 
 .shell-resize-handle[data-edge="ne"] {
   top: 0;
   right: 0;
-  width: 10px;
-  height: 10px;
+  transform: scaleX(-1);
   cursor: nesw-resize;
 }
 
 .shell-resize-handle[data-edge="sw"] {
   bottom: 0;
   left: 0;
-  width: 10px;
-  height: 10px;
+  transform: scaleY(-1);
   cursor: nesw-resize;
 }
 
 .shell-resize-handle[data-edge="se"] {
   bottom: 0;
   right: 0;
-  width: 10px;
-  height: 10px;
+  transform: scale(-1, -1);
   cursor: nwse-resize;
 }
 
@@ -244,6 +261,10 @@
   display: flex;
   flex-direction: column;
   background: transparent;
+}
+
+.shell-host-root[data-shell-window="settings"] .shell-host-body {
+  overflow: hidden;
 }
 
 .shell-host-stage {

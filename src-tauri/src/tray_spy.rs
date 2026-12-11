@@ -1,33 +1,41 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, BOOL, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Shell::{
-    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NIN_SELECT, NIS_HIDDEN, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
-    NOTIFY_ICON_STATE,
+    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NIS_HIDDEN, NOTIFY_ICON_DATA_FLAGS,
+    NOTIFY_ICON_MESSAGE, NOTIFY_ICON_STATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos, GetIconInfo, GetMessageW,
-    GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
-    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, RemovePropW, SendMessageTimeoutW,
-    SendNotifyMessageW, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos, TranslateMessage,
-    HICON, HMENU, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG,
-    SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_ACTIVATEAPP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CopyIcon, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetIconInfo, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, PostThreadMessageW,
+    RegisterClassExW, RegisterWindowMessageW, RemovePropW, SendMessageTimeoutW, SendNotifyMessageW,
+    SetForegroundWindow, SetPropW, SetTimer, SetWindowPos, TranslateMessage, ASFW_ANY,
+    GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GWL_EXSTYLE, HICON, HMENU, HWND_BROADCAST,
+    HWND_MESSAGE, HWND_TOPMOST, ICONINFO, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_ACTIVATEAPP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::win_shell::wide;
@@ -37,7 +45,7 @@ const SPY_KEEP_TOPMOST_TIMER_ID: usize = 1;
 const SPY_KEEP_TOPMOST_INTERVAL_MS: u32 = 500;
 const WM_TRAY_ASYNC_NOTIFY_372: u32 = WM_USER + 372;
 const SHELL_TRAY_DATA_MAGIC: i32 = 0x3475_3423;
-const OWN_TASKBAR_CREATED_GUARD_MS: u64 = 550;
+const OWN_TASKBAR_CREATED_GUARD_MS: u64 = 3_000;
 const LAST_CLICK_ANCHOR_TTL_MS: u64 = 3_000;
 const NOTIFY_DEBOUNCE_MS: u64 = 120;
 
@@ -52,44 +60,158 @@ static OWN_TASKBAR_CREATED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static OWN_BROADCAST_EXPLORER_HWND: AtomicIsize = AtomicIsize::new(0);
 static OWN_BROADCAST_EXPLORER_PID: AtomicU32 = AtomicU32::new(0);
 static LAST_NOTIFY_EMIT_MS: AtomicU64 = AtomicU64::new(0);
-static NATIVE_TRAY_MENU_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
-static NATIVE_TRAY_MENU_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
-const NATIVE_TRAY_MENU_KEEPOPEN_MAX_MS: u64 = 15_000;
-
-/// Keeps PrismBar's `^` tray popover visibly anchored while a native tray app context menu is
-/// open on top of it (matching native Windows 11 tray overflow UX).
-pub fn arm_native_tray_menu_open() {
-    let now = now_epoch_ms();
-    NATIVE_TRAY_MENU_ARMED_AT_MS.store(now, Ordering::Release);
-    NATIVE_TRAY_MENU_UNTIL_MS.store(
-        now.saturating_add(NATIVE_TRAY_MENU_KEEPOPEN_MAX_MS),
-        Ordering::Release,
-    );
+pub fn is_tray_spy_running() -> bool {
+    SPY_RUNNING.load(Ordering::Acquire) && !SPY_STOP_REQUESTED.load(Ordering::Acquire)
 }
 
-pub fn is_native_tray_menu_open() -> bool {
-    now_epoch_ms() < NATIVE_TRAY_MENU_UNTIL_MS.load(Ordering::Acquire)
-}
-
-pub fn native_tray_menu_age_ms() -> u64 {
-    let armed = NATIVE_TRAY_MENU_ARMED_AT_MS.load(Ordering::Acquire);
-    if armed == 0 {
-        return u64::MAX;
-    }
-    now_epoch_ms().saturating_sub(armed)
-}
-
-pub fn clear_native_tray_menu_open() {
-    NATIVE_TRAY_MENU_UNTIL_MS.store(0, Ordering::Release);
-    NATIVE_TRAY_MENU_ARMED_AT_MS.store(0, Ordering::Release);
+#[derive(Debug, Clone, Copy)]
+struct ActiveTrayIconRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    expires_at_ms: Option<u64>,
 }
 
 static SPY_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static LIVE_ICONS: OnceLock<Mutex<HashMap<String, LiveTrayIcon>>> = OnceLock::new();
 static SPY_CHANGE_CB: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
 static LAST_CLICK_ANCHOR: OnceLock<Mutex<Option<(i32, i32, u64)>>> = OnceLock::new();
+static ACTIVE_ICON_RECT: OnceLock<Mutex<Option<ActiveTrayIconRect>>> = OnceLock::new();
+static VERSION_CACHE: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+static VERSION_CACHE_LOADED: AtomicBool = AtomicBool::new(false);
 static SPY_JOIN_HANDLE: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
+static PID_EXE_CACHE: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
+static TRAY_ENRICH_TX: OnceLock<std::sync::mpsc::Sender<TrayEnrichJob>> = OnceLock::new();
+
+struct TrayEnrichJob {
+    stable_id: String,
+    owner_pid: u32,
+    icon_handle_raw: isize,
+    copied_hicon: isize,
+    inferred_version: Option<u32>,
+}
+
+fn pid_exe_cache() -> &'static Mutex<HashMap<u32, String>> {
+    PID_EXE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_pid_exe(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    pid_exe_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&pid).cloned())
+}
+
+fn resolve_and_cache_pid_exe(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    if let Some(hit) = cached_pid_exe(pid) {
+        return hit;
+    }
+    let resolved = process_exe_path(pid)
+        .or_else(|| lookup_process_exe_name_toolhelp(pid))
+        .unwrap_or_default();
+    if !resolved.is_empty() {
+        if let Ok(mut map) = pid_exe_cache().lock() {
+            if map.len() >= 512 {
+                map.clear();
+            }
+            map.insert(pid, resolved.clone());
+        }
+    }
+    resolved
+}
+
+fn enqueue_tray_enrich_job(job: TrayEnrichJob) {
+    let tx = TRAY_ENRICH_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<TrayEnrichJob>();
+        let _ = std::thread::Builder::new()
+            .name("prismbar-tray-enrich".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let exe_path = resolve_and_cache_pid_exe(job.owner_pid);
+                    let (icon_url, icon_px) = if job.copied_hicon != 0 {
+                        let h = HICON(job.copied_hicon as *mut c_void);
+                        let px = measure_hicon_native_px(h);
+                        let url = hicon_to_data_url(h, 64);
+                        unsafe {
+                            let _ = DestroyIcon(h);
+                        }
+                        (url, px)
+                    } else {
+                        (None, 0)
+                    };
+
+                    let mut version_to_persist: Option<(String, Option<String>, u32, u32)> = None;
+                    let mut changed = false;
+
+                    if let Ok(mut map) = live_icons_store().lock() {
+                        if let Some(entry) = map.get_mut(&job.stable_id) {
+                            if !exe_path.is_empty() && entry.exe_path != exe_path {
+                                entry.exe_path = exe_path;
+                                changed = true;
+                            }
+                            if entry.version == 0 && !entry.exe_path.is_empty() {
+                                if let Some(cached_v) = lookup_cached_tray_version(
+                                    &entry.exe_path,
+                                    entry.guid.as_deref(),
+                                    entry.uid,
+                                ) {
+                                    entry.version =
+                                        merge_tray_icon_version(entry.version, Some(cached_v));
+                                }
+                            }
+                            if job.inferred_version.is_some_and(|v| v > 0)
+                                && !entry.exe_path.is_empty()
+                            {
+                                version_to_persist = Some((
+                                    entry.exe_path.clone(),
+                                    entry.guid.clone(),
+                                    entry.uid,
+                                    entry.version,
+                                ));
+                            }
+                            if let Some(url) = icon_url {
+                                entry.icon_handle = job.icon_handle_raw;
+                                entry.icon_native_px = icon_px;
+                                entry.icon_data_url = Some(url);
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    if let Some((persist_exe, persist_guid, persist_uid, persist_v)) =
+                        version_to_persist
+                    {
+                        persist_cached_tray_version_async(
+                            &persist_exe,
+                            persist_guid.as_deref(),
+                            persist_uid,
+                            persist_v,
+                        );
+                    }
+                    if changed {
+                        emit_change_debounced();
+                    }
+                }
+            });
+        tx
+    });
+    if let Err(err) = tx.send(job) {
+        let h = err.0.copied_hicon;
+        if h != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(h as *mut c_void));
+            }
+        }
+    }
+}
 
 fn spy_lifecycle_lock() -> &'static Mutex<()> {
     SPY_LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
@@ -107,8 +229,289 @@ fn last_click_anchor_store() -> &'static Mutex<Option<(i32, i32, u64)>> {
     LAST_CLICK_ANCHOR.get_or_init(|| Mutex::new(None))
 }
 
+fn active_icon_rect_store() -> &'static Mutex<Option<ActiveTrayIconRect>> {
+    ACTIVE_ICON_RECT.get_or_init(|| Mutex::new(None))
+}
+
+fn version_cache_store() -> &'static Mutex<HashMap<String, u32>> {
+    VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tray_versions_file_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("PrismBar").join("tray_versions.json"))
+}
+
+fn ensure_version_cache_loaded() {
+    if VERSION_CACHE_LOADED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let Some(path) = tray_versions_file_path() else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if let Ok(parsed) = serde_json::from_str::<HashMap<String, u32>>(&raw) {
+        if let Ok(mut cache) = version_cache_store().lock() {
+            for (k, v) in parsed {
+                if v > 0 && v <= 4 {
+                    cache.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+}
+
+/// Builds a stable persistence key `(exe_basename_lower, guid_or_uid)` for remembering a tray
+/// app's observed `NOTIFYICON_VERSION` across `TaskbarCreated` replays and app restarts.
+pub fn tray_version_cache_key(exe_path: &str, guid: Option<&str>, uid: u32) -> Option<String> {
+    let base = std::path::Path::new(exe_path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+    if let Some(g) = guid.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(format!("{base}|guid:{}", g.to_ascii_lowercase()))
+    } else {
+        Some(format!("{base}|uid:{uid}"))
+    }
+}
+
+fn lookup_cached_tray_version(exe_path: &str, guid: Option<&str>, uid: u32) -> Option<u32> {
+    ensure_version_cache_loaded();
+    let key = tray_version_cache_key(exe_path, guid, uid)?;
+    version_cache_store()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).copied())
+}
+
+fn persist_cached_tray_version_async(exe_path: &str, guid: Option<&str>, uid: u32, version: u32) {
+    if version == 0 || version > 4 {
+        return;
+    }
+    ensure_version_cache_loaded();
+    let Some(key) = tray_version_cache_key(exe_path, guid, uid) else {
+        return;
+    };
+    let snapshot_to_save = if let Ok(mut map) = version_cache_store().lock() {
+        let prev = map.get(&key).copied().unwrap_or(0);
+        if prev == version {
+            None
+        } else {
+            map.insert(key, version);
+            Some(map.clone())
+        }
+    } else {
+        None
+    };
+    let Some(snapshot) = snapshot_to_save else {
+        return;
+    };
+    // Serialize disk writes so rapid NIM_SETVERSION updates never race on the temp file.
+    static VERSION_SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    std::thread::spawn(move || {
+        let _guard = VERSION_SAVE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(path) = tray_versions_file_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    });
+}
+
+/// Sets the active physical screen rectangle of a right-clicked tray icon so `Shell_NotifyIconGetRect`
+/// (`dwData == 3`, used by Electron `tray.getBounds()`) receives exact bounds throughout the menu session.
+pub fn set_active_tray_icon_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    ttl_ms: Option<u64>,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    let expires_at_ms = ttl_ms.map(|ttl| now_epoch_ms().saturating_add(ttl));
+    if let Ok(mut slot) = active_icon_rect_store().lock() {
+        *slot = Some(ActiveTrayIconRect {
+            left,
+            top,
+            right,
+            bottom,
+            expires_at_ms,
+        });
+    }
+}
+
+pub fn clear_active_tray_icon_rect() {
+    if let Ok(mut slot) = active_icon_rect_store().lock() {
+        *slot = None;
+    }
+}
+
+fn current_active_tray_icon_rect() -> Option<(i32, i32, i32, i32)> {
+    let now = now_epoch_ms();
+    if let Ok(mut slot) = active_icon_rect_store().lock() {
+        if let Some(r) = *slot {
+            if r.expires_at_ms.is_none_or(|exp| now <= exp) {
+                return Some((r.left, r.top, r.right, r.bottom));
+            }
+            *slot = None;
+        }
+    }
+    None
+}
+
+/// Infers `NOTIFYICON_VERSION` from an incoming `Shell_NotifyIcon` message.
+/// `NIF_SHOWTIP` (`0x80`) is defined exclusively for `NOTIFYICON_VERSION_4` (Qt/Telegram, WinUI),
+/// recovering v4 even if an app's initial `NIM_SETVERSION(4)` raced past our spy window.
+#[inline]
+pub fn infer_tray_icon_version(
+    action: NOTIFY_ICON_MESSAGE,
+    flags: NOTIFY_ICON_DATA_FLAGS,
+    version_or_timeout: u32,
+) -> Option<u32> {
+    if action == NIM_SETVERSION {
+        Some(version_or_timeout.min(4))
+    } else if (flags.0 & NIF_SHOWTIP.0) != 0 {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 fn spy_join_handle_store() -> &'static Mutex<Option<std::thread::JoinHandle<()>>> {
     SPY_JOIN_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn lookup_process_exe_name_toolhelp(target_pid: u32) -> Option<String> {
+    if target_pid == 0 {
+        return None;
+    }
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return None;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID == target_pid {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..nul])
+                        .trim()
+                        .to_string();
+                    if !name.is_empty() {
+                        found = Some(name);
+                    }
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// Normalizes related multi-binary tray families (e.g. NVIDIA `NVDisplay.Container.exe` <-> `nvcontainer.exe`,
+/// MagicPods `MagicPodsService.exe` <-> `MagicPodsUI.exe`) so registry/live matching and popup tracking work
+/// seamlessly across service/UI process pairs.
+pub fn tray_exe_bases_match(a: &str, b: &str) -> bool {
+    let ba = std::path::Path::new(a.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(a.trim())
+        .to_ascii_lowercase();
+    let bb = std::path::Path::new(b.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(b.trim())
+        .to_ascii_lowercase();
+    if ba.is_empty() || bb.is_empty() {
+        return false;
+    }
+    if ba == bb {
+        return true;
+    }
+    let is_nv = |s: &str| s == "nvdisplay.container.exe" || s == "nvcontainer.exe";
+    let is_mp = |s: &str| s == "magicpodsservice.exe" || s == "magicpodsui.exe";
+    (is_nv(&ba) && is_nv(&bb)) || (is_mp(&ba) && is_mp(&bb))
+}
+
+/// Collects all live PIDs belonging to the same tray application family as `(target_pid, exe_path)`
+/// so multi-process apps (Electron, Battle.net, MagicPodsService/UI, NVIDIA containers) are treated
+/// as one foreground/popup unit during native tray menu sessions.
+pub fn collect_related_tray_pids(target_pid: u32, exe_path: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    if target_pid != 0 {
+        pids.push(target_pid);
+    }
+    let seed_name = if !exe_path.trim().is_empty() {
+        exe_path.trim().to_string()
+    } else {
+        lookup_process_exe_name_toolhelp(target_pid).unwrap_or_default()
+    };
+    if seed_name.is_empty() {
+        return pids;
+    }
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid != 0 && !pids.contains(&pid) {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                    if tray_exe_bases_match(&name, &seed_name) {
+                        pids.push(pid);
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
 }
 
 fn now_epoch_ms() -> u64 {
@@ -469,10 +872,26 @@ fn find_matching_key_locked(
     None
 }
 
+/// Sign-extends a 32-bit wire handle from `NOTIFYICONDATAW` (`WM_COPYDATA`) to a 64-bit Win32 handle.
+#[inline]
+pub const fn sign_extend_win32_handle(raw: u32) -> isize {
+    raw as i32 as isize
+}
+
+/// Preserves known `NOTIFYICON_VERSION` > 0 across subsequent `NIM_ADD`/`NIM_MODIFY`/`NIM_SETVERSION(0)`
+/// replays so tray apps are never silently downgraded from v4 to legacy v0.
+#[inline]
+pub const fn merge_tray_icon_version(existing: u32, incoming: Option<u32>) -> u32 {
+    match incoming {
+        Some(v) if v > 0 || existing == 0 => v,
+        _ => existing,
+    }
+}
+
 fn apply_shell_tray_message(msg: &ShellTrayMessage) {
     let own_pid = unsafe { GetCurrentProcessId() };
     let data = &msg.icon_data;
-    let hwnd_raw = data.window_handle as isize;
+    let hwnd_raw = sign_extend_win32_handle(data.window_handle);
     let uid = data.uid;
     let flags = data.flags;
     let guid = if (flags.0 & NIF_GUID.0) != 0 {
@@ -515,15 +934,18 @@ fn apply_shell_tray_message(msg: &ShellTrayMessage) {
     // Extract live HICON immediately BEFORE returning from WM_COPYDATA because many apps call
     // DestroyIcon(hIcon) as soon as Shell_NotifyIconW returns! Also measure its native bitmap size
     // so tiny 16x16 tray icons never replace PrismBar's crisp 64px app icons.
-    let (extracted_icon_url, extracted_icon_px) = if action != NIM_SETVERSION
+    // Keep WM_COPYDATA non-blocking: duplicate HICON via CopyIcon (microseconds) so it survives
+    // the sender's immediate DestroyIcon, then offload PNG encoding + pid->exe resolution to our
+    // single ordered background worker thread.
+    let icon_handle_raw = sign_extend_win32_handle(data.icon_handle);
+    let copied_hicon_raw = if action != NIM_SETVERSION
         && (flags.0 & NIF_ICON.0) != 0
         && data.icon_handle != 0
     {
-        let hicon = HICON(data.icon_handle as isize as *mut c_void);
-        let native_px = measure_hicon_native_px(hicon);
-        (hicon_to_data_url(hicon, 64), native_px)
+        let hicon = HICON(icon_handle_raw as *mut c_void);
+        unsafe { CopyIcon(hicon).map(|h| h.0 as isize).unwrap_or(0) }
     } else {
-        (None, 0)
+        0
     };
 
     let tooltip_opt = if action != NIM_SETVERSION && (flags.0 & NIF_TIP.0) != 0 {
@@ -538,11 +960,8 @@ fn apply_shell_tray_message(msg: &ShellTrayMessage) {
         None
     };
 
-    let version_opt = if action == NIM_SETVERSION {
-        Some(data.version_or_timeout.min(4))
-    } else {
-        None
-    };
+    let inferred_version_opt =
+        infer_tray_icon_version(action, flags, data.version_or_timeout);
 
     let state_visible_opt = if action != NIM_SETVERSION
         && (flags.0 & NIF_STATE.0) != 0
@@ -553,11 +972,9 @@ fn apply_shell_tray_message(msg: &ShellTrayMessage) {
         None
     };
 
-    let exe_path = if owner_pid != 0 {
-        process_exe_path(owner_pid).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let cached_exe = cached_pid_exe(owner_pid).unwrap_or_default();
+    let mut target_stable_id: Option<String> = None;
+    let mut needs_exe_lookup = false;
 
     let changed = if let Ok(mut map) = live_icons_store().lock() {
         if let Some(existing_key) = find_matching_key_locked(&map, guid.as_deref(), hwnd_raw, uid) {
@@ -566,24 +983,31 @@ fn apply_shell_tray_message(msg: &ShellTrayMessage) {
                     entry.window_handle = hwnd_raw;
                     entry.uid = uid;
                 }
-                if let Some(g) = guid {
+                if let Some(g) = guid.clone() {
                     entry.guid = Some(g);
                 }
                 if let Some(cb) = callback_opt {
                     entry.callback_message = cb;
                 }
-                if let Some(v) = version_opt {
-                    entry.version = v;
+                if !cached_exe.is_empty() && entry.exe_path.is_empty() {
+                    entry.exe_path = cached_exe.clone();
                 }
+                let cached_v = if inferred_version_opt.is_none()
+                    && entry.version == 0
+                    && !entry.exe_path.is_empty()
+                {
+                    lookup_cached_tray_version(&entry.exe_path, entry.guid.as_deref(), entry.uid)
+                } else {
+                    None
+                };
+                entry.version = merge_tray_icon_version(
+                    entry.version,
+                    inferred_version_opt.or(cached_v),
+                );
                 if let Some(tip) = tooltip_opt {
                     if !tip.is_empty() {
                         entry.tooltip = tip;
                     }
-                }
-                if let Some(url) = extracted_icon_url {
-                    entry.icon_handle = data.icon_handle as isize;
-                    entry.icon_native_px = extracted_icon_px;
-                    entry.icon_data_url = Some(url);
                 }
                 if let Some(vis) = state_visible_opt {
                     entry.is_visible = vis;
@@ -591,29 +1015,37 @@ fn apply_shell_tray_message(msg: &ShellTrayMessage) {
                 if owner_pid != 0 {
                     entry.owner_pid = owner_pid;
                 }
-                if !exe_path.is_empty() {
-                    entry.exe_path = exe_path;
-                }
+                needs_exe_lookup = owner_pid != 0 && entry.exe_path.is_empty();
             }
+            target_stable_id = Some(existing_key);
             true
         } else if hwnd_raw != 0 || guid.is_some() {
             let stable_id = make_stable_id(guid.as_deref(), hwnd_raw, uid);
+            let initial_version = inferred_version_opt
+                .or_else(|| {
+                    (!cached_exe.is_empty())
+                        .then(|| lookup_cached_tray_version(&cached_exe, guid.as_deref(), uid))
+                        .flatten()
+                })
+                .unwrap_or(0);
+            needs_exe_lookup = owner_pid != 0 && cached_exe.is_empty();
             let entry = LiveTrayIcon {
                 stable_id: stable_id.clone(),
                 window_handle: hwnd_raw,
                 uid,
-                guid,
+                guid: guid.clone(),
                 callback_message: callback_opt.unwrap_or(0),
-                version: version_opt.unwrap_or(0),
+                version: initial_version,
                 tooltip: tooltip_opt.unwrap_or_default(),
-                icon_handle: data.icon_handle as isize,
-                icon_native_px: extracted_icon_px,
-                icon_data_url: extracted_icon_url,
+                icon_handle: icon_handle_raw,
+                icon_native_px: 0,
+                icon_data_url: None,
                 is_visible: state_visible_opt.unwrap_or(true),
                 owner_pid,
-                exe_path,
+                exe_path: cached_exe,
             };
-            map.insert(stable_id, entry);
+            map.insert(stable_id.clone(), entry);
+            target_stable_id = Some(stable_id);
             true
         } else {
             false
@@ -621,6 +1053,25 @@ fn apply_shell_tray_message(msg: &ShellTrayMessage) {
     } else {
         false
     };
+
+    if let Some(stable_id) = target_stable_id {
+        if copied_hicon_raw != 0
+            || needs_exe_lookup
+            || inferred_version_opt.is_some_and(|v| v > 0)
+        {
+            enqueue_tray_enrich_job(TrayEnrichJob {
+                stable_id,
+                owner_pid,
+                icon_handle_raw,
+                copied_hicon: copied_hicon_raw,
+                inferred_version: inferred_version_opt,
+            });
+        }
+    } else if copied_hicon_raw != 0 {
+        unsafe {
+            let _ = DestroyIcon(HICON(copied_hicon_raw as *mut c_void));
+        }
+    }
 
     if changed {
         emit_change_debounced();
@@ -633,7 +1084,15 @@ fn forward_to_real_explorer_tray(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let Some(real_tray) = find_real_explorer_shell_tray_hwnd() else {
+    let cached_raw = TRACKED_EXPLORER_TRAY_HWND.load(Ordering::Acquire);
+    let real_tray = if cached_raw != 0
+        && unsafe { IsWindow(HWND(cached_raw as *mut c_void)).as_bool() }
+    {
+        Some(HWND(cached_raw as *mut c_void))
+    } else {
+        find_real_explorer_shell_tray_hwnd()
+    };
+    let Some(real_tray) = real_tray else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     unsafe {
@@ -648,7 +1107,7 @@ fn forward_to_real_explorer_tray(
                 wparam,
                 lparam,
                 SMTO_ABORTIFHUNG | SMTO_NORMAL,
-                500,
+                120,
                 Some(&mut result),
             );
             if ok.0 != 0 {
@@ -726,10 +1185,78 @@ unsafe extern "system" fn tray_spy_wnd_proc(
                 };
                 match copy_data.dwData {
                     1 => {
-                        if let Some(tray_msg) = parse_shell_tray_message(copy_data) {
-                            apply_shell_tray_message(&tray_msg);
+                        let parsed = parse_shell_tray_message(copy_data);
+                        let mut is_nim_add = false;
+                        let mut nim_add_owner_hwnd: isize = 0;
+                        let mut icon_already_live = false;
+                        let mut force_modify_readd = false;
+                        if let Some(ref tray_msg) = parsed {
+                            let action = NOTIFY_ICON_MESSAGE(tray_msg.message_type);
+                            let owner_hwnd =
+                                sign_extend_win32_handle(tray_msg.icon_data.window_handle);
+                            let guid = if (tray_msg.icon_data.flags.0 & NIF_GUID.0) != 0 {
+                                format_guid(&tray_msg.icon_data.guid_item)
+                            } else {
+                                None
+                            };
+                            if action == NIM_ADD {
+                                is_nim_add = true;
+                                nim_add_owner_hwnd = owner_hwnd;
+                                icon_already_live =
+                                    live_icons_store().lock().ok().is_some_and(|map| {
+                                        find_matching_key_locked(
+                                            &map,
+                                            guid.as_deref(),
+                                            nim_add_owner_hwnd,
+                                            tray_msg.icon_data.uid,
+                                        )
+                                        .is_some()
+                                    });
+                            } else if action == NIM_MODIFY
+                                && is_own_taskbar_created_broadcast_active()
+                                && owner_hwnd != 0
+                            {
+                                let incoming_has_cb =
+                                    (tray_msg.icon_data.flags.0 & NIF_MESSAGE.0) != 0
+                                        && tray_msg.icon_data.callback_message != 0;
+                                let existing_has_cb =
+                                    live_icons_store().lock().ok().is_some_and(|map| {
+                                        find_matching_key_locked(
+                                            &map,
+                                            guid.as_deref(),
+                                            owner_hwnd,
+                                            tray_msg.icon_data.uid,
+                                        )
+                                        .and_then(|k| map.get(&k))
+                                        .is_some_and(|e| e.callback_message != 0)
+                                    });
+                                // Apps like SecurityHealthSystray probe with NIM_MODIFY (without
+                                // NIF_MESSAGE) on TaskbarCreated and only call NIM_ADD when
+                                // NIM_MODIFY returns FALSE. Return FALSE once during our synthetic
+                                // broadcast while callback_message is unknown so they emit NIM_ADD.
+                                if !incoming_has_cb && !existing_has_cb {
+                                    force_modify_readd = true;
+                                }
+                            }
+                            apply_shell_tray_message(tray_msg);
                         }
-                        forward_to_real_explorer_tray(hwnd, msg, wparam, lparam)
+                        let fwd = forward_to_real_explorer_tray(hwnd, msg, wparam, lparam);
+                        if force_modify_readd {
+                            return LRESULT(0);
+                        }
+                        // Explorer rejects duplicate NIM_ADD with FALSE (0) during our synthetic
+                        // TaskbarCreated re-capture (or when an icon is already live). Return TRUE
+                        // (1) so Qt/Electron/Win32/.NET apps proceed to NIM_SETVERSION(4) and
+                        // never self-delete with NIM_DELETE.
+                        if is_nim_add
+                            && fwd.0 == 0
+                            && (is_own_taskbar_created_broadcast_active() || icon_already_live)
+                            && nim_add_owner_hwnd != 0
+                            && IsWindow(HWND(nim_add_owner_hwnd as *mut c_void)).as_bool()
+                        {
+                            return LRESULT(1);
+                        }
+                        fwd
                     }
                     3 => {
                         if !copy_data.lpData.is_null()
@@ -737,6 +1264,20 @@ unsafe extern "system" fn tray_spy_wnd_proc(
                                 >= std::mem::size_of::<WinNotifyIconIdentifier>()
                         {
                             let ident = &*(copy_data.lpData as *const WinNotifyIconIdentifier);
+                            if let Some((left, top, right, bottom)) = current_active_tray_icon_rect()
+                            {
+                                match ident.message {
+                                    1 => {
+                                        return LRESULT(pack_i16_pair_to_usize(left, top) as isize);
+                                    }
+                                    2 => {
+                                        return LRESULT(
+                                            pack_i16_pair_to_usize(right, bottom) as isize,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some((cx, cy)) = recent_tray_anchor_point() {
                                 match ident.message {
                                     1 => {
@@ -772,18 +1313,18 @@ unsafe extern "system" fn tray_spy_wnd_proc(
     }
 }
 
-/// Broadcasts a guarded `TaskbarCreated` notification so running tray apps re-register their live
-/// `(hWnd, uID, uCallbackMessage, HICON, tooltip)` directly with `TraySpy` without touching
-/// `explorer.exe` memory (`AD-2`).
-pub fn broadcast_guarded_taskbar_created() {
+/// Arms the 1500ms synthetic `TaskbarCreated` guard window tied to `explorer.exe`'s current
+/// `Shell_TrayWnd` identity so both Medium-IL and High-IL (Elevated Helper) broadcasts are
+/// recognized as PrismBar's own re-capture and never mistaken for an Explorer crash/restart.
+pub fn arm_own_taskbar_created_guard() -> bool {
     if !SPY_RUNNING.load(Ordering::Acquire)
         || SPY_STOP_REQUESTED.load(Ordering::Acquire)
         || crate::win_shell::is_restore_in_progress()
     {
-        return;
+        return false;
     }
     let Some((exp_hwnd, exp_pid)) = current_real_explorer_tray_identity() else {
-        return;
+        return false;
     };
     OWN_BROADCAST_EXPLORER_HWND.store(exp_hwnd, Ordering::Release);
     OWN_BROADCAST_EXPLORER_PID.store(exp_pid, Ordering::Release);
@@ -791,12 +1332,52 @@ pub fn broadcast_guarded_taskbar_created() {
         now_epoch_ms().saturating_add(OWN_TASKBAR_CREATED_GUARD_MS),
         Ordering::Release,
     );
+    true
+}
+
+/// Broadcasts `TaskbarCreated` to all top-level windows AND every `HWND_MESSAGE` message-only
+/// window (such as NVIDIA `NotificationIconWindowClass`, Qt/WPF/.NET message sinks, which
+/// `HWND_BROADCAST` skips). Uses non-blocking `SendNotifyMessageW` so hung apps never stall us.
+pub fn broadcast_taskbar_created_raw() {
     unsafe {
         let msg_w = wide("TaskbarCreated");
         let msg = RegisterWindowMessageW(PCWSTR(msg_w.as_ptr()));
-        if msg != 0 {
-            let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+        if msg == 0 {
+            return;
         }
+        let own_pid = GetCurrentProcessId();
+        let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+
+        let mut cursor = HWND::default();
+        for _ in 0..4096 {
+            let Ok(next) = FindWindowExW(
+                HWND_MESSAGE,
+                cursor,
+                PCWSTR::null(),
+                PCWSTR::null(),
+            ) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            cursor = next;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(next, Some(&mut pid));
+            if pid != 0 && pid == own_pid {
+                continue;
+            }
+            let _ = SendNotifyMessageW(next, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Broadcasts a guarded `TaskbarCreated` notification so running tray apps re-register their live
+/// `(hWnd, uID, uCallbackMessage, HICON, tooltip)` directly with `TraySpy` without touching
+/// `explorer.exe` memory (`AD-2`).
+pub fn broadcast_guarded_taskbar_created() {
+    if arm_own_taskbar_created_guard() {
+        broadcast_taskbar_created_raw();
     }
 }
 
@@ -814,6 +1395,7 @@ where
 }
 
 pub fn start_tray_spy_with_existing_callback() {
+    ensure_version_cache_loaded();
     let _lifecycle = spy_lifecycle_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -990,6 +1572,11 @@ pub fn stop_tray_spy() {
     if let Ok(mut map) = live_icons_store().lock() {
         map.clear();
     }
+    // Re-advertise TaskbarCreated after our spy HWND is gone so apps cleanly re-register back
+    // with native explorer.exe when PrismBar exits or restores the Windows taskbar.
+    if raw != 0 || tid != 0 {
+        broadcast_taskbar_created_raw();
+    }
 }
 
 /// Non-blocking emergency teardown for panic hooks and `Ctrl+Alt+Shift+Esc`.
@@ -1060,23 +1647,12 @@ fn lookup_live_icon(
 
     let target_exe = exe_path.trim().to_lowercase();
     if !target_exe.is_empty() {
-        let target_base = std::path::Path::new(&target_exe)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
         if let Some(icon) = map.values().find(|i| {
             if !i.is_visible || i.callback_message == 0 {
                 return false;
             }
             let low = i.exe_path.trim().to_lowercase();
-            if low == target_exe {
-                return true;
-            }
-            !target_base.is_empty()
-                && std::path::Path::new(&low)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|b| b == target_base)
+            low == target_exe || tray_exe_bases_match(&low, &target_exe)
         }) {
             return Some(icon.clone());
         }
@@ -1096,9 +1672,306 @@ fn lookup_live_icon(
     None
 }
 
+/// Resolves a live captured tray icon's validated `(owner_hwnd, live_pid)` without dispatching a click.
+/// Allows callers to grant foreground cleanly from the UI thread (or helper) before invoking the menu.
+pub fn resolve_live_icon_target(
+    tray_icon_id: Option<&str>,
+    pid: u32,
+    exe_path: &str,
+    name: &str,
+) -> Option<(isize, u32)> {
+    let icon = lookup_live_icon(tray_icon_id, pid, exe_path, name)?;
+    let hwnd = HWND(icon.window_handle as *mut c_void);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        let mut live_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut live_pid));
+        if live_pid == 0 || (icon.owner_pid != 0 && live_pid != icon.owner_pid) {
+            return None;
+        }
+        Some((icon.window_handle, live_pid))
+    }
+}
+
+/// Snapshot of pre-existing visible `#32768` menus, visible target-PID top-level windows, and
+/// foreground HWND taken BEFORE transferring focus or posting a tray RMB callback.
+#[derive(Debug, Clone)]
+pub struct TrayPopupBaseline {
+    pub existing_menus: HashSet<isize>,
+    pub existing_target_windows: HashSet<isize>,
+    pub fg_before: isize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisiblePopupWindow {
+    pub hwnd: isize,
+    pub is_menu_class: bool,
+    pub is_topmost: bool,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl VisiblePopupWindow {
+    #[inline]
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// Enumerates all currently visible `#32768` system menus and visible non-minimized top-level
+/// windows belonging to any PID in `target_pids` (works across IL boundaries including High-IL apps).
+pub fn enumerate_visible_tray_popups_for_pids(target_pids: &[u32]) -> Vec<VisiblePopupWindow> {
+    struct ScanCtx<'a> {
+        target_pids: &'a [u32],
+        out: Vec<VisiblePopupWindow>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut ScanCtx<'_>);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls_buf);
+        let raw = hwnd.0 as isize;
+        let is_menu_class = len > 0 && {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            cls == "#32768"
+        };
+        if is_menu_class {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            let is_topmost =
+                (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            ctx.out.push(VisiblePopupWindow {
+                hwnd: raw,
+                is_menu_class: true,
+                is_topmost,
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            });
+            return BOOL(1);
+        }
+        if !ctx.target_pids.is_empty() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && ctx.target_pids.contains(&pid) {
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok()
+                    && rc.right.saturating_sub(rc.left) >= 24
+                    && rc.bottom.saturating_sub(rc.top) >= 16
+                {
+                    let is_topmost =
+                        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                    ctx.out.push(VisiblePopupWindow {
+                        hwnd: raw,
+                        is_menu_class: false,
+                        is_topmost,
+                        left: rc.left,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: rc.bottom,
+                    });
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = ScanCtx {
+        target_pids,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.out
+}
+
+pub fn enumerate_visible_tray_popups(target_pid: u32) -> Vec<VisiblePopupWindow> {
+    if target_pid == 0 {
+        enumerate_visible_tray_popups_for_pids(&[])
+    } else {
+        enumerate_visible_tray_popups_for_pids(&[target_pid])
+    }
+}
+
+pub fn snapshot_tray_popup_baseline_for_pids(target_pids: &[u32]) -> TrayPopupBaseline {
+    let mut existing_menus = HashSet::new();
+    let mut existing_target_windows = HashSet::new();
+    for item in enumerate_visible_tray_popups_for_pids(target_pids) {
+        if item.is_menu_class {
+            existing_menus.insert(item.hwnd);
+        } else {
+            existing_target_windows.insert(item.hwnd);
+        }
+    }
+    let fg_before = unsafe { GetForegroundWindow().0 as isize };
+    TrayPopupBaseline {
+        existing_menus,
+        existing_target_windows,
+        fg_before,
+    }
+}
+
+unsafe fn enumerate_visible_menus_and_target_windows(
+    target_pid: u32,
+) -> (HashSet<isize>, HashSet<isize>) {
+    let mut menus = HashSet::new();
+    let mut target_wins = HashSet::new();
+    for item in enumerate_visible_tray_popups(target_pid) {
+        if item.is_menu_class {
+            menus.insert(item.hwnd);
+        } else {
+            target_wins.insert(item.hwnd);
+        }
+    }
+    (menus, target_wins)
+}
+
+pub fn snapshot_tray_popup_baseline(target_pid: u32) -> TrayPopupBaseline {
+    unsafe {
+        let (existing_menus, existing_target_windows) =
+            enumerate_visible_menus_and_target_windows(target_pid);
+        let fg_before = GetForegroundWindow().0 as isize;
+        TrayPopupBaseline {
+            existing_menus,
+            existing_target_windows,
+            fg_before,
+        }
+    }
+}
+
+/// Polls up to `timeout_ms` (every 20ms) verifying via `evaluate_tray_popup_transition`,
+/// `GetGUIThreadInfo(GUI_INMENUMODE | GUI_POPUPMENUMODE)`, new `#32768` menus, and new visible
+/// target-PID popups whether the tray app actually opened a native context menu.
+pub fn wait_for_tray_popup_transition(
+    baseline: &TrayPopupBaseline,
+    target_hwnd: isize,
+    target_pid: u32,
+    timeout_ms: u64,
+) -> bool {
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let target_tid = if target_hwnd != 0 {
+        unsafe { GetWindowThreadProcessId(HWND(target_hwnd as *mut c_void), None) }
+    } else {
+        0
+    };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let opened = unsafe {
+            let (menus_now, target_wins_now) =
+                enumerate_visible_menus_and_target_windows(target_pid);
+            let has_new_menu = menus_now.iter().any(|h| !baseline.existing_menus.contains(h));
+            let has_new_target_popup = target_wins_now
+                .iter()
+                .any(|h| !baseline.existing_target_windows.contains(h));
+
+            let in_menu_mode = if target_tid != 0 {
+                let mut gti = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(target_tid, &mut gti).is_ok() {
+                    let menu_bits = GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0;
+                    (gti.flags.0 & menu_bits) != 0 || !gti.hwndMenuOwner.0.is_null()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let fg = GetForegroundWindow();
+            let fg_now = fg.0 as isize;
+            let mut fg_pid = 0u32;
+            let mut fg_class = String::new();
+            if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                let mut cls_buf = [0u16; 64];
+                let len = GetClassNameW(fg, &mut cls_buf);
+                if len > 0 {
+                    fg_class = String::from_utf16_lossy(&cls_buf[..len as usize]);
+                }
+            }
+
+            crate::system_widgets::evaluate_tray_popup_transition(
+                has_new_menu || in_menu_mode,
+                has_new_target_popup,
+                baseline.fg_before,
+                fg_now,
+                fg_pid,
+                own_pid,
+                target_pid,
+                false,
+                &fg_class,
+            )
+        };
+        if opened {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Returns `true` when `hwnd` is a hidden `H.NotifyIcon_*` message sink (used by `v2rayN` and
+/// WPF/WinUI `H.NotifyIcon` apps). Those libraries call `SetForegroundWindow(popupHwnd)` directly
+/// after opening their WPF `ContextMenu`; forcing `SetForegroundWindow(hidden_sink)` beforehand
+/// triggers an immediate `WM_ACTIVATE(WA_INACTIVE)` / `CAPTUREEND` race that closes the menu.
+unsafe fn is_h_notify_icon_window(hwnd: HWND) -> bool {
+    let mut cls_buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls_buf);
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+    cls.starts_with("H.NotifyIcon_")
+}
+
+/// Grants foreground activation cleanly to a tray icon owner HWND inside the Elevated Helper
+/// (High-IL context where `SetForegroundWindow` succeeds directly without UI-thread hopping).
+unsafe fn grant_tray_target_foreground_helper(hwnd: HWND, target_pid: u32) -> bool {
+    if target_pid != 0 {
+        let _ = AllowSetForegroundWindow(target_pid);
+    }
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    if is_h_notify_icon_window(hwnd) {
+        return true;
+    }
+    if SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd {
+        return true;
+    }
+    let cur_tid = GetCurrentThreadId();
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.0.is_null()
+        && IsWindow(fg).as_bool()
+        && !IsHungAppWindow(fg).as_bool()
+    {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool() {
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        if ok || GetForegroundWindow() == hwnd {
+            return true;
+        }
+    }
+    GetForegroundWindow() == hwnd
+}
+
 /// Sends a real Win32 tray notification click/right-click directly to a live captured icon's owner
-/// HWND at `(cursor_x, cursor_y)` — opening the app's real native context menu in-place with ZERO
-/// Windows tray overflow flash and ZERO UIA/SendInput hacks.
+/// HWND at `(cursor_x, cursor_y)` via strict FIFO `PostMessageW` (matching native Explorer without
+/// cross-thread `SendNotifyMessageW` re-entrancy inside `TrackPopupMenu`).
 pub fn dispatch_live_tray_action(
     tray_icon_id: Option<&str>,
     pid: u32,
@@ -1139,17 +2012,25 @@ pub fn dispatch_live_tray_action(
             return TrayActionDispatchResult::NotFound;
         }
         let _ = AllowSetForegroundWindow(live_pid);
-        let _ = SetForegroundWindow(hwnd);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         live_pid
     };
 
+    // `H.NotifyIcon_*` (WPF / `v2rayN`) opens its WPF `ContextMenu` immediately on `WM_RBUTTONUP`;
+    // posting a redundant `WM_CONTEXTMENU` causes it to lose capture and self-close. Detect it in
+    // 1us via `GetClassNameW` instead of blocking 50ms with EnumWindows sleeps.
+    let skip_context_menu =
+        action == TrayClickAction::RightClick && unsafe { is_h_notify_icon_window(hwnd) };
     let messages = tray_messages_for_action(action, icon.version);
     let mut delivered_any = false;
     let mut last_error: Option<String> = None;
     for wm in messages {
+        if skip_context_menu && wm == WM_CONTEXTMENU {
+            continue;
+        }
         let (wp, lp) =
             build_tray_callback_params(icon.uid, icon.version, wm, cursor_x, cursor_y);
-        match unsafe { SendNotifyMessageW(hwnd, icon.callback_message, WPARAM(wp), LPARAM(lp)) } {
+        match unsafe { PostMessageW(hwnd, icon.callback_message, WPARAM(wp), LPARAM(lp)) } {
             Ok(()) => {
                 delivered_any = true;
             }
@@ -1166,7 +2047,7 @@ pub fn dispatch_live_tray_action(
                         action,
                     };
                 }
-                last_error = Some(format!("SendNotifyMessageW failed: {err}"));
+                last_error = Some(format!("PostMessageW failed: {err}"));
             }
         }
     }
@@ -1181,7 +2062,7 @@ pub fn dispatch_live_tray_action(
 }
 
 /// Shared low-level callback sender used by the Elevated Helper (`AD-11`) when a live tray icon
-/// belongs to an elevated Admin process (UIPI blocks Medium-IL `SendNotifyMessageW`).
+/// belongs to an elevated Admin process (UIPI blocks Medium-IL `PostMessageW`).
 pub fn invoke_tray_callback_direct(
     hwnd_raw: isize,
     callback_msg: u32,
@@ -1195,22 +2076,26 @@ pub fn invoke_tray_callback_direct(
         return Err("Некорректные параметры значка трея".to_string());
     }
     let hwnd = HWND(hwnd_raw as *mut c_void);
-    unsafe {
+    let _target_pid = unsafe {
         if !IsWindow(hwnd).as_bool() {
             return Err("Окно приложения трея больше не существует".to_string());
         }
-        let mut target_pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
-        if target_pid != 0 {
-            let _ = AllowSetForegroundWindow(target_pid);
-        }
-        let _ = SetForegroundWindow(hwnd);
-    }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let _ = grant_tray_target_foreground_helper(hwnd, pid);
+        pid
+    };
+
+    let skip_context_menu =
+        action == TrayClickAction::RightClick && unsafe { is_h_notify_icon_window(hwnd) };
     for wm in tray_messages_for_action(action, version) {
+        if skip_context_menu && wm == WM_CONTEXTMENU {
+            continue;
+        }
         let (wp, lp) = build_tray_callback_params(uid, version, wm, cursor_x, cursor_y);
         unsafe {
-            SendNotifyMessageW(hwnd, callback_msg, WPARAM(wp), LPARAM(lp))
-                .map_err(|e| format!("SendNotifyMessageW failed: {e}"))?;
+            PostMessageW(hwnd, callback_msg, WPARAM(wp), LPARAM(lp))
+                .map_err(|e| format!("PostMessageW failed: {e}"))?;
         }
     }
     Ok(())
@@ -1267,5 +2152,46 @@ mod tests {
         assert_eq!(std::mem::size_of::<RawNotifyIconData>(), 956);
         assert_eq!(std::mem::size_of::<ShellTrayMessage>(), 964);
         assert_eq!(std::mem::size_of::<WinNotifyIconIdentifier>(), 40);
+    }
+
+    #[test]
+    fn sign_extends_32bit_handles_and_never_downgrades_tray_version() {
+        assert_eq!(sign_extend_win32_handle(0x0012_3456), 0x0012_3456);
+        assert_eq!(sign_extend_win32_handle(0x8000_0010), -2_147_483_632_isize);
+        assert_eq!(merge_tray_icon_version(0, Some(4)), 4);
+        assert_eq!(merge_tray_icon_version(4, None), 4);
+        assert_eq!(merge_tray_icon_version(4, Some(0)), 4);
+        assert_eq!(merge_tray_icon_version(3, Some(4)), 4);
+        assert_eq!(OWN_TASKBAR_CREATED_GUARD_MS, 3_000);
+    }
+
+    #[test]
+    fn infers_v4_from_nif_showtip_and_tracks_active_icon_rect() {
+        assert_eq!(
+            infer_tray_icon_version(NIM_ADD, NIF_ICON | NIF_TIP | NIF_SHOWTIP, 0),
+            Some(4)
+        );
+        assert_eq!(
+            infer_tray_icon_version(NIM_MODIFY, NIF_TIP | NIF_SHOWTIP, 0),
+            Some(4)
+        );
+        assert_eq!(infer_tray_icon_version(NIM_ADD, NIF_ICON | NIF_TIP, 0), None);
+        assert_eq!(infer_tray_icon_version(NIM_SETVERSION, NOTIFY_ICON_DATA_FLAGS(0), 4), Some(4));
+        assert_eq!(infer_tray_icon_version(NIM_SETVERSION, NOTIFY_ICON_DATA_FLAGS(0), 0), Some(0));
+
+        assert_eq!(
+            tray_version_cache_key(r"C:\Users\demo\Telegram.exe", Some("ABC-123"), 5),
+            Some("telegram.exe|guid:abc-123".to_string())
+        );
+        assert_eq!(
+            tray_version_cache_key(r"C:\Apps\Wispr Flow\Wispr Flow.exe", None, 1),
+            Some("wispr flow.exe|uid:1".to_string())
+        );
+        assert_eq!(tray_version_cache_key("", None, 1), None);
+
+        set_active_tray_icon_rect(1400, 900, 1434, 934, None);
+        assert_eq!(current_active_tray_icon_rect(), Some((1400, 900, 1434, 934)));
+        clear_active_tray_icon_rect();
+        assert_eq!(current_active_tray_icon_rect(), None);
     }
 }

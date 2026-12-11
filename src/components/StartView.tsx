@@ -42,6 +42,7 @@ import {
   openAccessibilitySettings,
   openLocation,
   openScreenSnip,
+  openStartSettings,
   openTaskManager,
   pasteClipboardEntry,
   pasteClipboardItem,
@@ -53,17 +54,22 @@ import {
   reorderSpaces,
   restoreAllTrayApps,
   restoreTrayApp,
+  searchUserPaths,
   setAltTabSettings,
   setAppearanceSettings,
   setClipboardSettings,
+  setExplorerRestoreTabs,
   setHotkeySettings,
   setMacSettings,
   setOsdSettings,
   setSpaceWidgetLayout,
   setSpaceWidgets,
   setTaskbarWidgets,
+  showShellWindow,
   surfaceExitAck,
+  syncStartSurfaceMode,
   toggleStart,
+  unignoreMediaApp,
   updatePin,
   updateSpace,
   type AppWindowGroup,
@@ -104,6 +110,8 @@ import {
   buildPinFromSearchItem,
   buildSearchCorpus,
   isPrintableSearchTrigger,
+  isSpecialSearchPrefixQuery,
+  mergeIndexedFiles,
   rankSearchResults,
   resolveSearchLaunchPayload,
   resolveSearchSecondaryAction,
@@ -254,7 +262,7 @@ export const StartView: React.FC = () => {
   const isMac = platform === 'macos';
   const [accessibilityTrusted, setAccessibilityTrusted] = useState<boolean | null>(null);
   const [accessBannerDismissed, setAccessBannerDismissed] = useState(false);
-  const [appVersion, setAppVersion] = useState<string>('3.4.0');
+  const [appVersion, setAppVersion] = useState<string>('4.0.0');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateStatus, setUpdateStatus] = useState<
     'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'installing' | 'error'
@@ -266,6 +274,9 @@ export const StartView: React.FC = () => {
   const [groups, setGroups] = useState<AppWindowGroup[]>([]);
   const [apps, setApps] = useState<IndexedApp[]>([]);
   const [files, setFiles] = useState<IndexedFile[]>([]);
+  const [liveSearchFiles, setLiveSearchFiles] = useState<IndexedFile[]>([]);
+  const [liveSearchLoading, setLiveSearchLoading] = useState(false);
+  const liveSearchSeqRef = useRef(0);
   const [games, setGames] = useState<SteamGame[]>([]);
   const [audio, setAudio] = useState<AudioState | null>(null);
   const [media, setMedia] = useState<MediaState | null>(null);
@@ -296,11 +307,20 @@ export const StartView: React.FC = () => {
     if (isTauri() || typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('settings') === '1';
   });
+  const [settingsSection, setSettingsSection] = useState<string | null>(() => {
+    if (isTauri() || typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('section');
+  });
+  const [settingsSectionNonce, setSettingsSectionNonce] = useState<number>(0);
   const [styleStudioOrigin, setStyleStudioOrigin] = useState<string | null>(() => {
     if (isTauri() || typeof window === 'undefined') return null;
     const param = new URLSearchParams(window.location.search).get('studio');
     return param === '1' ? 'preview' : null;
   });
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
+  const styleStudioOriginRef = useRef(styleStudioOrigin);
+  styleStudioOriginRef.current = styleStudioOrigin;
   const styleStudioPresence = useAnimatedPresence(styleStudioOrigin !== null, 115);
   const styleStudioModalRef = useRef<HTMLDivElement | null>(null);
   const openStandaloneStyleStudioRef = useRef<(origin: string) => void>(() => {});
@@ -608,10 +628,26 @@ export const StartView: React.FC = () => {
       openStandaloneStyleStudioRef.current(origin);
       void consumePendingHandoff('start').catch(() => {});
     });
+    const unlistenSettingsSection = onEvent<PendingHandoff>('settings-section-open', (handoff) => {
+      if (!active) return;
+      if (handoff && handoff.kind === 'open_settings_section') {
+        setStyleStudioOrigin(null);
+        setSettingsSection(handoff.section);
+        setSettingsSectionNonce((n) => n + 1);
+        setSettingsOpen(true);
+        void consumePendingHandoff('start').catch(() => {});
+      }
+    });
     void consumePendingHandoff('start')
       .then((handoff) => {
-        if (active && handoff?.kind === 'open_style_studio') {
+        if (!active || !handoff) return;
+        if (handoff.kind === 'open_style_studio') {
           openStandaloneStyleStudioRef.current(handoff.origin);
+        } else if (handoff.kind === 'open_settings_section') {
+          setStyleStudioOrigin(null);
+          setSettingsSection(handoff.section);
+          setSettingsSectionNonce((n) => n + 1);
+          setSettingsOpen(true);
         }
       })
       .catch(() => {});
@@ -620,6 +656,7 @@ export const StartView: React.FC = () => {
       void unlistenTheme.then((u) => u());
       void unlistenRecovery.then((u) => u());
       void unlistenStudio.then((u) => u());
+      void unlistenSettingsSection.then((u) => u());
     };
   }, [applyIncomingTheme, surfaceThemeRecoveryOnce]);
 
@@ -628,8 +665,14 @@ export const StartView: React.FC = () => {
     let active = true;
     void consumePendingHandoff('start')
       .then((handoff) => {
-        if (active && handoff?.kind === 'open_style_studio') {
+        if (!active || !handoff) return;
+        if (handoff.kind === 'open_style_studio') {
           openStandaloneStyleStudioRef.current(handoff.origin);
+        } else if (handoff.kind === 'open_settings_section') {
+          setStyleStudioOrigin(null);
+          setSettingsSection(handoff.section);
+          setSettingsSectionNonce((n) => n + 1);
+          setSettingsOpen(true);
         }
       })
       .catch(() => {});
@@ -726,6 +769,7 @@ export const StartView: React.FC = () => {
     setManagingSpaceId(null);
     setWidgetBuilderOpen(false);
     setSettingsOpen(false);
+    setSettingsSection(null);
     setStyleStudioOrigin(null);
     setDrawerOpen(false);
     setTileCtx(null);
@@ -744,6 +788,12 @@ export const StartView: React.FC = () => {
     explorerSessionRef.current = null;
     setStyleStudioOrigin(origin);
   };
+
+  useEffect(() => {
+    if (!settingsOpen) {
+      setSettingsSection(null);
+    }
+  }, [settingsOpen]);
 
   useEffect(() => {
     if (styleStudioOrigin === null) return;
@@ -1217,6 +1267,7 @@ export const StartView: React.FC = () => {
         setEmptyCtx(null);
         setTileEdit(null);
         setStyleStudioOrigin(null);
+        setSettingsSection(null);
         setSettingsOpen(true);
       }),
     ];
@@ -1639,7 +1690,12 @@ export const StartView: React.FC = () => {
       setQuery('');
       setSearchCtx(null);
       setDrawerOpen(false);
+      if (settingsOpenRef.current || styleStudioOriginRef.current !== null) {
+        void syncStartSurfaceMode('spaces', null).catch(() => {});
+      }
       setSettingsOpen(false);
+      setSettingsSection(null);
+      setStyleStudioOrigin(null);
       setAddingSpace(false);
       setManagingSpaceId(null);
       setWidgetBuilderOpen(false);
@@ -1700,13 +1756,59 @@ export const StartView: React.FC = () => {
     [iconMap, groups, apps],
   );
 
+  // Debounced, race-safe live filesystem search (`search_user_paths`) for Start Command Palette
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!searchOpen || !isTauri() || trimmed.length < 2 || isSpecialSearchPrefixQuery(query)) {
+      liveSearchSeqRef.current += 1;
+      setLiveSearchFiles([]);
+      setLiveSearchLoading(false);
+      return;
+    }
+
+    const seq = ++liveSearchSeqRef.current;
+    setLiveSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      searchUserPaths(trimmed, 24)
+        .then((res) => {
+          if (liveSearchSeqRef.current !== seq || !mountedRef.current) return;
+          setLiveSearchFiles(Array.isArray(res) ? res : []);
+          setLiveSearchLoading(false);
+        })
+        .catch(() => {
+          if (liveSearchSeqRef.current !== seq || !mountedRef.current) return;
+          setLiveSearchFiles([]);
+          setLiveSearchLoading(false);
+        });
+    }, 90);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [searchOpen, query]);
+
+  const mergedSearchFiles = useMemo(
+    () => mergeIndexedFiles(files, liveSearchFiles),
+    [files, liveSearchFiles],
+  );
+
   // Lazy Command Palette corpus & ranking: 0% CPU when search is closed or Start is hidden!
   const searchCorpus = useMemo(
     () =>
       searchOpen
-        ? buildSearchCorpus({ config, apps, games, files, iconMap, groups, audio, clips, platform })
+        ? buildSearchCorpus({
+            config,
+            apps,
+            games,
+            files: mergedSearchFiles,
+            iconMap,
+            groups,
+            audio,
+            clips,
+            platform,
+          })
         : [],
-    [searchOpen, config, apps, games, files, iconMap, groups, audio, clips, platform],
+    [searchOpen, config, apps, games, mergedSearchFiles, iconMap, groups, audio, clips, platform],
   );
 
   const searchResults = useMemo<RankedSearchResult>(
@@ -1831,8 +1933,15 @@ export const StartView: React.FC = () => {
             .catch((err) => showToast(formatIpcError(err)));
           break;
         case 'open_settings':
+          if (isTauri()) {
+            void openStartSettings(false).catch(() => {});
+            break;
+          }
+          setStyleStudioOrigin(null);
+          setSettingsSection(null);
           setSettingsOpen(true);
           setDrawerOpen(false);
+          void syncStartSurfaceMode('settings', null).catch(() => {});
           break;
         case 'open_task_manager':
           openTaskManager(payload.args.section, payload.args.subsystem)
@@ -1848,20 +1957,14 @@ export const StartView: React.FC = () => {
             .catch((err) => showToast(formatIpcError(err)));
           break;
         case 'launch_item':
-          if (item.kind === 'folder' && !ctrlKey) {
-            if (isMac && item.target.trim().startsWith('/')) {
-              setWidgetBuilderOpen(false);
-              explorerSessionRef.current = null;
-              setActiveExplorerPath(item.target);
-              trackFrecency();
-              break;
-            }
-            if (!isMac && item.target.trim()) {
-              openLocation(item.target)
-                .then(trackFrecency)
-                .catch((err) => showToast(formatIpcError(err)));
-              break;
-            }
+          if (item.kind === 'folder' && !ctrlKey && item.target.trim()) {
+            openLocation(item.target)
+              .then(() => {
+                trackFrecency();
+                toggleStart(false).catch(() => {});
+              })
+              .catch((err) => showToast(formatIpcError(err)));
+            break;
           }
           ipc('launch_item', payload.args)
             .then(trackFrecency)
@@ -1901,8 +2004,15 @@ export const StartView: React.FC = () => {
           .catch((err) => showToast(formatIpcError(err)));
       } else if (action.type === 'launch') {
         if (action.target === 'cmd:settings') {
+          if (isTauri()) {
+            void openStartSettings(false).catch(() => {});
+            return;
+          }
+          setStyleStudioOrigin(null);
+          setSettingsSection(null);
           setSettingsOpen(true);
           setDrawerOpen(false);
+          void syncStartSurfaceMode('settings', null).catch(() => {});
           return;
         }
         ipc('launch_item', {
@@ -1990,15 +2100,13 @@ export const StartView: React.FC = () => {
 
   const handleOpenFolderDefault = useCallback(
     (path: string) => {
-      if (isMac) {
-        setWidgetBuilderOpen(false);
-        explorerSessionRef.current = null;
-        setActiveExplorerPath(path);
-        return;
-      }
-      openLocation(path).catch((err) => showToast(formatIpcError(err)));
+      openLocation(path)
+        .then(() => {
+          toggleStart(false).catch(() => {});
+        })
+        .catch((err) => showToast(formatIpcError(err)));
     },
-    [isMac, showToast],
+    [showToast],
   );
 
   const handleOpenFolderInStart = useCallback(
@@ -2098,7 +2206,7 @@ export const StartView: React.FC = () => {
         entries.push({
           kind: 'item',
           id: 'open-explorer',
-          label: 'Открыть в Проводнике Windows',
+          label: isMac ? 'Открыть в Finder' : 'Открыть в Проводнике Windows',
           icon: <ExternalWindowIcon className="ic14" />,
           onSelect: () => {
             fsOpenInExplorer(item.target).catch((err) => showToast(formatIpcError(err)));
@@ -2402,7 +2510,14 @@ export const StartView: React.FC = () => {
         icon: <SettingsGearIcon className="ic14" />,
         onSelect: () => {
           setEmptyCtx(null);
+          if (isTauri()) {
+            void openStartSettings(false).catch(() => {});
+            return;
+          }
+          setStyleStudioOrigin(null);
+          setSettingsSection(null);
           setSettingsOpen(true);
+          void syncStartSurfaceMode('settings', null).catch(() => {});
         },
       },
     ];
@@ -2709,8 +2824,11 @@ export const StartView: React.FC = () => {
           setDrawerOpen(false);
         } else if (styleStudioOrigin !== null) {
           setStyleStudioOrigin(null);
+          void syncStartSurfaceMode('spaces', null).catch(() => {});
         } else if (settingsOpen) {
           setSettingsOpen(false);
+          setSettingsSection(null);
+          void syncStartSurfaceMode('spaces', null).catch(() => {});
         } else if (activeHeaderWidgetId) {
           setActiveHeaderWidgetId(null);
         } else if (weatherOpen) {
@@ -3319,7 +3437,12 @@ export const StartView: React.FC = () => {
             setSearchTrigger('click');
             setSearchOpen(true);
             setDrawerOpen(false);
+            if (settingsOpen || styleStudioOrigin !== null) {
+              void syncStartSurfaceMode('spaces', null).catch(() => {});
+            }
             setSettingsOpen(false);
+            setSettingsSection(null);
+            setStyleStudioOrigin(null);
             setAddingSpace(false);
             setManagingSpaceId(null);
             setWidgetBuilderOpen(false);
@@ -3335,7 +3458,12 @@ export const StartView: React.FC = () => {
           onToggleEditMode={() => setEditMode((v) => !v)}
           onToggleDrawer={() => {
             setDrawerOpen((v) => !v);
+            if (settingsOpen || styleStudioOrigin !== null) {
+              void syncStartSurfaceMode('spaces', null).catch(() => {});
+            }
             setSettingsOpen(false);
+            setSettingsSection(null);
+            setStyleStudioOrigin(null);
             setSearchOpen(false);
             setAddingSpace(false);
             setManagingSpaceId(null);
@@ -3347,8 +3475,25 @@ export const StartView: React.FC = () => {
             setEmptyCtx(null);
             setTileEdit(null);
           }}
+          onOpenExplorer={
+            isMac
+              ? () => {
+                  void showShellWindow('explorer').catch((err) =>
+                    showToast(formatIpcError(err)),
+                  );
+                }
+              : undefined
+          }
           onToggleSettings={() => {
-            setSettingsOpen((v) => !v);
+            if (isTauri()) {
+              void openStartSettings(false).catch(() => {});
+              return;
+            }
+            const nextOpen = !settingsOpen;
+            setSettingsOpen(nextOpen);
+            if (!nextOpen) setSettingsSection(null);
+            setStyleStudioOrigin(null);
+            void syncStartSurfaceMode(nextOpen ? 'settings' : 'spaces', null).catch(() => {});
             setDrawerOpen(false);
             setSearchOpen(false);
             setAddingSpace(false);
@@ -3605,9 +3750,16 @@ export const StartView: React.FC = () => {
           }}
           open={settingsOpen}
           config={config}
+          onConfigChange={handleApplyConfig}
+          initialSection={settingsSection}
+          initialSectionNonce={settingsSectionNonce}
           themeProfile={themeProfile}
           onThemeProfileChange={applyIncomingTheme}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsSection(null);
+            void syncStartSurfaceMode('spaces', null).catch(() => {});
+          }}
           onSetBarMode={async (mode) => {
             const next = await ipc<TestBarConfig>('set_bar_mode', { mode });
             handleApplyConfig(next);
@@ -3623,6 +3775,21 @@ export const StartView: React.FC = () => {
           onSetHotkeys={async (patch) => {
             const next = await setHotkeySettings(patch);
             handleApplyConfig(next);
+          }}
+          onSetExplorerRestoreTabs={async (enabled) => {
+            await setExplorerRestoreTabs(enabled);
+            if (isTauri()) {
+              const fresh = await ipc<TestBarConfig>('get_config').catch(() => null);
+              if (fresh) handleApplyConfig(fresh);
+            }
+          }}
+          onUnignoreMediaApp={async (appId) => {
+            await unignoreMediaApp(appId);
+            if (isTauri()) {
+              const fresh = await ipc<TestBarConfig>('get_config').catch(() => null);
+              if (fresh) handleApplyConfig(fresh);
+            }
+            showToast('Источник медиа возвращён');
           }}
           onSetAltTabSettings={async (patch) => {
             const next = await setAltTabSettings(patch);
@@ -3673,6 +3840,8 @@ export const StartView: React.FC = () => {
           }}
           onOpenSpaceWidgets={(targetId) => {
             setSettingsOpen(false);
+            setSettingsSection(null);
+            void syncStartSurfaceMode('spaces', null).catch(() => {});
             if (spaceRef.current !== targetId) selectSpace(targetId);
             setActiveExplorerPath(null);
             explorerSessionRef.current = null;
@@ -3699,7 +3868,10 @@ export const StartView: React.FC = () => {
           <div
             className="ss-standalone-backdrop"
             data-phase={styleStudioPresence.phase}
-            onClick={() => setStyleStudioOrigin(null)}
+            onClick={() => {
+              setStyleStudioOrigin(null);
+              void syncStartSurfaceMode('spaces', null).catch(() => {});
+            }}
           >
             <div
               ref={styleStudioModalRef}
@@ -3717,7 +3889,10 @@ export const StartView: React.FC = () => {
                 platform={platform}
                 themeProfile={themeProfile}
                 onThemeProfileChange={applyIncomingTheme}
-                onClose={() => setStyleStudioOrigin(null)}
+                onClose={() => {
+                  setStyleStudioOrigin(null);
+                  void syncStartSurfaceMode('spaces', null).catch(() => {});
+                }}
               />
             </div>
           </div>
@@ -3728,6 +3903,7 @@ export const StartView: React.FC = () => {
           trigger={searchTrigger}
           query={query}
           results={searchResults}
+          loading={liveSearchLoading}
           selectedIdx={cmdIdx}
           inputRef={cmdInputRef}
           onQueryChange={(next) => {

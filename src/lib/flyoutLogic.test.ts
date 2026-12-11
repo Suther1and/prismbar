@@ -578,7 +578,7 @@ describe('Weather & Battery flyout logic, formatters, temperature range bars & i
       }),
     );
     expect(settingsHtml).toContain('Настройки');
-    expect(settingsHtml).toContain('Панель и мониторы');
+    expect(settingsHtml).toContain('Панель и Пуск');
   });
 
   it('enforces Wave 5B bar/flyout/settings contracts (weather default OFF, runAsAdmin, hidden batteries, native ctx suppression)', () => {
@@ -638,9 +638,9 @@ describe('Weather & Battery flyout logic, formatters, temperature range bars & i
     );
     expect(macSettingsHtml).toContain('Внешний вид');
     expect(macSettingsHtml).toContain('Меню «Пуск»');
-    expect(macSettingsHtml).toContain('Устройства');
+    expect(macSettingsHtml).toContain('Проводник');
     expect(macSettingsHtml).toContain('Система');
-    expect(macSettingsHtml).not.toContain('Нижняя панель');
+    expect(macSettingsHtml).not.toContain('Клавиши и оверлеи');
     expect(macSettingsHtml).not.toContain('Вернуть Windows');
   });
 

@@ -75,6 +75,43 @@ export const DEFAULT_TASK_MANAGER_SETTINGS: TaskManagerSettings = {
   sensorTier: 'tier2',
 };
 
+export const TM_SYSTEM_COLLAPSED_STORAGE_KEY = 'prismbar.tm.systemCollapsed';
+
+type MinimalStorage = Pick<Storage, 'getItem' | 'setItem'>;
+
+function resolveBrowserStorage(storage?: MinimalStorage | null): MinimalStorage | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function readPersistedSystemCollapsed(storage?: MinimalStorage | null): boolean {
+  const store = resolveBrowserStorage(storage);
+  if (!store) return false;
+  try {
+    return store.getItem(TM_SYSTEM_COLLAPSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writePersistedSystemCollapsed(
+  collapsed: boolean,
+  storage?: MinimalStorage | null,
+): void {
+  const store = resolveBrowserStorage(storage);
+  if (!store) return;
+  try {
+    store.setItem(TM_SYSTEM_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+  } catch {
+    // Ignore restricted/quota storage write failures
+  }
+}
+
 export function normalizeSensorTierMode(raw: string | null | undefined): SensorTierMode {
   switch ((raw ?? '').trim().toLowerCase()) {
     case 'tier1':
@@ -1614,6 +1651,29 @@ const GAME_HELPER_SUBSTRINGS = [
   'setup',
 ];
 
+const WINDOWS_SYSTEM_RELATIVE_PREFIXES = [
+  ':\\windows\\system32\\',
+  ':\\windows\\syswow64\\',
+  ':\\windows\\systemapps\\',
+  ':\\windows\\winsxs\\',
+  ':\\windows\\servicing\\',
+  ':\\windows\\immersivecontrolpanel\\',
+  ':\\programdata\\microsoft\\windows defender\\',
+] as const;
+
+/**
+ * Drive-letter agnostic Windows system executable path matcher (`C:\Windows\System32\...`,
+ * `D:\Windows\System32\...`, `E:\ProgramData\Microsoft\Windows Defender\...`, etc.).
+ */
+export function isWindowsSystemExePath(exePath: string | null | undefined): boolean {
+  const pathLow = (exePath ?? '').trim().replace(/\//g, '\\').toLowerCase();
+  if (pathLow.length < 4) return false;
+  const driveCode = pathLow.charCodeAt(0);
+  if (driveCode < 97 || driveCode > 122 || pathLow[1] !== ':') return false;
+  const withoutDrive = pathLow.slice(1);
+  return WINDOWS_SYSTEM_RELATIVE_PREFIXES.some((prefix) => withoutDrive.startsWith(prefix));
+}
+
 /**
  * Classifies a Windows process into 4 intuitive categories (`games`, `apps`, `background`, `system`)
  * using stable executable identity (path markers, known stems, shipping binaries) and Windows OS rules.
@@ -1629,16 +1689,7 @@ export function classifyProcessCategory(entry: ProcessEntry): ProcessCategory {
   if (SYSTEM_OS_SET.has(stem)) {
     return 'system';
   }
-  if (
-    pathLow &&
-    (pathLow.startsWith('c:\\windows\\system32\\') ||
-      pathLow.startsWith('c:\\windows\\syswow64\\') ||
-      pathLow.startsWith('c:\\windows\\systemapps\\') ||
-      pathLow.startsWith('c:\\windows\\winsxs\\') ||
-      pathLow.startsWith('c:\\windows\\servicing\\') ||
-      pathLow.startsWith('c:\\windows\\immersivecontrolpanel\\') ||
-      pathLow.startsWith('c:\\programdata\\microsoft\\windows defender\\'))
-  ) {
+  if (pathLow && isWindowsSystemExePath(pathLow)) {
     if (entry.hasVisibleWindow && USER_SYSTEM32_APPS.has(stem)) {
       return 'apps';
     }

@@ -255,12 +255,20 @@ describe('Ecosystem Theme Profile client & Architectural Obsidian typography', (
       app: { security: { csp: string } };
     };
 
-    // Strict AD-10 §4 local CSP with font-src 'self' and zero external web origins (only local prismql.localhost)
+    // Strict AD-10 §4 local CSP with font-src 'self' and zero external web origins (only local prismql.localhost + ipc.localhost)
     expect(tauriConf.app.security.csp).toContain("default-src 'self'");
     expect(tauriConf.app.security.csp).toContain("font-src 'self'");
+    const allowedCspHttpOrigins = new Set([
+      'http://prismql.localhost',
+      'http://ipc.localhost',
+      'https://ipc.localhost',
+    ]);
     const cspHttpOrigins = tauriConf.app.security.csp.match(/https?:\/\/[^\s;]+/gi) ?? [];
     for (const origin of cspHttpOrigins) {
-      expect(origin.toLowerCase()).toBe('http://prismql.localhost');
+      expect(
+        allowedCspHttpOrigins.has(origin.toLowerCase()),
+        `Unexpected CSP origin: ${origin}`,
+      ).toBe(true);
     }
 
     // Zero external URLs in fonts.css; all 3 Architectural Obsidian families declared locally

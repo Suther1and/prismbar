@@ -582,6 +582,276 @@ pub fn list_quick_roots() -> Vec<QuickRoot> {
     out
 }
 
+fn list_virtual_recent(
+    sort_by: Option<&str>,
+    sort_dir: Option<&str>,
+    show_hidden: bool,
+) -> DirectoryListing {
+    let home = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let roots = [
+        dirs::desktop_dir().or_else(|| home.as_ref().map(|h| h.join("Desktop"))),
+        dirs::download_dir().or_else(|| home.as_ref().map(|h| h.join("Downloads"))),
+        dirs::document_dir().or_else(|| home.as_ref().map(|h| h.join("Documents"))),
+    ];
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots.into_iter().flatten() {
+        let Ok(read_iter) = fs::read_dir(&root) else {
+            continue;
+        };
+        for item in read_iter.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            if !show_hidden && (is_hidden_posix_name(&name) || name == ".DS_Store") {
+                continue;
+            }
+            let path_buf = item.path();
+            let path_str = path_buf.to_string_lossy().to_string();
+            if !seen.insert(path_str.clone()) {
+                continue;
+            }
+            let meta_opt = fs::metadata(&path_buf)
+                .ok()
+                .or_else(|| fs::symlink_metadata(&path_buf).ok());
+            let fallback_is_dir = item.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            let built = build_file_entry(name, path_str, meta_opt.as_ref(), fallback_is_dir);
+            if !built.is_dir {
+                entries.push(built);
+            }
+        }
+    }
+    let eff_sort_by = sort_by.unwrap_or("date");
+    let eff_sort_dir = sort_dir.unwrap_or("desc");
+    sort_entries(&mut entries, Some(eff_sort_by), Some(eff_sort_dir));
+    entries.truncate(120);
+    let total_count = entries.len();
+    DirectoryListing {
+        current_path: "explorer://recent".to_string(),
+        parent_path: None,
+        breadcrumbs: vec![BreadcrumbPart {
+            name: "Недавние".to_string(),
+            path: "explorer://recent".to_string(),
+        }],
+        entries,
+        total_count,
+        drives: list_drives(),
+        quick_roots: list_quick_roots(),
+    }
+}
+
+fn list_virtual_trash(
+    sort_by: Option<&str>,
+    sort_dir: Option<&str>,
+    show_hidden: bool,
+) -> DirectoryListing {
+    let home = dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    let mut entries = Vec::new();
+    if let Some(trash_dir) = home.map(|h| h.join(".Trash")) {
+        if let Ok(read_iter) = fs::read_dir(&trash_dir) {
+            for item in read_iter.flatten() {
+                let name = item.file_name().to_string_lossy().to_string();
+                if name.is_empty() || name == "." || name == ".." {
+                    continue;
+                }
+                if !show_hidden && name == ".DS_Store" {
+                    continue;
+                }
+                let path_buf = item.path();
+                let path_str = path_buf.to_string_lossy().to_string();
+                let meta_opt = fs::symlink_metadata(&path_buf).ok();
+                let fallback_is_dir = item.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                entries.push(build_file_entry(
+                    name,
+                    path_str,
+                    meta_opt.as_ref(),
+                    fallback_is_dir,
+                ));
+            }
+        }
+    }
+    sort_entries(&mut entries, sort_by, sort_dir);
+    let total_count = entries.len();
+    DirectoryListing {
+        current_path: "explorer://trash".to_string(),
+        parent_path: None,
+        breadcrumbs: vec![BreadcrumbPart {
+            name: "Корзина".to_string(),
+            path: "explorer://trash".to_string(),
+        }],
+        entries,
+        total_count,
+        drives: list_drives(),
+        quick_roots: list_quick_roots(),
+    }
+}
+
+fn list_virtual_network(
+    sort_by: Option<&str>,
+    sort_dir: Option<&str>,
+    show_hidden: bool,
+) -> DirectoryListing {
+    let mut entries = Vec::new();
+    if let Ok(read_iter) = fs::read_dir("/Volumes") {
+        for item in read_iter.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            if !show_hidden && (is_hidden_posix_name(&name) || name == ".DS_Store") {
+                continue;
+            }
+            let path_buf = item.path();
+            // Skip symlink pointing to root volume `/` so `/Volumes` shows mounted/network volumes cleanly.
+            if let Ok(target) = fs::read_link(&path_buf) {
+                if target == Path::new("/") {
+                    continue;
+                }
+            }
+            let path_str = path_buf.to_string_lossy().to_string();
+            let meta_opt = fs::metadata(&path_buf)
+                .ok()
+                .or_else(|| fs::symlink_metadata(&path_buf).ok());
+            entries.push(build_file_entry(name, path_str, meta_opt.as_ref(), true));
+        }
+    }
+    sort_entries(&mut entries, sort_by, sort_dir);
+    let total_count = entries.len();
+    DirectoryListing {
+        current_path: "explorer://network".to_string(),
+        parent_path: None,
+        breadcrumbs: vec![BreadcrumbPart {
+            name: "Сеть".to_string(),
+            path: "explorer://network".to_string(),
+        }],
+        entries,
+        total_count,
+        drives: list_drives(),
+        quick_roots: list_quick_roots(),
+    }
+}
+
+/// Lists entries for an explicit set of tagged POSIX paths, returning a virtual `DirectoryListing`.
+pub fn list_entries_by_paths(
+    paths: Vec<String>,
+    sort_by: &str,
+    sort_dir: &str,
+    tag_label: &str,
+    show_hidden: bool,
+) -> DirectoryListing {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in paths {
+        let Ok(norm) = normalize_posix_path(&raw) else {
+            continue;
+        };
+        if !seen.insert(norm.clone()) {
+            continue;
+        }
+        let p = Path::new(&norm);
+        if !p.exists() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| norm.clone());
+        if !show_hidden && is_hidden_posix_name(&name) {
+            continue;
+        }
+        let meta_opt = fs::metadata(p).ok().or_else(|| fs::symlink_metadata(p).ok());
+        let fallback_is_dir = meta_opt.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        entries.push(build_file_entry(
+            name,
+            norm,
+            meta_opt.as_ref(),
+            fallback_is_dir,
+        ));
+    }
+    sort_entries(&mut entries, Some(sort_by), Some(sort_dir));
+    let total_count = entries.len();
+    let label = if tag_label.trim().is_empty() {
+        "Тег".to_string()
+    } else {
+        tag_label.trim().to_string()
+    };
+    DirectoryListing {
+        current_path: format!("tag:{}", label.to_lowercase()),
+        parent_path: None,
+        breadcrumbs: vec![BreadcrumbPart {
+            name: label,
+            path: "tag:active".to_string(),
+        }],
+        entries,
+        total_count,
+        drives: list_drives(),
+        quick_roots: list_quick_roots(),
+    }
+}
+
+/// Resolves an `open_location` request into `(directory_path, optional_select_file_path)` for
+/// Obsidian Explorer on macOS. Preserves virtual `explorer://` / `tag:` URIs as-is, and maps
+/// regular files to their parent folder with `select_file` pointing to the file.
+pub fn resolve_open_location_target(
+    raw_path: &str,
+    select_file: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        let home = dirs::home_dir()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        return Ok((home.to_string_lossy().to_string(), None));
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("explorer://") || low.starts_with("tag:") {
+        return Ok((trimmed.to_string(), None));
+    }
+
+    let norm = normalize_posix_path(trimmed)?;
+    let explicit_sel = select_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|sel| {
+            let p = Path::new(sel);
+            if p.is_absolute() || sel.starts_with('~') {
+                normalize_posix_path(sel).ok()
+            } else {
+                let joined = Path::new(&norm).join(p);
+                normalize_posix_path(&joined.to_string_lossy()).ok()
+            }
+        });
+
+    let p = Path::new(&norm);
+    if p.exists() && (!p.is_dir() || is_app_bundle_name(&norm)) {
+        let parent = compute_posix_parent_path(&norm).unwrap_or_else(|| "/".to_string());
+        return Ok((parent, Some(norm)));
+    }
+    Ok((norm, explicit_sel))
+}
+
+/// Opens an external `http://` or `https://` URL using macOS `/usr/bin/open`.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Поддерживаются только http:// и https:// ссылки".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Некорректные символы в URL".to_string());
+    }
+    let status = Command::new("/usr/bin/open")
+        .arg(trimmed)
+        .status()
+        .map_err(|e| format!("Не удалось открыть ссылку: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Не удалось открыть ссылку в браузере".to_string())
+    }
+}
+
 /// Lists a directory on macOS, hiding dotfiles and `.DS_Store` unless `show_hidden` is true.
 pub fn list_directory(
     path: &str,
@@ -589,6 +859,15 @@ pub fn list_directory(
     sort_dir: Option<&str>,
     show_hidden: bool,
 ) -> Result<DirectoryListing, String> {
+    let trimmed_low = path.trim().to_ascii_lowercase();
+    let trimmed_virt = trimmed_low.trim_end_matches('/');
+    match trimmed_virt {
+        "explorer://recent" => return Ok(list_virtual_recent(sort_by, sort_dir, show_hidden)),
+        "explorer://trash" => return Ok(list_virtual_trash(sort_by, sort_dir, show_hidden)),
+        "explorer://network" => return Ok(list_virtual_network(sort_by, sort_dir, show_hidden)),
+        _ => {}
+    }
+
     let current_path = normalize_posix_path(path)?;
     let dir_path = Path::new(&current_path);
     if !dir_path.exists() {

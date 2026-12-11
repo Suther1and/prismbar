@@ -553,4 +553,24 @@ describe('Story 2.3 — SSR rendering & anti-slop invariants for modals and prog
     expect(delHtml).toContain('Отмена');
     expect(delHtml).not.toMatch(emojiRe);
   });
+
+  it('handles POSIX/macOS drag-drop move vs cross-volume copy and descendant checks', () => {
+    expect(resolveDropMode(['/Users/pavel/Downloads/doc.pdf'], '/Users/pavel/Desktop', false, false)).toBe(
+      'move',
+    );
+    expect(resolveDropMode(['/Users/pavel/Downloads/doc.pdf'], '/Users/pavel/Desktop', true, false)).toBe(
+      'copy',
+    );
+    expect(resolveDropMode(['/Users/pavel/Downloads/doc.pdf'], '/Volumes/External/Docs', false, false)).toBe(
+      'copy',
+    );
+    expect(
+      resolveDropMode(['/Volumes/External/A/doc.pdf'], '/Volumes/External/B', false, false),
+    ).toBe('move');
+    expect(isSameOrDescendantPath('/Users/pavel/Projects', '/Users/pavel/Projects/prismbar')).toBe(
+      true,
+    );
+    expect(isSameOrDescendantPath('/Users/pavel/Projects', '/Users/pavel/Projects2')).toBe(false);
+    expect(isSameOrDescendantPath('/', '/Users/pavel')).toBe(true);
+  });
 });

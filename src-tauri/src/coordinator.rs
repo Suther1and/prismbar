@@ -6,6 +6,11 @@ use std::sync::Mutex;
 /// before the same trigger can re-open the surface (prevents double-toggle).
 pub const REOPEN_DEBOUNCE_MS: u64 = 180;
 
+/// Grace window in milliseconds after an outside click or focus-loss dismisses Start
+/// during which clicking the matching chrome toggle (Settings gear, Style Studio, etc.)
+/// suppresses re-open instead of flashing back open (`#91`).
+pub const SURFACE_TOGGLE_DISMISS_GRACE_MS: u64 = 450;
+
 /// Grace window in milliseconds immediately after opening Start during which
 /// transient WebView2/Win-key `Focused(false)` jitter does not dismiss Start.
 pub const START_OPEN_FOCUS_GRACE_MS: u64 = 200;
@@ -48,7 +53,7 @@ pub const DESKTOP_WINDOW_MIN_HEIGHT_LOGICAL: f64 = 520.0;
 pub const BORDERLESS_RESIZE_EDGE_PX: i32 = 6;
 pub const BORDERLESS_RESIZE_CORNER_PX: i32 = 10;
 
-/// Canonical 9 pre-warmed WebView2 window labels (`AD-9` §1).
+/// Canonical 10 pre-warmed WebView2 window labels (`AD-9` §1 + standalone `settings`).
 pub const SHELL_WINDOW_LABELS: &[&str] = &[
     "taskbar",
     "taskbar-secondary",
@@ -56,11 +61,14 @@ pub const SHELL_WINDOW_LABELS: &[&str] = &[
     "flyout",
     "explorer",
     "task_manager",
+    "settings",
     "alttab",
     "osd",
     "clipboard",
 ];
-pub const DESKTOP_WINDOW_LABELS: &[&str] = &["explorer", "task_manager"];
+pub const DESKTOP_WINDOW_LABELS: &[&str] = &["explorer", "task_manager", "settings"];
+pub const SCREENSHOT_EDITOR_LABEL: &str = "screenshot_editor";
+pub const SETTINGS_WINDOW_LABEL: &str = "settings";
 pub const SECONDARY_EXPLORER_WINDOW_LABELS: &[&str] = &[
     "explorer-2",
     "explorer-3",
@@ -83,7 +91,10 @@ pub fn is_secondary_explorer_window_label(label: &str) -> bool {
 
 pub fn is_desktop_window_label(label: &str) -> bool {
     let trimmed = label.trim();
-    DESKTOP_WINDOW_LABELS.contains(&trimmed) || SECONDARY_EXPLORER_WINDOW_LABELS.contains(&trimmed)
+    DESKTOP_WINDOW_LABELS.contains(&trimmed)
+        || SECONDARY_EXPLORER_WINDOW_LABELS.contains(&trimmed)
+        || trimmed == SCREENSHOT_EDITOR_LABEL
+        || trimmed == SETTINGS_WINDOW_LABEL
 }
 
 pub fn is_overlay_window_label(label: &str) -> bool {
@@ -880,7 +891,7 @@ fn is_shell_desktop_class(class_name: &str) -> bool {
 /// System/IME/GPU/utility transparent overlay window classes that must never trigger fullscreen
 /// suppression on their own and must never occlude an underlying fullscreen/borderless game in
 /// Z-order scans.
-fn is_known_overlay_window_class(class_name: &str) -> bool {
+pub fn is_known_overlay_window_class(class_name: &str) -> bool {
     matches!(
         class_name,
         "Shell_InputSwitchTopLevelWindow"
@@ -901,6 +912,10 @@ fn is_known_overlay_window_class(class_name: &str) -> bool {
             | "RTSS"
             | "GDI+ Hook Window Class"
             | "TestBarDCompBackdrop"
+            | "PrismBar.SnapOverlay"
+            | "PrismBar.ShotOverlay"
+            | "PrismBar.ShotChip"
+            | "PrismBar.ToolsMsg"
     )
 }
 
@@ -1245,6 +1260,14 @@ pub enum PendingHandoff {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subsystem: Option<String>,
     },
+    OpenScreenshot {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    OpenScreenshotsGallery,
+    OpenSettingsSection {
+        section: String,
+    },
 }
 
 /// Source of a global hotkey trigger for deduplication between Medium-IL hook and Elevated Helper relay (`AD-11` §3).
@@ -1369,11 +1392,83 @@ impl Default for ManagedWindowRecord {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StartSurfaceMode {
+    #[default]
+    Spaces,
+    Settings {
+        section: Option<String>,
+    },
+    StyleStudio {
+        origin: String,
+    },
+}
+
+impl StartSurfaceMode {
+    pub fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Spaces => "spaces",
+            Self::Settings { .. } => "settings",
+            Self::StyleStudio { .. } => "style_studio",
+        }
+    }
+
+    pub fn settings_section(&self) -> Option<String> {
+        match self {
+            Self::Settings { section } => section.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn matches_toggle_target(&self, target: &Self) -> bool {
+        match (self, target) {
+            (Self::Spaces, Self::Spaces) => true,
+            (Self::StyleStudio { .. }, Self::StyleStudio { .. }) => true,
+            (Self::Settings { .. }, Self::Settings { section: None }) => true,
+            (Self::Settings { section: cur }, Self::Settings { section: Some(want) }) => {
+                match cur {
+                    None => true,
+                    Some(c) => c.eq_ignore_ascii_case(want),
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartSurfaceToggleOutcome {
+    Opened,
+    SwitchedInPlace,
+    Closed,
+    SuppressedRecentDismiss,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSurfaceStateDto {
+    pub open: bool,
+    pub mode: String,
+    pub settings_section: Option<String>,
+}
+
+impl Default for StartSurfaceStateDto {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: "spaces".to_string(),
+            settings_section: None,
+        }
+    }
+}
+
 /// Pure, Win32-independent state machine managing visibility, focus-loss debounce, fullscreen suppression,
 /// managed multi-window lifecycle/idle-suspension, and monotonic animation generations.
 #[derive(Debug, Default)]
 pub struct WindowCoordinator {
     start_open: bool,
+    start_surface_mode: StartSurfaceMode,
+    last_dismissed_start_surface: Option<(StartSurfaceMode, u64)>,
     active_flyout: Option<FlyoutKind>,
     fullscreen_suppressed: bool,
     primary_fullscreen: bool,
@@ -1472,10 +1567,50 @@ impl WindowCoordinator {
 
     pub fn remove_dynamic_shell_window(&mut self, label: &str) {
         let norm = label.trim();
-        if is_secondary_explorer_window_label(norm) {
+        if is_secondary_explorer_window_label(norm)
+            || norm == SCREENSHOT_EDITOR_LABEL
+            || norm == SETTINGS_WINDOW_LABEL
+        {
             self.managed_windows.remove(norm);
             self.pending_handoffs.remove(norm);
         }
+    }
+
+    /// Applies externally snapped physical pixel bounds `(left, top, right, bottom)` to an own
+    /// PrismBar desktop window (`explorer*`, `task_manager`, `screenshot_editor`) without adding
+    /// `WS_THICKFRAME` (`AD-1`/`AD-9`). Clears maximized state and updates `restore_rect`.
+    pub fn apply_external_bounds(
+        &mut self,
+        label: &str,
+        rect: (i32, i32, i32, i32),
+    ) -> Result<PixelRect, String> {
+        let norm = label.trim();
+        if !is_desktop_window_label(norm) {
+            return Err(format!(
+                "Внешняя привязка границ поддерживается только для десктопных окон PrismBar (получено: '{label}')"
+            ));
+        }
+        let px = PixelRect::new(rect.0, rect.1, rect.2, rect.3);
+        if px.width() <= 0 || px.height() <= 0 {
+            return Err(format!(
+                "Некорректные внешние границы окна ({},{},{},{}): ширина и высота должны быть > 0",
+                rect.0, rect.1, rect.2, rect.3
+            ));
+        }
+        let entry = self
+            .managed_windows
+            .entry(norm.to_string())
+            .or_default();
+        entry.maximized = false;
+        entry.restore_rect = Some(px);
+        Ok(px)
+    }
+
+    /// Returns `true` when taskbar/start topmost re-assertion is permitted (skipped while a native
+    /// DirectComposition overlay session such as Window Snap or Screenshots is visible).
+    pub fn should_reassert_topmost_surfaces(&self) -> bool {
+        !crate::native_input::NATIVE_OVERLAY_SESSION_ACTIVE
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn any_explorer_window_visible(&self) -> bool {
@@ -1597,6 +1732,7 @@ impl WindowCoordinator {
         DESKTOP_WINDOW_LABELS
             .iter()
             .chain(SECONDARY_EXPLORER_WINDOW_LABELS.iter())
+            .chain(std::iter::once(&SCREENSHOT_EDITOR_LABEL))
             .copied()
             .filter(|lbl| self.is_window_visible(lbl))
             .collect()
@@ -1714,6 +1850,32 @@ impl WindowCoordinator {
 
     pub fn start_target_monitor(&self) -> Option<&str> {
         self.start_target_monitor.as_deref()
+    }
+
+    pub fn start_surface_state(&self) -> StartSurfaceStateDto {
+        if self.start_open {
+            StartSurfaceStateDto {
+                open: true,
+                mode: self.start_surface_mode.mode_str().to_string(),
+                settings_section: self.start_surface_mode.settings_section(),
+            }
+        } else {
+            StartSurfaceStateDto::default()
+        }
+    }
+
+    /// Synchronizes the active Start surface mode from explicit user-driven transitions inside
+    /// `StartView` (clicking `StartHeader` gear, closing Settings/Style Studio back to Spaces).
+    /// Returns `true` if the externally observable `StartSurfaceStateDto` changed.
+    pub fn sync_start_surface_mode(&mut self, mode: StartSurfaceMode) -> bool {
+        if !self.start_open {
+            return false;
+        }
+        if self.start_surface_mode == mode {
+            return false;
+        }
+        self.start_surface_mode = mode;
+        true
     }
 
     pub fn windows_update_targets(&self) -> Vec<&'static str> {
@@ -1865,6 +2027,7 @@ impl WindowCoordinator {
     fn close_start(&mut self, actions: &mut CoordinatorActions) {
         if self.start_open {
             self.start_open = false;
+            self.start_surface_mode = StartSurfaceMode::Spaces;
             self.last_start_opened_ms = None;
             let gen = self.next_start_gen();
             actions.start_visible = Some(false);
@@ -2005,6 +2168,8 @@ impl WindowCoordinator {
             }
 
             self.start_open = true;
+            self.start_surface_mode = StartSurfaceMode::Spaces;
+            self.last_dismissed_start_surface = None;
             self.last_start_opened_ms = Some(now_ms);
             self.start_target_monitor = monitor;
             let gen = self.next_start_gen();
@@ -2020,6 +2185,61 @@ impl WindowCoordinator {
         actions
     }
 
+    /// Unified honest toggle/switch entrypoint for Start sub-surfaces (Settings, specific
+    /// Settings sections, Style Studio) across taskbar pins and desktop chrome buttons (`#91`).
+    ///
+    /// - If Start is open in the matching mode and `toggle == true`: closes Start (`Closed`).
+    /// - If Start was just dismissed by outside click or focus-loss within
+    ///   `SURFACE_TOGGLE_DISMISS_GRACE_MS` (450ms) from the matching mode and `toggle == true`:
+    ///   suppresses reopen (`SuppressedRecentDismiss`) -> zero blink/flash!
+    /// - If Start is open in a different mode/section (or `toggle == false`): switches mode in
+    ///   place (`SwitchedInPlace`).
+    /// - Otherwise opens Start in `target_mode` (`Opened`).
+    pub fn request_toggle_start_surface(
+        &mut self,
+        target_mode: StartSurfaceMode,
+        toggle: bool,
+        now_ms: u64,
+    ) -> (CoordinatorActions, StartSurfaceToggleOutcome) {
+        if self.start_open && toggle && self.start_surface_mode.matches_toggle_target(&target_mode) {
+            let actions = self.request_toggle_start(Some(false), now_ms);
+            self.last_dismissed_start_surface = None;
+            return (actions, StartSurfaceToggleOutcome::Closed);
+        }
+
+        if !self.start_open && toggle {
+            let recently_dismissed_same = self
+                .last_dismissed_start_surface
+                .as_ref()
+                .is_some_and(|(dismissed_mode, dismissed_at)| {
+                    now_ms >= *dismissed_at
+                        && now_ms.saturating_sub(*dismissed_at) < SURFACE_TOGGLE_DISMISS_GRACE_MS
+                        && dismissed_mode.matches_toggle_target(&target_mode)
+                });
+            if recently_dismissed_same {
+                self.last_dismissed_start_surface = None;
+                return (
+                    CoordinatorActions::default(),
+                    StartSurfaceToggleOutcome::SuppressedRecentDismiss,
+                );
+            }
+        }
+
+        if self.start_open {
+            self.start_surface_mode = target_mode;
+            self.last_dismissed_start_surface = None;
+            return (
+                CoordinatorActions::default(),
+                StartSurfaceToggleOutcome::SwitchedInPlace,
+            );
+        }
+
+        let actions = self.request_toggle_start(Some(true), now_ms);
+        self.start_surface_mode = target_mode;
+        self.last_dismissed_start_surface = None;
+        (actions, StartSurfaceToggleOutcome::Opened)
+    }
+
     pub fn request_open_flyout(&mut self, kind: FlyoutKind, now_ms: u64) -> CoordinatorActions {
         self.request_open_flyout_on_monitor(kind, None, now_ms)
     }
@@ -2029,6 +2249,27 @@ impl WindowCoordinator {
         kind: FlyoutKind,
         monitor: Option<&str>,
         now_ms: u64,
+    ) -> CoordinatorActions {
+        self.flyout_request(kind, monitor, now_ms, false)
+    }
+
+    /// Shows `kind` even if it is already up or was just dismissed: used when the request names
+    /// what to show, so it must not behave like a second click on the opening button.
+    pub fn request_show_flyout_on_monitor(
+        &mut self,
+        kind: FlyoutKind,
+        monitor: Option<&str>,
+        now_ms: u64,
+    ) -> CoordinatorActions {
+        self.flyout_request(kind, monitor, now_ms, true)
+    }
+
+    fn flyout_request(
+        &mut self,
+        kind: FlyoutKind,
+        monitor: Option<&str>,
+        now_ms: u64,
+        explicit: bool,
     ) -> CoordinatorActions {
         let (monitor_suppressed, monitor_fullscreen_overlay) = if monitor == Some("secondary") {
             (
@@ -2057,12 +2298,13 @@ impl WindowCoordinator {
                 return actions;
             }
         } else {
-            if self.active_flyout == Some(kind) && kind.toggles_on_reclick() {
+            if !explicit && self.active_flyout == Some(kind) && kind.toggles_on_reclick() {
                 let _ = self.close_flyout(&mut actions);
                 self.reconcile_fullscreen_overlay_after_close(&mut actions);
                 return actions;
             }
-            if self.active_flyout.map_or(true, |a| a.is_non_activating())
+            if !explicit
+                && self.active_flyout.map_or(true, |a| a.is_non_activating())
                 && self.is_debounced(TriggerId::Flyout(kind), now_ms)
             {
                 self.reconcile_fullscreen_overlay_after_close(&mut actions);
@@ -2131,6 +2373,7 @@ impl WindowCoordinator {
             }
         }
         let mut actions = CoordinatorActions::default();
+        self.last_dismissed_start_surface = Some((self.start_surface_mode.clone(), now_ms));
         self.close_start(&mut actions);
         self.last_dismissed_ms.insert(TriggerId::Start, now_ms);
         if !focus_moved_to_shell {
@@ -2197,6 +2440,7 @@ impl WindowCoordinator {
 
         let mut actions = CoordinatorActions::default();
         if self.start_open && !self.is_modal_picker_active() {
+            self.last_dismissed_start_surface = Some((self.start_surface_mode.clone(), now_ms));
             self.close_start(&mut actions);
             self.last_dismissed_ms.insert(TriggerId::Start, now_ms);
         }
@@ -2849,6 +3093,24 @@ mod tests {
     }
 
     #[test]
+    fn naming_what_to_show_never_toggles_or_debounces_the_flyout() {
+        let mut coord = WindowCoordinator::new();
+        let _ = coord.request_open_flyout(FlyoutKind::Tray, 500);
+
+        // The `^` window is up: one icon's menu replaces its content instead of closing it.
+        let again = coord.request_show_flyout_on_monitor(FlyoutKind::Tray, None, 600);
+        assert_eq!(again.flyout_visible, Some(true));
+        assert!(again.emit_flyout_show);
+        assert_eq!(coord.active_flyout(), Some(FlyoutKind::Tray));
+
+        // Just dismissed: the debounce that swallows a plain re-click does not apply either.
+        let _ = coord.request_open_flyout(FlyoutKind::Tray, 700);
+        assert_eq!(coord.active_flyout(), None);
+        let shown = coord.request_show_flyout_on_monitor(FlyoutKind::Tray, None, 710);
+        assert_eq!(shown.flyout_visible, Some(true));
+    }
+
+    #[test]
     fn preview_non_activating_and_preempted_by_click_flyout() {
         let mut coord = WindowCoordinator::new();
 
@@ -3225,7 +3487,7 @@ mod tests {
         let windows = conf["app"]["windows"]
             .as_array()
             .expect("app.windows must be an array");
-        assert_eq!(windows.len(), 9, "expected exactly 9 pre-warmed PrismBar 2.0 windows (AD-9 §1)");
+        assert_eq!(windows.len(), 10, "expected exactly 10 pre-warmed PrismBar 2.0 windows (AD-9 §1 + settings)");
 
         for expected_label in SHELL_WINDOW_LABELS {
             let win = windows
@@ -3239,7 +3501,8 @@ mod tests {
             assert_eq!(win["visible"].as_bool(), Some(false), "{expected_label} must start pre-warmed visible: false");
 
             if is_desktop_window_label(expected_label) {
-                assert_eq!(win["dragDropEnabled"].as_bool(), Some(true), "{expected_label} desktop window must enable dragDropEnabled");
+                let expected_dnd = *expected_label != SETTINGS_WINDOW_LABEL;
+                assert_eq!(win["dragDropEnabled"].as_bool(), Some(expected_dnd), "{expected_label} desktop window dragDropEnabled mismatch");
                 assert_eq!(win["alwaysOnTop"].as_bool(), Some(false), "{expected_label} desktop window must default alwaysOnTop: false");
                 assert_eq!(win["skipTaskbar"].as_bool(), Some(false), "{expected_label} desktop window must have skipTaskbar: false");
             } else {
@@ -3265,7 +3528,7 @@ mod tests {
 
         assert_eq!(
             conf["app"]["security"]["csp"].as_str(),
-            Some("default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'")
+            Some("default-src 'self'; font-src 'self'; img-src 'self' data: http://prismql.localhost prismql:; media-src 'self' http://prismql.localhost prismql:; connect-src 'self' http://prismql.localhost prismql: http://ipc.localhost https://ipc.localhost ipc:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'")
         );
 
         // Verify capabilities/default.json grants all 7 required permissions across all 9 labels (AD-9 §1)
@@ -5659,5 +5922,145 @@ mod tests {
         c.last_dismissed_ms
             .insert(TriggerId::Flyout(FlyoutKind::Preview), 3000);
         assert!(!c.was_non_preview_modal_dismissed_within(3050, 500));
+    }
+
+    #[test]
+    fn native_tools_seams_overlay_classes_handoffs_and_external_bounds() {
+        for cls in [
+            "PrismBar.SnapOverlay",
+            "PrismBar.ShotOverlay",
+            "PrismBar.ShotChip",
+            "PrismBar.ToolsMsg",
+        ] {
+            assert!(
+                is_known_overlay_window_class(cls),
+                "native overlay class {cls} must be excluded from fullscreen suppression"
+            );
+        }
+
+        assert!(is_desktop_window_label(SCREENSHOT_EDITOR_LABEL));
+        assert!(is_managed_shell_window_label(SCREENSHOT_EDITOR_LABEL));
+
+        let mut c = WindowCoordinator::new();
+        let ws = c
+            .show_shell_window(SCREENSHOT_EDITOR_LABEL)
+            .expect("screenshot_editor show");
+        assert!(ws.visible);
+        assert!(!ws.always_on_top);
+        assert!(c.visible_desktop_window_labels().contains(&SCREENSHOT_EDITOR_LABEL));
+
+        c.queue_pending_handoff(
+            SCREENSHOT_EDITOR_LABEL,
+            PendingHandoff::OpenScreenshot {
+                session_id: "shot-42".to_string(),
+            },
+        );
+        assert_eq!(
+            c.consume_pending_handoff(SCREENSHOT_EDITOR_LABEL),
+            Some(PendingHandoff::OpenScreenshot {
+                session_id: "shot-42".to_string(),
+            })
+        );
+
+        let snapped = c
+            .apply_external_bounds("explorer", (100, 80, 1280, 840))
+            .expect("external bounds apply");
+        assert_eq!(snapped, PixelRect::new(100, 80, 1280, 840));
+        assert_eq!(c.shell_window_restore_rect("explorer"), Some(snapped));
+        assert!(c.apply_external_bounds("explorer", (500, 500, 500, 900)).is_err());
+        assert!(c.apply_external_bounds("alttab", (0, 0, 800, 600)).is_err());
+
+        c.remove_dynamic_shell_window(SCREENSHOT_EDITOR_LABEL);
+        assert!(!c.is_window_visible(SCREENSHOT_EDITOR_LABEL));
+    }
+
+    #[test]
+    fn start_surface_toggle_eliminates_outside_click_blink_and_switches_modes_honestly() {
+        let mut c = WindowCoordinator::new();
+        let shot_settings = StartSurfaceMode::Settings {
+            section: Some("tools/screenshots".to_string()),
+        };
+        let snap_settings = StartSurfaceMode::Settings {
+            section: Some("tools/window-snap".to_string()),
+        };
+        let general_settings = StartSurfaceMode::Settings { section: None };
+        let style_explorer = StartSurfaceMode::StyleStudio {
+            origin: "explorer".to_string(),
+        };
+        let style_tm = StartSurfaceMode::StyleStudio {
+            origin: "task_manager".to_string(),
+        };
+
+        // 1. Open Screenshot Editor settings -> Opened, state reflects exact section.
+        let (act, outcome) = c.request_toggle_start_surface(shot_settings.clone(), true, 1_000);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::Opened);
+        assert_eq!(act.start_visible, Some(true));
+        assert_eq!(
+            c.start_surface_state(),
+            StartSurfaceStateDto {
+                open: true,
+                mode: "settings".to_string(),
+                settings_section: Some("tools/screenshots".to_string()),
+            }
+        );
+
+        // 2. User clicks Screenshot Editor gear while Start is open:
+        //    WM_LBUTTONDOWN fires outside shell rects -> dismisses Start at t=2_000!
+        let shell_rects = [PixelRect::new(0, 1000, 1920, 1080)];
+        let dismissed = c.on_global_mouse_down(900, 120, &shell_rects, 2_000);
+        assert_eq!(dismissed.start_visible, Some(false));
+        assert!(!c.is_start_open());
+        assert_eq!(c.start_surface_state(), StartSurfaceStateDto::default());
+
+        // 3. WM_LBUTTONUP -> React onClick arrives 280ms later (< 450ms grace!):
+        //    MUST suppress reopen instead of flashing Start back open!
+        let (act, outcome) = c.request_toggle_start_surface(shot_settings.clone(), true, 2_280);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::SuppressedRecentDismiss);
+        assert_eq!(act, CoordinatorActions::default());
+        assert!(!c.is_start_open());
+
+        // 4. Subsequent intentional click opens cleanly!
+        let (act, outcome) = c.request_toggle_start_surface(shot_settings.clone(), true, 2_500);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::Opened);
+        assert_eq!(act.start_visible, Some(true));
+
+        // 5. Clicking a DIFFERENT settings section switches in-place without closing!
+        let (act, outcome) = c.request_toggle_start_surface(snap_settings.clone(), true, 3_000);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::SwitchedInPlace);
+        assert_eq!(act, CoordinatorActions::default());
+        assert_eq!(
+            c.start_surface_state().settings_section.as_deref(),
+            Some("tools/window-snap")
+        );
+
+        // 6. Clicking general Settings pin while ANY Settings section is open toggles it OFF!
+        let (act, outcome) = c.request_toggle_start_surface(general_settings.clone(), true, 3_500);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::Closed);
+        assert_eq!(act.start_visible, Some(false));
+        assert!(!c.is_start_open());
+
+        // 7. Explicit non-toggling open (`toggle = false`, e.g., Bar RMB menu) NEVER suppresses
+        //    even 50ms after a focus-loss dismiss!
+        let (_, _) = c.request_toggle_start_surface(general_settings.clone(), true, 4_000);
+        let _ = c.on_start_focus_lost(4_500);
+        let (act, outcome) = c.request_toggle_start_surface(general_settings.clone(), false, 4_550);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::Opened);
+        assert_eq!(act.start_visible, Some(true));
+
+        // 8. Style Studio across different origins matches for toggle-off!
+        let (_, outcome) = c.request_toggle_start_surface(style_explorer.clone(), true, 5_000);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::SwitchedInPlace);
+        assert_eq!(c.start_surface_state().mode, "style_studio");
+        let (act, outcome) = c.request_toggle_start_surface(style_tm, true, 5_200);
+        assert_eq!(outcome, StartSurfaceToggleOutcome::Closed);
+        assert_eq!(act.start_visible, Some(false));
+
+        // 9. sync_start_surface_mode tracks user-driven in-Start transitions cleanly.
+        let _ = c.request_toggle_start(Some(true), 6_000);
+        assert!(c.sync_start_surface_mode(StartSurfaceMode::Settings { section: None }));
+        assert_eq!(c.start_surface_state().mode, "settings");
+        assert!(!c.sync_start_surface_mode(StartSurfaceMode::Settings { section: None }));
+        assert!(c.sync_start_surface_mode(StartSurfaceMode::Spaces));
+        assert_eq!(c.start_surface_state().mode, "spaces");
     }
 }

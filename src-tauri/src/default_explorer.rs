@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{
     implement, IUnknown, IUnknownImpl, BSTR, GUID, HRESULT, Interface, PCWSTR, PWSTR, VARIANT,
@@ -46,7 +46,7 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    CreateEventW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
     SetEvent, WaitForMultipleObjects, WaitForSingleObject, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -54,13 +54,14 @@ use windows::Win32::System::Variant::InitVariantFromBuffer;
 use windows::Win32::UI::Controls::{LPFNSVADDPROPSHEETPAGE, TBBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IFolderView, IPersistFolder2, IShellBrowser, IShellBrowser_Impl, IShellItem, IShellView,
-    IShellView_Impl, IShellWindows, IWebBrowser, IWebBrowserApp, IWebBrowserApp_Impl,
+    FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellBrowser_Impl, IShellItem,
+    IShellView, IShellView_Impl, IShellWindows, IWebBrowser, IWebBrowserApp, IWebBrowserApp_Impl,
     IWebBrowser_Impl, SHChangeNotify, SHCreateItemFromIDList, SHCreateItemFromParsingName,
-    SHGetDesktopFolder, SHGetIDListFromObject, ShellWindows, FOLDERSETTINGS, ILCombine,
-    ILFindLastID, ILGetSize, ILIsEqual, ILIsParent, SBSP_ABSOLUTE, SBSP_SAMEBROWSER,
-    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING,
-    SVSI_EDIT, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SWC_BROWSER, _SVGIO,
+    SHGetDesktopFolder, SHGetIDListFromObject, SHGetKnownFolderIDList, SHGetKnownFolderPath,
+    SHParseDisplayName, ShellWindows, FOLDERSETTINGS, ILCombine, ILFindLastID, ILGetSize,
+    ILIsEqual, ILIsParent, KNOWN_FOLDER_FLAG, SBSP_ABSOLUTE, SBSP_SAMEBROWSER, SHCNE_ASSOCCHANGED,
+    SHCNF_IDLIST, SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING, SVSI_EDIT,
+    SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, SWC_BROWSER, _SVGIO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -490,6 +491,7 @@ fn delete_hkcu_key_if_empty(subkey: &str) {
     }
 }
 
+#[cfg(test)]
 fn backup_hkcu_shell_default(backup_root: &str, slot: &str, shell_subkey: &str) {
     let backup_subkey = format!("{backup_root}\\{slot}");
     let prev = read_hkcu_default_string(shell_subkey);
@@ -520,16 +522,18 @@ fn restore_or_remove_hkcu_shell_default(
     }
     let current = read_hkcu_default_string(shell_subkey);
     let mut changed = false;
-    if current
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("open"))
-    {
+    let prismbar_owns_current = current.is_none()
+        || current
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("open"));
+    if prismbar_owns_current {
         if let Some(prev) = read_hkcu_string_value(&backup_subkey, Some("prev_default")) {
             let _ = write_hkcu_string_value(shell_subkey, None, &prev);
-        } else {
+            changed = true;
+        } else if current.is_some() {
             delete_hkcu_value(shell_subkey, None);
+            changed = true;
         }
-        changed = true;
     }
     delete_hkcu_value(&backup_subkey, Some("owned"));
     delete_hkcu_value(&backup_subkey, Some("prev_default"));
@@ -538,13 +542,53 @@ fn restore_or_remove_hkcu_shell_default(
     changed
 }
 
+/// Ensures `HKCU\Software\Classes\Folder\shell` has NO `(Default)` value (returning
+/// `HKCR\Folder\shell (Default)` to stock Windows `(value not set)` so T3 Code's handler check
+/// classifies `Folder` as `'stock'` and passes the exact full file path, while `open\command` &
+/// `explore\command` still intercept all folder opens & `SHOpenFolderAndSelectItems`!).
+/// - Cleans up PrismBar's own legacy `"open"` `(Default)` value (and retires any empty backup).
+/// - Backs up any foreign third-party `(Default)` verb before deleting it so unregister restores it.
+fn clear_and_backup_hkcu_shell_default(backup_root: &str, slot: &str, shell_subkey: &str) {
+    let backup_subkey = format!("{backup_root}\\{slot}");
+    let current = read_hkcu_default_string(shell_subkey);
+    let owned = read_hkcu_string_value(&backup_subkey, Some("owned")).is_some();
+
+    match current.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            // Already `(value not set)`: keep any backed-up foreign verb for unregister, drop empty slot.
+            if owned && read_hkcu_string_value(&backup_subkey, Some("prev_default")).is_none() {
+                delete_hkcu_value(&backup_subkey, Some("owned"));
+                delete_hkcu_key_if_empty(&backup_subkey);
+                delete_hkcu_key_if_empty(backup_root);
+            }
+        }
+        Some(val) if val.eq_ignore_ascii_case("open") => {
+            // Legacy PrismBar `"open"` default: remove `(Default)` value; keep `prev_default` if one was saved.
+            delete_hkcu_value(shell_subkey, None);
+            if owned && read_hkcu_string_value(&backup_subkey, Some("prev_default")).is_none() {
+                delete_hkcu_value(&backup_subkey, Some("owned"));
+                delete_hkcu_key_if_empty(&backup_subkey);
+                delete_hkcu_key_if_empty(backup_root);
+            }
+        }
+        Some(foreign) => {
+            // Foreign third-party default verb: snapshot it cleanly, then delete `(Default)`.
+            let _ = write_hkcu_string_value(&backup_subkey, Some("owned"), "1");
+            let _ = write_hkcu_string_value(&backup_subkey, Some("prev_default"), foreign);
+            delete_hkcu_value(shell_subkey, None);
+        }
+    }
+}
+
 /// Registers Obsidian Explorer as the per-user (`HKCU\Software\Classes`) default folder handler
-/// using the `files-community/Files` zero-DLL-injection shell registration (`Folder\shell` default
-/// verb `"open"`, `Folder\shell\open`, `Folder\shell\explore`, and `CLSID\{52205fd8-...}`).
-/// Keeps `Folder\shell (default) = "open"` so `SHOpenFolderAndSelectItems` (Chrome, Zen, Telegram)
-/// dispatches directly to PrismBar without spawning `explorer.exe /factory`, while intentionally
-/// leaving `Directory\shell` default verb untouched (`"none"`) so T3 Code skips PowerShell and
-/// passes exact `/select,"<file>"` targets to PrismBar's instant child-process `/select` catcher.
+/// using the `files-community/Files` zero-DLL-injection shell registration (`Folder\shell\open`,
+/// `Folder\shell\explore`, and `CLSID\{52205fd8-...}`).
+/// Intentionally leaves BOTH `Folder\shell (Default)` and `Directory\shell (Default)` unset
+/// (`(value not set)` / stock Windows `"none"`): Windows 11 resolves `Folder`'s default verb to
+/// `open` (routing straight to our `Folder\shell\open\command` with empty `DelegateExecute`),
+/// while apps like T3 Code classify both `Folder` and `Directory` as `'stock'` and pass exact
+/// full file paths via `SHOpenFolderAndSelectItems` / `showItemInFolder` instead of stripping
+/// filenames to parent directories.
 pub fn register_default_file_manager() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Не удалось определить путь к prismbar.exe: {e}"))?;
@@ -562,14 +606,19 @@ pub fn register_default_file_manager() -> Result<(), String> {
     delete_hkcu_key_if_empty(r"Software\Classes\Directory\shell");
     delete_hkcu_key_if_empty(r"Software\Classes\Directory");
 
-    backup_hkcu_shell_default(HKCU_BACKUP_ROOT, "folder_shell_default", HKCU_FOLDER_SHELL);
+    // Ensure `HKCU\Software\Classes\Folder\shell` has NO `(Default)` value (removing our legacy
+    // `"open"` override and backing up/removing any foreign default verb).
+    clear_and_backup_hkcu_shell_default(
+        HKCU_BACKUP_ROOT,
+        "folder_shell_default",
+        HKCU_FOLDER_SHELL,
+    );
     backup_hkcu_command_if_foreign(HKCU_BACKUP_ROOT, "folder_open", HKCU_FOLDER_OPEN_CMD);
     backup_hkcu_command_if_foreign(HKCU_BACKUP_ROOT, "folder_explore", HKCU_FOLDER_EXPLORE_CMD);
     backup_hkcu_command_if_foreign(HKCU_BACKUP_ROOT, "wine_clsid", HKCU_WINE_CLSID_CMD);
 
     if let Err(err) = write_hkcu_command_key(HKCU_FOLDER_OPEN_CMD, &open_cmd)
         .and_then(|()| write_hkcu_command_key(HKCU_FOLDER_EXPLORE_CMD, &open_cmd))
-        .and_then(|()| write_hkcu_string_value(HKCU_FOLDER_SHELL, None, "open"))
         .and_then(|()| write_hkcu_command_key(HKCU_WINE_CLSID_CMD, &new_win_cmd))
     {
         unregister_default_file_manager();
@@ -1179,13 +1228,10 @@ unsafe fn try_browse_existing_control_panel_window(folder_path: &str) -> bool {
 
 struct OpenInFolderShared {
     hwnd: AtomicIsize,
-    folder_pidl: Mutex<usize>, // owns PIDLIST_ABSOLUTE freed on Drop
+    folder_pidl: Mutex<usize>, // owns primary PIDLIST_ABSOLUTE freed on Drop
     selected_items: Mutex<Vec<String>>,
     shell_windows: Mutex<Option<IShellWindows>>,
-    pending_cookie: AtomicU32,
-    window_cookie: AtomicU32,
-    is_pending_registered: AtomicBool,
-    is_registered: AtomicBool,
+    window_cookies: Mutex<Vec<i32>>,
 }
 
 impl Drop for OpenInFolderShared {
@@ -1203,6 +1249,80 @@ impl Drop for OpenInFolderShared {
     }
 }
 
+/// Collects all distinct Win32 namespace PIDL aliases for `normalized_folder`, deduplicated via
+/// `ILIsEqual`:
+/// 1. `SHGetDesktopFolder().ParseDisplayName` (`MyComputer` PIDL — Electron/Chrome)
+/// 2. `SHParseDisplayName` (Known-Folder PIDL — Desktop/Downloads/Documents/UserProfile & subfolders)
+/// 3. `SHGetKnownFolderIDList(FOLDERID_Desktop)` when `normalized_folder` matches Desktop
+///
+/// Caller owns every returned `*mut ITEMIDLIST` and must free each with `CoTaskMemFree`.
+unsafe fn collect_distinct_folder_pidl_aliases(normalized_folder: &str) -> Vec<*mut ITEMIDLIST> {
+    let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(3);
+    let mut push_unique = |cand: *mut ITEMIDLIST| {
+        if cand.is_null() {
+            return;
+        }
+        if ILGetSize(Some(cand as *const ITEMIDLIST)) == 0 {
+            CoTaskMemFree(Some(cand as *const c_void));
+            return;
+        }
+        let dup = pidls
+            .iter()
+            .any(|&existing| ILIsEqual(existing as *const _, cand as *const _).as_bool());
+        if dup {
+            CoTaskMemFree(Some(cand as *const c_void));
+        } else {
+            pidls.push(cand);
+        }
+    };
+
+    let path_w = wide(normalized_folder);
+
+    // (a) IShellFolder::ParseDisplayName on Desktop folder
+    if let Ok(desktop) = SHGetDesktopFolder() {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if desktop
+            .ParseDisplayName(
+                HWND::default(),
+                None,
+                PCWSTR(path_w.as_ptr()),
+                None,
+                &mut pidl,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+        {
+            push_unique(pidl);
+        }
+    }
+
+    // (b) SHParseDisplayName (Known-Folder namespace alias)
+    {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(path_w.as_ptr()), None, &mut pidl, 0, None).is_ok() {
+            push_unique(pidl);
+        }
+    }
+
+    // (c) FOLDERID_Desktop root PIDL when normalized_folder matches the user's Desktop path
+    if let Ok(desk_pwstr) = SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), HANDLE::default()) {
+        let desk_matches = desk_pwstr
+            .to_string()
+            .ok()
+            .is_some_and(|s| normalize_folder_for_pidl(&s).eq_ignore_ascii_case(normalized_folder));
+        CoTaskMemFree(Some(desk_pwstr.0 as *const c_void));
+        if desk_matches {
+            if let Ok(desk_pidl) =
+                SHGetKnownFolderIDList(&FOLDERID_Desktop, 0, HANDLE::default())
+            {
+                push_unique(desk_pidl);
+            }
+        }
+    }
+
+    pidls
+}
+
 impl OpenInFolderShared {
     fn new() -> Self {
         let sw = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok() };
@@ -1211,10 +1331,7 @@ impl OpenInFolderShared {
             folder_pidl: Mutex::new(0),
             selected_items: Mutex::new(Vec::new()),
             shell_windows: Mutex::new(sw),
-            pending_cookie: AtomicU32::new(0),
-            window_cookie: AtomicU32::new(0),
-            is_pending_registered: AtomicBool::new(false),
-            is_registered: AtomicBool::new(false),
+            window_cookies: Mutex::new(Vec::new()),
         }
     }
 
@@ -1249,93 +1366,92 @@ impl OpenInFolderShared {
     }
 
     fn revoke_shell_window(&self) {
+        let cookies = self
+            .window_cookies
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        if cookies.is_empty() {
+            return;
+        }
         let sw_opt = self.shell_windows.lock().ok().and_then(|g| g.clone());
         let Some(sw) = sw_opt else {
             return;
         };
-        let win_cookie = self.window_cookie.load(Ordering::Acquire) as i32;
-        let pend_cookie = self.pending_cookie.load(Ordering::Acquire) as i32;
-        if self.is_registered.swap(false, Ordering::AcqRel) {
+        for cookie in cookies {
             unsafe {
-                let _ = sw.Revoke(win_cookie);
-            }
-        }
-        if self.is_pending_registered.swap(false, Ordering::AcqRel) && pend_cookie != win_cookie {
-            unsafe {
-                let _ = sw.Revoke(pend_cookie);
+                let _ = sw.Revoke(cookie);
             }
         }
     }
 
     unsafe fn register_for_folder(&self, folder_path: &str, dispatch: &IDispatch) -> bool {
-        let Ok(desktop) = SHGetDesktopFolder() else {
-            return false;
-        };
         let normalized_folder = normalize_folder_for_pidl(folder_path);
-        let path_w = wide(&normalized_folder);
-        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        if desktop
-            .ParseDisplayName(
-                HWND::default(),
-                None,
-                PCWSTR(path_w.as_ptr()),
-                None,
-                &mut pidl,
-                std::ptr::null_mut(),
-            )
-            .is_err()
-            || pidl.is_null()
-        {
+        let pidls = collect_distinct_folder_pidl_aliases(&normalized_folder);
+        if pidls.is_empty() {
             return false;
         }
+
+        // Own the first PIDL in `folder_pidl` for `IShellView::SelectItem` relative child combination,
+        // and serialize every distinct alias PIDL into a `VARIANT` SAFEARRAY before freeing extras.
+        let primary_pidl = pidls[0];
+        let mut variants: Vec<VARIANT> = Vec::with_capacity(pidls.len());
+        for &p in &pidls {
+            let sz = ILGetSize(Some(p as *const ITEMIDLIST));
+            if sz > 0 {
+                if let Ok(v) = InitVariantFromBuffer(p as *const c_void, sz) {
+                    variants.push(v);
+                }
+            }
+        }
+        for &extra in pidls.iter().skip(1) {
+            CoTaskMemFree(Some(extra as *const c_void));
+        }
+
         if let Ok(mut slot) = self.folder_pidl.lock() {
             if *slot != 0 {
                 CoTaskMemFree(Some(*slot as *const c_void));
             }
-            *slot = pidl as usize;
+            *slot = primary_pidl as usize;
         } else {
-            CoTaskMemFree(Some(pidl as *const c_void));
+            CoTaskMemFree(Some(primary_pidl as *const c_void));
             return false;
         }
 
-        let pidl_size = ILGetSize(Some(pidl as *const ITEMIDLIST));
-        if pidl_size == 0 {
+        if variants.is_empty() {
             return false;
         }
-        let Ok(pidl_var) = InitVariantFromBuffer(pidl as *const c_void, pidl_size) else {
-            return false;
-        };
         let sw_opt = self.shell_windows.lock().ok().and_then(|g| g.clone());
         let Some(sw) = sw_opt else {
             return false;
         };
 
-        let empty = VARIANT::default();
-        let tid = GetCurrentThreadId() as i32;
-        if let Ok(pending_cookie) = sw.RegisterPending(tid, &pidl_var, &empty, SWC_BROWSER) {
-            self.pending_cookie
-                .store(pending_cookie as u32, Ordering::Release);
-            self.is_pending_registered.store(true, Ordering::Release);
-        } else {
-            return false;
-        }
+        // Revoke any stale cookies from an earlier registration before registering fresh aliases.
+        self.revoke_shell_window();
 
         let hwnd_i32 = self.hwnd().0 as isize as i32;
-        if let Ok(win_cookie) = sw.Register(dispatch, hwnd_i32, SWC_BROWSER) {
-            self.window_cookie
-                .store(win_cookie as u32, Ordering::Release);
-            self.is_registered.store(true, Ordering::Release);
-            let _ = sw.OnNavigate(win_cookie, &pidl_var);
-            // Revoke the pending cookie immediately once the live registered window is navigated
-            // so `IShellWindows::FindWindowSW(..., SWFO_INCLUDEPENDING)` never stalls on `E_PENDING`.
-            let pend = self.pending_cookie.load(Ordering::Acquire) as i32;
-            if self.is_pending_registered.swap(false, Ordering::AcqRel) && pend != win_cookie {
-                let _ = sw.Revoke(pend);
+        let mut cookies: Vec<i32> = Vec::with_capacity(variants.len());
+        for pidl_var in &variants {
+            if let Ok(cookie) = sw.Register(dispatch, hwnd_i32, SWC_BROWSER) {
+                let _ = sw.OnNavigate(cookie, pidl_var);
+                cookies.push(cookie);
             }
-            true
-        } else {
-            false
         }
+        if cookies.is_empty() {
+            return false;
+        }
+        if let Ok(mut guard) = self.window_cookies.lock() {
+            *guard = cookies;
+        }
+
+        // Emit ONE post-navigation `DISPID_WINDOWREGISTERED (200)` pulse AFTER all `OnNavigate`
+        // calls finish (with zero racy `RegisterPending` cookies!) so any `shell32!OpenFolderWindow`
+        // that woke during the first `Register` immediately re-runs `FindWindowSW` and hits `S_OK`.
+        if let Ok(pulse_cookie) = sw.Register(dispatch, hwnd_i32, SWC_BROWSER) {
+            let _ = sw.Revoke(pulse_cookie);
+        }
+        true
     }
 }
 
@@ -2357,6 +2473,76 @@ mod tests {
         delete_hkcu_key_if_empty(&format!(r"{base}\target"));
         delete_hkcu_key_if_empty(&backup);
         delete_hkcu_key_if_empty(&base);
+    }
+
+    #[test]
+    fn clear_and_backup_folder_shell_default_leaves_unset_and_restores_foreign() {
+        let pid = unsafe { GetCurrentProcessId() };
+        let base = format!(r"Software\PrismBar\TestFolderShellClear_{pid}");
+        let shell_key = format!(r"{base}\Folder\shell");
+        let backup = format!(r"{base}\backup");
+
+        // Case 1: Legacy PrismBar `"open"` default is cleared to `(value not set)`.
+        write_hkcu_string_value(&shell_key, None, "open").expect("seed legacy open");
+        clear_and_backup_hkcu_shell_default(&backup, "folder_shell_default", &shell_key);
+        assert_eq!(read_hkcu_default_string(&shell_key), None);
+
+        // Case 2: Foreign third-party default verb is backed up and cleared to `(value not set)`,
+        // then cleanly restored on unregister even though current `(Default)` is unset!
+        write_hkcu_string_value(&shell_key, None, "ThirdPartyOpen").expect("seed foreign verb");
+        clear_and_backup_hkcu_shell_default(&backup, "folder_shell_default", &shell_key);
+        assert_eq!(read_hkcu_default_string(&shell_key), None);
+        assert!(restore_or_remove_hkcu_shell_default(
+            &backup,
+            "folder_shell_default",
+            &shell_key
+        ));
+        assert_eq!(
+            read_hkcu_default_string(&shell_key).as_deref(),
+            Some("ThirdPartyOpen")
+        );
+
+        // Cleanup isolated test keys
+        delete_hkcu_value(&shell_key, None);
+        delete_hkcu_key_if_empty(&shell_key);
+        delete_hkcu_key_if_empty(&format!(r"{base}\Folder"));
+        delete_hkcu_key_if_empty(&backup);
+        delete_hkcu_key_if_empty(&base);
+    }
+
+    #[test]
+    fn collect_distinct_folder_pidl_aliases_deduplicates_and_includes_desktop_aliases() {
+        let _com = crate::windows_tracker::ComGuard::init_sta();
+        let desk_path = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), HANDLE::default())
+                .ok()
+                .map(|pw| {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const c_void));
+                    normalize_folder_for_pidl(&s)
+                })
+        };
+        if let Some(desktop) = desk_path.filter(|s| !s.is_empty()) {
+            let pidls = unsafe { collect_distinct_folder_pidl_aliases(&desktop) };
+            assert!(
+                !pidls.is_empty(),
+                "Desktop must resolve at least one PIDL alias"
+            );
+            // Every returned PIDL must be strictly pairwise non-equal under ILIsEqual.
+            for i in 0..pidls.len() {
+                for j in (i + 1)..pidls.len() {
+                    let eq = unsafe {
+                        ILIsEqual(pidls[i] as *const _, pidls[j] as *const _).as_bool()
+                    };
+                    assert!(!eq, "duplicate PIDL alias at indices {i} and {j}");
+                }
+            }
+            for p in pidls {
+                unsafe {
+                    CoTaskMemFree(Some(p as *const c_void));
+                }
+            }
+        }
     }
 }
 

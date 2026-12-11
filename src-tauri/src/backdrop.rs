@@ -51,10 +51,13 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmIsCompositionEnabled, DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMNCRP_DISABLED,
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_HOSTBACKDROPBRUSH,
-    DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmIsCompositionEnabled,
+    DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
+    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_USE_HOSTBACKDROPBRUSH,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWM_BB_ENABLE, DWM_BLURBEHIND,
 };
+use windows::Win32::Graphics::Gdi::HRGN;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::System::Com::{CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -70,11 +73,12 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PeekMessageW,
-    PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    UnregisterClassW, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_NOREMOVE, PM_REMOVE,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DWMCOMPOSITIONCHANGED, WM_QUIT, WM_TIMER, WNDCLASSEXW,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, GWL_EXSTYLE, GWL_STYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_NOREMOVE, PM_REMOVE, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    WM_APP, WM_DWMCOMPOSITIONCHANGED, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -132,13 +136,95 @@ pub fn is_backdrop_excluded_label(label: &str) -> bool {
         .any(|excluded| excluded.eq_ignore_ascii_case(norm))
 }
 
-/// Returns the default Win32 Z-order band (`WS_EX_TOPMOST`) for a surface underlay (`AD-9` §3):
-/// desktop windows (`explorer`, `task_manager`) start non-topmost and switch dynamically only when
-/// Always-on-Top is toggled, while shell/overlay surfaces (`taskbar`, `start`, `flyout`, `osd`,
-/// `clipboard`) reside in the topmost band.
-pub fn default_backdrop_topmost_for_label(label: &str) -> bool {
+/// Returns `true` when `label` is a draggable desktop window whose DComp `DesktopWindowTarget`
+/// is attached directly onto its own `owner_hwnd` (`isTopmost = false`, underneath WebView2)
+/// instead of a separate underlay HWND — guaranteeing 0-frame drag synchronization by DWM.
+pub fn is_owner_hosted_backdrop_label(label: &str) -> bool {
     let trimmed = label.trim();
-    !matches!(trimmed, "explorer" | "task_manager") && !trimmed.starts_with("explorer-")
+    matches!(
+        trimmed,
+        "explorer" | "task_manager" | "screenshot_editor" | "settings"
+    ) || trimmed.starts_with("explorer-")
+}
+
+/// Returns the default Win32 Z-order band (`WS_EX_TOPMOST`) for a surface underlay (`AD-9` §3):
+/// desktop windows (`explorer`, `task_manager`, `settings`, `screenshot_editor`) start non-topmost
+/// and switch dynamically only when Always-on-Top is toggled, while shell/overlay surfaces
+/// (`taskbar`, `start`, `flyout`, `osd`, `clipboard`) reside in the topmost band.
+pub fn default_backdrop_topmost_for_label(label: &str) -> bool {
+    !is_owner_hosted_backdrop_label(label)
+}
+
+/// Published visible-card geometry (`insets` + `corner_radius_px`) for a PrismBar WebView2 window,
+/// shared lock-freely with `screenshotter::winlist` so single-click window capture excludes
+/// transparent shadow gutters (e.g. 24px around `start`) and matches exact rounded corners.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrismSurfaceShape {
+    pub insets: BackdropInsets,
+    pub corner_radius_px: f32,
+}
+
+#[derive(Default)]
+struct PrismSurfaceShapeRegistry {
+    by_hwnd: HashMap<isize, PrismSurfaceShape>,
+    label_to_hwnd: HashMap<String, isize>,
+}
+
+static PRISM_SURFACE_SHAPES: OnceLock<Mutex<PrismSurfaceShapeRegistry>> = OnceLock::new();
+
+fn prism_shape_registry() -> &'static Mutex<PrismSurfaceShapeRegistry> {
+    PRISM_SURFACE_SHAPES.get_or_init(|| Mutex::new(PrismSurfaceShapeRegistry::default()))
+}
+
+fn record_prism_surface_shape(label: &str, owner_hwnd: isize, insets: BackdropInsets, radius_px: f32) {
+    if owner_hwnd == 0 {
+        return;
+    }
+    let clean_r = sanitize_corner_radius(radius_px);
+    if let Ok(mut reg) = prism_shape_registry().lock() {
+        if let Some(old_hwnd) = reg.label_to_hwnd.insert(label.to_string(), owner_hwnd) {
+            if old_hwnd != owner_hwnd {
+                reg.by_hwnd.remove(&old_hwnd);
+            }
+        }
+        reg.by_hwnd.insert(
+            owner_hwnd,
+            PrismSurfaceShape {
+                insets,
+                corner_radius_px: clean_r,
+            },
+        );
+    }
+}
+
+fn update_prism_surface_shape_radius(label: &str, radius_px: f32) {
+    let clean_r = sanitize_corner_radius(radius_px);
+    if let Ok(mut reg) = prism_shape_registry().lock() {
+        if let Some(&hwnd) = reg.label_to_hwnd.get(label) {
+            if let Some(shape) = reg.by_hwnd.get_mut(&hwnd) {
+                shape.corner_radius_px = clean_r;
+            }
+        }
+    }
+}
+
+fn remove_prism_surface_shape(label: &str) {
+    if let Ok(mut reg) = prism_shape_registry().lock() {
+        if let Some(hwnd) = reg.label_to_hwnd.remove(label) {
+            reg.by_hwnd.remove(&hwnd);
+        }
+    }
+}
+
+/// Returns the latest published `(insets, corner_radius_px)` for any PrismBar window HWND.
+pub fn prism_surface_shape_for_hwnd(hwnd: isize) -> Option<PrismSurfaceShape> {
+    if hwnd == 0 {
+        return None;
+    }
+    prism_shape_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.by_hwnd.get(&hwnd).copied())
 }
 
 /// Upper bound on cached D2D1 effect brush entries so live opacity slider drags never leak COM factories.
@@ -767,6 +853,12 @@ enum BackdropCmd {
         owner_hwnd: isize,
         topmost: bool,
     },
+    SetTopmostSync {
+        label: String,
+        owner_hwnd: isize,
+        topmost: bool,
+        reply: mpsc::SyncSender<()>,
+    },
     SyncZOrder {
         label: String,
         owner_hwnd: isize,
@@ -859,6 +951,10 @@ struct SavedSurfaceSpec {
 struct SurfaceState {
     hwnd: HWND,
     owner_hwnd: isize,
+    /// `true` when `target` is attached directly to `owner_hwnd` (`isTopmost = false`, underneath
+    /// child WebView2) rather than a separate underlay HWND. Never `ShowWindow(SW_HIDE)` or
+    /// `DestroyWindow` `self.hwnd` when `hosted_on_owner == true`!
+    hosted_on_owner: bool,
     outer_rect: PixelRect,
     insets: BackdropInsets,
     corner_radius_px: f32,
@@ -1000,6 +1096,9 @@ impl StaEngine {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(backdrop_wnd_proc),
             hInstance: hinst.into(),
+            // The underlay is hit-testable wherever the window above it is clipped away (rounded
+            // corners). A class without a cursor shows the busy spinner there.
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             lpszClassName: PCWSTR(class_name_wide.as_ptr()),
             ..Default::default()
         };
@@ -1190,8 +1289,10 @@ impl StaEngine {
         } else {
             for surface in self.surfaces.values_mut() {
                 cancel_pending_hide(surface);
-                unsafe {
-                    let _ = ShowWindow(surface.hwnd, SW_HIDE);
+                if !surface.hosted_on_owner {
+                    unsafe {
+                        let _ = ShowWindow(surface.hwnd, SW_HIDE);
+                    }
                 }
                 surface.underlay_shown = false;
                 surface.brush_attached = false;
@@ -1272,6 +1373,7 @@ impl StaEngine {
                         continue;
                     }
                     let Ok(mut surface) = self.create_surface(
+                        &label,
                         spec.owner_hwnd,
                         spec.outer_rect,
                         spec.insets,
@@ -1317,7 +1419,7 @@ impl StaEngine {
                     cancel_pending_hide(surface);
                     if surface.underlay_shown
                         || surface.brush_attached
-                        || is_hwnd_visible(surface.hwnd)
+                        || is_surface_underlay_hwnd_visible(surface)
                     {
                         hide_underlay_only(surface, anim_res);
                     }
@@ -1346,7 +1448,7 @@ impl StaEngine {
                     surface.brush_attached = true;
                     surface.applied_style = Some(style);
                     surface.applied_transparency = transparency;
-                    if !surface.underlay_shown || !is_hwnd_visible(surface.hwnd) {
+                    if !surface.underlay_shown || !is_surface_underlay_hwnd_visible(surface) {
                         stop_surface_animations(&surface.sprite, anim_res);
                         apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
                         if let Err(err) = surface.sprite.SetIsVisible(true) {
@@ -1356,17 +1458,19 @@ impl StaEngine {
                             hide_underlay_only(surface, anim_res);
                             continue;
                         }
-                        position_underlay_behind_owner(
-                            surface.hwnd,
-                            surface.owner_hwnd,
-                            surface.outer_rect,
-                            true,
-                        );
+                        if !surface.hosted_on_owner {
+                            position_underlay_behind_owner(
+                                surface.hwnd,
+                                surface.owner_hwnd,
+                                surface.outer_rect,
+                                true,
+                            );
+                        }
                         surface.underlay_shown = true;
                     }
                 } else if surface.underlay_shown
                     || surface.brush_attached
-                    || is_hwnd_visible(surface.hwnd)
+                    || is_surface_underlay_hwnd_visible(surface)
                 {
                     cancel_pending_hide(surface);
                     hide_underlay_only(surface, anim_res);
@@ -1424,6 +1528,7 @@ impl StaEngine {
 
     fn create_surface(
         &mut self,
+        label: &str,
         owner_hwnd: isize,
         outer_rect: PixelRect,
         insets: BackdropInsets,
@@ -1439,71 +1544,118 @@ impl StaEngine {
             .as_ref()
             .ok_or_else(|| windows::core::Error::from(HRESULT(0x8026_3001u32 as i32)))?;
 
-        let hinst = unsafe { GetModuleHandleW(None)? };
-        let mut ex_style = WS_EX_NOREDIRECTIONBITMAP
-            | WS_EX_TRANSPARENT
-            | WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW;
-        if topmost {
-            ex_style |= WS_EX_TOPMOST;
-        }
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                PCWSTR(self.class_name_wide.as_ptr()),
-                PCWSTR::null(),
-                WS_POPUP | WS_CLIPSIBLINGS,
-                outer_rect.left,
-                outer_rect.top,
-                outer_rect.width().max(1),
-                outer_rect.height().max(1),
-                HWND::default(),
-                None,
-                hinst,
-                None,
-            )?
-        };
-
-        unsafe {
-            let use_host_backdrop = BOOL(1);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                &use_host_backdrop as *const _ as *const c_void,
-                std::mem::size_of_val(&use_host_backdrop) as u32,
-            );
-            let ncrp = DWMNCRP_DISABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY,
-                &ncrp as *const _ as *const c_void,
-                std::mem::size_of_val(&ncrp) as u32,
-            );
-            let border_none = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                &border_none as *const _ as *const c_void,
-                std::mem::size_of_val(&border_none) as u32,
-            );
-            let no_round = DWMWCP_DONOTROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &no_round as *const _ as *const c_void,
-                std::mem::size_of_val(&no_round) as u32,
-            );
-        }
-
-        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false) };
-        let target = match target {
-            Ok(t) => t,
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+        // Desktop windows (`explorer`, `task_manager`, `settings`, `screenshot_editor`) attach
+        // their DComp `DesktopWindowTarget` directly onto `owner_hwnd` (`isTopmost = false`,
+        // strictly behind WebView2). Replacing `tao`'s legacy Vista `DwmEnableBlurBehindWindow`
+        // with `DwmExtendFrameIntoClientArea(-1)` + `DWMWA_USE_HOSTBACKDROPBRUSH` lets Win11 DWM
+        // render full Gaussian blur beneath WebView2 AND move backdrop + content in one atomic
+        // frame with 0-frame drag lag.
+        let mut hosted_on_owner = false;
+        let mut owned_target_opt: Option<(HWND, DesktopWindowTarget)> = None;
+        if is_owner_hosted_backdrop_label(label) && is_valid_owner(owner_hwnd) {
+            let owner = HWND(owner_hwnd as *mut c_void);
+            unsafe {
+                let st = GetWindowLongPtrW(owner, GWL_STYLE);
+                if (st & (WS_CLIPCHILDREN.0 as isize)) != 0 {
+                    SetWindowLongPtrW(owner, GWL_STYLE, st & !(WS_CLIPCHILDREN.0 as isize));
                 }
-                return Err(e);
+                let disable_legacy_bb = DWM_BLURBEHIND {
+                    dwFlags: DWM_BB_ENABLE,
+                    fEnable: BOOL(0),
+                    hRgnBlur: HRGN::default(),
+                    fTransitionOnMaximized: BOOL(0),
+                };
+                let _ = DwmEnableBlurBehindWindow(owner, &disable_legacy_bb);
+                let sheet_margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(owner, &sheet_margins);
+                let use_host_backdrop = BOOL(1);
+                let _ = DwmSetWindowAttribute(
+                    owner,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    &use_host_backdrop as *const _ as *const c_void,
+                    std::mem::size_of_val(&use_host_backdrop) as u32,
+                );
             }
+            if let Ok(target) = unsafe { interop.CreateDesktopWindowTarget(owner, false) } {
+                hosted_on_owner = true;
+                owned_target_opt = Some((owner, target));
+            }
+        }
+
+        let (hwnd, target) = if let Some(pair) = owned_target_opt {
+            pair
+        } else {
+            let hinst = unsafe { GetModuleHandleW(None)? };
+            let mut ex_style = WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW;
+            if topmost {
+                ex_style |= WS_EX_TOPMOST;
+            }
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    PCWSTR(self.class_name_wide.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP | WS_CLIPSIBLINGS,
+                    outer_rect.left,
+                    outer_rect.top,
+                    outer_rect.width().max(1),
+                    outer_rect.height().max(1),
+                    HWND::default(),
+                    None,
+                    hinst,
+                    None,
+                )?
+            };
+
+            unsafe {
+                let use_host_backdrop = BOOL(1);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_HOSTBACKDROPBRUSH,
+                    &use_host_backdrop as *const _ as *const c_void,
+                    std::mem::size_of_val(&use_host_backdrop) as u32,
+                );
+                let ncrp = DWMNCRP_DISABLED;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    &ncrp as *const _ as *const c_void,
+                    std::mem::size_of_val(&ncrp) as u32,
+                );
+                let border_none = DWMWA_COLOR_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    &border_none as *const _ as *const c_void,
+                    std::mem::size_of_val(&border_none) as u32,
+                );
+                let no_round = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &no_round as *const _ as *const c_void,
+                    std::mem::size_of_val(&no_round) as u32,
+                );
+            }
+
+            let target = match unsafe { interop.CreateDesktopWindowTarget(hwnd, false) } {
+                Ok(t) => t,
+                Err(e) => {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return Err(e);
+                }
+            };
+            (hwnd, target)
         };
 
         let root = compositor.CreateContainerVisual()?;
@@ -1524,6 +1676,7 @@ impl StaEngine {
         Ok(SurfaceState {
             hwnd,
             owner_hwnd,
+            hosted_on_owner,
             outer_rect,
             insets,
             corner_radius_px,
@@ -1589,6 +1742,18 @@ impl StaEngine {
                     }
                 }
 
+                // If an owner-hosted desktop window was recreated with a new HWND, tear down the
+                // old `DesktopWindowTarget` so a fresh target attaches to the new `owner_hwnd`.
+                let needs_rebind = self
+                    .surfaces
+                    .get(&label)
+                    .is_some_and(|s| s.hosted_on_owner && s.owner_hwnd != owner_hwnd);
+                if needs_rebind {
+                    if let Some(old) = self.surfaces.remove(&label) {
+                        destroy_surface(old);
+                    }
+                }
+
                 let mut just_created = false;
                 if !self.surfaces.contains_key(&label) {
                     let initial_topmost = if is_valid_owner(owner_hwnd) {
@@ -1597,6 +1762,7 @@ impl StaEngine {
                         default_backdrop_topmost_for_label(&label)
                     };
                     match self.create_surface(
+                        &label,
                         owner_hwnd,
                         outer_rect_px,
                         card_inset_px,
@@ -1645,7 +1811,7 @@ impl StaEngine {
                         || (surface.corner_radius_px - corner_radius_px).abs() > 0.01;
                     let owner_changed = surface.owner_hwnd != owner_hwnd;
                     let logical_vis_changed = surface.logical_visible != visible;
-                    let hwnd_vis = is_hwnd_visible(surface.hwnd);
+                    let hwnd_vis = is_surface_underlay_hwnd_visible(surface);
                     let underlay_vis_changed =
                         surface.underlay_shown != want_underlay || hwnd_vis != want_underlay;
 
@@ -1661,12 +1827,17 @@ impl StaEngine {
                         return true;
                     }
 
+                    let prev_size_changed = just_created
+                        || surface.outer_rect.width() != outer_rect_px.width()
+                        || surface.outer_rect.height() != outer_rect_px.height()
+                        || surface.insets != card_inset_px
+                        || (surface.corner_radius_px - corner_radius_px).abs() > 0.01;
                     surface.owner_hwnd = owner_hwnd;
                     surface.outer_rect = outer_rect_px;
                     surface.insets = card_inset_px;
                     surface.corner_radius_px = corner_radius_px;
 
-                    if geom_changed {
+                    if geom_changed && (!surface.hosted_on_owner || prev_size_changed) {
                         surface.card = next_card;
                         stop_surface_animations(&surface.sprite, anim_res);
                         apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
@@ -1684,7 +1855,9 @@ impl StaEngine {
                             }
                             hide_underlay_only(surface, anim_res);
                         } else {
-                            if geom_changed || owner_changed || underlay_vis_changed {
+                            if !surface.hosted_on_owner
+                                && (geom_changed || owner_changed || underlay_vis_changed)
+                            {
                                 position_underlay_behind_owner(
                                     surface.hwnd,
                                     owner_hwnd,
@@ -1703,7 +1876,7 @@ impl StaEngine {
                         {
                             hide_underlay_only(surface, anim_res);
                         }
-                        if geom_changed {
+                        if geom_changed && !surface.hosted_on_owner {
                             position_underlay_hidden(surface.hwnd, outer_rect_px);
                         }
                     }
@@ -1732,13 +1905,16 @@ impl StaEngine {
                     if owner_hwnd != 0 {
                         surface.owner_hwnd = owner_hwnd;
                     }
+                    if surface.hosted_on_owner {
+                        return true;
+                    }
                     if surface.underlay_shown && surface_can_show(surface) {
                         move_underlay_behind_owner(surface.hwnd, surface.owner_hwnd, x, y);
                     } else {
                         if let Some(ref anim_res) = self.anim_res {
                             if surface.underlay_shown
                                 || surface.brush_attached
-                                || is_hwnd_visible(surface.hwnd)
+                                || is_surface_underlay_hwnd_visible(surface)
                             {
                                 hide_underlay_only(surface, anim_res);
                             }
@@ -1763,10 +1939,28 @@ impl StaEngine {
                         surface.owner_hwnd = owner_hwnd;
                     }
                     let rect_changed = surface.outer_rect != outer_rect_px;
+                    let size_changed = surface.outer_rect.width() != outer_rect_px.width()
+                        || surface.outer_rect.height() != outer_rect_px.height();
                     if !rect_changed && owner_hwnd == 0 {
                         return true;
                     }
                     surface.outer_rect = outer_rect_px;
+                    if surface.hosted_on_owner {
+                        // DWM moves the owner-hosted DesktopWindowTarget atomically with the window;
+                        // only update the rounded clip visual when dimensions actually change.
+                        if size_changed {
+                            surface.card = compute_card_geometry(
+                                outer_rect_px,
+                                surface.insets,
+                                surface.corner_radius_px,
+                            );
+                            update_card_clip_geometry(&surface.sprite, &surface.rrect, surface.card);
+                        }
+                        if surface.underlay_shown && !surface_can_show(surface) {
+                            hide_underlay_only(surface, anim_res);
+                        }
+                        return true;
+                    }
                     let next_card = compute_card_geometry(
                         outer_rect_px,
                         surface.insets,
@@ -1807,12 +2001,45 @@ impl StaEngine {
                     }
                     if surface.topmost != topmost {
                         surface.topmost = topmost;
-                        apply_underlay_topmost_band(surface.hwnd, topmost);
+                        if !surface.hosted_on_owner {
+                            apply_underlay_topmost_band(surface.hwnd, topmost);
+                        }
                     }
-                    if surface.underlay_shown && surface_can_show(surface) {
+                    if !surface.hosted_on_owner
+                        && surface.underlay_shown
+                        && surface_can_show(surface)
+                    {
                         anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
                     }
                 }
+                true
+            }
+            BackdropCmd::SetTopmostSync {
+                label,
+                owner_hwnd,
+                topmost,
+                reply,
+            } => {
+                if !is_backdrop_excluded_label(&label) {
+                    if let Some(surface) = self.surfaces.get_mut(&label) {
+                        if owner_hwnd != 0 {
+                            surface.owner_hwnd = owner_hwnd;
+                        }
+                        if surface.topmost != topmost {
+                            surface.topmost = topmost;
+                            if !surface.hosted_on_owner {
+                                apply_underlay_topmost_band(surface.hwnd, topmost);
+                            }
+                        }
+                        if !surface.hosted_on_owner
+                            && surface.underlay_shown
+                            && surface_can_show(surface)
+                        {
+                            anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
+                        }
+                    }
+                }
+                let _ = reply.send(());
                 true
             }
             BackdropCmd::SyncZOrder { label, owner_hwnd } => {
@@ -1824,7 +2051,9 @@ impl StaEngine {
                     }
                     if surface.underlay_shown {
                         if surface_can_show(surface) {
-                            anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
+                            if !surface.hosted_on_owner {
+                                anchor_underlay_z_behind_owner(surface.hwnd, surface.owner_hwnd);
+                            }
                         } else {
                             hide_underlay_only(surface, anim_res);
                         }
@@ -1857,12 +2086,14 @@ impl StaEngine {
                             }
                             hide_underlay_only(surface, anim_res);
                         } else {
-                            position_underlay_behind_owner(
-                                surface.hwnd,
-                                surface.owner_hwnd,
-                                surface.outer_rect,
-                                true,
-                            );
+                            if !surface.hosted_on_owner {
+                                position_underlay_behind_owner(
+                                    surface.hwnd,
+                                    surface.owner_hwnd,
+                                    surface.outer_rect,
+                                    true,
+                                );
+                            }
                             surface.underlay_shown = true;
                         }
                     } else {
@@ -1888,7 +2119,7 @@ impl StaEngine {
                         cancel_pending_hide(surface);
                         if surface.underlay_shown
                             || surface.brush_attached
-                            || is_hwnd_visible(surface.hwnd)
+                            || is_surface_underlay_hwnd_visible(surface)
                         {
                             hide_underlay_only(surface, anim_res);
                         }
@@ -1939,12 +2170,14 @@ impl StaEngine {
                             );
                         }
 
-                        position_underlay_behind_owner(
-                            surface.hwnd,
-                            surface.owner_hwnd,
-                            surface.outer_rect,
-                            true,
-                        );
+                        if !surface.hosted_on_owner {
+                            position_underlay_behind_owner(
+                                surface.hwnd,
+                                surface.owner_hwnd,
+                                surface.outer_rect,
+                                true,
+                            );
+                        }
                         surface.underlay_shown = true;
                     }
                 }
@@ -1967,12 +2200,12 @@ impl StaEngine {
                     surface.logical_visible = false;
                     if !surface.underlay_shown {
                         cancel_pending_hide(surface);
-                        if surface.brush_attached || is_hwnd_visible(surface.hwnd) {
+                        if surface.brush_attached || is_surface_underlay_hwnd_visible(surface) {
                             hide_underlay_only(surface, anim_res);
                         }
                         return true;
                     }
-                    if duration_ms == 0 {
+                    if duration_ms == 0 || surface.hosted_on_owner {
                         cancel_pending_hide(surface);
                         hide_underlay_only(surface, anim_res);
                         return true;
@@ -2048,7 +2281,7 @@ impl StaEngine {
                     if !can_show
                         && (surface.underlay_shown
                             || surface.brush_attached
-                            || is_hwnd_visible(surface.hwnd))
+                            || is_surface_underlay_hwnd_visible(surface))
                     {
                         hide_underlay_only(surface, anim_res);
                     } else if needs_reveal {
@@ -2058,12 +2291,14 @@ impl StaEngine {
                             }
                             hide_underlay_only(surface, anim_res);
                         } else {
-                            position_underlay_behind_owner(
-                                surface.hwnd,
-                                surface.owner_hwnd,
-                                surface.outer_rect,
-                                true,
-                            );
+                            if !surface.hosted_on_owner {
+                                position_underlay_behind_owner(
+                                    surface.hwnd,
+                                    surface.owner_hwnd,
+                                    surface.outer_rect,
+                                    true,
+                                );
+                            }
                             surface.underlay_shown = true;
                         }
                     }
@@ -2179,6 +2414,20 @@ impl StaEngine {
                         spec.owner_hwnd = owner_hwnd;
                     }
                 }
+            }
+            BackdropCmd::SetTopmostSync {
+                label,
+                owner_hwnd,
+                topmost,
+                reply,
+            } => {
+                if let Some(spec) = self.recovery_specs.get_mut(&label) {
+                    spec.topmost = topmost;
+                    if owner_hwnd != 0 {
+                        spec.owner_hwnd = owner_hwnd;
+                    }
+                }
+                let _ = reply.send(());
             }
             BackdropCmd::SetVisible { label, visible } => {
                 if let Some(spec) = self.recovery_specs.get_mut(&label) {
@@ -2466,8 +2715,10 @@ fn hide_underlay_only(surface: &mut SurfaceState, res: &AnimResources) {
     let _ = surface.sprite.SetBrush(None);
     surface.brush_attached = false;
     apply_card_geometry(&surface.sprite, &surface.rrect, surface.card);
-    unsafe {
-        let _ = ShowWindow(surface.hwnd, SW_HIDE);
+    if !surface.hosted_on_owner {
+        unsafe {
+            let _ = ShowWindow(surface.hwnd, SW_HIDE);
+        }
     }
     surface.underlay_shown = false;
 }
@@ -2478,12 +2729,15 @@ fn destroy_surface(mut surface: SurfaceState) {
     let _ = surface.sprite.SetBrush(None);
     let _ = surface.target.SetRoot(None);
     let hwnd = surface.hwnd;
-    // Release DComp DesktopWindowTarget and Visuals strictly before destroying the Win32 HWND.
+    let hosted_on_owner = surface.hosted_on_owner;
+    // Release DComp DesktopWindowTarget and Visuals strictly before destroying any dedicated underlay HWND.
     drop(surface);
-    unsafe {
-        if IsWindow(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            let _ = DestroyWindow(hwnd);
+    if !hosted_on_owner {
+        unsafe {
+            if IsWindow(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = DestroyWindow(hwnd);
+            }
         }
     }
 }
@@ -2498,6 +2752,14 @@ fn sanitize_corner_radius(corner_radius_px: f32) -> f32 {
 
 fn is_hwnd_visible(hwnd: HWND) -> bool {
     !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() }
+}
+
+fn is_surface_underlay_hwnd_visible(surface: &SurfaceState) -> bool {
+    if surface.hosted_on_owner {
+        surface.underlay_shown && is_owner_visible_for_underlay(surface.owner_hwnd)
+    } else {
+        is_hwnd_visible(surface.hwnd)
+    }
 }
 
 fn surface_can_show(surface: &SurfaceState) -> bool {
@@ -2644,6 +2906,7 @@ fn cmd_label(cmd: &BackdropCmd) -> Option<&str> {
         | BackdropCmd::SyncPosition { label, .. }
         | BackdropCmd::SyncBounds { label, .. }
         | BackdropCmd::SetTopmost { label, .. }
+        | BackdropCmd::SetTopmostSync { label, .. }
         | BackdropCmd::SyncZOrder { label, .. }
         | BackdropCmd::SetVisible { label, .. }
         | BackdropCmd::AnimateIn { label, .. }
@@ -2970,6 +3233,7 @@ impl BackdropManager {
         style: BackdropStyle,
         visible: bool,
     ) {
+        record_prism_surface_shape(label, owner_hwnd, card_inset_px, corner_radius_px);
         if is_backdrop_excluded_label(label) {
             return;
         }
@@ -3024,6 +3288,22 @@ impl BackdropManager {
         });
     }
 
+    /// Synchronous variant of `set_topmost` awaiting completion on the DComp STA thread (up to 40ms)
+    /// so Z-order demotion before launching a native tray popup menu is guaranteed race-free.
+    pub fn set_topmost_sync(&self, label: &str, owner_hwnd: isize, topmost: bool) {
+        if is_backdrop_excluded_label(label) {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.post(BackdropCmd::SetTopmostSync {
+            label: label.to_string(),
+            owner_hwnd,
+            topmost,
+            reply: tx,
+        });
+        let _ = rx.recv_timeout(Duration::from_millis(40));
+    }
+
     /// Re-anchors an already-visible underlay immediately beneath `owner_hwnd` in its Z-order band.
     pub fn sync_z_order(&self, label: &str, owner_hwnd: isize) {
         if is_backdrop_excluded_label(label) {
@@ -3075,6 +3355,7 @@ impl BackdropManager {
     /// Live-updates the rounded-rectangle DComp clip corner radius on an attached surface
     /// without flickering or tearing down its visual tree (`radiusProfile`: `sharp`/`standard`/`soft`).
     pub fn update_surface_radius(&self, label: &str, corner_radius_px: f32) {
+        update_prism_surface_shape_radius(label, corner_radius_px);
         self.post(BackdropCmd::UpdateSurfaceRadius {
             label: label.to_string(),
             corner_radius_px,
@@ -3095,6 +3376,7 @@ impl BackdropManager {
 
     /// Destroys a single surface's underlay HWND and releases its visual tree.
     pub fn detach(&self, label: &str) {
+        remove_prism_surface_shape(label);
         self.post(BackdropCmd::Detach {
             label: label.to_string(),
         });
@@ -3175,6 +3457,10 @@ pub fn sync_bounds(label: &str, owner_hwnd: isize, outer_rect_px: PixelRect) {
 
 pub fn set_topmost(label: &str, owner_hwnd: isize, topmost: bool) {
     global().set_topmost(label, owner_hwnd, topmost);
+}
+
+pub fn set_topmost_sync(label: &str, owner_hwnd: isize, topmost: bool) {
+    global().set_topmost_sync(label, owner_hwnd, topmost);
 }
 
 pub fn sync_z_order(label: &str, owner_hwnd: isize) {
@@ -3581,6 +3867,16 @@ mod tests {
         let (underlay_raw, vis) = query(&mgr, "start").expect("surface must exist");
         let underlay = HWND(underlay_raw as *mut c_void);
         assert!(vis, "surface state must be visible after animate_in");
+        assert_ne!(
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetClassLongPtrW(
+                    underlay,
+                    windows::Win32::UI::WindowsAndMessaging::GCLP_HCURSOR,
+                )
+            },
+            0,
+            "underlay class needs a cursor, otherwise clipped corners show the busy spinner"
+        );
         assert!(unsafe { IsWindowVisible(underlay).as_bool() });
         // Walk down Z-order from owner, skipping hidden system/IME windows:
         // the very first visible window below `owner` must be `underlay`.
@@ -3766,6 +4062,7 @@ mod tests {
         assert!(!is_backdrop_excluded_label("explorer"));
         assert!(!default_backdrop_topmost_for_label("explorer"));
         assert!(!default_backdrop_topmost_for_label("task_manager"));
+        assert!(!default_backdrop_topmost_for_label("screenshot_editor"));
         assert!(default_backdrop_topmost_for_label("taskbar"));
         assert!(default_backdrop_topmost_for_label("osd"));
         assert!(default_backdrop_topmost_for_label("clipboard"));
@@ -3827,7 +4124,7 @@ mod tests {
             "alttab must be excluded from backdrop.rs underlays"
         );
 
-        // 2. task_manager starts non-topmost -> underlay MUST NOT have WS_EX_TOPMOST
+        // 2. task_manager uses single-HWND owner-hosted DComp target so drag moves have zero frame lag
         mgr.attach_or_sync(
             "task_manager",
             owner.0 as isize,
@@ -3839,14 +4136,19 @@ mod tests {
         );
         let s1 = query(&mgr, "task_manager").expect("task_manager surface must exist");
         let underlay = HWND(s1.hwnd as *mut c_void);
-        assert!(!s1.topmost, "desktop underlay must start non-topmost");
+        assert_eq!(
+            s1.hwnd,
+            owner.0 as isize,
+            "desktop surface must attach DComp target directly to owner HWND (single-HWND zero-lag drag)"
+        );
+        assert!(!s1.topmost, "desktop surface must start non-topmost");
         assert!(s1.underlay_shown);
         assert!(unsafe { IsWindowVisible(underlay).as_bool() });
         let ex1 = unsafe { GetWindowLongPtrW(underlay, GWL_EXSTYLE) as u32 };
         assert_eq!(
             ex1 & WS_EX_TOPMOST.0,
             0,
-            "non-topmost desktop underlay must not carry WS_EX_TOPMOST"
+            "non-topmost desktop surface must not carry WS_EX_TOPMOST"
         );
 
         // 3. SyncBounds updates move + resize cleanly
@@ -3855,50 +4157,31 @@ mod tests {
         let s2 = query(&mgr, "task_manager").expect("surface exists after sync_bounds");
         assert_eq!(s2.outer_rect, resized);
 
-        // 4. Toggling Always-on-Top switches underlay dynamically between topmost and non-topmost
-        unsafe {
-            let _ = SetWindowPos(
-                owner,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        // 4. Toggling Always-on-Top tracks state cleanly without altering owner visibility
         mgr.set_topmost("task_manager", owner.0 as isize, true);
         let s3 = query(&mgr, "task_manager").expect("surface exists after topmost=true");
         assert!(s3.topmost);
-        let ex3 = unsafe { GetWindowLongPtrW(underlay, GWL_EXSTYLE) as u32 };
-        assert_ne!(
-            ex3 & WS_EX_TOPMOST.0,
-            0,
-            "Always-on-Top toggle must promote underlay to WS_EX_TOPMOST"
-        );
+        assert_eq!(s3.hwnd, owner.0 as isize);
 
-        unsafe {
-            let _ = SetWindowPos(
-                owner,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
         mgr.set_topmost("task_manager", owner.0 as isize, false);
         let s4 = query(&mgr, "task_manager").expect("surface exists after topmost=false");
         assert!(!s4.topmost);
-        let ex4 = unsafe { GetWindowLongPtrW(underlay, GWL_EXSTYLE) as u32 };
-        assert_eq!(
-            ex4 & WS_EX_TOPMOST.0,
-            0,
-            "Disabling Always-on-Top must demote underlay out of WS_EX_TOPMOST"
+        assert_eq!(s4.hwnd, owner.0 as isize);
+
+        // 5. Hiding/detaching an owner-hosted backdrop must NEVER hide or destroy the owner window itself
+        mgr.set_visible("task_manager", false);
+        let s5 = query(&mgr, "task_manager").expect("surface exists after set_visible(false)");
+        assert!(!s5.underlay_shown);
+        assert!(
+            unsafe { IsWindowVisible(owner).as_bool() },
+            "set_visible(false) on owner-hosted backdrop must not hide owner HWND"
         );
 
         mgr.shutdown();
+        assert!(
+            unsafe { IsWindow(owner).as_bool() && IsWindowVisible(owner).as_bool() },
+            "shutting down owner-hosted backdrop must never destroy or hide owner HWND"
+        );
         unsafe {
             let _ = DestroyWindow(owner);
         }

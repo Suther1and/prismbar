@@ -37,6 +37,7 @@ export interface StartCommandPaletteProps {
   trigger: 'keyboard' | 'click';
   query: string;
   results: RankedSearchResult;
+  loading?: boolean;
   selectedIdx: number;
   inputRef: React.RefObject<HTMLInputElement | null>;
   onQueryChange: (next: string) => void;
@@ -168,6 +169,7 @@ export const StartCommandPalette: React.FC<StartCommandPaletteProps> = ({
   trigger,
   query,
   results,
+  loading = false,
   selectedIdx,
   inputRef,
   onQueryChange,
@@ -247,7 +249,7 @@ export const StartCommandPalette: React.FC<StartCommandPaletteProps> = ({
 
         <div ref={listRef} className="cmd-list-wrap">
           {results.items.length === 0 ? (
-            <div className="cmd-empty">Ничего не найдено</div>
+            <div className="cmd-empty">{loading ? 'Поиск…' : 'Ничего не найдено'}</div>
           ) : (
             results.items.map((it, i) => {
               const showSubline =

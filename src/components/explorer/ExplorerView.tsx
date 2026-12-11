@@ -7,6 +7,7 @@ import React, {
   useState,
 } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { detectPlatform } from '../../lib/platform';
 import {
   canGoBack,
   canGoForward,
@@ -105,9 +106,11 @@ import {
   reopenLastClosedTab,
   reorderFavorites,
   reorderTabs,
+  resetWorkspaceTabsOnClose,
   resolveExplorerTabDisplay,
   resolveFolderSortPref,
   resolveFolderTagColor,
+  resolvePendingSelectAfterHandoff,
   resizeExplorerColumn,
   restoreDefaultFavorites,
   rewriteFileTagsForRenames,
@@ -120,6 +123,10 @@ import {
   setTabSortAndPersist,
   setTabViewMode,
   stepGridTileSize,
+  stepListZoomPct,
+  consumeZoomWheel,
+  GRID_TILE_DEFAULT_PX,
+  LIST_ZOOM_DEFAULT_PCT,
   switchActivePane,
   toggleDualPane,
   toggleTagForPaths,
@@ -138,6 +145,7 @@ import {
   type ExplorerTabState,
   type ExplorerWorkspaceState,
   type PendingExplorerHandoffTx,
+  type PendingTabSelection,
   type PinFavoriteItemInput,
   type VisitedFolderEntry,
 } from '../../lib/explorerSessionLogic';
@@ -770,6 +778,79 @@ function isExplorerMotionDisabled(): boolean {
   return false;
 }
 
+interface TabStripOverflowState {
+  isCompact: boolean;
+  fadeLeft: boolean;
+  fadeRight: boolean;
+}
+
+function useTabStripOverflow(
+  listRef: React.RefObject<HTMLDivElement | null>,
+  tabCount: number,
+  enabled: boolean,
+): TabStripOverflowState {
+  const [state, setState] = useState<TabStripOverflowState>(() => ({
+    isCompact: tabCount > 6,
+    fadeLeft: false,
+    fadeRight: false,
+  }));
+
+  useEffect(() => {
+    if (!enabled) {
+      setState((prev) =>
+        !prev.isCompact && !prev.fadeLeft && !prev.fadeRight
+          ? prev
+          : { isCompact: false, fadeLeft: false, fadeRight: false },
+      );
+      return;
+    }
+    const el = listRef.current;
+    if (!el) {
+      const nextCompact = tabCount > 6;
+      setState((prev) =>
+        prev.isCompact === nextCompact && !prev.fadeLeft && !prev.fadeRight
+          ? prev
+          : { isCompact: nextCompact, fadeLeft: false, fadeRight: false },
+      );
+      return;
+    }
+
+    const recompute = () => {
+      const cw = el.clientWidth;
+      const sw = el.scrollWidth;
+      const sl = el.scrollLeft;
+      const avgWidth = tabCount > 0 && cw > 0 ? cw / tabCount : 176;
+      const isCompact = tabCount > 6 || (tabCount > 1 && avgWidth < 114);
+      const hasOverflow = sw - cw > 2;
+      const fadeLeft = hasOverflow && sl > 2;
+      const fadeRight = hasOverflow && sl + cw < sw - 2;
+      setState((prev) =>
+        prev.isCompact === isCompact &&
+        prev.fadeLeft === fadeLeft &&
+        prev.fadeRight === fadeRight
+          ? prev
+          : { isCompact, fadeLeft, fadeRight },
+      );
+    };
+
+    recompute();
+    const raf = requestAnimationFrame(recompute);
+    el.addEventListener('scroll', recompute, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(recompute);
+      ro.observe(el);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      el.removeEventListener('scroll', recompute);
+      ro?.disconnect();
+    };
+  }, [listRef, tabCount, enabled]);
+
+  return state;
+}
+
 interface ExplorerPaneSurfaceProps {
   paneId: ExplorerPaneId;
   isDual: boolean;
@@ -783,6 +864,7 @@ interface ExplorerPaneSurfaceProps {
   subSearchBanner: SubfolderSearchBannerState | null;
   rowHeight: number;
   gridTileSize: number;
+  listZoomPct: number;
   thumbMap: Record<string, string>;
   failedThumbKeys: ReadonlySet<string>;
   thumbsEnabled: boolean;
@@ -806,7 +888,7 @@ interface ExplorerPaneSurfaceProps {
   onMiddleOpenFolder: (pane: ExplorerPaneId, entry: FileEntry) => void;
   onSortColumn: (pane: ExplorerPaneId, tabId: string, field: ExplorerSortBy) => void;
   onScrollChange: (pane: ExplorerPaneId, tabId: string, scrollTop: number) => void;
-  onGridWheelZoom: (deltaY: number) => void;
+  onWheelZoom: (viewMode: 'list' | 'grid', direction: -1 | 1) => void;
   onRetryLoad: (pane: ExplorerPaneId, tabId: string) => void;
   onGoUpOrHome: (pane: ExplorerPaneId, tabId: string) => void;
   onResetSearch: () => void;
@@ -884,6 +966,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   subSearchBanner,
   rowHeight,
   gridTileSize,
+  listZoomPct,
   thumbMap,
   failedThumbKeys,
   thumbsEnabled,
@@ -907,7 +990,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
   onMiddleOpenFolder,
   onSortColumn,
   onScrollChange,
-  onGridWheelZoom,
+  onWheelZoom,
   onRetryLoad,
   onGoUpOrHome,
   onResetSearch,
@@ -982,11 +1065,14 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       const cells = headEl
         ? Array.from(headEl.querySelectorAll<HTMLElement>('.exp-col-cell'))
         : [];
+      const zoom = listZoomPct / 100;
+      const cellWidth = (idx: number) =>
+        (cells[idx]?.getBoundingClientRect().width ?? 0) / zoom;
       const rendered = {
-        name: cells[0]?.getBoundingClientRect().width || listColWidths.name || 240,
-        date: cells[1]?.getBoundingClientRect().width || listColWidths.date,
-        type: cells[2]?.getBoundingClientRect().width || listColWidths.type,
-        size: cells[3]?.getBoundingClientRect().width || listColWidths.size,
+        name: cellWidth(0) || listColWidths.name || 240,
+        date: cellWidth(1) || listColWidths.date,
+        type: cellWidth(2) || listColWidths.type,
+        size: cellWidth(3) || listColWidths.size,
       };
 
       const startX = e.clientX;
@@ -1031,7 +1117,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
           baseWidths,
           divider,
           rendered,
-          ev.clientX - startX,
+          (ev.clientX - startX) / zoom,
           paneInnerWidth,
         );
         if (!areExplorerColWidthsEqual(next, latestWidths)) {
@@ -1046,7 +1132,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       window.addEventListener('pointercancel', finish);
       window.addEventListener('blur', finish);
     },
-    [listColWidths, onChangeListColWidths],
+    [listColWidths, listZoomPct, onChangeListColWidths],
   );
 
   // Sync scrollTop cleanly when switching tabs
@@ -1088,6 +1174,9 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     [gridTileSize],
   );
   const effectiveRenderMode = activeTab.viewMode === 'grid' ? 'grid' : 'list';
+  // CSS zoom on the scroll container keeps scrollTop / clientHeight / row heights in unzoomed
+  // units, so virtualization needs no scaling; only visual-pixel pointer math divides by it.
+  const listZoom = effectiveRenderMode === 'list' ? listZoomPct / 100 : 1;
 
   const listRange = useMemo(
     () =>
@@ -1122,7 +1211,8 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     [entries, activeRange.startIndex, activeRange.endIndex],
   );
 
-  const thumbSize = effectiveRenderMode === 'grid' ? 96 : 32;
+  // Large tiles need a larger shell thumbnail or previews turn soft.
+  const thumbSize = effectiveRenderMode === 'grid' ? (gridTileSize > 156 ? 256 : 96) : 32;
 
   useEffect(() => {
     const dirPath = tabRecord.listing?.currentPath;
@@ -1130,7 +1220,9 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     onVisibleEntriesChange(paneId, activeTab.id, dirPath, thumbSize, visibleEntries);
   }, [paneId, activeTab.id, tabRecord.listing?.currentPath, thumbSize, visibleEntries, onVisibleEntriesChange]);
 
-  // Honor pending scroll-to-file requests (e.g. from open_location handoff or keyboard navigation)
+  // Honor pending scroll-to-file requests (e.g. from open_location handoff or keyboard navigation).
+  // Wait until viewport has non-zero layout height during hidden->visible transitions before consuming,
+  // scroll cleanly into view, and focus the viewport so keyboard navigation works immediately.
   useEffect(() => {
     if (!pendingScrollTarget || pendingScrollTarget.tabId !== activeTab.id) return;
     const el = viewportRef.current;
@@ -1139,16 +1231,83 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     const idx = entries.findIndex((e) => normalizeLocationKey(e.path) === targetNorm);
     if (idx < 0) return;
 
-    const viewH = Math.max(100, el.clientHeight - VIEWPORT_PADDING_PX);
-    const nextTop =
-      effectiveRenderMode === 'grid'
-        ? computeScrollTopForGridIndex(idx, gridRange.columns, el.scrollTop, viewH, gridRowHeight)
-        : computeScrollTopForListIndex(idx, el.scrollTop, viewH, rowHeight);
+    let done = false;
+    let rafId: number | null = null;
+    let ro: ResizeObserver | null = null;
+    let attempts = 0;
+    const MAX_RAF_ATTEMPTS = 36;
 
-    el.scrollTop = nextTop;
-    setLocalScrollTop(nextTop);
-    onScrollChange(paneId, activeTab.id, nextTop);
-    onConsumePendingScroll(pendingScrollTarget.seq);
+    const tryApplyScrollAndFocus = (): boolean => {
+      if (done) return true;
+      const host = viewportRef.current;
+      if (!host || host.clientHeight <= 0) return false;
+
+      const viewH = Math.max(100, host.clientHeight - VIEWPORT_PADDING_PX);
+      const itemStride = effectiveRenderMode === 'grid' ? gridRowHeight : rowHeight;
+      const itemRow =
+        effectiveRenderMode === 'grid' ? Math.floor(idx / Math.max(1, gridRange.columns)) : idx;
+      const itemTop = itemRow * itemStride;
+      const itemBottom = itemTop + itemStride;
+      const farOutside =
+        itemTop < host.scrollTop - itemStride || itemBottom > host.scrollTop + viewH + itemStride;
+
+      const nextTop = farOutside
+        ? Math.max(0, Math.round(itemTop - Math.max(0, viewH - itemStride) / 2))
+        : effectiveRenderMode === 'grid'
+          ? computeScrollTopForGridIndex(idx, gridRange.columns, host.scrollTop, viewH, gridRowHeight)
+          : computeScrollTopForListIndex(idx, host.scrollTop, viewH, rowHeight);
+
+      host.scrollTop = nextTop;
+      setLocalScrollTop(nextTop);
+      onScrollChange(paneId, activeTab.id, nextTop);
+
+      if (typeof document !== 'undefined') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const inEditable =
+          activeEl &&
+          (activeEl.tagName === 'INPUT' ||
+            activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'SELECT' ||
+            activeEl.isContentEditable);
+        if (!inEditable && typeof host.focus === 'function') {
+          host.focus({ preventScroll: true });
+        }
+      }
+
+      done = true;
+      onConsumePendingScroll(pendingScrollTarget.seq);
+      return true;
+    };
+
+    if (tryApplyScrollAndFocus()) return;
+
+    const scheduleFrame = () => {
+      if (done || attempts >= MAX_RAF_ATTEMPTS) return;
+      attempts += 1;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (!tryApplyScrollAndFocus()) {
+          scheduleFrame();
+        }
+      });
+    };
+
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        if (tryApplyScrollAndFocus()) {
+          ro?.disconnect();
+          ro = null;
+        }
+      });
+      ro.observe(el);
+    }
+    scheduleFrame();
+
+    return () => {
+      done = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
   }, [
     pendingScrollTarget,
     activeTab.id,
@@ -1162,15 +1321,23 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     onConsumePendingScroll,
   ]);
 
-  const handleWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
-      if (e.ctrlKey && effectiveRenderMode === 'grid') {
-        e.preventDefault();
-        onGridWheelZoom(e.deltaY);
-      }
-    },
-    [effectiveRenderMode, onGridWheelZoom],
-  );
+  const paneRef = useRef<HTMLElement>(null);
+  const zoomWheelAccumRef = useRef(0);
+  const zoomable = !isNewTabLocation(activeTab.path);
+  // Native non-passive listener: React's onWheel is passive and cannot stop the scroll.
+  useEffect(() => {
+    const el = paneRef.current;
+    if (!el || !zoomable) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      const next = consumeZoomWheel(zoomWheelAccumRef.current, e.deltaY);
+      zoomWheelAccumRef.current = next.accumulated;
+      if (next.step !== 0) onWheelZoom(effectiveRenderMode, next.step);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [zoomable, effectiveRenderMode, onWheelZoom]);
 
   const emptyMessage = useMemo(() => {
     const key = normalizeLocationKey(activeTab.path);
@@ -1217,6 +1384,8 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     }
   }, [showListHeader]);
 
+  const paneTabOverflow = useTabStripOverflow(paneTabListRef, paneTabs.length, isDual);
+
   // Keep active tab scrolled into view in dual-pane per-pane tab strips
   useEffect(() => {
     if (!isDual) return;
@@ -1234,6 +1403,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
 
   return (
     <section
+      ref={paneRef}
       className={`exp-pane${isActivePane ? ' is-active-pane' : ''}`}
       data-pane={paneId}
       aria-label={paneId === 'left' ? 'Левая панель проводника' : 'Правая панель проводника'}
@@ -1252,7 +1422,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
           <div className="exp-tab-bar-group">
             <div
               ref={paneTabListRef}
-              className="exp-tab-list"
+              className={`exp-tab-list${paneTabOverflow.isCompact ? ' is-compact' : ''}${paneTabOverflow.fadeLeft ? ' has-fade-left' : ''}${paneTabOverflow.fadeRight ? ' has-fade-right' : ''}`}
               role="tablist"
               aria-label={`Вкладки панели (${paneId === 'left' ? 'левая' : 'правая'})`}
               onWheel={(e) => {
@@ -1429,7 +1599,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
       )}
 
       {showListHeader && (
-        <div className="exp-tbl-head-wrap">
+        <div className="exp-tbl-head-wrap" style={{ zoom: listZoom }}>
           <div ref={headRef} className="exp-tbl-head" role="row">
             <div className="exp-col-cell" role="columnheader">
               <button
@@ -1564,8 +1734,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
           }
           onClearSelection(paneId, activeTab.id);
         }}
-        onWheel={handleWheel}
-        style={{ '--exp-row-h': `${rowHeight}px` } as React.CSSProperties}
+        style={{ '--exp-row-h': `${rowHeight}px`, zoom: listZoom } as React.CSSProperties}
       >
 
         {tabRecord.error && !subSearchBanner ? (
@@ -1828,6 +1997,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
             className={`exp-grid-surface${viewModeTransitionTick > 0 ? ' exp-view-transition-surface' : ''}`}
             role="grid"
             aria-label="Сетка файлов"
+            style={{ '--exp-tile-size': `${gridTileSize}px` } as React.CSSProperties}
           >
             {gridRange.topSpacerPx > 0 && (
               <div style={{ height: `${gridRange.topSpacerPx}px` }} aria-hidden="true" />
@@ -1850,7 +2020,8 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                   Boolean(dropTargetPath) &&
                   normalizeLocationKey(dropTargetPath) === entryKey;
                 const thumbKey = makeThumbKey(entry, thumbSize);
-                const thumbUri = thumbMap[thumbKey];
+                // Keep the smaller preview on screen while the larger one is still loading.
+                const thumbUri = thumbMap[thumbKey] ?? thumbMap[makeThumbKey(entry, 96)];
                 const isThumbPending =
                   thumbsEnabled &&
                   !entry.isDir &&
@@ -2366,13 +2537,14 @@ export const ExplorerView: React.FC = () => {
   sidebarMetaRef.current = sidebarMeta;
   const visibleRef = useRef(winState.visible);
   visibleRef.current = winState.visible;
+  const committedVisibleRef = useRef(winState.visible);
+  const restoreTabsOnOpenRef = useRef(false);
+  const ctrlHeldRef = useRef(false);
   const mountedRef = useRef(true);
   const globalGenRef = useRef(0);
   const tabSeqRef = useRef<Map<string, number>>(new Map());
   const millerSeqRef = useRef<Map<string, number>>(new Map());
-  const pendingSelectByTabRef = useRef<Map<string, { dirKey: string; selectPath: string }>>(
-    new Map(),
-  );
+  const pendingSelectByTabRef = useRef<Map<string, PendingTabSelection>>(new Map());
   const scrollSeqRef = useRef(0);
   const saveTimerRef = useRef<number | null>(null);
   const dirtySessionRef = useRef(false);
@@ -2404,6 +2576,7 @@ export const ExplorerView: React.FC = () => {
   const lastAppliedConfigRevRef = useRef(0);
   const latestPendingConfigRef = useRef<TestBarConfig | null>(null);
   const cancelSearchForNavRef = useRef<() => void>(() => {});
+  const cancelActiveSubSearchRef = useRef<(clearMatches?: boolean) => void>(() => {});
   const typeAheadRef = useRef<{ buffer: string; lastAt: number; timer: number | null }>({
     buffer: '',
     lastAt: 0,
@@ -2467,6 +2640,31 @@ export const ExplorerView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    committedVisibleRef.current = winState.visible;
+  }, [winState.visible]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      ctrlHeldRef.current = e.ctrlKey || e.metaKey;
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      ctrlHeldRef.current = e.ctrlKey || e.metaKey;
+    };
+    const onBlur = () => {
+      ctrlHeldRef.current = false;
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  useEffect(() => {
     hoveredEntryRef.current = null;
   }, [activeTab.id, activeTab.path, activeTab.viewMode, winState.visible]);
 
@@ -2494,6 +2692,12 @@ export const ExplorerView: React.FC = () => {
     const rev = typeof cfg.revision === 'number' ? cfg.revision : 0;
     if (rev < lastAppliedConfigRevRef.current) return;
     lastAppliedConfigRevRef.current = rev;
+    const prevRestoreTabs = restoreTabsOnOpenRef.current;
+    const nextRestoreTabs = Boolean(expCfg.restoreTabsOnOpen);
+    restoreTabsOnOpenRef.current = nextRestoreTabs;
+    if (!isSecondaryWindow && !prevRestoreTabs && nextRestoreTabs) {
+      dirtySessionRef.current = true;
+    }
     setWorkspace((prev) => {
       const nextTagDefs =
         Array.isArray(expCfg.tagDefs) && expCfg.tagDefs.length > 0
@@ -2523,7 +2727,7 @@ export const ExplorerView: React.FC = () => {
       workspaceRef.current = next;
       return next;
     });
-  }, []);
+  }, [isSecondaryWindow]);
 
   const recordCandidateSharedConfig = useCallback((cfg: TestBarConfig | null | undefined) => {
     if (!cfg?.explorer) return;
@@ -2574,6 +2778,9 @@ export const ExplorerView: React.FC = () => {
     [tauriEnv, recordCandidateSharedConfig, flushPendingSharedConfig, applySharedConfigSnapshot],
   );
 
+  /** Which zoom values this window changed since its last save. */
+  const zoomDirtyRef = useRef({ grid: false, list: false });
+
   const flushSessionSave = useCallback(() => {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
@@ -2581,7 +2788,9 @@ export const ExplorerView: React.FC = () => {
     }
     if (!tauriEnv || !dirtySessionRef.current) return;
     dirtySessionRef.current = false;
-    const fullPatch = serializeWorkspaceToPatch(workspaceRef.current);
+    const fullPatch = serializeWorkspaceToPatch(workspaceRef.current, {
+      clearPersistedTabs: !isSecondaryWindow && !restoreTabsOnOpenRef.current,
+    });
     // Shared collections (`favorites`, `tagDefs`, `fileTags`) are persisted exclusively via
     // atomic `mutateExplorerSharedState` commands (AD-4) so multi-window session flushes
     // never overwrite another window's tag or favorite edits.
@@ -2596,13 +2805,42 @@ export const ExplorerView: React.FC = () => {
       ? {
           showHidden: localPatch.showHidden,
           gridTileSize: localPatch.gridTileSize,
+          listZoomPct: localPatch.listZoomPct,
           inspectorOpen: localPatch.inspectorOpen,
           showFolderSizes: localPatch.showFolderSizes,
           folderSortPrefs: localPatch.folderSortPrefs,
         }
       : localPatch;
-    void saveExplorerSession(patch).catch(() => {});
+    // Another window may have zoomed since: only send what was zoomed here.
+    const { gridTileSize, listZoomPct, ...rest } = patch;
+    const zoomed = zoomDirtyRef.current;
+    zoomDirtyRef.current = { grid: false, list: false };
+    void saveExplorerSession({
+      ...rest,
+      ...(zoomed.grid ? { gridTileSize } : {}),
+      ...(zoomed.list ? { listZoomPct } : {}),
+    }).catch(() => {});
   }, [tauriEnv, isSecondaryWindow]);
+
+  const resetTabsForCloseIfNeeded = useCallback(() => {
+    if (isSecondaryWindow || restoreTabsOnOpenRef.current) return;
+    const prevWs = workspaceRef.current;
+    const resetWs = resetWorkspaceTabsOnClose(prevWs, VIRTUAL_NEWTAB_URI);
+    if (resetWs !== prevWs) {
+      const freshTab = resetWs.left.tabs[0];
+      workspaceRef.current = resetWs;
+      setWorkspace(resetWs);
+      setTabRecords({
+        [freshTab.id]: { listing: null, loading: false, error: null },
+      });
+      setMillerRecords({});
+      millerRecordsRef.current = {};
+      setMillerTrail(createMillerTrail(VIRTUAL_NEWTAB_URI));
+      pendingSelectByTabRef.current.clear();
+      setPendingScroll(null);
+      dirtySessionRef.current = true;
+    }
+  }, [isSecondaryWindow]);
 
   const scheduleSessionSave = useCallback(() => {
     if (!tauriEnv || !hydrated) return;
@@ -2925,6 +3163,33 @@ export const ExplorerView: React.FC = () => {
               })),
             false,
           );
+          if (pane === 'left') {
+            const wsNow = workspaceRef.current;
+            const leftTabNow = getActiveTab(wsNow, 'left');
+            if (leftTabNow.id === tabId && isTabInMillerMode(wsNow, leftTabNow)) {
+              const resKey = normalizeLocationKey(res.currentPath);
+              if (resKey) {
+                setMillerRecords((prev) => ({
+                  ...prev,
+                  [resKey]: { listing: res, loading: false, error: null },
+                }));
+              }
+              setMillerTrail((prev) => {
+                const base =
+                  prev.columnPaths.length > 0 &&
+                  normalizeLocationKey(prev.columnPaths[0]) === resKey
+                    ? prev
+                    : createMillerTrail(res.currentPath);
+                const colIdx = base.columnPaths.findIndex(
+                  (p) => normalizeLocationKey(p) === resKey,
+                );
+                const targetCol = colIdx >= 0 ? colIdx : 0;
+                return matched?.isDir
+                  ? millerSelectDirectory(base, targetCol, selPath)
+                  : millerSelectFile(base, targetCol, selPath);
+              });
+            }
+          }
           scrollSeqRef.current += 1;
           setPendingScroll({ tabId, path: selPath, seq: scrollSeqRef.current });
         } else if (opts.silent) {
@@ -3046,6 +3311,21 @@ export const ExplorerView: React.FC = () => {
       setCrumbDropdown(null);
       setFilterPopoverPos(null);
       setPathEditing(false);
+      contextExtrasSeqRef.current += 1;
+      setContextMenu(null);
+      setRenameState(null);
+      setPropertiesPaths(null);
+      quickLookSeqRef.current += 1;
+      quickLookTokenRef.current = null;
+      if (tauriEnv) {
+        void quicklookClose().catch(() => {});
+      } else {
+        mockQuickLookClose();
+      }
+      setQuickLookEntry(null);
+      setQuickLookSession(null);
+      setQuickLookLoading(false);
+      setQuickLookError(null);
       cancelSearchForNavRef.current();
 
       const prevWs = workspaceRef.current;
@@ -3066,22 +3346,50 @@ export const ExplorerView: React.FC = () => {
       const prevActiveInPane = getActiveTab(prevWs, applied.pane);
       const prevLoadKey = `${prevActiveInPane.id}|${prevActiveInPane.path}|${prevActiveInPane.sortBy}|${prevActiveInPane.sortDir}|${prevWs.showHidden}`;
 
-      workspaceRef.current = applied.state;
-      setWorkspace(applied.state);
-      scheduleSessionSave();
-
       const targetTab = getActiveTab(applied.state, applied.pane);
+      const targetDirKey = normalizeLocationKey(targetTab.path);
       const nextLoadKey = `${targetTab.id}|${targetTab.path}|${targetTab.sortBy}|${targetTab.sortDir}|${applied.state.showHidden}`;
-      if (applied.pane === 'left') {
-        setMillerTrail((prev) => syncMillerTrailToPath(prev, targetTab.path));
-      }
-      if (applied.selectPath) {
-        pendingSelectByTabRef.current.set(applied.tabId, {
-          dirKey: normalizeLocationKey(targetTab.path),
-          selectPath: applied.selectPath,
-        });
+      const nextPendingSel = resolvePendingSelectAfterHandoff(
+        pendingSelectByTabRef.current.get(applied.tabId),
+        targetDirKey,
+        applied.selectPath,
+        now,
+      );
+      if (nextPendingSel) {
+        pendingSelectByTabRef.current.set(applied.tabId, nextPendingSel);
       } else {
         pendingSelectByTabRef.current.delete(applied.tabId);
+      }
+      const effectiveSelectPath = nextPendingSel?.selectPath ?? applied.selectPath;
+      // Preserve an active same-dir reveal target within the 1500ms grace window when a fallback
+      // null handoff arrives immediately after a selectFile reveal.
+      const resolvedState =
+        effectiveSelectPath && !applied.selectPath
+          ? updateTabInPane(applied.state, applied.pane, applied.tabId, (t) => ({
+              ...t,
+              selectedPaths: [effectiveSelectPath],
+              anchorPath: effectiveSelectPath,
+            }))
+          : applied.state;
+
+      workspaceRef.current = resolvedState;
+      setWorkspace(resolvedState);
+      scheduleSessionSave();
+
+      if (applied.pane === 'left') {
+        const cachedMillerEntries = millerRecordsRef.current[targetDirKey]?.listing?.entries ?? null;
+        setMillerTrail((prev) => {
+          const synced = syncMillerTrailToPath(prev, targetTab.path);
+          if (!effectiveSelectPath) return synced;
+          const matchedEntry = cachedMillerEntries?.find(
+            (e) => normalizeLocationKey(e.path) === normalizeLocationKey(effectiveSelectPath),
+          );
+          if (!matchedEntry) return synced;
+          const colIdx = Math.max(0, synced.columnPaths.length - 1);
+          return matchedEntry.isDir
+            ? millerSelectDirectory(synced, colIdx, matchedEntry.path)
+            : millerSelectFile(synced, colIdx, matchedEntry.path);
+        });
       }
 
       const isTargetNewTab = isNewTabLocation(targetTab.path);
@@ -3090,9 +3398,9 @@ export const ExplorerView: React.FC = () => {
           requestId: reqId,
           pane: applied.pane,
           tabId: applied.tabId,
-          expectedDirKey: normalizeLocationKey(targetTab.path),
+          expectedDirKey: targetDirKey,
           isNewTab: isTargetNewTab,
-          selectPath: applied.selectPath,
+          selectPath: effectiveSelectPath,
           // Use the monotonic commit counter so any earlier fetch already queued into React state
           // (not yet painted) cannot satisfy `fetchSeq > afterFetchSeq` ahead of our fresh fetch.
           afterFetchSeq: fetchCommitSeqRef.current,
@@ -3101,15 +3409,15 @@ export const ExplorerView: React.FC = () => {
       }
 
       // Only trigger a direct fetch when the active-tab effect will NOT run (same active tab/path/sort
-      // while window is already visible); otherwise the single active-tab effect owns the fetch so
-      // two concurrent fetches never cancel each other via tabSeqRef.
-      const windowAlreadyVisible = !tauriEnv || visibleRef.current;
-      if (prevLoadKey === nextLoadKey && windowAlreadyVisible) {
+      // while window visibility is ALREADY committed in React state); otherwise the single active-tab
+      // effect owns the fetch and consumes `pendingSelectByTabRef` without self-cancellation.
+      const windowAlreadyCommittedVisible = !tauriEnv || committedVisibleRef.current;
+      if (prevLoadKey === nextLoadKey && windowAlreadyCommittedVisible) {
         void fetchListingForTab(applied.pane, applied.tabId, targetTab.path, {
           sortBy: targetTab.sortBy,
           sortDir: targetTab.sortDir,
           showHidden: applied.state.showHidden,
-          selectAfterLoad: applied.selectPath,
+          selectAfterLoad: effectiveSelectPath,
         });
       }
     },
@@ -3164,31 +3472,11 @@ export const ExplorerView: React.FC = () => {
           if (typeof cfg?.revision === 'number') {
             lastAppliedConfigRevRef.current = Math.max(lastAppliedConfigRevRef.current, cfg.revision);
           }
+          const restoreTabs = Boolean(cfg?.explorer?.restoreTabsOnOpen);
+          restoreTabsOnOpenRef.current = restoreTabs;
           initialWs = hydrateWorkspaceFromConfig(cfg?.explorer ?? null, '');
-          if (isSecondaryWindow) {
-            const singleTabId = `tab-${Date.now()}`;
-            initialWs = {
-              ...initialWs,
-              dualPane: false,
-              activePane: 'left',
-              left: {
-                activeTabId: singleTabId,
-                tabs: [
-                  {
-                    id: singleTabId,
-                    path: VIRTUAL_NEWTAB_URI,
-                    label: 'Новая вкладка',
-                    viewMode: 'list',
-                    sortBy: 'name',
-                    sortDir: 'asc',
-                    history: { entries: [VIRTUAL_NEWTAB_URI], index: 0 },
-                    scrollTop: 0,
-                    selectedPaths: [],
-                    anchorPath: null,
-                  },
-                ],
-              },
-            };
+          if (isSecondaryWindow || !restoreTabs) {
+            initialWs = resetWorkspaceTabsOnClose(initialWs, VIRTUAL_NEWTAB_URI);
           }
           workspaceRef.current = initialWs;
           setWorkspace(initialWs);
@@ -3331,6 +3619,8 @@ export const ExplorerView: React.FC = () => {
             setClosingTabGhosts([]);
             globalGenRef.current += 1;
             lastWatchedKeyRef.current = '';
+            cancelActiveSubSearchRef.current(true);
+            setFilter(DEFAULT_EXPLORER_FILTER);
             activeSearchIdRef.current = null;
             activeShaReqIdRef.current = null;
             activeInspectorFolderReqIdRef.current = null;
@@ -3353,6 +3643,7 @@ export const ExplorerView: React.FC = () => {
               propsMockFolderTimerRef.current = null;
             }
             cancelAllThumbnailTimers();
+            resetTabsForCloseIfNeeded();
             flushSessionSave();
             setCrumbDropdown(null);
             setMoreMenuPos(null);
@@ -3387,6 +3678,7 @@ export const ExplorerView: React.FC = () => {
             setQuickLookLoading(false);
             setQuickLookError(null);
             setRenameState(null);
+            setPropertiesPaths(null);
             setOsDragActive(false);
             setOsDropTarget(null);
             setPathEditing(false);
@@ -3394,16 +3686,16 @@ export const ExplorerView: React.FC = () => {
             setInspectorFolderSizeComputing(false);
             setPropertiesShaComputing(false);
             setPropertiesFolderSizeComputing(false);
-            setSubSearch((prev) => (prev.active ? { ...prev, active: false } : prev));
           } else {
             lastWatchedKeyRef.current = '';
             syncClipboardRef.current();
             void (async () => {
               const recentHandoff =
                 lastHandoffSigRef.current !== null &&
-                Date.now() - lastHandoffSigRef.current.at < 350;
+                Date.now() - lastHandoffSigRef.current.at < 800;
               const consumed = await checkPendingHandoff();
-              if (!consumed && !recentHandoff) {
+              const hasPendingSelection = pendingSelectByTabRef.current.size > 0;
+              if (!consumed && !recentHandoff && !hasPendingSelection) {
                 const wsNow = workspaceRef.current;
                 const left = getActiveTab(wsNow, 'left');
                 const leftPrev = tabRecordsRef.current[left.id]?.listing ?? null;
@@ -3535,6 +3827,7 @@ export const ExplorerView: React.FC = () => {
     handleOpenLocationHandoff,
     fetchListingForTab,
     cancelAllThumbnailTimers,
+    resetTabsForCloseIfNeeded,
     flushSessionSave,
     rejectAllPendingHandoffTxs,
   ]);
@@ -3973,7 +4266,16 @@ export const ExplorerView: React.FC = () => {
   // Sync Miller trail whenever active left tab path changes or switching into Columns view
   useEffect(() => {
     if (!leftActiveTab.path || !isMillerView) return;
-    setMillerTrail((prev) => syncMillerTrailToPath(prev, leftActiveTab.path));
+    setMillerTrail((prev) => {
+      const targetKey = normalizeLocationKey(leftActiveTab.path);
+      if (
+        prev.columnPaths.length > 0 &&
+        normalizeLocationKey(prev.columnPaths[0]) === targetKey
+      ) {
+        return prev;
+      }
+      return syncMillerTrailToPath(prev, leftActiveTab.path);
+    });
   }, [leftActiveTab.path, isMillerView]);
 
   const millerColsSig = millerTrail.columnPaths.map(normalizeLocationKey).join('|');
@@ -4144,6 +4446,7 @@ export const ExplorerView: React.FC = () => {
     },
     [tauriEnv],
   );
+  cancelActiveSubSearchRef.current = cancelActiveSubSearch;
 
   // Debounced parallel streaming subfolder search
   useEffect(() => {
@@ -4802,6 +5105,9 @@ export const ExplorerView: React.FC = () => {
     (colIndex: number, entry: FileEntry) => {
       setCrumbDropdown(null);
       setFilterPopoverPos(null);
+      if (entry.isDir) {
+        cancelSearchForNavRef.current();
+      }
       setMillerTrail((prev) =>
         entry.isDir
           ? millerSelectDirectory(prev, colIndex, entry.path)
@@ -5043,6 +5349,7 @@ export const ExplorerView: React.FC = () => {
         pendingSelectByTabRef.current.set(tabId, {
           dirKey: normalizeLocationKey(clean),
           selectPath: opts.selectPath,
+          at: Date.now(),
         });
       }
       setCrumbDropdown(null);
@@ -5202,6 +5509,7 @@ export const ExplorerView: React.FC = () => {
         millerTrailRef.current.columnPaths[millerTrailRef.current.columnPaths.length - 2];
       if (parentCol) {
         setCrumbDropdown(null);
+        cancelSearchAndFolderWorkForNav();
         setMillerTrail((prev) => syncMillerTrailToPath(prev, parentCol));
         return;
       }
@@ -5209,7 +5517,7 @@ export const ExplorerView: React.FC = () => {
     const parent = tabRecordsRef.current[tab.id]?.listing?.parentPath;
     if (!parent) return;
     navigatePaneTab(pane, tab.id, parent);
-  }, [navigatePaneTab]);
+  }, [navigatePaneTab, cancelSearchAndFolderWorkForNav]);
 
   const handleRefreshActive = useCallback(() => {
     failedThumbsRef.current.clear();
@@ -5258,8 +5566,10 @@ export const ExplorerView: React.FC = () => {
   }, [tauriEnv, windowLabel]);
 
   const handleHideWindow = useCallback(() => {
+    resetTabsForCloseIfNeeded();
     flushSessionSave();
-    cancelActiveSubSearch(false);
+    cancelActiveSubSearch(true);
+    setFilter(DEFAULT_EXPLORER_FILTER);
     cancelActiveSha256();
     cancelActiveInspectorFolderSize();
     if (propsMockShaTimerRef.current !== null) {
@@ -5282,6 +5592,7 @@ export const ExplorerView: React.FC = () => {
     }
     setPropertiesShaComputing(false);
     setPropertiesFolderSizeComputing(false);
+    setPropertiesPaths(null);
     setCrumbDropdown(null);
     setMoreMenuPos(null);
     setFilterPopoverPos(null);
@@ -5312,6 +5623,7 @@ export const ExplorerView: React.FC = () => {
   }, [
     tauriEnv,
     windowLabel,
+    resetTabsForCloseIfNeeded,
     flushSessionSave,
     cancelActiveSubSearch,
     cancelActiveSha256,
@@ -5703,7 +6015,8 @@ export const ExplorerView: React.FC = () => {
         // so subsequent refreshes never read stale paths on the ejected drive.
         const drivePrefix = normalizeLocationKey(drive.path);
         const fallbackHome =
-          sidebarMetaRef.current.quickRoots.find((r) => r.kind === 'home')?.path ?? 'C:\\';
+          sidebarMetaRef.current.quickRoots.find((r) => r.kind === 'home')?.path ??
+          (detectPlatform() === 'macos' ? '/' : 'C:\\');
         const prevWs = workspaceRef.current;
         const rewritePane = (p: ExplorerWorkspaceState['left']) => ({
           ...p,
@@ -6324,6 +6637,7 @@ export const ExplorerView: React.FC = () => {
       if (!parent) return;
       if (inNewTab) {
         closeContextMenu();
+        cancelSearchAndFolderWorkForNav();
         const ws = workspaceRef.current;
         const nextWs = openNewTab(ws, pane, parent, { activate: true });
         if (nextWs === ws) return;
@@ -6331,6 +6645,7 @@ export const ExplorerView: React.FC = () => {
         pendingSelectByTabRef.current.set(newTab.id, {
           dirKey: normalizeLocationKey(parent),
           selectPath: entry.path,
+          at: Date.now(),
         });
         const cacheKey = makeListingCacheKey(
           parent,
@@ -6352,7 +6667,13 @@ export const ExplorerView: React.FC = () => {
       }
       navigatePaneTab(pane, tabId, parent, { selectPath: entry.path });
     },
-    [closeContextMenu, makeListingCacheKey, navigatePaneTab, scheduleSessionSave],
+    [
+      closeContextMenu,
+      cancelSearchAndFolderWorkForNav,
+      makeListingCacheKey,
+      navigatePaneTab,
+      scheduleSessionSave,
+    ],
   );
 
   const handleSortColumn = useCallback(
@@ -6385,16 +6706,37 @@ export const ExplorerView: React.FC = () => {
     [],
   );
 
-  const handleGridWheelZoom = useCallback(
-    (deltaY: number) => {
+  // `direction` follows the wheel: -1 (up) enlarges, 1 (down) shrinks.
+  const handleWheelZoom = useCallback(
+    (viewMode: 'list' | 'grid' | 'columns', direction: -1 | 1) => {
       updateWorkspace((prev) => {
-        const nextSize = stepGridTileSize(prev.gridTileSize, deltaY);
-        if (nextSize === prev.gridTileSize) return prev;
-        return { ...prev, gridTileSize: nextSize };
+        if (viewMode === 'grid') {
+          const nextSize = stepGridTileSize(prev.gridTileSize, direction);
+          if (nextSize === prev.gridTileSize) return prev;
+          zoomDirtyRef.current.grid = true;
+          return { ...prev, gridTileSize: nextSize };
+        }
+        const nextPct = stepListZoomPct(prev.listZoomPct, direction);
+        if (nextPct === prev.listZoomPct) return prev;
+        zoomDirtyRef.current.list = true;
+        return { ...prev, listZoomPct: nextPct };
       });
     },
     [updateWorkspace],
   );
+
+  const handleResetZoom = useCallback(() => {
+    updateWorkspace((prev) => {
+      // Read the view from the workspace itself: the keyboard listener holds an older callback.
+      const tab = getActiveTab(prev, prev.dualPane ? prev.activePane : 'left');
+      const grid = tab.viewMode === 'grid';
+      const key = grid ? 'gridTileSize' : 'listZoomPct';
+      const value = grid ? GRID_TILE_DEFAULT_PX : LIST_ZOOM_DEFAULT_PCT;
+      if (prev[key] === value) return prev;
+      zoomDirtyRef.current[grid ? 'grid' : 'list'] = true;
+      return { ...prev, [key]: value };
+    });
+  }, [updateWorkspace]);
 
   const handleRetryLoad = useCallback(
     (pane: ExplorerPaneId, tabId: string) => {
@@ -6432,6 +6774,7 @@ export const ExplorerView: React.FC = () => {
           pendingSelectByTabRef.current.delete(tabId);
           setCrumbDropdown(null);
           setPathEditing(false);
+          cancelSearchAndFolderWorkForNav();
           updateWorkspace((prev) =>
             navigateTabInPane(prev, pane, tabId, nav.path!, { nextHistory: nav.state }),
           );
@@ -6449,6 +6792,7 @@ export const ExplorerView: React.FC = () => {
         pendingSelectByTabRef.current.delete(tabId);
         setCrumbDropdown(null);
         setPathEditing(false);
+        cancelSearchAndFolderWorkForNav();
         void fetchListingForTab(pane, tabId, '', {
           sortBy: tab.sortBy,
           sortDir: tab.sortDir,
@@ -6456,7 +6800,13 @@ export const ExplorerView: React.FC = () => {
         });
       }
     },
-    [navigatePaneTab, updateWorkspace, fetchListingForTab, tauriEnv],
+    [
+      navigatePaneTab,
+      cancelSearchAndFolderWorkForNav,
+      updateWorkspace,
+      fetchListingForTab,
+      tauriEnv,
+    ],
   );
 
   const handleConsumePendingScroll = useCallback((seq: number) => {
@@ -8190,6 +8540,12 @@ export const ExplorerView: React.FC = () => {
           }
           return;
         }
+        case 'open-location': {
+          if (single && isRealFsPath(single.path)) {
+            handleHubRevealFileFolder(menu.pane, menu.tabId, single, ctrlHeldRef.current);
+          }
+          return;
+        }
         case 'run-as-admin': {
           if (!single) return;
           if (!tauriEnv) {
@@ -8433,6 +8789,7 @@ export const ExplorerView: React.FC = () => {
       handleOpenEntry,
       handleNewTabAction,
       handleOpenInNewExplorerWindow,
+      handleHubRevealFileFolder,
       startExplorerTransfer,
       startSingleRename,
       startZipCompress,
@@ -8749,7 +9106,9 @@ export const ExplorerView: React.FC = () => {
       const hitRes = hitTestDropTargetAt(
         cssX,
         cssY,
-        incoming.length > 0 ? incoming : ['C:\\__external__'],
+        incoming.length > 0
+          ? incoming
+          : [detectPlatform() === 'macos' ? '/__external__' : 'C:\\__external__'],
         { ctrlKey: true, shiftKey: false },
       );
       setOsDropTarget(hitRes.target.valid ? { target: hitRes.target, pane: hitRes.pane } : null);
@@ -8758,7 +9117,9 @@ export const ExplorerView: React.FC = () => {
     if (ev.type === 'over') {
       setOsDragActive(true);
       const paths =
-        lastOsDragPathsRef.current.length > 0 ? lastOsDragPathsRef.current : ['C:\\__external__'];
+        lastOsDragPathsRef.current.length > 0
+          ? lastOsDragPathsRef.current
+          : [detectPlatform() === 'macos' ? '/__external__' : 'C:\\__external__'];
       const hitRes = hitTestDropTargetAt(cssX, cssY, paths, { ctrlKey: true, shiftKey: false });
       setOsDropTarget(hitRes.target.valid ? { target: hitRes.target, pane: hitRes.pane } : null);
       return;
@@ -9670,6 +10031,12 @@ export const ExplorerView: React.FC = () => {
         return;
       }
 
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.code === 'Digit0' || e.code === 'Numpad0')) {
+        e.preventDefault();
+        handleResetZoom();
+        return;
+      }
+
       if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'Digit1') {
         e.preventDefault();
         handleViewModeChange('list');
@@ -10398,6 +10765,12 @@ export const ExplorerView: React.FC = () => {
     }
   }, [crumbDropdown?.kind, effectiveVisibleCrumbStart]);
 
+  const topTabOverflow = useTabStripOverflow(
+    topTabListRef,
+    workspace.left.tabs.length,
+    !workspace.dualPane,
+  );
+
   // Keep the active tab scrolled into view when opening or cycling many tabs in single-pane mode
   useEffect(() => {
     if (workspace.dualPane) return;
@@ -10861,7 +11234,7 @@ export const ExplorerView: React.FC = () => {
               <div className="exp-tab-bar-group">
                 <div
                   ref={topTabListRef}
-                  className="exp-tab-list"
+                  className={`exp-tab-list${topTabOverflow.isCompact ? ' is-compact' : ''}${topTabOverflow.fadeLeft ? ' has-fade-left' : ''}${topTabOverflow.fadeRight ? ' has-fade-right' : ''}`}
                   role="tablist"
                   aria-label="Вкладки проводника"
                   onWheel={(e) => {
@@ -11487,6 +11860,8 @@ export const ExplorerView: React.FC = () => {
                 trail={millerTrail}
                 columnRecords={filteredMillerRecords}
                 rowHeight={rowHeight}
+                zoomPct={workspace.listZoomPct}
+                onWheelZoom={handleWheelZoom}
                 thumbMap={thumbMap}
                 failedThumbKeys={failedThumbKeys}
                 thumbsEnabled={tauriEnv}
@@ -11509,7 +11884,11 @@ export const ExplorerView: React.FC = () => {
                 onToggleTag={handleToggleTagForPaths}
                 onOpenEntry={handleOpenInspectedEntry}
                 onOpenQuickLook={openQuickLookForEntry}
-                onInspectLock={isVirtualLocation(activeTab.path) ? undefined : handleInspectLock}
+                onInspectLock={
+                  detectPlatform() === 'macos' || isVirtualLocation(activeTab.path)
+                    ? undefined
+                    : handleInspectLock
+                }
                 onOpenExternalUrl={handleOpenExternalUrl}
                 onFocusColumn={handleMillerFocusColumn}
                 onRetryColumn={handleMillerRetryColumn}
@@ -11565,6 +11944,7 @@ export const ExplorerView: React.FC = () => {
                     subSearchBanner={activePaneId === 'left' ? activeSubSearchBanner : null}
                     rowHeight={rowHeight}
                     gridTileSize={workspace.gridTileSize}
+                    listZoomPct={workspace.listZoomPct}
                     thumbMap={thumbMap}
                     failedThumbKeys={failedThumbKeys}
                     thumbsEnabled={tauriEnv}
@@ -11588,7 +11968,7 @@ export const ExplorerView: React.FC = () => {
                     onMiddleOpenFolder={handleMiddleOpenFolder}
                     onSortColumn={handleSortColumn}
                     onScrollChange={handleScrollChange}
-                    onGridWheelZoom={handleGridWheelZoom}
+                    onWheelZoom={handleWheelZoom}
                     onRetryLoad={handleRetryLoad}
                     onGoUpOrHome={handleGoUpOrHome}
                     onResetSearch={handleResetSearch}
@@ -11659,6 +12039,7 @@ export const ExplorerView: React.FC = () => {
                       subSearchBanner={activePaneId === 'right' ? activeSubSearchBanner : null}
                       rowHeight={rowHeight}
                       gridTileSize={workspace.gridTileSize}
+                      listZoomPct={workspace.listZoomPct}
                       thumbMap={thumbMap}
                       failedThumbKeys={failedThumbKeys}
                       thumbsEnabled={tauriEnv}
@@ -11682,7 +12063,7 @@ export const ExplorerView: React.FC = () => {
                       onMiddleOpenFolder={handleMiddleOpenFolder}
                       onSortColumn={handleSortColumn}
                       onScrollChange={handleScrollChange}
-                      onGridWheelZoom={handleGridWheelZoom}
+                      onWheelZoom={handleWheelZoom}
                       onRetryLoad={handleRetryLoad}
                       onGoUpOrHome={handleGoUpOrHome}
                       onResetSearch={handleResetSearch}
@@ -11803,7 +12184,26 @@ export const ExplorerView: React.FC = () => {
                   Сбросить фильтр
                 </button>
               )}
-              {activeTab.viewMode === 'grid' && <span>{workspace.gridTileSize} px</span>}
+              {(() => {
+                if (isNewTabLocation(activeTab.path)) return null;
+                const isGrid = activeTab.viewMode === 'grid';
+                const pct = isGrid
+                  ? Math.round((workspace.gridTileSize / GRID_TILE_DEFAULT_PX) * 100)
+                  : workspace.listZoomPct;
+                if (pct === 100) return null;
+                return (
+                  <button
+                    type="button"
+                    className="exp-status-reset-btn"
+                    title="Сбросить масштаб (Ctrl+0)"
+                    aria-label={`Масштаб ${pct}%, сбросить`}
+                    data-zoom-readout="true"
+                    onClick={handleResetZoom}
+                  >
+                    {pct}%
+                  </button>
+                );
+              })()}
             </div>
           </footer>
         </div>
@@ -12080,7 +12480,11 @@ export const ExplorerView: React.FC = () => {
           keyboardEnabled={Boolean(contextMenu)}
           onAction={handleContextMenuAction}
           onQuickLook={openQuickLookForEntry}
-          onInspectLock={isVirtualLocation(retainedContextMenu.dirPath) ? undefined : handleInspectLock}
+          onInspectLock={
+            detectPlatform() === 'macos' || isVirtualLocation(retainedContextMenu.dirPath)
+              ? undefined
+              : handleInspectLock
+          }
           tagDefs={contextMenuTagState.supportsTags ? workspace.tagDefs : undefined}
           selectedTagIds={contextMenuTagState.selectedTagIds}
           mixedTagIds={contextMenuTagState.mixedTagIds}

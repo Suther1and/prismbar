@@ -87,26 +87,25 @@ describe('Architectural Obsidian Settings Studio & theme styling contracts', () 
     const widgetsCssSrc = await readTextAsset('../styles/widgets.css');
 
     // 1. Studio dimensions, custom scrollbars, Architectural Obsidian rail sidebar & AA sidebar footer contrast
-    expect(settingsStudioCssSrc).toContain('PrismBar 2.0');
-    expect(settingsStudioCssSrc).toContain('min(940px, calc(100% - 36px))');
-    expect(settingsStudioCssSrc).toContain('min(604px, calc(100% - 32px))');
+    expect(settingsStudioCssSrc).toContain('.settings-window-host');
+    expect(settingsStudioCssSrc).toContain('grid-template-columns: 224px minmax(0, 1fr)');
     expect(settingsStudioCssSrc).toContain('::-webkit-scrollbar');
     expect(settingsStudioCssSrc).toContain('var(--bg-rail, #121216)');
     expect(settingsStudioCssSrc).toContain('var(--border-hairline, rgba(244, 244, 246, 0.075))');
-    const sidebarFootBlock = settingsStudioCssSrc.match(/\.studio-sidebar-foot\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(sidebarFootBlock).toContain('color: var(--t3)');
+    const sidebarFootBlock = settingsStudioCssSrc.match(/\.stv-rail-foot\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sidebarFootBlock).toContain('color: var(--ink-muted, #9494a3)');
     expect(sidebarFootBlock).not.toContain('var(--t4)');
 
-    // 2. Preserves all active Settings Studio layout & utility selectors
+    // 2. Preserves all active Settings Studio Variant A layout & shared banner selectors
     for (const activeSelector of [
-      '.studio-seg-2',
-      '.studio-seg-3',
-      '.studio-seg-4',
-      '.studio-seg-5',
-      '.studio-accent-name',
-      '.studio-widget-grid',
-      '.studio-space-row',
-      '.studio-update-card',
+      '.stv-chrome',
+      '.stv-rail',
+      '.stv-list',
+      '.stv-row',
+      '.stv-widget-grid',
+      '.stv-preview-stage',
+      '.stv-disclosure',
+      '.start-update-banner',
       '.mac-ax-banner',
     ]) {
       expect(settingsStudioCssSrc).toContain(activeSelector);
@@ -162,9 +161,11 @@ describe('Architectural Obsidian Settings Studio & theme styling contracts', () 
       }),
     );
     expect(html).toContain('Внешний вид');
-    expect(html).toContain('Нижняя панель');
-    expect(html).toContain('Меню «Пуск»');
-    expect(html).toContain('Устройства и трей');
+    expect(html).toContain('Панель и Пуск');
+    expect(html).toContain('Проводник и Задачи');
+    expect(html).toContain('Клавиши и оверлеи');
+    expect(html).toContain('Скриншоты');
+    expect(html).toContain('Привязка окон');
     expect(html).toContain('Система');
     expect(html).toContain('Поиск настроек');
     expect(html).toContain('Студия стиля');

@@ -584,6 +584,11 @@ impl ThumbsWorkerState {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(alttab_thumbs_wnd_proc),
                     hInstance: hinstance.into(),
+                    hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                        None,
+                        windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                    )
+                    .unwrap_or_default(),
                     lpszClassName: PCWSTR(class_w.as_ptr()),
                     ..Default::default()
                 };

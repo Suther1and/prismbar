@@ -83,8 +83,8 @@ use windows::Win32::System::TaskScheduler::{
     TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
-    GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass,
+    AttachThreadInput, CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess,
+    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass,
     GetProcessHandleCount, GetProcessTimes, OpenMutexW, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, ReleaseMutex, ResetEvent, SetEvent, SetPriorityClass,
     SetThreadPriority, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
@@ -96,17 +96,20 @@ use windows::Win32::System::Threading::{
     THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LEFT,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, IsWindow, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_HIDE,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW, GetAncestor,
+    GetForegroundWindow, GetLastActivePopup, GetMessageW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, PostMessageW, PostThreadMessageW,
+    SetForegroundWindow, SetWindowsHookExW, ShowWindow, ShowWindowAsync, SwitchToThisWindow,
+    TranslateMessage, UnhookWindowsHookEx, ASFW_ANY, GA_ROOTOWNER, HC_ACTION, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SW_HIDE, SW_RESTORE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 use crate::coordinator::LockTarget;
@@ -473,6 +476,15 @@ pub struct NvmeTempReading {
     pub temp_c: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionTaskEntry {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+}
+
 /// Closed allow-list of Elevated Helper RPC methods (`AD-11` §2).
 /// Arbitrary shell / command execution is strictly absent and forbidden.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -493,8 +505,13 @@ pub enum HelperRpcRequest {
     SoftCloseWindow {
         hwnd: isize,
     },
+    FocusWindow {
+        hwnd: isize,
+    },
     KillPid {
         pid: u32,
+        #[serde(rename = "expectedCreateTime", default)]
+        expected_create_time: u64,
     },
     KillTree {
         pid: u32,
@@ -545,6 +562,42 @@ pub enum HelperRpcRequest {
         hotkey_mask: u32,
         #[serde(rename = "alttabSessionActive")]
         alttab_session_active: bool,
+        #[serde(rename = "snapMode", default)]
+        snap_mode: u8,
+        #[serde(rename = "screenshotHotkey", default)]
+        screenshot_hotkey: u32,
+        #[serde(rename = "screenshotSessionActive", default)]
+        screenshot_session_active: bool,
+        #[serde(rename = "screenshotSkipFullscreen", default)]
+        screenshot_skip_fullscreen: bool,
+    },
+    QuerySnapTarget {
+        hwnd: isize,
+        #[serde(rename = "expectedPid")]
+        expected_pid: u32,
+    },
+    SnapWindow {
+        hwnd: isize,
+        #[serde(rename = "expectedPid")]
+        expected_pid: u32,
+        #[serde(rename = "expectedCreateTime")]
+        expected_create_time: u64,
+        frame: crate::elevated_snap::SnapRect,
+        #[serde(rename = "restoreIfMaximized")]
+        restore_if_maximized: bool,
+        #[serde(rename = "squareCorners")]
+        square_corners: bool,
+    },
+    RestoreWindowCorners {
+        entries: Vec<crate::elevated_snap::CornerEntry>,
+    },
+    SetWindowPlacementSafe {
+        hwnd: isize,
+        #[serde(rename = "expectedPid")]
+        expected_pid: u32,
+        #[serde(rename = "expectedCreateTime")]
+        expected_create_time: u64,
+        placement: crate::elevated_snap::PlacementDto,
     },
     InvokeTrayCallback {
         hwnd: isize,
@@ -559,6 +612,10 @@ pub enum HelperRpcRequest {
         #[serde(rename = "cursorY")]
         cursor_y: i32,
         action: crate::tray_spy::TrayClickAction,
+    },
+    BroadcastTaskbarCreated,
+    ScanCompanionTasks {
+        tool: crate::tools_config::ToolId,
     },
 }
 
@@ -606,6 +663,9 @@ pub enum HelperRpcResult {
         #[serde(rename = "scanId")]
         scan_id: u64,
     },
+    SnapTarget(crate::elevated_snap::SnapTargetInfo),
+    SnapApplied(crate::elevated_snap::SnapApplied),
+    CompanionTasks(Vec<CompanionTaskEntry>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -628,6 +688,17 @@ pub enum HelperRelayAction {
     AltTabNavigate { direction: AltTabDirection },
     AltTabCommit,
     AltTabCancel,
+    TriggerScreenshot,
+    EmergencyRestore,
+    NativeInput {
+        #[serde(rename = "inputKind")]
+        kind: u8,
+        vk: u16,
+        flags: u8,
+        x: i32,
+        y: i32,
+        delta: i32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -809,7 +880,7 @@ impl HelperSessionState {
         }
 
         match req {
-            HelperRpcRequest::KillPid { pid }
+            HelperRpcRequest::KillPid { pid, .. }
             | HelperRpcRequest::KillTree { pid }
             | HelperRpcRequest::SuspendResume { pid, .. }
             | HelperRpcRequest::SetPriority { pid, .. } => {
@@ -2279,6 +2350,23 @@ unsafe extern "system" fn helper_ll_mouse_proc(
 ) -> LRESULT {
     if code == HC_ACTION as i32 {
         let msg = wparam.0 as u32;
+        if lparam.0 != 0 && crate::elevated_snap::has_active_helper_mouse_tools_relay() {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let injected = (ms.flags & crate::native_input::LLMHF_INJECTED_MASK) != 0;
+            let wheel = ((ms.mouseData >> 16) as u16) as i16;
+            let dec =
+                crate::elevated_snap::decide_helper_mouse(msg, ms.pt.x, ms.pt.y, wheel, injected);
+            if let Some(action) = dec.action {
+                if let Ok(guard) = helper_relay_tx().try_lock() {
+                    if let Some(tx) = guard.as_ref() {
+                        let _ = tx.try_send(HelperRelayWork::Action(action));
+                    }
+                }
+            }
+            if dec.swallow {
+                return LRESULT(1);
+            }
+        }
         if matches!(
             msg,
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
@@ -2326,12 +2414,50 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
             || vk == VK_TAB.0
             || vk == VK_VOLUME_UP.0
             || vk == VK_VOLUME_DOWN.0
-            || vk == VK_VOLUME_MUTE.0;
+            || vk == VK_VOLUME_MUTE.0
+            || crate::elevated_snap::is_helper_shot_hotkey_vk(vk);
+        // M1 (AD-3): NEVER call OpenProcess on ordinary typing when Screenshots is enabled;
+        // use cached foreground elevation and only probe synchronously on exact trigger VKs!
         let fg_elevated = if is_hotkey_trigger_vk {
             resolve_helper_fg_elevated_fast()
         } else {
             load_helper_fg_elevated()
         };
+        if crate::elevated_snap::has_active_helper_tools_relay() {
+            let ctrl = is_vk_down_async(VK_LCONTROL.0)
+                || is_vk_down_async(VK_RCONTROL.0)
+                || is_vk_down_async(VK_CONTROL.0);
+            let shift = is_vk_down_async(VK_LSHIFT.0)
+                || is_vk_down_async(VK_RSHIFT.0)
+                || is_vk_down_async(VK_SHIFT.0);
+            let alt = (flags & LLKHF_ALTDOWN_FLAG) != 0
+                || is_vk_down_async(VK_LMENU.0)
+                || is_vk_down_async(VK_RMENU.0)
+                || is_vk_down_async(VK_MENU.0);
+            let win = is_vk_down_async(VK_LWIN.0) || is_vk_down_async(VK_RWIN.0);
+            let alttab_active = HELPER_RELAY_ALTTAB_ACTIVE.load(Ordering::Acquire);
+            let dec = crate::elevated_snap::decide_helper_key(
+                msg,
+                vk,
+                flags,
+                fg_elevated,
+                ctrl,
+                alt,
+                shift,
+                win,
+                alttab_active,
+            );
+            if let Some(action) = dec.action {
+                if let Ok(guard) = helper_relay_tx().try_lock() {
+                    if let Some(tx) = guard.as_ref() {
+                        let _ = tx.try_send(HelperRelayWork::Action(action));
+                    }
+                }
+            }
+            if dec.swallow {
+                return LRESULT(1);
+            }
+        }
         let mask = HELPER_RELAY_MASK.load(Ordering::Acquire);
         let reset_gen = HELPER_HOOK_RESET_GEN.load(Ordering::Acquire);
         let mut state = HELPER_HOOK_LOCAL_STATE
@@ -2479,7 +2605,10 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
                     | HelperRelayAction::OpenExplorer
                     | HelperRelayAction::ToggleClipboard
                     | HelperRelayAction::OsdVolumeStep { .. }
-                    | HelperRelayAction::AltTabNavigate { .. } => {}
+                    | HelperRelayAction::AltTabNavigate { .. }
+                    | HelperRelayAction::TriggerScreenshot
+                    | HelperRelayAction::EmergencyRestore
+                    | HelperRelayAction::NativeInput { .. } => {}
                 }
 
                 if let Ok(guard) = helper_relay_tx().try_lock() {
@@ -2645,6 +2774,7 @@ impl ElevatedRelayHooks {
         HELPER_CTRL_SHIFT_ESC_HELD.store(false, Ordering::Release);
         HELPER_HOOK_RESET_GEN.fetch_add(1, Ordering::Release);
         HELPER_RELAY_UI_PID.store(0, Ordering::Release);
+        crate::elevated_snap::reset_helper_relay_tools_state();
         release_helper_latched_modifiers();
     }
 
@@ -3353,6 +3483,119 @@ fn exec_soft_close_window(
     Ok(HelperRpcResult::Ack { helper_pid: None })
 }
 
+fn is_fg_matching_focus_target(target: HWND, base: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg == target || fg == base {
+            return true;
+        }
+        let fg_root = GetAncestor(fg, GA_ROOTOWNER);
+        !fg_root.0.is_null() && fg_root == base
+    }
+}
+
+/// Elevated foreground focus relay (`145ff4bb`, `c2016a4e.#8`): raises an existing window across
+/// UIPI/foreground-lock boundaries without injecting code or modifying any process state.
+fn exec_focus_window(
+    hwnd_raw: isize,
+    helper_pid: u32,
+    watchdog_pid: u32,
+) -> Result<HelperRpcResult, HelperError> {
+    if hwnd_raw == 0 {
+        return Err(HelperError::InvalidRequest("hwnd is 0".to_string()));
+    }
+    unsafe {
+        let base = HWND(hwnd_raw as *mut c_void);
+        if !IsWindow(base).as_bool() {
+            return Err(HelperError::InvalidRequest(
+                "Окно больше не существует".to_string(),
+            ));
+        }
+        let mut owner_pid = 0u32;
+        GetWindowThreadProcessId(base, Some(&mut owner_pid));
+        if owner_pid == 0 || owner_pid == helper_pid || (watchdog_pid != 0 && owner_pid == watchdog_pid) {
+            return Err(HelperError::SelfProtected(
+                "Фокусировка служебного процесса помощника запрещена".to_string(),
+            ));
+        }
+
+        let is_iconic = IsIconic(base).as_bool();
+        if is_iconic {
+            if !IsHungAppWindow(base).as_bool() {
+                let _ = ShowWindow(base, SW_RESTORE);
+            } else {
+                let _ = ShowWindowAsync(base, SW_RESTORE);
+            }
+        }
+
+        let popup = GetLastActivePopup(base);
+        let target = if !popup.0.is_null()
+            && popup != base
+            && IsWindow(popup).as_bool()
+            && IsWindowVisible(popup).as_bool()
+            && IsWindowEnabled(popup).as_bool()
+        {
+            popup
+        } else {
+            base
+        };
+
+        let mut target_pid = 0u32;
+        let target_tid = if !IsHungAppWindow(target).as_bool() {
+            GetWindowThreadProcessId(target, Some(&mut target_pid))
+        } else {
+            GetWindowThreadProcessId(target, Some(&mut target_pid));
+            0
+        };
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+        let visible_target = IsWindowVisible(target).as_bool();
+        if visible_target {
+            let _ = BringWindowToTop(target);
+        }
+        let direct_ok = SetForegroundWindow(target).as_bool();
+        if !direct_ok && !is_fg_matching_focus_target(target, base) {
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.0.is_null()
+                && IsWindow(fg).as_bool()
+                && !IsHungAppWindow(fg).as_bool()
+            {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attach_fg = fg_tid != 0 && fg_tid != cur_tid;
+            let attach_target = target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid;
+            let fg_attached = attach_fg && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let target_attached =
+                attach_target && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+            if visible_target {
+                let _ = BringWindowToTop(target);
+            }
+            let _ = SetForegroundWindow(target);
+
+            if target_attached {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            if fg_attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+        if visible_target && !is_fg_matching_focus_target(target, base) {
+            SwitchToThisWindow(target, BOOL(1));
+        }
+    }
+    Ok(HelperRpcResult::Ack { helper_pid: None })
+}
+
 fn classify_open_process_err(err: windows::core::Error, pid: u32) -> HelperError {
     if WIN32_ERROR::from_error(&err) == Some(ERROR_ACCESS_DENIED) {
         HelperError::PplProtected(format!(
@@ -3363,11 +3606,43 @@ fn classify_open_process_err(err: windows::core::Error, pid: u32) -> HelperError
     }
 }
 
-fn exec_kill_pid(pid: u32) -> Result<HelperRpcResult, HelperError> {
+pub fn verify_process_create_time_match(
+    expected_create_time: u64,
+    actual_create_time: u64,
+    pid: u32,
+) -> Result<(), HelperError> {
+    if expected_create_time != 0 && actual_create_time != expected_create_time {
+        return Err(HelperError::InvalidRequest(format!(
+            "PID {pid} был переиспользован другим процессом (время создания не совпадает)"
+        )));
+    }
+    Ok(())
+}
+
+fn exec_kill_pid(pid: u32, expected_create_time: u64) -> Result<HelperRpcResult, HelperError> {
     unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
+        let access = if expected_create_time != 0 {
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        } else {
+            PROCESS_TERMINATE
+        };
+        let handle = OpenProcess(access, false, pid)
             .map_err(|e| classify_open_process_err(e, pid))?;
         let _guard = OwnedHandle::from_raw(handle);
+        if expected_create_time != 0 {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_err() {
+                return Err(HelperError::AccessDenied(format!(
+                    "Не удалось проверить время создания процесса PID {pid}"
+                )));
+            }
+            let actual_ct =
+                ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+            verify_process_create_time_match(expected_create_time, actual_ct, pid)?;
+        }
         TerminateProcess(handle, 1).map_err(|e| {
             if WIN32_ERROR::from_error(&e) == Some(ERROR_ACCESS_DENIED) {
                 HelperError::PplProtected(format!("Невозможно завершить PID {pid}: {e}"))
@@ -3436,7 +3711,7 @@ fn exec_kill_tree(
         if validate_target_pid(pid, helper_pid, ui_pid, watchdog_pid).is_err() {
             continue;
         }
-        match exec_kill_pid(pid) {
+        match exec_kill_pid(pid, 0) {
             Ok(_) => killed_any = true,
             Err(e) => {
                 if first_err.is_none() {
@@ -5067,7 +5342,16 @@ fn dispatch_rpc_request(
             Ok(result) => HelperRpcResponse::Ok { result },
             Err(error) => HelperRpcResponse::Err { error },
         },
-        HelperRpcRequest::KillPid { pid } => match exec_kill_pid(pid) {
+        HelperRpcRequest::FocusWindow { hwnd } => {
+            match exec_focus_window(hwnd, session.helper_pid, session.watchdog_pid()) {
+                Ok(result) => HelperRpcResponse::Ok { result },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
+        HelperRpcRequest::KillPid {
+            pid,
+            expected_create_time,
+        } => match exec_kill_pid(pid, expected_create_time) {
             Ok(result) => HelperRpcResponse::Ok { result },
             Err(error) => HelperRpcResponse::Err { error },
         },
@@ -5181,6 +5465,10 @@ fn dispatch_rpc_request(
         HelperRpcRequest::SetElevatedHookRelay {
             hotkey_mask,
             alttab_session_active,
+            snap_mode,
+            screenshot_hotkey,
+            screenshot_session_active,
+            screenshot_skip_fullscreen,
         } => {
             let safe_mask = hotkey_mask & HELPER_ALLOWED_RELAY_MASK;
             session.relay_hotkey_mask = safe_mask;
@@ -5188,6 +5476,12 @@ fn dispatch_rpc_request(
             HELPER_RELAY_MASK.store(safe_mask, Ordering::Release);
             HELPER_RELAY_ALTTAB_ACTIVE.store(alttab_session_active, Ordering::Release);
             HELPER_RELAY_UI_PID.store(session.ui_pid(), Ordering::Release);
+            crate::elevated_snap::set_helper_relay_tools_state_live(
+                snap_mode,
+                screenshot_hotkey,
+                screenshot_session_active,
+                screenshot_skip_fullscreen,
+            );
             if safe_mask == 0 && !alttab_session_active {
                 HELPER_CTRL_SHIFT_ESC_HELD.store(false, Ordering::Release);
                 HELPER_HOOK_RESET_GEN.fetch_add(1, Ordering::Release);
@@ -5195,6 +5489,84 @@ fn dispatch_rpc_request(
             }
             HelperRpcResponse::Ok {
                 result: HelperRpcResult::Ack { helper_pid: None },
+            }
+        }
+        HelperRpcRequest::QuerySnapTarget { hwnd, expected_pid } => {
+            let protected = crate::elevated_snap::HelperProtectedPids {
+                helper_pid: session.helper_pid,
+                ui_pid: session.ui_pid(),
+                watchdog_pid: session.watchdog_pid(),
+            };
+            match crate::elevated_snap::handle_query_snap_target(hwnd, expected_pid, protected) {
+                Ok(info) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::SnapTarget(info),
+                },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
+        HelperRpcRequest::SnapWindow {
+            hwnd,
+            expected_pid,
+            expected_create_time,
+            frame,
+            restore_if_maximized,
+            square_corners,
+        } => {
+            let protected = crate::elevated_snap::HelperProtectedPids {
+                helper_pid: session.helper_pid,
+                ui_pid: session.ui_pid(),
+                watchdog_pid: session.watchdog_pid(),
+            };
+            match crate::elevated_snap::handle_snap_window(
+                hwnd,
+                expected_pid,
+                expected_create_time,
+                frame,
+                restore_if_maximized,
+                square_corners,
+                protected,
+            ) {
+                Ok(applied) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::SnapApplied(applied),
+                },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
+        HelperRpcRequest::RestoreWindowCorners { entries } => {
+            let protected = crate::elevated_snap::HelperProtectedPids {
+                helper_pid: session.helper_pid,
+                ui_pid: session.ui_pid(),
+                watchdog_pid: session.watchdog_pid(),
+            };
+            match crate::elevated_snap::handle_restore_window_corners(&entries, protected) {
+                Ok(()) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::Ack { helper_pid: None },
+                },
+                Err(error) => HelperRpcResponse::Err { error },
+            }
+        }
+        HelperRpcRequest::SetWindowPlacementSafe {
+            hwnd,
+            expected_pid,
+            expected_create_time,
+            placement,
+        } => {
+            let protected = crate::elevated_snap::HelperProtectedPids {
+                helper_pid: session.helper_pid,
+                ui_pid: session.ui_pid(),
+                watchdog_pid: session.watchdog_pid(),
+            };
+            match crate::elevated_snap::handle_set_window_placement_safe(
+                hwnd,
+                expected_pid,
+                expected_create_time,
+                &placement,
+                protected,
+            ) {
+                Ok(()) => HelperRpcResponse::Ok {
+                    result: HelperRpcResult::Ack { helper_pid: None },
+                },
+                Err(error) => HelperRpcResponse::Err { error },
             }
         }
         HelperRpcRequest::InvokeTrayCallback {
@@ -5215,16 +5587,25 @@ fn dispatch_rpc_request(
                 };
             }
             let mut target_pid = 0u32;
+            let mut target_visible = true;
             unsafe {
                 let h = HWND(hwnd as *mut _);
                 if hwnd != 0 && IsWindow(h).as_bool() {
                     GetWindowThreadProcessId(h, Some(&mut target_pid));
+                    target_visible = IsWindowVisible(h).as_bool();
                 }
             }
-            if target_pid == 0 || (expected_pid != 0 && target_pid != expected_pid) {
+            if expected_pid == 0 || target_pid == 0 || target_pid != expected_pid {
                 return HelperRpcResponse::Err {
                     error: HelperError::InvalidRequest(
                         "Окно приложения в трее не найдено или сменило владельца".to_string(),
+                    ),
+                };
+            }
+            if target_visible {
+                return HelperRpcResponse::Err {
+                    error: HelperError::AccessDenied(
+                        "Прямые callback-сообщения в видимые окна приложений запрещены".to_string(),
                     ),
                 };
             }
@@ -5236,7 +5617,9 @@ fn dispatch_rpc_request(
             ) {
                 return HelperRpcResponse::Err { error: err };
             }
-            let Some(exe) = crate::windows_tracker::process_exe_path(target_pid) else {
+            let Some(exe) = crate::windows_tracker::process_exe_path(target_pid)
+                .or_else(|| crate::tray_spy::lookup_process_exe_name_toolhelp(target_pid))
+            else {
                 return HelperRpcResponse::Err {
                     error: HelperError::AccessDenied(
                         "Не удалось подтвердить исполняемый файл процесса трея".to_string(),
@@ -5247,13 +5630,6 @@ fn dispatch_rpc_request(
                 return HelperRpcResponse::Err {
                     error: HelperError::SelfProtected(
                         "Прямые callback-сообщения в системные процессы запрещены".to_string(),
-                    ),
-                };
-            }
-            if !crate::system_widgets::is_exe_registered_in_notify_icon_settings(&exe) {
-                return HelperRpcResponse::Err {
-                    error: HelperError::AccessDenied(
-                        "Процесс не подтверждён как зарегистрированное приложение трея".to_string(),
                     ),
                 };
             }
@@ -5272,6 +5648,25 @@ fn dispatch_rpc_request(
                 Err(msg) => HelperRpcResponse::Err {
                     error: HelperError::IoError(msg),
                 },
+            }
+        }
+        HelperRpcRequest::BroadcastTaskbarCreated => {
+            crate::tray_spy::broadcast_taskbar_created_raw();
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::Ack { helper_pid: None },
+            }
+        }
+        HelperRpcRequest::ScanCompanionTasks { tool } => {
+            let tasks = crate::companion_migration::scan_companion_tasks_local(tool)
+                .into_iter()
+                .map(|(r, exe_path)| CompanionTaskEntry {
+                    id: r.id,
+                    enabled: r.enabled,
+                    exe_path,
+                })
+                .collect();
+            HelperRpcResponse::Ok {
+                result: HelperRpcResult::CompanionTasks(tasks),
             }
         }
     }
@@ -5519,6 +5914,7 @@ fn run_pipe_server_loop(
         etw_controller.stop();
         lock_scan_manager.cancel_and_join_all();
         close_cached_pawnio_session();
+        crate::elevated_snap::restore_all_helper_corners();
         *active_writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         session.on_client_disconnected();
         ElevatedRelayHooks::disable_relay();
@@ -5935,6 +6331,10 @@ struct HelperRuntimeInner {
     status: HelperStatusSnapshot,
     desired_hotkey_mask: u32,
     desired_alttab_active: bool,
+    desired_snap_mode: u8,
+    desired_screenshot_hotkey: u32,
+    desired_screenshot_session_active: bool,
+    desired_screenshot_skip_fullscreen: bool,
     desired_etw_active: bool,
     detaching: bool,
     stopped: bool,
@@ -5947,6 +6347,7 @@ pub struct HelperRuntime {
     connect_lock: Mutex<()>,
     rpc_ctrl_lock: Mutex<()>,
     alttab_relay_gen: AtomicU64,
+    tools_relay_tx: OnceLock<mpsc::SyncSender<()>>,
     wake: Arc<Condvar>,
     on_push: Arc<Mutex<Option<Arc<dyn Fn(HelperPushEvent) + Send + Sync>>>>,
     on_status_change: Arc<Mutex<Option<Arc<dyn Fn(HelperStatusSnapshot) + Send + Sync>>>>,
@@ -5992,6 +6393,10 @@ impl HelperRuntime {
                 status: HelperStatusSnapshot::disconnected_with_task_state(ver, task_state),
                 desired_hotkey_mask: initial_hotkey_mask,
                 desired_alttab_active: false,
+                desired_snap_mode: 0,
+                desired_screenshot_hotkey: 0,
+                desired_screenshot_session_active: false,
+                desired_screenshot_skip_fullscreen: true,
                 desired_etw_active: false,
                 detaching: false,
                 stopped: false,
@@ -6000,6 +6405,7 @@ impl HelperRuntime {
             connect_lock: Mutex::new(()),
             rpc_ctrl_lock: Mutex::new(()),
             alttab_relay_gen: AtomicU64::new(0),
+            tools_relay_tx: OnceLock::new(),
             wake: Arc::new(Condvar::new()),
             on_push: Arc::new(Mutex::new(None)),
             on_status_change: Arc::new(Mutex::new(None)),
@@ -6418,16 +6824,27 @@ impl HelperRuntime {
                 ephemeral,
                 ..
             }) => {
-                let (mask, alttab) = {
+                let (mask, alttab, snap_mode, shot_hk, shot_sess, shot_skip_fs) = {
                     let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     g.client = Some(Arc::clone(&client));
-                    (g.desired_hotkey_mask, g.desired_alttab_active)
+                    (
+                        g.desired_hotkey_mask,
+                        g.desired_alttab_active,
+                        g.desired_snap_mode,
+                        g.desired_screenshot_hotkey,
+                        g.desired_screenshot_session_active,
+                        g.desired_screenshot_skip_fullscreen,
+                    )
                 };
                 let relay_ok = client
                     .call(
                         HelperRpcRequest::SetElevatedHookRelay {
                             hotkey_mask: mask,
                             alttab_session_active: alttab,
+                            snap_mode,
+                            screenshot_hotkey: shot_hk,
+                            screenshot_session_active: shot_sess,
+                            screenshot_skip_fullscreen: shot_skip_fs,
                         },
                         Duration::from_millis(800),
                     )
@@ -6559,7 +6976,7 @@ impl HelperRuntime {
         if self.alttab_relay_gen.load(Ordering::Acquire) != expected_gen {
             return;
         }
-        let (mask, alttab, client) = {
+        let (mask, alttab, snap_mode, shot_hk, shot_sess, shot_skip_fs, client) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if self.alttab_relay_gen.load(Ordering::Acquire) != expected_gen {
                 return;
@@ -6570,6 +6987,10 @@ impl HelperRuntime {
             (
                 g.desired_hotkey_mask,
                 g.desired_alttab_active,
+                g.desired_snap_mode,
+                g.desired_screenshot_hotkey,
+                g.desired_screenshot_session_active,
+                g.desired_screenshot_skip_fullscreen,
                 g.client.clone(),
             )
         };
@@ -6579,6 +7000,10 @@ impl HelperRuntime {
                     HelperRpcRequest::SetElevatedHookRelay {
                         hotkey_mask: mask,
                         alttab_session_active: alttab,
+                        snap_mode,
+                        screenshot_hotkey: shot_hk,
+                        screenshot_session_active: shot_sess,
+                        screenshot_skip_fullscreen: shot_skip_fs,
                     },
                     Duration::from_millis(600),
                 )
@@ -6598,6 +7023,203 @@ impl HelperRuntime {
             self.alttab_relay_gen.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.sync_hotkey_relay_if_gen(hotkey_mask, alttab_session_active, gen);
+    }
+
+    pub fn sync_tools_hook_relay(
+        &self,
+        snap_mode: u8,
+        screenshot_hotkey: u32,
+        screenshot_session_active: bool,
+        screenshot_skip_fullscreen: bool,
+    ) {
+        let (mask, alttab, gen) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.desired_snap_mode = snap_mode;
+            g.desired_screenshot_hotkey = screenshot_hotkey;
+            g.desired_screenshot_session_active = screenshot_session_active;
+            g.desired_screenshot_skip_fullscreen = screenshot_skip_fullscreen;
+            let next_gen = self.alttab_relay_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            (g.desired_hotkey_mask, g.desired_alttab_active, next_gen)
+        };
+        self.sync_hotkey_relay_if_gen(mask, alttab, gen);
+    }
+
+    /// Non-blocking coalesced Native Tools relay sync (`M2`/`L1`):
+    /// - Reads `native_input` Screenshots atomics strictly UNDER `self.inner.lock()` so an older
+    ///   thread can never overwrite a newer emergency `false`.
+    /// - Dispatches the 600ms pipe RPC on a single lazy coalescing background thread (zero threads
+    ///   until first call; retries once after 120ms on transient pipe error while still connected).
+    pub fn sync_tools_hook_relay_coalesced(
+        self: &Arc<Self>,
+        snap_mode_update: Option<u8>,
+        read_shot_atomics: bool,
+    ) {
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sm) = snap_mode_update {
+                g.desired_snap_mode = sm;
+            }
+            if read_shot_atomics {
+                g.desired_screenshot_hotkey =
+                    crate::native_input::SHOT_HOTKEY.load(Ordering::Acquire);
+                g.desired_screenshot_session_active =
+                    crate::native_input::SHOT_SESSION.load(Ordering::Acquire);
+                g.desired_screenshot_skip_fullscreen =
+                    crate::native_input::SHOT_SKIP_FULLSCREEN.load(Ordering::Acquire);
+            }
+            self.alttab_relay_gen.fetch_add(1, Ordering::AcqRel);
+            if !g.status.connected || g.status.version_mismatch || g.stopped {
+                return;
+            }
+        }
+
+        let tx = self.tools_relay_tx.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let runtime_weak = Arc::downgrade(self);
+            let _ = std::thread::Builder::new()
+                .name("prismbar-helper-relay".to_string())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        // Drain coalesced bursts
+                        while rx.try_recv().is_ok() {}
+                        let Some(rt) = runtime_weak.upgrade() else {
+                            break;
+                        };
+                        for attempt in 0..2 {
+                            let target_gen = rt.alttab_relay_gen.load(Ordering::Acquire);
+                            let _ctrl = rt.rpc_ctrl_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let snap = {
+                                let g = rt.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.stopped || !g.status.connected || g.status.version_mismatch {
+                                    None
+                                } else {
+                                    g.client.clone().map(|c| {
+                                        (
+                                            c,
+                                            g.desired_hotkey_mask,
+                                            g.desired_alttab_active,
+                                            g.desired_snap_mode,
+                                            g.desired_screenshot_hotkey,
+                                            g.desired_screenshot_session_active,
+                                            g.desired_screenshot_skip_fullscreen,
+                                        )
+                                    })
+                                }
+                            };
+                            let Some((client, mask, alttab, snap_mode, shot_hk, shot_sess, shot_skip_fs)) = snap else {
+                                break;
+                            };
+                            let ok = client
+                                .call(
+                                    HelperRpcRequest::SetElevatedHookRelay {
+                                        hotkey_mask: mask,
+                                        alttab_session_active: alttab,
+                                        snap_mode,
+                                        screenshot_hotkey: shot_hk,
+                                        screenshot_session_active: shot_sess,
+                                        screenshot_skip_fullscreen: shot_skip_fs,
+                                    },
+                                    Duration::from_millis(600),
+                                )
+                                .is_ok();
+                            let relay_active = ok && (mask & HELPER_ALLOWED_RELAY_MASK) != 0;
+                            rt.update_status_if_connected(&client, |st| {
+                                st.elevated_relay_active = relay_active;
+                            });
+                            drop(_ctrl);
+                            if ok || rt.alttab_relay_gen.load(Ordering::Acquire) != target_gen {
+                                break;
+                            }
+                            if attempt == 0 {
+                                std::thread::sleep(Duration::from_millis(120));
+                            }
+                        }
+                    }
+                });
+            tx
+        });
+        let _ = tx.try_send(());
+    }
+
+    pub fn query_snap_target(
+        &self,
+        hwnd: isize,
+        expected_pid: u32,
+    ) -> Result<crate::elevated_snap::SnapTargetInfo, HelperError> {
+        match self.call_with_timeout(
+            HelperRpcRequest::QuerySnapTarget { hwnd, expected_pid },
+            Duration::from_millis(500),
+        )? {
+            HelperRpcResult::SnapTarget(info) => Ok(info),
+            other => Err(HelperError::InvalidRequest(format!(
+                "Неожиданный ответ помощника для QuerySnapTarget: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn snap_window(
+        &self,
+        hwnd: isize,
+        expected_pid: u32,
+        expected_create_time: u64,
+        frame: crate::elevated_snap::SnapRect,
+        restore_if_maximized: bool,
+        square_corners: bool,
+    ) -> Result<crate::elevated_snap::SnapApplied, HelperError> {
+        match self.call_with_timeout(
+            HelperRpcRequest::SnapWindow {
+                hwnd,
+                expected_pid,
+                expected_create_time,
+                frame,
+                restore_if_maximized,
+                square_corners,
+            },
+            Duration::from_millis(600),
+        )? {
+            HelperRpcResult::SnapApplied(applied) => Ok(applied),
+            other => Err(HelperError::InvalidRequest(format!(
+                "Неожиданный ответ помощника для SnapWindow: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn restore_window_corners(
+        &self,
+        entries: Vec<crate::elevated_snap::CornerEntry>,
+    ) -> Result<(), HelperError> {
+        match self.call_with_timeout(
+            HelperRpcRequest::RestoreWindowCorners { entries },
+            Duration::from_millis(500),
+        )? {
+            HelperRpcResult::Ack { .. } => Ok(()),
+            other => Err(HelperError::InvalidRequest(format!(
+                "Неожиданный ответ помощника для RestoreWindowCorners: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn set_window_placement_safe(
+        &self,
+        hwnd: isize,
+        expected_pid: u32,
+        expected_create_time: u64,
+        placement: crate::elevated_snap::PlacementDto,
+    ) -> Result<(), HelperError> {
+        match self.call_with_timeout(
+            HelperRpcRequest::SetWindowPlacementSafe {
+                hwnd,
+                expected_pid,
+                expected_create_time,
+                placement,
+            },
+            Duration::from_millis(500),
+        )? {
+            HelperRpcResult::Ack { .. } => Ok(()),
+            other => Err(HelperError::InvalidRequest(format!(
+                "Неожиданный ответ помощника для SetWindowPlacementSafe: {other:?}"
+            ))),
+        }
     }
 
     pub fn clear_etw_net_rates(&self) {
@@ -6811,6 +7433,30 @@ impl HelperRuntime {
         }
     }
 
+    pub fn scan_companion_tasks(
+        &self,
+        tool: crate::tools_config::ToolId,
+    ) -> Result<Vec<CompanionTaskEntry>, HelperError> {
+        let ready = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !ready {
+            return Err(HelperError::HelperUnavailable(
+                "Привилегированный помощник не подключён".to_string(),
+            ));
+        }
+        match self.call_with_timeout(
+            HelperRpcRequest::ScanCompanionTasks { tool },
+            Duration::from_secs(4),
+        )? {
+            HelperRpcResult::CompanionTasks(tasks) => Ok(tasks),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для ScanCompanionTasks: {other:?}"
+            ))),
+        }
+    }
+
     pub fn manage_system_startup(
         &self,
         id: String,
@@ -6868,6 +7514,57 @@ impl HelperRuntime {
         }
     }
 
+    /// Arms `TraySpy`'s synthetic `TaskbarCreated` guard and asks the High-IL Elevated Helper to
+    /// broadcast `TaskbarCreated` so elevated tray apps (e.g. `v2rayN` TUN, admin tools) re-register
+    /// their live icons with PrismBar's `TraySpy`.
+    pub fn broadcast_taskbar_created(&self) -> Result<(), HelperError> {
+        let ready = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !ready {
+            return Err(HelperError::HelperUnavailable(
+                "Привилегированный помощник не подключён".to_string(),
+            ));
+        }
+        if !crate::tray_spy::arm_own_taskbar_created_guard() {
+            return Ok(());
+        }
+        match self.call_with_timeout(
+            HelperRpcRequest::BroadcastTaskbarCreated,
+            Duration::from_millis(1500),
+        )? {
+            HelperRpcResult::Ack { .. } => Ok(()),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для BroadcastTaskbarCreated: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn focus_window(&self, hwnd: isize) -> Result<(), HelperError> {
+        if hwnd == 0 {
+            return Err(HelperError::InvalidRequest("hwnd is 0".to_string()));
+        }
+        let ready = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.status.connected && !g.status.version_mismatch
+        };
+        if !ready {
+            return Err(HelperError::HelperUnavailable(
+                "Привилегированный помощник не подключён".to_string(),
+            ));
+        }
+        match self.call_with_timeout(
+            HelperRpcRequest::FocusWindow { hwnd },
+            Duration::from_millis(800),
+        )? {
+            HelperRpcResult::Ack { .. } => Ok(()),
+            other => Err(HelperError::IoError(format!(
+                "Неожиданный ответ помощника для FocusWindow: {other:?}"
+            ))),
+        }
+    }
+
     /// Stops elevated relay & closes client pipe cleanly on PrismBar exit or `Ctrl+Alt+Shift+Esc`.
     pub fn detach_and_stop_relay(&self) {
         self.clear_etw_net_rates();
@@ -6876,6 +7573,9 @@ impl HelperRuntime {
             g.stopped = true;
             g.desired_hotkey_mask = 0;
             g.desired_alttab_active = false;
+            g.desired_snap_mode = 0;
+            g.desired_screenshot_hotkey = 0;
+            g.desired_screenshot_session_active = false;
             g.desired_etw_active = false;
             g.client.take()
         };
@@ -6885,6 +7585,10 @@ impl HelperRuntime {
                 HelperRpcRequest::SetElevatedHookRelay {
                     hotkey_mask: 0,
                     alttab_session_active: false,
+                    snap_mode: 0,
+                    screenshot_hotkey: 0,
+                    screenshot_session_active: false,
+                    screenshot_skip_fullscreen: true,
                 },
                 Duration::from_millis(250),
             );
@@ -7254,7 +7958,10 @@ mod tests {
         // Before handshake, KillPid is rejected while Ping is allowed
         assert!(session.check_request_policy(&HelperRpcRequest::Ping).is_ok());
         assert!(matches!(
-            session.check_request_policy(&HelperRpcRequest::KillPid { pid: 1234 }),
+            session.check_request_policy(&HelperRpcRequest::KillPid {
+                pid: 1234,
+                expected_create_time: 0
+            }),
             Err(HelperError::AccessDenied(_))
         ));
 
@@ -7277,7 +7984,10 @@ mod tests {
             })
             .is_ok());
         assert!(matches!(
-            session.check_request_policy(&HelperRpcRequest::KillPid { pid: 1234 }),
+            session.check_request_policy(&HelperRpcRequest::KillPid {
+                pid: 1234,
+                expected_create_time: 0
+            }),
             Err(HelperError::VersionMismatch { .. })
         ));
         assert!(matches!(
@@ -7288,6 +7998,10 @@ mod tests {
             session.check_request_policy(&HelperRpcRequest::SetElevatedHookRelay {
                 hotkey_mask: HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC,
                 alttab_session_active: false,
+                snap_mode: 0,
+                screenshot_hotkey: 0,
+                screenshot_session_active: false,
+                screenshot_skip_fullscreen: true,
             }),
             Err(HelperError::VersionMismatch { .. })
         ));
@@ -7303,7 +8017,10 @@ mod tests {
         for protected_pid in [0u32, 4, 5000, 6000, 7000] {
             assert!(
                 matches!(
-                    session.check_request_policy(&HelperRpcRequest::KillPid { pid: protected_pid }),
+                    session.check_request_policy(&HelperRpcRequest::KillPid {
+                        pid: protected_pid,
+                        expected_create_time: 0
+                    }),
                     Err(HelperError::SelfProtected(_))
                 ),
                 "PID {protected_pid} must be protected"
@@ -7321,8 +8038,18 @@ mod tests {
             ));
         }
         assert!(session
-            .check_request_policy(&HelperRpcRequest::KillPid { pid: 9999 })
+            .check_request_policy(&HelperRpcRequest::KillPid {
+                pid: 9999,
+                expected_create_time: 0
+            })
             .is_ok());
+        // H4: verify create-time anti-PID-reuse check
+        assert!(verify_process_create_time_match(0, 12345, 9999).is_ok());
+        assert!(verify_process_create_time_match(12345, 12345, 9999).is_ok());
+        assert!(matches!(
+            verify_process_create_time_match(12345, 99999, 9999),
+            Err(HelperError::InvalidRequest(_))
+        ));
     }
 
     #[test]
@@ -7887,13 +8614,17 @@ mod tests {
             let self_kill = client.call(
                 HelperRpcRequest::KillPid {
                     pid: std::process::id(),
+                    expected_create_time: 0,
                 },
                 Duration::from_secs(2),
             );
             assert!(matches!(self_kill, Err(HelperError::SelfProtected(_))));
 
             let wd_kill = client.call(
-                HelperRpcRequest::KillPid { pid: 424242 },
+                HelperRpcRequest::KillPid {
+                    pid: 424242,
+                    expected_create_time: 0,
+                },
                 Duration::from_secs(2),
             );
             assert!(matches!(wd_kill, Err(HelperError::SelfProtected(_))));
@@ -7920,6 +8651,10 @@ mod tests {
                     HelperRpcRequest::SetElevatedHookRelay {
                         hotkey_mask: HOTKEY_MASK_TASK_MANAGER_CTRL_SHIFT_ESC,
                         alttab_session_active: false,
+                        snap_mode: 0,
+                        screenshot_hotkey: 0,
+                        screenshot_session_active: false,
+                        screenshot_skip_fullscreen: true,
                     },
                     Duration::from_secs(2),
                 )
@@ -8982,6 +9717,12 @@ mod tests {
             serde_json::from_str(&raw).expect("deserialize InvokeTrayCallback");
         assert_eq!(parsed, req);
 
+        let bcast = HelperRpcRequest::BroadcastTaskbarCreated;
+        let bcast_raw = serde_json::to_string(&bcast).expect("serialize BroadcastTaskbarCreated");
+        let bcast_parsed: HelperRpcRequest =
+            serde_json::from_str(&bcast_raw).expect("deserialize BroadcastTaskbarCreated");
+        assert_eq!(bcast_parsed, bcast);
+
         assert!(is_protected_tray_callback_exe(r"C:\Windows\explorer.exe"));
         assert!(is_protected_tray_callback_exe(r"C:\Windows\System32\consent.exe"));
         assert!(is_protected_tray_callback_exe(r"C:\Windows\System32\lsass.exe"));
@@ -8998,6 +9739,87 @@ mod tests {
             crate::tray_spy::TrayClickAction::RightClick,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn focus_window_rpc_roundtrips_and_rejects_zero_hwnd() {
+        let req = HelperRpcRequest::FocusWindow { hwnd: 0x4242 };
+        let raw = serde_json::to_string(&req).expect("serialize FocusWindow");
+        let parsed: HelperRpcRequest =
+            serde_json::from_str(&raw).expect("deserialize FocusWindow");
+        assert_eq!(parsed, req);
+
+        assert!(matches!(
+            exec_focus_window(0, 100, 200),
+            Err(HelperError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn native_tools_helper_rpc_and_relay_frames_roundtrip_and_preserve_compat() {
+        // Backward-compatible legacy SetElevatedHookRelay without the 4 new fields
+        let legacy_json = r#"{"method":"set_elevated_hook_relay","params":{"hotkeyMask":1,"alttabSessionActive":false}}"#;
+        let parsed_legacy: HelperRpcRequest =
+            serde_json::from_str(legacy_json).expect("legacy SetElevatedHookRelay");
+        assert_eq!(
+            parsed_legacy,
+            HelperRpcRequest::SetElevatedHookRelay {
+                hotkey_mask: 1,
+                alttab_session_active: false,
+                snap_mode: 0,
+                screenshot_hotkey: 0,
+                screenshot_session_active: false,
+                screenshot_skip_fullscreen: false,
+            }
+        );
+
+        let snap_req = HelperRpcRequest::SnapWindow {
+            hwnd: 0x1234,
+            expected_pid: 9001,
+            expected_create_time: 123_456_789,
+            frame: crate::elevated_snap::SnapRect {
+                x: 100,
+                y: 50,
+                w: 1200,
+                h: 900,
+            },
+            restore_if_maximized: true,
+            square_corners: true,
+        };
+        let encoded_req = serde_json::to_string(&snap_req).expect("serialize SnapWindow");
+        assert_eq!(
+            serde_json::from_str::<HelperRpcRequest>(&encoded_req).expect("deserialize SnapWindow"),
+            snap_req
+        );
+
+        let relay_frame = HelperWireFrame::Push {
+            event: HelperPushEvent::HotkeyRelay {
+                event_id: 77,
+                action: HelperRelayAction::NativeInput {
+                    kind: crate::native_input::NativeInputKind::SnapWheel as u8,
+                    vk: 0,
+                    flags: 0,
+                    x: 420,
+                    y: 310,
+                    delta: -120,
+                },
+            },
+        };
+        let wire_bytes = encode_wire_frame(&relay_frame).expect("encode NativeInput push");
+        let decoded: HelperWireFrame =
+            serde_json::from_slice(&wire_bytes[4..]).expect("decode NativeInput push");
+        assert_eq!(decoded, relay_frame);
+
+        let trigger_frame = HelperWireFrame::Push {
+            event: HelperPushEvent::HotkeyRelay {
+                event_id: 78,
+                action: HelperRelayAction::TriggerScreenshot,
+            },
+        };
+        let trigger_bytes = encode_wire_frame(&trigger_frame).expect("encode TriggerScreenshot");
+        let decoded_trigger: HelperWireFrame =
+            serde_json::from_slice(&trigger_bytes[4..]).expect("decode TriggerScreenshot");
+        assert_eq!(decoded_trigger, trigger_frame);
     }
 }
 
@@ -9021,6 +9843,18 @@ fn is_protected_tray_callback_exe(exe_path: &str) -> bool {
             | "wininit.exe"
             | "sihost.exe"
             | "taskmgr.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "conhost.exe"
+            | "openconsole.exe"
+            | "regedit.exe"
+            | "mmc.exe"
+            | "msiexec.exe"
+            | "rundll32.exe"
+            | "control.exe"
+            | "wsl.exe"
             | "prismbar.exe"
             | "testbar.exe"
     )

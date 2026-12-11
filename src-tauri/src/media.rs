@@ -16,6 +16,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs,
 };
 use windows::Storage::Streams::{DataReader, IInputStream};
 use windows::Win32::System::Registry::{
@@ -95,6 +96,8 @@ pub struct MediaState {
     pub sessions: Vec<MediaSessionSummary>,
     #[serde(default)]
     pub active_session_id: String,
+    #[serde(default)]
+    pub source_app_id: String,
 }
 
 impl Default for MediaState {
@@ -112,6 +115,7 @@ impl Default for MediaState {
             thumbnail: None,
             sessions: Vec::new(),
             active_session_id: String::new(),
+            source_app_id: String::new(),
         }
     }
 }
@@ -121,6 +125,7 @@ pub enum MediaCommand {
     InitSubscriptions,
     EventPush,
     Poll,
+    RefreshNow,
     PlayPause,
     Next,
     Prev,
@@ -165,22 +170,102 @@ pub enum MediaOsdDecision {
     UpdateThumbnailInPlace,
 }
 
-/// Pure SMTC Media OSD detector (`AD-13`):
+/// Maximum duration (seconds) of a short non-music notification clip (no artist, no cover art)
+/// that must never pop the top Media OSD overlay (`701d5dad`).
+const SHORT_NOTIFICATION_MAX_DURATION_SEC: f64 = 15.0;
+
+static IGNORED_MEDIA_APPS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn ignored_media_apps_store() -> &'static Mutex<Vec<String>> {
+    IGNORED_MEDIA_APPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Replaces the in-memory ignored SMTC app list (synced from `config.ignored_media_apps`).
+pub fn set_ignored_media_apps(apps: Vec<String>) {
+    let mut cleaned = Vec::with_capacity(apps.len());
+    for entry in apps {
+        let lower = entry.trim().to_ascii_lowercase();
+        let norm = strip_session_disambiguator(&lower).trim().to_string();
+        if !norm.is_empty() && !cleaned.contains(&norm) {
+            cleaned.push(norm);
+        }
+    }
+    *lock_unpoisoned(ignored_media_apps_store()) = cleaned;
+}
+
+/// Returns a snapshot of the currently ignored SMTC app identifiers (normalized lowercase).
+pub fn get_ignored_media_apps() -> Vec<String> {
+    lock_unpoisoned(ignored_media_apps_store()).clone()
+}
+
+/// Strips the `#2`, `#3`, ... suffix appended by [`assign_session_ids`] for duplicate app sessions.
+pub fn strip_session_disambiguator(session_id: &str) -> &str {
+    let trimmed = session_id.trim();
+    if let Some((base, suffix)) = trimmed.rsplit_once('#') {
+        if !base.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    trimmed
+}
+
+/// Returns `true` when an SMTC session (`raw_app_id` / `session_id`) matches any entry in
+/// `ignored_apps` via case-insensitive exact or substring matching (`701d5dad`).
+pub fn is_media_app_ignored(raw_app_id: &str, session_id: &str, ignored_apps: &[String]) -> bool {
+    if ignored_apps.is_empty() {
+        return false;
+    }
+    let raw_low = raw_app_id.trim().to_ascii_lowercase();
+    let sess_low = session_id.trim().to_ascii_lowercase();
+    let sess_base = strip_session_disambiguator(&sess_low);
+    for entry in ignored_apps {
+        let needle = entry.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        let needle_base = strip_session_disambiguator(&needle);
+        if (!raw_low.is_empty() && (raw_low == needle || raw_low == needle_base || raw_low.contains(needle_base)))
+            || (!sess_low.is_empty()
+                && (sess_low == needle || sess_base == needle_base || sess_base.contains(needle_base)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` for short non-music notification clips (`0 < duration <= 15s`, empty artist,
+/// no cover art) such as T3 Code / Electron alert chimes (`701d5dad`).
+pub fn is_short_notification_media(state: &MediaState) -> bool {
+    state.duration_sec > 0.0
+        && state.duration_sec <= SHORT_NOTIFICATION_MAX_DURATION_SEC
+        && state.artist.trim().is_empty()
+        && state.thumbnail.is_none()
+}
+
+/// Pure SMTC Media OSD detector (`AD-13`, `701d5dad`) parameterized by `ignored_apps`:
 /// - Skips initial startup baseline (`!baseline_ready`), empty/idle sessions (`!next.has_session`),
-///   and paused/stopped zombie sessions (`!next.is_playing` — prevents Electron/Chromium window
-///   switches or thread-title updates from spuriously popping the Media OSD overlay).
+///   paused/stopped zombie sessions (`!next.is_playing`), short non-music notification chimes,
+///   and any user-ignored SMTC app IDs.
 /// - Fires `ShowTrack` when a real actively-playing track starts after idle or `(active_session_id, title, artist)` changes.
 /// - Fires `UpdateThumbnailInPlace` when cover art arrives late for the exact same actively-playing track.
 /// - Ignores timeline ticks, play/pause-only flips, and duplicate events.
-pub fn should_trigger_media_osd(
+pub fn should_trigger_media_osd_with_ignored(
     baseline_ready: bool,
     prev: &MediaState,
     next: &MediaState,
+    ignored_apps: &[String],
 ) -> MediaOsdDecision {
     if !baseline_ready || !next.has_session || !next.is_playing {
         return MediaOsdDecision::Ignore;
     }
     if next.title.trim().is_empty() && next.artist.trim().is_empty() {
+        return MediaOsdDecision::Ignore;
+    }
+    if is_short_notification_media(next) {
+        return MediaOsdDecision::Ignore;
+    }
+    if is_media_app_ignored(&next.source_app_id, &next.active_session_id, ignored_apps) {
         return MediaOsdDecision::Ignore;
     }
     if !prev.has_session {
@@ -196,6 +281,16 @@ pub fn should_trigger_media_osd(
         return MediaOsdDecision::UpdateThumbnailInPlace;
     }
     MediaOsdDecision::Ignore
+}
+
+/// SMTC Media OSD detector using the live runtime ignored-apps list.
+pub fn should_trigger_media_osd(
+    baseline_ready: bool,
+    prev: &MediaState,
+    next: &MediaState,
+) -> MediaOsdDecision {
+    let ignored = get_ignored_media_apps();
+    should_trigger_media_osd_with_ignored(baseline_ready, prev, next, &ignored)
 }
 
 type MediaChangeCallbackFn = Arc<dyn Fn(MediaState, MediaState, bool) + Send + Sync>;
@@ -557,34 +652,80 @@ pub fn assign_session_ids(raw_app_ids: &[String]) -> Vec<String> {
     out
 }
 
-/// Resolves which session index is active, honoring a persisted `selected_id` until that
-/// session disappears, then falling back cleanly to OS current -> first playing -> first session.
+/// Resolves which non-ignored session index is active (`701d5dad`):
+/// 1. Honors a persisted `selected_id` until that session disappears or becomes ignored.
+/// 2. Prefers an actively playing non-ignored `os_current_idx`.
+/// 3. Prefers ANY actively playing non-ignored session (`playing_flags`) OVER a paused `os_current_idx`
+///    so a finished notification chime never steals focus from playing music (e.g. Yandex Music).
+/// 4. Falls back to non-ignored `os_current_idx`, then the first non-ignored session.
+pub fn resolve_active_session_index_with_ignored(
+    session_ids: &[String],
+    raw_app_ids: &[String],
+    selected_id: &mut Option<String>,
+    os_current_idx: Option<usize>,
+    playing_flags: &[bool],
+    ignored_apps: &[String],
+) -> Option<usize> {
+    let is_eligible = |idx: usize| -> bool {
+        let sess_id = session_ids.get(idx).map(String::as_str).unwrap_or("");
+        let raw_id = raw_app_ids.get(idx).map(String::as_str).unwrap_or(sess_id);
+        !is_media_app_ignored(raw_id, sess_id, ignored_apps)
+    };
+
+    if session_ids.is_empty() || !(0..session_ids.len()).any(is_eligible) {
+        *selected_id = None;
+        return None;
+    }
+
+    if let Some(ref wanted) = *selected_id {
+        if let Some(pos) = session_ids
+            .iter()
+            .position(|id| id == wanted)
+            .filter(|&i| is_eligible(i))
+        {
+            return Some(pos);
+        }
+        // Preferred session disappeared or became ignored -> clear preference cleanly.
+        *selected_id = None;
+    }
+
+    // If OS current session is actively playing and not ignored, honor it first.
+    if let Some(idx) = os_current_idx.filter(|&i| {
+        i < session_ids.len() && is_eligible(i) && playing_flags.get(i).copied().unwrap_or(false)
+    }) {
+        return Some(idx);
+    }
+
+    // Prefer any actively playing non-ignored session over a paused OS-current notification.
+    if let Some(idx) = (0..session_ids.len())
+        .find(|&i| is_eligible(i) && playing_flags.get(i).copied().unwrap_or(false))
+    {
+        return Some(idx);
+    }
+
+    if let Some(idx) = os_current_idx.filter(|&i| i < session_ids.len() && is_eligible(i)) {
+        return Some(idx);
+    }
+
+    (0..session_ids.len()).find(|&i| is_eligible(i))
+}
+
+/// Resolves which session index is active without extra ignored-app filtering (delegates to
+/// [`resolve_active_session_index_with_ignored`]).
 pub fn resolve_active_session_index(
     session_ids: &[String],
     selected_id: &mut Option<String>,
     os_current_idx: Option<usize>,
     playing_flags: &[bool],
 ) -> Option<usize> {
-    if session_ids.is_empty() {
-        *selected_id = None;
-        return None;
-    }
-
-    if let Some(ref wanted) = *selected_id {
-        if let Some(pos) = session_ids.iter().position(|id| id == wanted) {
-            return Some(pos);
-        }
-        // Preferred session disappeared -> clear preference so OS default takes over cleanly.
-        *selected_id = None;
-    }
-
-    if let Some(idx) = os_current_idx.filter(|&i| i < session_ids.len()) {
-        return Some(idx);
-    }
-    if let Some(idx) = playing_flags.iter().position(|&p| p) {
-        return Some(idx);
-    }
-    Some(0)
+    resolve_active_session_index_with_ignored(
+        session_ids,
+        session_ids,
+        selected_id,
+        os_current_idx,
+        playing_flags,
+        &[],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1074,15 +1215,19 @@ fn resolve_session_media_props<T, E>(is_current: bool, res: Result<T, E>) -> Res
     }
 }
 
+struct SubscribedSmtcSession {
+    id: String,
+    session: GlobalSystemMediaTransportControlsSession,
+    media_props_token: EventRegistrationToken,
+    playback_info_token: Option<EventRegistrationToken>,
+    playback_info_attempted: bool,
+}
+
 struct WinrtSmtcBackend {
     com_usable: bool,
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
     manager_changed_token: Option<EventRegistrationToken>,
-    subscribed_session: Option<(
-        String,
-        GlobalSystemMediaTransportControlsSession,
-        EventRegistrationToken,
-    )>,
+    subscribed_session: Option<SubscribedSmtcSession>,
     session_subscription_failed: bool,
     event_tx: Option<SyncSender<WorkerMsg>>,
     event_push_pending: Option<Arc<AtomicBool>>,
@@ -1157,8 +1302,11 @@ impl WinrtSmtcBackend {
     }
 
     fn unsubscribe_session(&mut self) {
-        if let Some((_, session, token)) = self.subscribed_session.take() {
-            let _ = session.RemoveMediaPropertiesChanged(token);
+        if let Some(sub) = self.subscribed_session.take() {
+            let _ = sub.session.RemoveMediaPropertiesChanged(sub.media_props_token);
+            if let Some(pb_token) = sub.playback_info_token {
+                let _ = sub.session.RemovePlaybackInfoChanged(pb_token);
+            }
         }
         self.session_subscription_failed = false;
     }
@@ -1181,11 +1329,11 @@ impl WinrtSmtcBackend {
         session_id: &str,
         session: &GlobalSystemMediaTransportControlsSession,
     ) {
-        if self
-            .subscribed_session
-            .as_ref()
-            .is_some_and(|(id, existing_session, _)| id == session_id && existing_session == session)
-        {
+        if self.subscribed_session.as_ref().is_some_and(|sub| {
+            sub.id == session_id
+                && sub.session == *session
+                && sub.playback_info_attempted
+        }) {
             self.session_subscription_failed = false;
             return;
         }
@@ -1194,17 +1342,40 @@ impl WinrtSmtcBackend {
         else {
             return;
         };
-        let handler = TypedEventHandler::<
+        let tx_props = tx.clone();
+        let pending_props = Arc::clone(&pending);
+        let props_handler = TypedEventHandler::<
             GlobalSystemMediaTransportControlsSession,
             MediaPropertiesChangedEventArgs,
         >::new(move |_, _| {
             // Strictly non-blocking coalesced push onto MTA worker (AD-5).
-            Self::enqueue_coalesced_event_push(&tx, &pending);
+            Self::enqueue_coalesced_event_push(&tx_props, &pending_props);
             Ok(())
         });
-        match session.MediaPropertiesChanged(&handler) {
-            Ok(token) => {
-                self.subscribed_session = Some((session_id.to_string(), session.clone(), token));
+        match session.MediaPropertiesChanged(&props_handler) {
+            Ok(media_props_token) => {
+                let pb_handler = TypedEventHandler::<
+                    GlobalSystemMediaTransportControlsSession,
+                    PlaybackInfoChangedEventArgs,
+                >::new(move |_, _| {
+                    // Push immediately when playback ends/pauses so short chimes clear playing state right away.
+                    Self::enqueue_coalesced_event_push(&tx, &pending);
+                    Ok(())
+                });
+                let playback_info_token = match session.PlaybackInfoChanged(&pb_handler) {
+                    Ok(pb_tok) => Some(pb_tok),
+                    Err(err) => {
+                        self.invalidate_manager_if_needed(&err);
+                        None
+                    }
+                };
+                self.subscribed_session = Some(SubscribedSmtcSession {
+                    id: session_id.to_string(),
+                    session: session.clone(),
+                    media_props_token,
+                    playback_info_token,
+                    playback_info_attempted: true,
+                });
                 self.session_subscription_failed = false;
             }
             Err(err) => {
@@ -1521,7 +1692,9 @@ impl WinrtSmtcBackend {
             .and_then(|idx| enumerated.get(idx))
             .map(|e| e.id.clone());
 
-        // Read metadata & filter out user-dismissed sessions cleanly.
+        let ignored_apps = get_ignored_media_apps();
+
+        // Read metadata & filter out user-ignored and user-dismissed sessions cleanly.
         let mut live_entries: Vec<(
             EnumeratedSession,
             Result<GlobalSystemMediaTransportControlsSessionMediaProperties, String>,
@@ -1530,6 +1703,9 @@ impl WinrtSmtcBackend {
         )> = Vec::with_capacity(enumerated.len());
 
         for item in enumerated {
+            if is_media_app_ignored(&item.raw_app_id, &item.id, &ignored_apps) {
+                continue;
+            }
             let props_res = self.read_media_props(&item.session);
             let (title, artist) = props_res
                 .as_ref()
@@ -1558,15 +1734,21 @@ impl WinrtSmtcBackend {
         }
 
         let session_ids: Vec<String> = live_entries.iter().map(|(e, _, _, _)| e.id.clone()).collect();
+        let raw_app_ids: Vec<String> = live_entries
+            .iter()
+            .map(|(e, _, _, _)| e.raw_app_id.clone())
+            .collect();
         let playing_flags: Vec<bool> = live_entries.iter().map(|(e, _, _, _)| e.is_playing).collect();
         let filtered_os_current_idx = os_current_id
             .as_deref()
             .and_then(|cur| session_ids.iter().position(|id| id == cur));
-        let Some(active_idx) = resolve_active_session_index(
+        let Some(active_idx) = resolve_active_session_index_with_ignored(
             &session_ids,
+            &raw_app_ids,
             &mut self.selected_session_id,
             filtered_os_current_idx,
             &playing_flags,
+            &ignored_apps,
         ) else {
             self.unsubscribe_session();
             return Ok(MediaState::default());
@@ -1650,6 +1832,15 @@ impl WinrtSmtcBackend {
             )
         });
 
+        let source_app_id = {
+            let raw = active.raw_app_id.trim();
+            if raw.is_empty() {
+                strip_session_disambiguator(&active.id).to_string()
+            } else {
+                raw.to_string()
+            }
+        };
+
         Ok(MediaState {
             has_session: true,
             title: display_title,
@@ -1663,6 +1854,7 @@ impl WinrtSmtcBackend {
             thumbnail,
             sessions: summaries,
             active_session_id: active.id.clone(),
+            source_app_id,
         })
     }
 
@@ -1670,23 +1862,30 @@ impl WinrtSmtcBackend {
         &mut self,
     ) -> Result<GlobalSystemMediaTransportControlsSession, String> {
         let (enumerated, os_current_idx) = self.collect_sessions()?;
+        let ignored_apps = get_ignored_media_apps();
         let os_current_id = os_current_idx
             .and_then(|i| enumerated.get(i))
             .map(|e| e.id.clone());
         let live: Vec<EnumeratedSession> = enumerated
             .into_iter()
-            .filter(|e| !self.dismissed_sessions.contains_key(&e.id))
+            .filter(|e| {
+                !self.dismissed_sessions.contains_key(&e.id)
+                    && !is_media_app_ignored(&e.raw_app_id, &e.id, &ignored_apps)
+            })
             .collect();
         let session_ids: Vec<String> = live.iter().map(|e| e.id.clone()).collect();
+        let raw_app_ids: Vec<String> = live.iter().map(|e| e.raw_app_id.clone()).collect();
         let playing_flags: Vec<bool> = live.iter().map(|e| e.is_playing).collect();
         let filtered_os_idx = os_current_id
             .as_deref()
             .and_then(|cur| session_ids.iter().position(|id| id == cur));
-        let active_idx = resolve_active_session_index(
+        let active_idx = resolve_active_session_index_with_ignored(
             &session_ids,
+            &raw_app_ids,
             &mut self.selected_session_id,
             filtered_os_idx,
             &playing_flags,
+            &ignored_apps,
         )
         .ok_or_else(|| "Нет активного медиа-плеера".to_string())?;
         Ok(live[active_idx].session.clone())
@@ -1715,6 +1914,13 @@ impl WinrtSmtcBackend {
                         return Ok(cached.clone());
                     }
                 }
+                let state = self.read_state_checked(false)?;
+                self.last_poll_at = Some(Instant::now());
+                self.last_state = Some(state.clone());
+                return Ok(state);
+            }
+            MediaCommand::RefreshNow => {
+                self.last_poll_at = None;
                 let state = self.read_state_checked(false)?;
                 self.last_poll_at = Some(Instant::now());
                 self.last_state = Some(state.clone());
@@ -1844,6 +2050,7 @@ impl WinrtSmtcBackend {
                             last_updated_ms: now_unix_ms(),
                             thumbnail: None,
                             sessions: remaining,
+                            source_app_id: strip_session_disambiguator(&chosen.id).to_string(),
                             active_session_id: chosen.id,
                         }
                     }
@@ -1924,6 +2131,7 @@ impl WinrtSmtcBackend {
             MediaCommand::InitSubscriptions
             | MediaCommand::EventPush
             | MediaCommand::Poll
+            | MediaCommand::RefreshNow
             | MediaCommand::SelectSession(_)
             | MediaCommand::DismissSession(_) => true,
         };
@@ -1980,6 +2188,12 @@ pub fn get_media_snapshot() -> MediaState {
 /// Background-thread poll helper that waits briefly for the MTA worker to refresh the snapshot.
 pub fn poll_media_state() -> MediaState {
     worker().poll_and_get(MEDIA_DISPATCH_TIMEOUT)
+}
+
+/// Immediately re-evaluates SMTC sessions (bypassing the 750ms poll throttle) — used after
+/// `ignore_media_app` / `unignore_media_app` so UI surfaces reflect the change right away.
+pub fn refresh_media_state_now() -> Result<MediaState, String> {
+    worker().dispatch_command(MediaCommand::RefreshNow, MEDIA_DISPATCH_TIMEOUT)
 }
 
 /// Dispatches `"toggle"` / `"next"` / `"prev"` to the dedicated MTA worker with zero `thread::sleep`.
@@ -2371,13 +2585,26 @@ mod tests {
         );
         assert_eq!(selected.as_deref(), Some("chrome.exe#2"));
 
-        // When preferred session disappears, selected resets and falls back to OS current (index 0)
+        // When preferred session disappears, selected resets and actively playing session (index 1)
+        // takes priority over a paused OS current session (index 0) so finished chimes never hijack music.
         let shorter = vec!["spotify.exe".to_string(), "chrome.exe".to_string()];
         assert_eq!(
             resolve_active_session_index(&shorter, &mut selected, Some(0), &[false, true]),
-            Some(0)
+            Some(1)
         );
         assert_eq!(selected, None);
+
+        // When no session is playing, falls back cleanly to OS current (index 0)
+        assert_eq!(
+            resolve_active_session_index(&shorter, &mut selected, Some(0), &[false, false]),
+            Some(0)
+        );
+
+        // When OS current IS actively playing, it wins over other playing sessions
+        assert_eq!(
+            resolve_active_session_index(&shorter, &mut selected, Some(0), &[true, true]),
+            Some(0)
+        );
 
         // When OS current is absent, falls back to first playing session
         assert_eq!(
@@ -2440,7 +2667,9 @@ mod tests {
                 MediaCommand::DismissSession(_) => {
                     return Ok(MediaState::default());
                 }
-                MediaCommand::InitSubscriptions | MediaCommand::EventPush => {}
+                MediaCommand::InitSubscriptions
+                | MediaCommand::EventPush
+                | MediaCommand::RefreshNow => {}
             }
             let idx = t_idx.load(Ordering::SeqCst) % tracks.len();
             let active_id = sel.lock().unwrap().clone();
@@ -2464,6 +2693,7 @@ mod tests {
                     is_playing,
                     is_current: true,
                 }],
+                source_app_id: active_id.clone(),
                 active_session_id: active_id,
             })
         });
@@ -2770,5 +3000,133 @@ mod tests {
                 "clearing session_subscription_failed via unsubscribe_session() must recover is_subscribed()"
             );
         }
+    }
+
+    #[test]
+    fn media_osd_ignores_short_notifications_and_ignored_apps_while_allowing_real_tracks() {
+        let idle = MediaState::default();
+
+        // Short 6s T3 Code notification chime (empty artist, no cover art) -> MUST Ignore
+        let t3_chime = MediaState {
+            has_session: true,
+            title: "T3 Code".into(),
+            artist: "".into(),
+            source: "T3 Code".into(),
+            is_playing: true,
+            duration_sec: 6.0,
+            thumbnail: None,
+            active_session_id: "com.t3tools.t3code".into(),
+            source_app_id: "com.t3tools.t3code".into(),
+            ..MediaState::default()
+        };
+        assert!(is_short_notification_media(&t3_chime));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &t3_chime, &[]),
+            MediaOsdDecision::Ignore
+        );
+
+        // Short clip WITH artist or cover art (e.g. short interlude track) still shows
+        let short_interlude = MediaState {
+            artist: "M83".into(),
+            ..t3_chime.clone()
+        };
+        assert!(!is_short_notification_media(&short_interlude));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &short_interlude, &[]),
+            MediaOsdDecision::ShowTrack
+        );
+
+        // Long track (> 15s) even without artist/art (e.g. YouTube video) still shows
+        let yt_video = MediaState {
+            title: "Rust Async Deep Dive".into(),
+            artist: "".into(),
+            duration_sec: 420.0,
+            thumbnail: None,
+            active_session_id: "zen.exe".into(),
+            source_app_id: "zen.exe".into(),
+            ..t3_chime.clone()
+        };
+        assert!(!is_short_notification_media(&yt_video));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &yt_video, &[]),
+            MediaOsdDecision::ShowTrack
+        );
+
+        // Ignored SMTC app is strictly suppressed (case-insensitive exact & substring match)
+        let ignored = vec!["com.t3tools.t3code".to_string()];
+        let long_t3 = MediaState {
+            duration_sec: 120.0,
+            artist: "Agent".into(),
+            ..t3_chime.clone()
+        };
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &long_t3, &ignored),
+            MediaOsdDecision::Ignore
+        );
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &yt_video, &ignored),
+            MediaOsdDecision::ShowTrack
+        );
+
+        // sourceAppId serializes in camelCase for frontend IPC contract
+        let json = serde_json::to_string(&t3_chime).expect("serialize MediaState");
+        assert!(json.contains("\"sourceAppId\":\"com.t3tools.t3code\""));
+    }
+
+    #[test]
+    fn resolve_active_session_filters_ignored_apps_and_prefers_playing_over_paused_os_current() {
+        let session_ids = vec![
+            "com.t3tools.t3code".to_string(),
+            "yandex.music.exe".to_string(),
+        ];
+        let raw_ids = vec![
+            "com.t3tools.t3code".to_string(),
+            "Yandex.Music.exe".to_string(),
+        ];
+
+        // Even without ignore list, finished/paused t3code (os_current=0) must NOT hijack playing Yandex Music (1)
+        let mut selected = None;
+        assert_eq!(
+            resolve_active_session_index_with_ignored(
+                &session_ids,
+                &raw_ids,
+                &mut selected,
+                Some(0),
+                &[false, true],
+                &[]
+            ),
+            Some(1)
+        );
+
+        // When t3code IS ignored, even if playing AND selected AND os_current, Yandex Music wins
+        let mut selected_t3 = Some("com.t3tools.t3code".to_string());
+        let ignored = vec!["t3code".to_string()];
+        assert_eq!(
+            resolve_active_session_index_with_ignored(
+                &session_ids,
+                &raw_ids,
+                &mut selected_t3,
+                Some(0),
+                &[true, false],
+                &ignored
+            ),
+            Some(1)
+        );
+        assert_eq!(selected_t3, None);
+
+        // When every session is ignored, returns None cleanly
+        let only_t3 = vec!["com.t3tools.t3code#2".to_string()];
+        let only_t3_raw = vec!["com.t3tools.t3code".to_string()];
+        assert_eq!(
+            resolve_active_session_index_with_ignored(
+                &only_t3,
+                &only_t3_raw,
+                &mut selected,
+                Some(0),
+                &[true],
+                &ignored
+            ),
+            None
+        );
     }
 }

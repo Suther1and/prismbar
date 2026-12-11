@@ -60,6 +60,22 @@ export const DESKTOP_HOST_META: Record<DesktopWindowLabel, DesktopHostMeta> = {
     supportsAlwaysOnTop: true,
     moduleStage: 'Окно хоста готово · телеметрия и процессы подключаются в Эпике 3',
   },
+  screenshot_editor: {
+    label: 'screenshot_editor',
+    title: 'Скриншоты',
+    subtitle: 'Редактор снимков экрана и локальная галерея',
+    hotkeyHint: 'Home',
+    supportsAlwaysOnTop: false,
+    moduleStage: 'Редактор и галерея скриншотов',
+  },
+  settings: {
+    label: 'settings',
+    title: 'Настройки PrismBar',
+    subtitle: 'Внешний вид, панель задач, инструменты и параметры системы',
+    hotkeyHint: '',
+    supportsAlwaysOnTop: false,
+    moduleStage: 'Настройки PrismBar',
+  },
 };
 
 export const SHELL_VIEW_KINDS: ReadonlyArray<ShellViewKind> = [
@@ -68,6 +84,8 @@ export const SHELL_VIEW_KINDS: ReadonlyArray<ShellViewKind> = [
   'flyout',
   'explorer',
   'task_manager',
+  'screenshot_editor',
+  'settings',
   'alttab',
   'osd',
   'clipboard',
@@ -84,6 +102,8 @@ export function resolveShellView(search: string): ShellViewKind {
     case 'flyout':
     case 'explorer':
     case 'task_manager':
+    case 'screenshot_editor':
+    case 'settings':
     case 'alttab':
     case 'osd':
     case 'clipboard':
@@ -93,8 +113,15 @@ export function resolveShellView(search: string): ShellViewKind {
   }
 }
 
-export function isDesktopWindowView(view: ShellViewKind): view is 'explorer' | 'task_manager' {
-  return view === 'explorer' || view === 'task_manager';
+export function isDesktopWindowView(
+  view: ShellViewKind,
+): view is 'explorer' | 'task_manager' | 'screenshot_editor' | 'settings' {
+  return (
+    view === 'explorer' ||
+    view === 'task_manager' ||
+    view === 'screenshot_editor' ||
+    view === 'settings'
+  );
 }
 
 /**
@@ -110,6 +137,7 @@ export function initialWindowHiddenForView(
 ): boolean {
   if (!tauriEnv) return false;
   if (windowLabel && /^explorer-\d+$/.test(windowLabel)) return false;
+  if (view === 'settings' || view === 'screenshot_editor') return false;
   return view !== 'taskbar';
 }
 

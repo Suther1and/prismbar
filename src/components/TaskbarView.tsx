@@ -18,9 +18,11 @@ import {
   normalizeStartStatePayload,
   onEvent,
   openNewExplorerWindow,
+  openStartSettings,
   openTaskManager,
   showShellWindow,
   toggleStart,
+  useStartSurfaceState,
   type AppWindowGroup,
   type AudioMasterState,
   type AudioState,
@@ -63,6 +65,7 @@ import {
   getTaskbarItemStateClass,
   getTaskbarRootClassName,
   isObsidianExplorerBarItem,
+  isObsidianSettingsBarItem,
   isObsidianTaskManagerBarItem,
   mergeObsidianExplorerWithPins,
   NETWORK_FLYOUT_HEIGHT,
@@ -92,7 +95,7 @@ import {
   type FocusTimerSnapshot,
   type TaskbarMonitor,
 } from '../lib/taskbarLogic';
-import { hasExceededDragThreshold } from '../lib/startLogic';
+import { TrayPins } from './TrayPins';
 import { useReducedMotion } from '../lib/useReducedMotion';
 import {
   ChargingBoltIcon,
@@ -110,6 +113,47 @@ import {
   WeatherConditionIcon,
   WifiIcon,
 } from './Icons';
+
+export const TASKBAR_REORDER_DRAG_THRESHOLD_PX = 10;
+
+/**
+ * Requires explicit horizontal intent (`|dx| >= 10px` and `|dx| > |dy|`) before a pointerdown
+ * on a taskbar icon transitions into drag-to-reorder mode, preventing slight mouse deceleration
+ * during a normal click from swallowing the first click.
+ */
+export function hasExceededHorizontalReorderThreshold(
+  startX: number,
+  startY: number,
+  curX: number,
+  curY: number,
+  thresholdPx = TASKBAR_REORDER_DRAG_THRESHOLD_PX,
+): boolean {
+  const dx = Math.abs(curX - startX);
+  const dy = Math.abs(curY - startY);
+  return dx >= thresholdPx && dx > dy;
+}
+
+/**
+ * Consumes at most one synthetic click fired immediately after a real drag reorder, resetting
+ * the suppression timestamp to `0` so an immediate second click by the user is never eaten.
+ */
+export function consumeSuppressedClick(
+  suppressUntil: number,
+  now: number,
+): { suppressed: boolean; nextUntil: number } {
+  if (suppressUntil > 0 && now < suppressUntil) {
+    return { suppressed: true, nextUntil: 0 };
+  }
+  return { suppressed: false, nextUntil: 0 };
+}
+
+export function isPointerOutsideRect(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; right: number; top: number; bottom: number },
+): boolean {
+  return clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom;
+}
 
 function audioStateToMaster(st: AudioState): AudioMasterState {
   const active = st.devices.find((d) => d.isDefault);
@@ -184,6 +228,34 @@ const ObsidianTaskManagerPinGlyph: React.FC<{ size?: number }> = ({ size = 30 })
   </svg>
 );
 
+const ObsidianSettingsPinGlyph: React.FC<{ size?: number }> = ({ size = 30 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 32 32"
+    fill="none"
+    aria-hidden="true"
+  >
+    <rect
+      x="2"
+      y="2"
+      width="28"
+      height="28"
+      rx="7.5"
+      fill="#16171C"
+      stroke="rgba(255, 255, 255, 0.14)"
+      strokeWidth="1"
+    />
+    <circle cx="16" cy="16" r="3.4" stroke="var(--accent, #D95826)" strokeWidth="1.9" />
+    <path
+      d="M16 8.6V10.6M16 21.4V23.4M8.6 16H10.6M21.4 16H23.4M10.77 10.77L12.18 12.18M19.82 19.82L21.23 21.23M21.23 10.77L19.82 12.18M12.18 19.82L10.77 21.23"
+      stroke="var(--accent, #D95826)"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
 export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => {
   const monitor = useMemo<TaskbarMonitor>(
     () =>
@@ -211,6 +283,10 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
   );
   const [timerNowMs, setTimerNowMs] = useState<number>(() => Date.now());
   const [startOpen, setStartOpen] = useState(false);
+  const startSurface = useStartSurfaceState();
+  const settingsPinActive = startSurface.open && startSurface.mode === 'settings';
+  const settingsPinActiveOnDownRef = useRef(false);
+  const timerPillActiveOnDownRef = useRef(false);
   const [startFullscreenOverlay, setStartFullscreenOverlay] = useState(false);
   const [activeFlyout, setActiveFlyout] = useState<string>('');
   const [now, setNow] = useState(() => new Date());
@@ -270,6 +346,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
   const pointerDragCleanupRef = useRef<(() => void) | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
   const barItemsRef = useRef<MergedBarItem[]>([]);
+  const trayChevronRef = useRef<HTMLButtonElement>(null);
 
   iconMapRef.current = iconMap;
 
@@ -1185,7 +1262,10 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
   );
 
   const handleAppClick = (e: React.MouseEvent<HTMLButtonElement>, item: MergedBarItem) => {
-    if (typeof performance !== 'undefined' && performance.now() < suppressClickUntilRef.current) {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const clickGuard = consumeSuppressedClick(suppressClickUntilRef.current, now);
+    suppressClickUntilRef.current = clickGuard.nextUntil;
+    if (clickGuard.suppressed) {
       return;
     }
     if (hoverTimer.current !== null) {
@@ -1212,8 +1292,11 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       showShellWindow('task_manager').catch(() => {
         clearLaunchHop(item.id);
       });
+    } else if (action.type === 'open_obsidian_settings') {
+      openStartSettings(true).catch(() => {});
     } else if (action.target === 'cmd:settings') {
-      ipc('open_start_settings').catch(() => {});
+      settingsPinActiveOnDownRef.current = false;
+      openStartSettings(true).catch(() => {});
     } else {
       triggerLaunchHop(item.id);
       const matchedPin = item.pinId
@@ -1248,6 +1331,10 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       showShellWindow('task_manager').catch(() => {});
       return;
     }
+    if (isObsidianSettingsBarItem(item)) {
+      openStartSettings(false).catch(() => {});
+      return;
+    }
     const launchTarget =
       item.target ||
       item.group?.exePath ||
@@ -1255,7 +1342,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       (item.matchAumid ? `shell:AppsFolder\\${item.matchAumid}` : '');
     if (!launchTarget || launchTarget.toLowerCase().startsWith('prismbar:')) return;
     if (launchTarget === 'cmd:settings') {
-      ipc('open_start_settings').catch(() => {});
+      openStartSettings(true).catch(() => {});
       return;
     }
     if (!item.group || item.group.windows.length === 0) {
@@ -1377,7 +1464,9 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
     const isPinnedSource = item.pinned;
     const pointerId = e.pointerId;
     const btnEl = e.currentTarget;
+    const sourceRect = btnEl.getBoundingClientRect();
     let active = false;
+    let movedOutOfSource = false;
     let currentOverId: string | null = null;
     let currentOverSide: 'before' | 'after' | null = null;
 
@@ -1392,8 +1481,12 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
     };
 
     const onMove = (ev: PointerEvent) => {
+      if ((ev.buttons & 1) === 0) {
+        onCancel();
+        return;
+      }
       if (!active) {
-        if (!hasExceededDragThreshold(startX, startY, ev.clientX, ev.clientY)) {
+        if (!hasExceededHorizontalReorderThreshold(startX, startY, ev.clientX, ev.clientY)) {
           return;
         }
         active = true;
@@ -1433,6 +1526,9 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       const resolved = resolveHorizontalDropTarget(candidates, ev.clientX, sourceId);
       const nextOver = resolved?.targetId ?? null;
       const nextSide = resolved?.side ?? null;
+      if (nextOver !== null || isPointerOutsideRect(ev.clientX, ev.clientY, sourceRect)) {
+        movedOutOfSource = true;
+      }
       if (nextOver !== currentOverId || nextSide !== currentOverSide) {
         currentOverId = nextOver;
         currentOverSide = nextSide;
@@ -1446,6 +1542,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      btnEl.removeEventListener('lostpointercapture', onCancel);
       pointerDragCleanupRef.current = null;
     };
 
@@ -1461,8 +1558,10 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
     const onUp = () => {
       cleanup();
       if (!active) return;
-      suppressClickUntilRef.current = performance.now() + 240;
       const targetId = currentOverId;
+      if (targetId || movedOutOfSource) {
+        suppressClickUntilRef.current = performance.now() + 240;
+      }
       setDragPinId(null);
       setDragOverPinId(null);
       setDragOverSide(null);
@@ -1522,6 +1621,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    btnEl.addEventListener('lostpointercapture', onCancel);
     pointerDragCleanupRef.current = cleanup;
   };
 
@@ -1751,9 +1851,24 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
             <button
               key="timer"
               type="button"
-              className={`tb-tray-btn tb-widget-pill tb-timer-pill ${timerSnap.running ? 'running' : ''} ${timerDone ? 'done' : ''}`.trim()}
+              className={`tb-tray-btn tb-widget-pill tb-timer-pill ${timerSnap.running ? 'running' : ''} ${timerDone ? 'done' : ''} ${startOpen ? 'open is-active' : ''}`.trim()}
               aria-label={`Таймер фокуса: ${timerLabel}`}
-              onClick={() => toggleStart(undefined, monitor).catch(() => {})}
+              aria-pressed={startOpen}
+              onMouseDown={() => {
+                timerPillActiveOnDownRef.current = startOpen;
+              }}
+              onMouseLeave={() => {
+                timerPillActiveOnDownRef.current = false;
+              }}
+              onClick={() => {
+                const wasActive = timerPillActiveOnDownRef.current;
+                timerPillActiveOnDownRef.current = false;
+                if (wasActive || startOpen) {
+                  toggleStart(false, monitor).catch(() => {});
+                  return;
+                }
+                toggleStart(undefined, monitor).catch(() => {});
+              }}
             >
               <TimerIcon className="ic16 tb-timer-ic" />
               <span className="tb-widget-val tb-timer-val">{timerLabel}</span>
@@ -1829,12 +1944,15 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
             {barItems.map((item) => {
               const winCount = item.group?.windows.length ?? 0;
               const stateCls = getTaskbarItemStateClass(item);
+              const isSettingsPin = item.target === 'cmd:settings';
+              const isSettingsActive = isSettingsPin && settingsPinActive;
               const isLaunching = Boolean(launchingIds[item.id]);
               const isDragging = dragPinId === item.id;
               const isDragOver = dragOverPinId === item.id;
               const btnCls = [
                 'tb-btn',
                 stateCls,
+                isSettingsActive ? 'start-on is-active' : '',
                 isLaunching ? 'launching' : '',
                 isDragging ? 'dragging' : '',
                 isDragOver ? 'drag-over' : '',
@@ -1850,21 +1968,34 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
                   type="button"
                   className={btnCls}
                   aria-label={item.name}
+                  aria-pressed={isSettingsPin ? isSettingsActive : undefined}
                   data-bar-id={item.id}
                   data-bar-pinned={item.pinned ? '1' : '0'}
                   data-pin-id={item.pinned ? item.id : undefined}
+                  onMouseDown={
+                    isSettingsPin
+                      ? () => {
+                          settingsPinActiveOnDownRef.current = isSettingsActive;
+                        }
+                      : undefined
+                  }
                   onPointerDown={(e) => handlePinPointerDown(e, item)}
                   onClick={(e) => handleAppClick(e, item)}
                   onAuxClick={(e) => handleAppAuxClick(e, item)}
                   onContextMenu={(e) => handleAppCtx(e, item)}
                   onMouseEnter={(e) => handleAppHover(item, e.currentTarget)}
-                  onMouseLeave={handleAppLeave}
+                  onMouseLeave={() => {
+                    if (isSettingsPin) settingsPinActiveOnDownRef.current = false;
+                    handleAppLeave();
+                  }}
                 >
                   <span className="tb-ic">
                     {isObsidianExplorerBarItem(item, winEEnabled) ? (
                       <ObsidianExplorerPinGlyph size={30} />
                     ) : isObsidianTaskManagerBarItem(item) ? (
                       <ObsidianTaskManagerPinGlyph size={30} />
+                    ) : isObsidianSettingsBarItem(item) ? (
+                      <ObsidianSettingsPinGlyph size={30} />
                     ) : item.iconData ? (
                       <img src={item.iconData} alt="" className="native-ic" draggable={false} />
                     ) : (
@@ -1898,6 +2029,7 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
               )}
 
               <button
+                ref={trayChevronRef}
                 type="button"
                 className={`tb-tray-btn chevron ${activeFlyout === 'tray' ? 'open' : ''}`}
                 aria-label="Фоновые приложения"
@@ -1907,6 +2039,12 @@ export const TaskbarView: React.FC<TaskbarViewProps> = ({ monitorOverride }) => 
               >
                 <ChevronUpIcon className="ic20" />
               </button>
+
+              <TrayPins
+                pinnedKeys={config?.trayPinnedKeys}
+                unpinnedKeys={config?.trayUnpinnedKeys}
+                chevronRef={trayChevronRef}
+              />
 
               <button
                 type="button"

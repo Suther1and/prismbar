@@ -21,8 +21,14 @@ import {
   type ExplorerTabIconKind,
   type VisitedFolderEntry,
 } from '../../lib/explorerSessionLogic';
-import type { ExplorerFavorite, ExplorerTagDef } from '../../lib/ipc';
-import { matchesQuery } from '../../lib/layoutMap';
+import {
+  isTauri,
+  searchUserPaths,
+  type ExplorerFavorite,
+  type ExplorerTagDef,
+  type IndexedFile,
+} from '../../lib/ipc';
+import { matchesQuery, swapLayout } from '../../lib/layoutMap';
 import { CloseWindowIcon, FolderSvg, SearchIcon } from '../Icons';
 import { renderExplorerTabIcon, renderFileCategoryIcon } from './explorerIcons';
 
@@ -44,7 +50,7 @@ export interface ExplorerNewTabHubProps {
   onDismissVisitedFolder: (path: string) => void;
 }
 
-interface HubJumpCandidate {
+export interface HubJumpCandidate {
   id: string;
   kind: 'location' | 'file';
   label: string;
@@ -54,6 +60,163 @@ interface HubJumpCandidate {
   customIconId?: string;
   tagColor?: string;
   fileEntry?: FileEntry;
+}
+
+const HUB_LIVE_SEARCH_DEBOUNCE_MS = 90;
+const HUB_LIVE_SEARCH_LIMIT = 24;
+const HUB_RESULTS_LIMIT = 10;
+
+function extractExtensionLower(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  if (dot <= 0 || dot >= fileName.length - 1) return '';
+  return fileName.slice(dot + 1).toLowerCase();
+}
+
+function inferFileCategoryFromExt(ext: string): FileEntry['category'] {
+  switch (ext) {
+    case 'png':
+    case 'jpg':
+    case 'jpeg':
+    case 'gif':
+    case 'webp':
+    case 'bmp':
+    case 'ico':
+    case 'svg':
+    case 'avif':
+      return 'image';
+    case 'mp4':
+    case 'mkv':
+    case 'mov':
+    case 'avi':
+    case 'webm':
+    case 'wmv':
+      return 'video';
+    case 'mp3':
+    case 'wav':
+    case 'flac':
+    case 'ogg':
+    case 'm4a':
+    case 'aac':
+      return 'audio';
+    case 'zip':
+    case 'rar':
+    case '7z':
+    case 'tar':
+    case 'gz':
+    case 'bz2':
+    case 'xz':
+      return 'archive';
+    case 'exe':
+    case 'msi':
+    case 'lnk':
+    case 'appx':
+    case 'msix':
+      return 'app';
+    case 'ts':
+    case 'tsx':
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+    case 'cjs':
+    case 'rs':
+    case 'py':
+    case 'json':
+    case 'jsonc':
+    case 'toml':
+    case 'yaml':
+    case 'yml':
+    case 'css':
+    case 'scss':
+    case 'html':
+    case 'xml':
+    case 'sql':
+    case 'sh':
+    case 'ps1':
+    case 'bat':
+    case 'cmd':
+    case 'c':
+    case 'cpp':
+    case 'h':
+    case 'go':
+    case 'java':
+    case 'cs':
+      return 'code';
+    case 'pdf':
+    case 'doc':
+    case 'docx':
+    case 'xls':
+    case 'xlsx':
+    case 'ppt':
+    case 'pptx':
+    case 'txt':
+    case 'md':
+    case 'csv':
+    case 'rtf':
+      return 'document';
+    default:
+      return 'file';
+  }
+}
+
+function indexedFileToEntry(item: IndexedFile): FileEntry {
+  const isDir = item.kind === 'folder';
+  const ext = isDir ? '' : extractExtensionLower(item.name);
+  return {
+    name: item.name,
+    path: item.target,
+    isDir,
+    isHidden: false,
+    sizeBytes: 0,
+    modifiedMs: Number.isFinite(item.modifiedTs) && item.modifiedTs > 0 ? item.modifiedTs * 1000 : 0,
+    extension: ext,
+    category: isDir ? 'folder' : inferFileCategoryFromExt(ext),
+    hasPreview: false,
+  };
+}
+
+function extractParentDirShort(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    const cleanPosix = trimmed.replace(/\/+/g, '/').replace(/\/+$/, '');
+    const idx = cleanPosix.lastIndexOf('/');
+    if (idx < 0) return '';
+    const parent = idx === 0 ? '/' : cleanPosix.slice(0, idx);
+    return formatShortFolderPath(parent);
+  }
+  const clean = trimmed.replace(/\//g, '\\').replace(/\\+$/, '');
+  const idx = clean.lastIndexOf('\\');
+  if (idx <= 0) return '';
+  const parent = clean.slice(0, idx);
+  return formatShortFolderPath(/^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent);
+}
+
+function scoreHubMatchForTerm(labelLow: string, pathLow: string, term: string): number {
+  if (!term) return 0;
+  if (labelLow === term) return 1000;
+  if (labelLow.startsWith(term)) return 760;
+  const words = labelLow.split(/[\s\-_./\\·:()[\]]+/).filter(Boolean);
+  if (words.some((w) => w.startsWith(term))) return 580;
+  if (labelLow.includes(term)) return 420;
+  if (pathLow.includes(term)) return 220;
+  return 0;
+}
+
+function scoreHubCandidate(
+  label: string,
+  path: string,
+  kind: 'location' | 'file',
+  queryRaw: string,
+  instantBoost: number,
+): number {
+  const q = queryRaw.trim().toLowerCase();
+  const swapped = swapLayout(q);
+  const labelLow = label.toLowerCase();
+  const pathLow = path.toLowerCase();
+  const direct = scoreHubMatchForTerm(labelLow, pathLow, q);
+  const sw = swapped !== q ? scoreHubMatchForTerm(labelLow, pathLow, swapped) : 0;
+  const matchScore = direct > 0 ? direct + 40 : sw > 0 ? sw : 120;
+  const kindBoost = kind === 'location' ? 70 : 0;
+  return matchScore + kindBoost + instantBoost;
 }
 
 type RecentCategoryFilter = 'all' | 'document' | 'image' | 'code' | 'archive' | 'media';
@@ -77,7 +240,16 @@ function mapFileToRecentFilter(category: FileEntry['category']): RecentCategoryF
 }
 
 function formatShortFolderPath(rawPath: string): string {
-  const clean = rawPath.trim().replace(/\//g, '\\').replace(/\\+$/, '');
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    const cleanPosix = trimmed.replace(/\/+/g, '/').replace(/\/+$/, '');
+    if (!cleanPosix) return '/';
+    const parts = cleanPosix.split('/').filter(Boolean);
+    if (parts.length <= 3) return `/${parts.join('/')}`;
+    return `/${parts[0]}/…/${parts.slice(-2).join('/')}`;
+  }
+  const clean = trimmed.replace(/\//g, '\\').replace(/\\+$/, '');
   if (!clean) return '';
   if (/^[a-zA-Z]:$/.test(clean)) return `${clean}\\`;
   const parts = clean.split('\\').filter(Boolean);
@@ -86,7 +258,18 @@ function formatShortFolderPath(rawPath: string): string {
 }
 
 function extractParentName(filePath: string): string {
-  const clean = filePath.trim().replace(/\//g, '\\').replace(/\\+$/, '');
+  const trimmed = filePath.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    const cleanPosix = trimmed.replace(/\/+/g, '/').replace(/\/+$/, '');
+    const idx = cleanPosix.lastIndexOf('/');
+    if (idx < 0) return '';
+    if (idx === 0) return '/';
+    const parent = cleanPosix.slice(0, idx);
+    const parts = parent.split('/').filter(Boolean);
+    return parts[parts.length - 1] ?? '/';
+  }
+  const clean = trimmed.replace(/\//g, '\\').replace(/\\+$/, '');
   const idx = clean.lastIndexOf('\\');
   if (idx <= 0) return '';
   const parent = clean.slice(0, idx);
@@ -103,6 +286,7 @@ function isDirectNavigableInput(
   if (!t) return false;
   if (/^[a-zA-Z]:([\\/].*)?$/.test(t)) return true;
   if (/^\\\\[^\\]+\\[^\\]+/.test(t)) return true;
+  if (t.startsWith('/') || t === '~' || t.startsWith('~/')) return true;
   const norm = normalizeLocationKey(t);
   if (
     norm === VIRTUAL_NEWTAB_URI ||
@@ -137,6 +321,43 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
   const [jumpQuery, setJumpQuery] = useState('');
   const [activeJumpIdx, setActiveJumpIdx] = useState(0);
   const [recentFilter, setRecentFilter] = useState<RecentCategoryFilter>('all');
+  const [liveHits, setLiveHits] = useState<IndexedFile[]>([]);
+  const [liveSearching, setLiveSearching] = useState(false);
+  const liveSearchSeqRef = useRef(0);
+
+  // Debounced, race-safe live filesystem quick-search via Rust `search_user_paths`
+  useEffect(() => {
+    const trimmed = jumpQuery.trim();
+    if (!isTauri() || trimmed.length < 2) {
+      liveSearchSeqRef.current += 1;
+      setLiveHits([]);
+      setLiveSearching(false);
+      return;
+    }
+
+    const seq = ++liveSearchSeqRef.current;
+    setLiveHits((prev) =>
+      prev.filter((hit) => matchesQuery(trimmed, hit.name, hit.target, hit.location).matched),
+    );
+    setLiveSearching(true);
+    const timer = window.setTimeout(() => {
+      searchUserPaths(trimmed, HUB_LIVE_SEARCH_LIMIT)
+        .then((res) => {
+          if (liveSearchSeqRef.current !== seq) return;
+          setLiveHits(Array.isArray(res) ? res : []);
+          setLiveSearching(false);
+        })
+        .catch(() => {
+          if (liveSearchSeqRef.current !== seq) return;
+          setLiveHits([]);
+          setLiveSearching(false);
+        });
+    }, HUB_LIVE_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [jumpQuery]);
 
   // Focus command omnibar cleanly when hub opens in the active pane (without hijacking modals/inputs)
   useEffect(() => {
@@ -203,7 +424,7 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
     const q = jumpQuery.trim();
     if (!q) return [];
 
-    const results: HubJumpCandidate[] = [];
+    const scored: Array<{ candidate: HubJumpCandidate; score: number }> = [];
     const seen = new Set<string>();
 
     if (isDirectNavigableInput(q, tagDefsMap)) {
@@ -213,13 +434,16 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
         ? recentFiles.find((f) => normalizeLocationKey(f.path) === directKey)
         : undefined;
       if (matchedRecentFile) {
-        results.push({
-          id: `file:${directKey}`,
-          kind: 'file',
-          label: matchedRecentFile.name,
-          sublabel: `${extractParentName(matchedRecentFile.path)} · ${formatFileSize(matchedRecentFile.sizeBytes, false)}`,
-          path: matchedRecentFile.path,
-          fileEntry: matchedRecentFile,
+        scored.push({
+          score: 10_000,
+          candidate: {
+            id: `file:${directKey}`,
+            kind: 'file',
+            label: matchedRecentFile.name,
+            sublabel: `${extractParentName(matchedRecentFile.path)} · ${formatFileSize(matchedRecentFile.sizeBytes, false)}`,
+            path: matchedRecentFile.path,
+            fileEntry: matchedRecentFile,
+          },
         });
         seen.add(directKey);
       } else {
@@ -232,21 +456,24 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
           tagDefsMap,
           fileTags,
         });
-        results.push({
-          id: `direct:${directKey || normalizedTarget}`,
-          kind: 'location',
-          label: disp.label,
-          sublabel: `Перейти: ${normalizedTarget}`,
-          path: normalizedTarget,
-          iconKind: disp.iconKind,
-          customIconId: disp.customIconId,
-          tagColor: disp.tagColor,
+        scored.push({
+          score: 10_000,
+          candidate: {
+            id: `direct:${directKey || normalizedTarget}`,
+            kind: 'location',
+            label: disp.label,
+            sublabel: `Перейти: ${normalizedTarget}`,
+            path: normalizedTarget,
+            iconKind: disp.iconKind,
+            customIconId: disp.customIconId,
+            tagColor: disp.tagColor,
+          },
         });
         seen.add(directKey);
       }
     }
 
-    const pushLocation = (path: string, extraSearch?: string) => {
+    const pushLocation = (path: string, extraSearch?: string, instantBoost = 35) => {
       const key = normalizeLocationKey(path);
       if (!key || seen.has(key)) return;
       const disp = resolveExplorerTabDisplay({
@@ -260,28 +487,31 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
       });
       if (!matchesQuery(q, disp.label, path, extraSearch ?? '').matched) return;
       seen.add(key);
-      results.push({
-        id: `loc:${key}`,
-        kind: 'location',
-        label: disp.label,
-        sublabel: isVirtualLocation(path) ? disp.tooltip : formatShortFolderPath(path),
-        path,
-        iconKind: disp.iconKind,
-        customIconId: disp.customIconId,
-        tagColor: disp.tagColor,
+      scored.push({
+        score: scoreHubCandidate(disp.label, path, 'location', q, instantBoost),
+        candidate: {
+          id: `loc:${key}`,
+          kind: 'location',
+          label: disp.label,
+          sublabel: isVirtualLocation(path) ? disp.tooltip : formatShortFolderPath(path),
+          path,
+          iconKind: disp.iconKind,
+          customIconId: disp.customIconId,
+          tagColor: disp.tagColor,
+        },
       });
     };
 
-    for (const v of visitedFolders) pushLocation(v.path);
+    for (const v of visitedFolders) pushLocation(v.path, undefined, 40);
     for (const f of favorites) {
-      if (!f.isFile) pushLocation(f.path, f.label);
+      if (!f.isFile) pushLocation(f.path, f.label, 38);
     }
-    for (const qr of quickRoots) pushLocation(qr.path, qr.label);
-    for (const d of drives) pushLocation(d.path, `${d.label} ${d.letter}`);
+    for (const qr of quickRoots) pushLocation(qr.path, qr.label, 34);
+    for (const d of drives) pushLocation(d.path, `${d.label} ${d.letter}`, 30);
     for (const t of tagDefs) {
       const uri = makeTagLocation(t.id);
       if (matchesQuery(q, t.label, `тег ${t.label}`, t.id).matched) {
-        pushLocation(uri, t.label);
+        pushLocation(uri, t.label, 30);
       }
     }
 
@@ -290,17 +520,79 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
       if (!key || seen.has(key)) continue;
       if (!matchesQuery(q, file.name, file.path, file.extension).matched) continue;
       seen.add(key);
-      results.push({
-        id: `file:${key}`,
-        kind: 'file',
-        label: file.name,
-        sublabel: `${extractParentName(file.path)} · ${formatFileSize(file.sizeBytes, false)}`,
-        path: file.path,
-        fileEntry: file,
+      scored.push({
+        score: scoreHubCandidate(file.name, file.path, 'file', q, 28),
+        candidate: {
+          id: `file:${key}`,
+          kind: 'file',
+          label: file.name,
+          sublabel: `${extractParentName(file.path)} · ${formatFileSize(file.sizeBytes, false)}`,
+          path: file.path,
+          fileEntry: file,
+        },
       });
     }
 
-    return results.slice(0, 8);
+    // Merge debounced live filesystem hits (filtered to current query and deduplicated by normalized Windows path)
+    if (q.length >= 2 && liveHits.length > 0) {
+      for (const hit of liveHits) {
+        const target = hit.target?.trim();
+        if (!target) continue;
+        if (!matchesQuery(q, hit.name, target, hit.location).matched) continue;
+        const key = normalizeLocationKey(target);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+
+        if (hit.kind === 'folder') {
+          const disp = resolveExplorerTabDisplay({
+            path: target,
+            quickRoots,
+            drives,
+            favorites,
+            tagDefs,
+            tagDefsMap,
+            fileTags,
+          });
+          scored.push({
+            score: scoreHubCandidate(disp.label, target, 'location', q, 10),
+            candidate: {
+              id: `live-dir:${key}`,
+              kind: 'location',
+              label: disp.label,
+              sublabel: formatShortFolderPath(target),
+              path: target,
+              iconKind: disp.iconKind,
+              customIconId: disp.customIconId,
+              tagColor: disp.tagColor,
+            },
+          });
+        } else {
+          const synthEntry = indexedFileToEntry(hit);
+          const parentSub = extractParentDirShort(target) || hit.location || '';
+          scored.push({
+            score: scoreHubCandidate(hit.name, target, 'file', q, 0),
+            candidate: {
+              id: `live-file:${key}`,
+              kind: 'file',
+              label: hit.name,
+              sublabel: parentSub,
+              path: target,
+              fileEntry: synthEntry,
+            },
+          });
+        }
+      }
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.candidate.label.length !== b.candidate.label.length) {
+        return a.candidate.label.length - b.candidate.label.length;
+      }
+      return a.candidate.label.localeCompare(b.candidate.label, 'ru');
+    });
+
+    return scored.slice(0, HUB_RESULTS_LIMIT).map((entry) => entry.candidate);
   }, [
     jumpQuery,
     visitedFolders,
@@ -311,7 +603,11 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
     tagDefsMap,
     fileTags,
     recentFiles,
+    liveHits,
   ]);
+
+  const safeActiveJumpIdx =
+    jumpResults.length > 0 ? Math.max(0, Math.min(activeJumpIdx, jumpResults.length - 1)) : 0;
 
   useEffect(() => {
     setActiveJumpIdx(0);
@@ -349,7 +645,7 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                 type="text"
                 className="exp-hub-jump-input"
                 aria-label="Быстрый переход к папке, пути, диску, файлу или тегу"
-                placeholder="Перейти к папке, вставить путь или найти недавний файл…"
+                placeholder="Найти папку, файл или вставить путь…"
                 value={jumpQuery}
                 onChange={(e) => setJumpQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -375,7 +671,7 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
                   }
                   if (e.key === 'Enter') {
                     e.preventDefault();
-                    const picked = jumpResults[activeJumpIdx] ?? jumpResults[0];
+                    const picked = jumpResults[safeActiveJumpIdx] ?? jumpResults[0];
                     if (picked) {
                       executeJumpCandidate(picked, e.ctrlKey || e.metaKey);
                     } else if (isDirectNavigableInput(jumpQuery.trim(), tagDefsMap)) {
@@ -406,10 +702,12 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
             {jumpQuery.trim().length > 0 && (
               <div className="exp-hub-results" role="listbox" aria-label="Результаты быстрого перехода">
                 {jumpResults.length === 0 ? (
-                  <div className="exp-hub-results-empty">Ничего не найдено</div>
+                  <div className="exp-hub-results-empty">
+                    {liveSearching ? 'Поиск…' : 'Ничего не найдено'}
+                  </div>
                 ) : (
                   jumpResults.map((cand, idx) => {
-                    const isFocused = idx === activeJumpIdx;
+                    const isFocused = idx === safeActiveJumpIdx;
                     return (
                       <button
                         key={cand.id}

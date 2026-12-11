@@ -624,10 +624,12 @@ export type TaskbarClickAction =
   | { type: 'focus'; hwnd: number; toggleMinimize: boolean }
   | { type: 'open_obsidian_explorer' }
   | { type: 'open_obsidian_task_manager' }
+  | { type: 'open_obsidian_settings' }
   | { type: 'launch'; target: string; args: string | null };
 
 export const OBSIDIAN_EXPLORER_GROUP_KEY = 'prismbar:explorer';
 export const OBSIDIAN_TASK_MANAGER_GROUP_KEY = 'prismbar:task_manager';
+export const OBSIDIAN_SETTINGS_GROUP_KEY = 'prismbar:settings';
 
 export function isExplorerPinTarget(item: {
   id?: string | null;
@@ -675,6 +677,16 @@ export function isObsidianTaskManagerBarItem(
   const id = (item.id || '').trim().toLowerCase();
   if (id === `run-${OBSIDIAN_TASK_MANAGER_GROUP_KEY}`) return true;
   return (item.target || '').trim().toLowerCase() === OBSIDIAN_TASK_MANAGER_GROUP_KEY;
+}
+
+export function isObsidianSettingsBarItem(
+  item: Pick<MergedBarItem, 'id' | 'target' | 'group' | 'remoteGroup'>,
+): boolean {
+  const groupKey = (item.group?.key || item.remoteGroup?.key || '').trim().toLowerCase();
+  if (groupKey === OBSIDIAN_SETTINGS_GROUP_KEY) return true;
+  const id = (item.id || '').trim().toLowerCase();
+  if (id === `run-${OBSIDIAN_SETTINGS_GROUP_KEY}`) return true;
+  return (item.target || '').trim().toLowerCase() === OBSIDIAN_SETTINGS_GROUP_KEY;
 }
 
 /**
@@ -805,6 +817,9 @@ export function resolveTaskbarItemClick(
   }
   if ((item.target || '').trim().toLowerCase() === OBSIDIAN_TASK_MANAGER_GROUP_KEY) {
     return { type: 'open_obsidian_task_manager' };
+  }
+  if ((item.target || '').trim().toLowerCase() === OBSIDIAN_SETTINGS_GROUP_KEY) {
+    return { type: 'open_obsidian_settings' };
   }
   if (item.target) {
     return { type: 'launch', target: item.target, args: item.args ?? null };
@@ -1268,4 +1283,29 @@ export function getTelemetryUsageTone(pct: number): 'ok' | 'warn' | 'hot' {
   if (!Number.isFinite(pct) || pct < 70) return 'ok';
   if (pct < 88) return 'warn';
   return 'hot';
+}
+
+export interface WindowSnapAppContextOptions {
+  windowSnapEnabled?: boolean;
+  snapOwnWindows?: boolean;
+  primaryWindow?: Pick<OpenWindowInfo, 'hwnd'> | null;
+  isOwnShellWindow?: boolean;
+}
+
+/**
+ * Returns `true` when the Taskbar app RMB context menu should display the Window Snap actions
+ * («Запомнить размер и положение», «Не привязывать это приложение») (Blueprint §2.7, W3).
+ * Keeps the Taskbar RMB menu 100% unchanged whenever `windowSnap.enabled` is false.
+ */
+export function shouldShowWindowSnapAppContextActions(
+  options: WindowSnapAppContextOptions,
+): boolean {
+  if (options.windowSnapEnabled !== true) return false;
+  if (!options.primaryWindow || !Number.isFinite(options.primaryWindow.hwnd) || options.primaryWindow.hwnd === 0) {
+    return false;
+  }
+  if (options.isOwnShellWindow && options.snapOwnWindows === false) {
+    return false;
+  }
+  return true;
 }

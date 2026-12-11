@@ -1249,4 +1249,64 @@ describe('V3.2 Taskbar widgets zone, network/media/timer formatters & network/te
       type: 'open_obsidian_task_manager',
     });
   });
+
+  it('shows Window Snap app context menu entries strictly when enabled for a valid open window', async () => {
+    const { shouldShowWindowSnapAppContextActions } = await import('./taskbarLogic');
+    const win = { hwnd: 4242 };
+
+    // Disabled -> menu stays 100% unchanged
+    expect(
+      shouldShowWindowSnapAppContextActions({
+        windowSnapEnabled: false,
+        primaryWindow: win,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowWindowSnapAppContextActions({
+        windowSnapEnabled: undefined,
+        primaryWindow: win,
+      }),
+    ).toBe(false);
+
+    // Enabled without open window -> hidden
+    expect(
+      shouldShowWindowSnapAppContextActions({
+        windowSnapEnabled: true,
+        primaryWindow: null,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowWindowSnapAppContextActions({
+        windowSnapEnabled: true,
+        primaryWindow: { hwnd: 0 },
+      }),
+    ).toBe(false);
+
+    // Enabled with valid external window -> shown
+    expect(
+      shouldShowWindowSnapAppContextActions({
+        windowSnapEnabled: true,
+        primaryWindow: win,
+        isOwnShellWindow: false,
+      }),
+    ).toBe(true);
+
+    // Own PrismBar desktop window respects snapOwnWindows toggle
+    expect(
+      shouldShowWindowSnapAppContextActions({
+        windowSnapEnabled: true,
+        snapOwnWindows: false,
+        primaryWindow: win,
+        isOwnShellWindow: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowWindowSnapAppContextActions({
+        windowSnapEnabled: true,
+        snapOwnWindows: true,
+        primaryWindow: win,
+        isOwnShellWindow: true,
+      }),
+    ).toBe(true);
+  });
 });

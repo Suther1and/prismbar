@@ -64,6 +64,7 @@ import {
   formatWattsRu,
   isCriticalOsProcess,
   isUngroupedCliProcess,
+  isWindowsSystemExePath,
   mergeRecentLockTargets,
   normalizePollIntervalMs,
   normalizeProcessesViewMode,
@@ -71,6 +72,7 @@ import {
   normalizeTaskManagerSection,
   normalizeTaskManagerSubsystem,
   parseLockTargetInput,
+  readPersistedSystemCollapsed,
   reconcileFrozenProcessRows,
   reduceTaskManagerHandoff,
   resolveChartCrosshair,
@@ -80,7 +82,9 @@ import {
   selectPrimaryGpuIndex,
   STARTUP_FILTER_OPTIONS,
   TASK_MANAGER_SECTIONS,
+  TM_SYSTEM_COLLAPSED_STORAGE_KEY,
   validateDroppedStartupPaths,
+  writePersistedSystemCollapsed,
 } from './taskManagerLogic';
 import { buildExplorerContextMenuItems } from './explorerContextMenuLogic';
 import {
@@ -1909,5 +1913,58 @@ describe('Story 3.6 — Epic 3 Obsidian Task Manager & Helper cleanup contracts'
       backgroundCollapsed: false,
     });
     expect(flatCatSort.rows[0].kind === 'process' && flatCatSort.rows[0].category).toBe('games');
+  });
+
+  it('matches Windows system paths drive-letter agnostically and persists systemCollapsed cleanly', () => {
+    expect(isWindowsSystemExePath('C:\\Windows\\System32\\customsvc.exe')).toBe(true);
+    expect(isWindowsSystemExePath('D:\\Windows\\System32\\customsvc.exe')).toBe(true);
+    expect(isWindowsSystemExePath('E:/Windows/SysWOW64/wbem/custom.exe')).toBe(true);
+    expect(isWindowsSystemExePath('F:\\Windows\\SystemApps\\ShellHost\\ShellHost.exe')).toBe(true);
+    expect(isWindowsSystemExePath('D:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe')).toBe(true);
+    // Must not false-positive on spoofed nested paths, UNC shares, or user folders
+    expect(isWindowsSystemExePath('D:\\Users\\App\\C:\\Windows\\System32\\fake.exe')).toBe(false);
+    expect(isWindowsSystemExePath('\\\\server\\share\\Windows\\System32\\tool.exe')).toBe(false);
+    expect(isWindowsSystemExePath('D:\\Games\\Cyberpunk\\bin\\game.exe')).toBe(false);
+    expect(isWindowsSystemExePath('')).toBe(false);
+
+    const base = createMockProcessesSnapshot(true, 312).processes[0];
+    expect(
+      classifyProcessCategory({
+        ...base,
+        pid: 8801,
+        name: 'CustomOsService',
+        rawName: 'customosservice.exe',
+        exePath: 'D:\\Windows\\System32\\customosservice.exe',
+        hasVisibleWindow: false,
+        isCritical: false,
+      }),
+    ).toBe('system');
+    expect(
+      classifyProcessCategory({
+        ...base,
+        pid: 8802,
+        name: 'Notepad',
+        rawName: 'notepad.exe',
+        exePath: 'D:\\Windows\\System32\\notepad.exe',
+        hasVisibleWindow: true,
+        isCritical: false,
+      }),
+    ).toBe('apps');
+
+    const map = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        map.set(k, v);
+      },
+    };
+    expect(readPersistedSystemCollapsed(null)).toBe(false);
+    expect(readPersistedSystemCollapsed(fakeStorage)).toBe(false);
+    writePersistedSystemCollapsed(true, fakeStorage);
+    expect(map.get(TM_SYSTEM_COLLAPSED_STORAGE_KEY)).toBe('1');
+    expect(readPersistedSystemCollapsed(fakeStorage)).toBe(true);
+    writePersistedSystemCollapsed(false, fakeStorage);
+    expect(map.get(TM_SYSTEM_COLLAPSED_STORAGE_KEY)).toBe('0');
+    expect(readPersistedSystemCollapsed(fakeStorage)).toBe(false);
   });
 });

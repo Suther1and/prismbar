@@ -6,6 +6,7 @@ import {
   clampContextMenuPosition,
   computeSlidingTrackOffset,
   firstEnabledMenuIndex,
+  getParentDir,
   isCodeOrTextFile,
   isDriveRootPath,
   isExecutableOrScript,
@@ -20,6 +21,7 @@ import {
 import {
   DEFAULT_EXPLORER_TAGS,
   getMockDirectoryListing,
+  makeTagLocation,
   mockCompressToZip,
   mockExtractZip,
   mockGetContextMenuExtras,
@@ -650,5 +652,66 @@ describe('Story 2.4: SSR Craft, Anti-Slop & CSS Invariants', () => {
     expect(html).toContain('data-ctx-action="tags-picker"');
     expect(html).toContain('data-ctx-tag-id="red"');
     expect(html).toContain('is-applied');
+  });
+
+  it('adds Открыть расположение (open-location) in Tags, Recent, and Search views for single real items and resolves parent dirs', () => {
+    expect(getParentDir('C:\\Users\\loki2\\Documents\\spec.pdf')).toBe('C:\\Users\\loki2\\Documents');
+    expect(getParentDir('C:\\readme.txt')).toBe('C:\\');
+    expect(getParentDir('C:\\')).toBeNull();
+    expect(getParentDir(VIRTUAL_RECENT_URI)).toBeNull();
+
+    const file = mkEntry({
+      name: 'spec.pdf',
+      path: 'C:\\Users\\loki2\\Documents\\spec.pdf',
+      category: 'document',
+    });
+    const folder = mkEntry({
+      name: 'windropper',
+      path: 'C:\\Users\\loki2\\windropper',
+      isDir: true,
+    });
+
+    // Tags view: both single file and single folder show open-location
+    const tagFileAction = findAction(
+      { ...BASE_CTX, dirPath: makeTagLocation('red'), entries: [file] },
+      'open-location',
+    );
+    expect(tagFileAction?.label).toBe('Открыть расположение');
+    expect(tagFileAction?.icon).toBe('tab');
+
+    const tagFolderAction = findAction(
+      { ...BASE_CTX, dirPath: makeTagLocation('blue'), entries: [folder] },
+      'open-location',
+    );
+    expect(tagFolderAction?.label).toBe('Открыть расположение');
+
+    // Recent virtual view shows open-location
+    expect(actionIds({ ...BASE_CTX, dirPath: VIRTUAL_RECENT_URI, entries: [file] })).toContain(
+      'open-location',
+    );
+
+    // Search results (explicit flag OR subfolder mismatch) show open-location
+    expect(
+      actionIds({ ...BASE_CTX, dirPath: 'C:\\Users\\loki2\\Documents', entries: [file], isSearchResults: true }),
+    ).toContain('open-location');
+    expect(
+      actionIds({ ...BASE_CTX, dirPath: 'C:\\Users\\loki2', entries: [file] }),
+    ).toContain('open-location');
+
+    // Normal direct child in regular folder does NOT clutter menu with open-location
+    expect(
+      actionIds({ ...BASE_CTX, dirPath: 'C:\\Users\\loki2\\Documents', entries: [file] }),
+    ).not.toContain('open-location');
+
+    // Multi-selection in Tags view omits open-location
+    expect(
+      actionIds({ ...BASE_CTX, dirPath: makeTagLocation('red'), entries: [file, folder] }),
+    ).not.toContain('open-location');
+
+    // Drive root item omits open-location (no parent)
+    const driveRoot = mkEntry({ name: 'C:', path: 'C:\\', isDir: true });
+    expect(
+      actionIds({ ...BASE_CTX, dirPath: makeTagLocation('red'), entries: [driveRoot] }),
+    ).not.toContain('open-location');
   });
 });

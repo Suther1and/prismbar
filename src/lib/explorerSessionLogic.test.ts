@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest';
 import mainSrc from '../main.tsx?raw';
 import { computeVirtualGridRange, computeVirtualListRange } from './fileExplorerLogic';
 import {
+  clampListZoomPct,
+  consumeZoomWheel,
+  stepListZoomPct,
   activateTab,
   addTagDef,
   applyOpenLocationHandoff,
@@ -56,10 +59,12 @@ import {
   reopenLastClosedTab,
   reorderFavorites,
   reorderTabs,
+  resetWorkspaceTabsOnClose,
   resizeExplorerColumn,
   resolveExplorerTabDisplay,
   resolveFolderSortPref,
   resolveFolderTagColor,
+  resolvePendingSelectAfterHandoff,
   restoreDefaultFavorites,
   rewriteFileTagsForRenames,
   seedUnifiedFavorites,
@@ -265,6 +270,15 @@ describe('Obsidian Explorer session state engine (Story 2.1)', () => {
     expect(getActiveTab(opened.state, 'left').selectedPaths).toEqual([
       'D:\\Archive\\backup-2026.zip',
     ]);
+
+    // Plain folder open (`selectFile: null`) reusing an existing tab with stale selection MUST clear
+    // selectedPaths & anchorPath so an unrelated old file is never highlighted
+    const plainReopen = applyOpenLocationHandoff(opened.state, 'C:\\Users\\Artyom\\Downloads', null);
+    expect(plainReopen.reusedTab).toBe(true);
+    expect(plainReopen.tabId).toBe(downloadsId);
+    expect(plainReopen.selectPath).toBeNull();
+    expect(getActiveTab(plainReopen.state, 'left').selectedPaths).toEqual([]);
+    expect(getActiveTab(plainReopen.state, 'left').anchorPath).toBeNull();
   });
 
   it('supports single, Ctrl-toggle, and Shift-range selection semantics cleanly', () => {
@@ -310,20 +324,41 @@ describe('Obsidian Explorer session state engine (Story 2.1)', () => {
     expect(favs.map((f) => f.label)).toEqual(['Загрузки', 'Archive']);
   });
 
-  it('clamps Ctrl+Wheel grid zoom strictly within 92..=156px and computes consistent row heights', () => {
+  it('clamps Ctrl+Wheel grid zoom strictly within 92..=252px and computes consistent row heights', () => {
     expect(clampGridTileSize(50)).toBe(GRID_TILE_MIN_PX);
-    expect(clampGridTileSize(300)).toBe(GRID_TILE_MAX_PX);
+    expect(clampGridTileSize(400)).toBe(GRID_TILE_MAX_PX);
     expect(clampGridTileSize(Number.NaN)).toBe(GRID_TILE_DEFAULT_PX);
 
     const zoomedIn = stepGridTileSize(124, -120);
-    expect(zoomedIn).toBe(132);
+    expect(zoomedIn).toBe(140);
     const zoomedOut = stepGridTileSize(124, 120);
-    expect(zoomedOut).toBe(116);
+    expect(zoomedOut).toBe(108);
     expect(stepGridTileSize(GRID_TILE_MIN_PX, 120)).toBe(GRID_TILE_MIN_PX);
     expect(stepGridTileSize(GRID_TILE_MAX_PX, -120)).toBe(GRID_TILE_MAX_PX);
     expect(computeGridRowHeightForTileSize(92)).toBe(Math.round(92 * 0.625) + 78);
     expect(computeGridRowHeightForTileSize(124)).toBe(Math.round(124 * 0.625) + 78);
     expect(computeGridRowHeightForTileSize(156)).toBe(Math.round(156 * 0.625) + 78);
+  });
+
+  it('steps list/columns content zoom through fixed stops and collects small touchpad deltas', () => {
+    expect(stepListZoomPct(100, -1)).toBe(115);
+    expect(stepListZoomPct(100, 1)).toBe(90);
+    expect(stepListZoomPct(80, 1)).toBe(80);
+    expect(stepListZoomPct(200, -1)).toBe(200);
+    expect(clampListZoomPct(Number.NaN)).toBe(100);
+    expect(clampListZoomPct(1000)).toBe(200);
+
+    // One mouse notch is one step.
+    expect(consumeZoomWheel(0, -100)).toEqual({ step: -1, accumulated: 0 });
+    // A pinch gesture has to add up before it moves.
+    expect(consumeZoomWheel(0, 15)).toEqual({ step: 0, accumulated: 15 });
+    expect(consumeZoomWheel(30, 15)).toEqual({ step: 1, accumulated: 0 });
+    // Reversing direction discards the leftover.
+    expect(consumeZoomWheel(30, -15)).toEqual({ step: 0, accumulated: -15 });
+
+    const hydrated = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    expect(hydrated.listZoomPct).toBe(100);
+    expect(serializeWorkspaceToPatch({ ...hydrated, listZoomPct: 150 }).listZoomPct).toBe(150);
   });
 
   it('handles virtual locations, mock subfolders, empty folder, and 10,500-item virtualized stress slice', () => {
@@ -1156,5 +1191,186 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     // If user closes or switches away from the target tab before load finishes -> ack_fail!
     const switchedWs = openNewTab(ws2, 'left', 'C:\\Users');
     expect(evaluateExplorerHandoffTx(tx, switchedWs, { listing: mockListing, loading: false, error: null, fetchSeq: 3 }, true)).toBe('ack_fail');
+  });
+
+  it('resets tabs cleanly on close when restoreTabsOnOpen is false while preserving preferences and clearing persisted tabs', () => {
+    let ws = hydrateWorkspaceFromConfig(
+      {
+        leftPane: {
+          tabs: [
+            { id: 't1', path: 'D:\\Projects\\PrismBar', viewMode: 'list', sortBy: 'name', sortDir: 'asc' },
+            { id: 't2', path: 'C:\\Users\\loki2\\Downloads', viewMode: 'grid', sortBy: 'date', sortDir: 'desc' },
+          ],
+          activeTabId: 't2',
+        },
+        rightPane: {
+          tabs: [{ id: 'r1', path: 'D:\\Archive', viewMode: 'list', sortBy: 'size', sortDir: 'desc' }],
+          activeTabId: 'r1',
+        },
+        dualPane: true,
+        activePane: 'right',
+        sidebarCollapsed: true,
+        showHidden: true,
+        gridTileSize: 180,
+        listZoomPct: 130,
+        inspectorOpen: true,
+        favorites: [{ id: 'fav1', label: 'PrismBar', path: 'D:\\Projects\\PrismBar' }],
+        favoritesSeeded: true,
+        folderSortPrefs: {
+          'c:\\users\\loki2\\downloads': { sortBy: 'date', sortDir: 'desc', updatedAtMs: 1234 },
+        },
+        tagDefs: DEFAULT_EXPLORER_TAGS.map((t) => ({ ...t })),
+        fileTags: { 'd:\\projects\\prismbar\\readme.md': ['red'] },
+      },
+      MOCK_DEFAULT_PATH,
+    );
+
+    const reset = resetWorkspaceTabsOnClose(ws);
+    expect(reset.dualPane).toBe(false);
+    expect(reset.activePane).toBe('left');
+    expect(reset.left.tabs).toHaveLength(1);
+    expect(isNewTabLocation(reset.left.tabs[0].path)).toBe(true);
+    expect(reset.right.tabs).toHaveLength(0);
+    expect(reset.closedTabs).toHaveLength(0);
+
+    // Preferences & shared state strictly preserved
+    expect(reset.favorites).toEqual(ws.favorites);
+    expect(reset.tagDefs).toEqual(ws.tagDefs);
+    expect(reset.fileTags).toEqual(ws.fileTags);
+    expect(reset.folderSortPrefs).toEqual(ws.folderSortPrefs);
+    expect(reset.showHidden).toBe(true);
+    expect(reset.listZoomPct).toBe(130);
+    expect(reset.gridTileSize).toBe(180);
+    expect(reset.inspectorOpen).toBe(true);
+    expect(reset.sidebarCollapsed).toBe(true);
+
+    // Calling reset a second time on already-clean state is idempotent (same reference)
+    expect(resetWorkspaceTabsOnClose(reset)).toBe(reset);
+
+    // Serializing with clearPersistedTabs clears leftPane/rightPane tabs while keeping prefs
+    const clearedPatch = serializeWorkspaceToPatch(reset, { clearPersistedTabs: true });
+    expect(clearedPatch.leftPane?.tabs).toEqual([]);
+    expect(clearedPatch.rightPane?.tabs).toEqual([]);
+    expect(clearedPatch.dualPane).toBe(false);
+    expect(clearedPatch.showHidden).toBe(true);
+    expect(clearedPatch.listZoomPct).toBe(130);
+    expect(clearedPatch.gridTileSize).toBe(180);
+    expect(clearedPatch.inspectorOpen).toBe(true);
+    expect(clearedPatch.folderSortPrefs).toEqual(ws.folderSortPrefs);
+  });
+
+  it('preserves active tab viewMode (grid/columns) across resetWorkspaceTabsOnClose and inherits it on in-place handoff', () => {
+    // Single-pane grid mode survives close reset and carries into subsequent in-place handoff
+    let gridWs = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    gridWs = setTabViewMode(gridWs, 'left', gridWs.left.activeTabId, 'grid');
+    const resetGrid = resetWorkspaceTabsOnClose(gridWs);
+    expect(resetGrid.left.tabs).toHaveLength(1);
+    expect(isNewTabLocation(resetGrid.left.tabs[0].path)).toBe(true);
+    expect(resetGrid.left.tabs[0].viewMode).toBe('grid');
+
+    const handoffAfterGrid = applyOpenLocationHandoff(resetGrid, 'C:\\Users\\loki2\\windropper', null);
+    expect(handoffAfterGrid.state.left.tabs).toHaveLength(1);
+    expect(handoffAfterGrid.state.left.tabs[0].viewMode).toBe('grid');
+
+    // Single-pane Miller columns mode survives close reset
+    let colsWs = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    colsWs = setTabViewMode(colsWs, 'left', colsWs.left.activeTabId, 'columns');
+    const resetCols = resetWorkspaceTabsOnClose(colsWs);
+    expect(resetCols.left.tabs[0].viewMode).toBe('columns');
+
+    // Dual-pane active grid preserves grid; dual-pane synthetic columns maps cleanly to list
+    let dualGridWs = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    dualGridWs = toggleDualPane(dualGridWs, 'D:\\Archive');
+    dualGridWs = setTabViewMode(dualGridWs, 'left', dualGridWs.left.activeTabId, 'grid');
+    expect(resetWorkspaceTabsOnClose(dualGridWs).left.tabs[0].viewMode).toBe('grid');
+
+    const dualColsSynthetic = {
+      ...dualGridWs,
+      left: {
+        ...dualGridWs.left,
+        tabs: dualGridWs.left.tabs.map((t) => ({ ...t, viewMode: 'columns' as const })),
+      },
+    };
+    expect(resetWorkspaceTabsOnClose(dualColsSynthetic).left.tabs[0].viewMode).toBe('list');
+  });
+
+  it('replaces a sole clean explorer://newtab tab in-place on open_location handoff without leaving a dangling New Tab', () => {
+    const freshWs = hydrateWorkspaceFromConfig(null, VIRTUAL_NEWTAB_URI);
+    expect(freshWs.left.tabs).toHaveLength(1);
+    const soleId = freshWs.left.tabs[0].id;
+
+    const res = applyOpenLocationHandoff(
+      freshWs,
+      'C:\\Users\\loki2\\windropper',
+      'C:\\Users\\loki2\\windropper\\README.md',
+    );
+    expect(res.applied).toBe(true);
+    expect(res.reusedTab).toBe(false);
+    expect(res.tabId).toBe(soleId);
+    expect(res.state.left.tabs).toHaveLength(1);
+    expect(res.state.left.tabs[0].path).toBe('C:\\Users\\loki2\\windropper');
+    expect(res.state.left.tabs[0].history.entries).toEqual(['C:\\Users\\loki2\\windropper']);
+    expect(res.state.left.tabs[0].selectedPaths).toEqual(['C:\\Users\\loki2\\windropper\\README.md']);
+
+    // When 2+ tabs exist (even if active is newtab), handoff opens a new tab normally
+    const multiWs = openNewTab(freshWs, 'left', 'D:\\Archive');
+    const res2 = applyOpenLocationHandoff(multiWs, 'C:\\Users\\loki2\\windropper', null);
+    expect(res2.applied).toBe(true);
+    expect(res2.state.left.tabs).toHaveLength(3);
+  });
+
+  it('preserves pending reveal selection across same-dir null handoffs within 1500ms grace window', () => {
+    const t0 = 10_000;
+    const dirKey = 'c:\\users\\loki2\\downloads';
+    const initial = resolvePendingSelectAfterHandoff(
+      undefined,
+      dirKey,
+      'C:\\Users\\loki2\\Downloads\\archive.zip',
+      t0,
+    );
+    expect(initial).toEqual({
+      dirKey,
+      selectPath: 'C:\\Users\\loki2\\Downloads\\archive.zip',
+      at: t0,
+    });
+
+    // Late fallback `selectFile: null` for the SAME dir within 1500ms MUST preserve selection
+    const kept = resolvePendingSelectAfterHandoff(initial ?? undefined, dirKey, null, t0 + 950);
+    expect(kept).toEqual(initial);
+
+    // Same-dir null handoff after grace window expires clears pending selection
+    const expired = resolvePendingSelectAfterHandoff(initial ?? undefined, dirKey, null, t0 + 1600);
+    expect(expired).toBeNull();
+
+    // Null handoff targeting a DIFFERENT directory immediately clears pending selection
+    const otherDir = resolvePendingSelectAfterHandoff(
+      initial ?? undefined,
+      'c:\\users\\loki2\\documents',
+      null,
+      t0 + 200,
+    );
+    expect(otherDir).toBeNull();
+
+    // Explicit new selectPath replaces prior pending selection immediately
+    const replaced = resolvePendingSelectAfterHandoff(
+      initial ?? undefined,
+      dirKey,
+      'C:\\Users\\loki2\\Downloads\\other.pdf',
+      t0 + 200,
+    );
+    expect(replaced?.selectPath).toBe('C:\\Users\\loki2\\Downloads\\other.pdf');
+  });
+
+  it('locks proportional Chrome/Edge tab-strip CSS rules and soft edge fade without rigid 112px clipping', async () => {
+    const explorerCss = await readTextAsset('../styles/obsidian-explorer.css');
+    expect(explorerCss).toMatch(/\.exp-tab-bar-group\s*\{[^}]*flex:\s*1\s+1\s+auto;/);
+    expect(explorerCss).toMatch(/\.exp-tab-wrap\s*\{[^}]*flex:\s*1\s+1\s+176px;/);
+    expect(explorerCss).toMatch(/\.exp-tab-wrap\s*\{[^}]*min-width:\s*64px;/);
+    expect(explorerCss).toContain('.exp-tab-list.is-compact .exp-tab:not(.is-active) .exp-tab-close');
+    expect(explorerCss).toContain('.exp-tab-list.has-fade-left');
+    expect(explorerCss).toContain('mask-image: linear-gradient');
+    expect(explorerCss).not.toMatch(/\.exp-tab\s*\{[^}]*min-width:\s*112px/);
+    expect(explorerCss).not.toMatch(/transition:\s*all\b/);
+    expect(explorerCss).not.toMatch(/(?<![\w-])ease-in(?![\w-])/);
   });
 });

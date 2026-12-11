@@ -68,6 +68,7 @@ import {
   EditIcon,
   EditPencilIcon,
   EyeOffIcon,
+  FolderSvg,
   GamepadIcon,
   HeadphonesIcon,
   LayersIcon,
@@ -137,6 +138,7 @@ export interface StartHeaderProps {
   onOpenSearch: () => void;
   onToggleEditMode: () => void;
   onToggleDrawer: () => void;
+  onOpenExplorer?: () => void;
   onToggleSettings: () => void;
   onTogglePower: () => void;
   onClosePower: () => void;
@@ -266,6 +268,7 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
   onOpenSearch,
   onToggleEditMode,
   onToggleDrawer,
+  onOpenExplorer,
   onToggleSettings,
   onTogglePower,
   onClosePower,
@@ -1495,6 +1498,17 @@ export const StartHeader: React.FC<StartHeaderProps> = ({
             >
               <AppsGridIcon className="ic14" />
             </button>
+            {onOpenExplorer && (
+              <button
+                type="button"
+                className="hdr-btn"
+                title="Открыть Obsidian Explorer"
+                aria-label="Открыть Obsidian Explorer"
+                onClick={onOpenExplorer}
+              >
+                <FolderSvg className="ic14" />
+              </button>
+            )}
             <button
               type="button"
               className={`hdr-btn gear ${settingsOpen ? 'active' : ''}`}

@@ -8,34 +8,55 @@ import {
 } from '../../lib/theme';
 import { getBasePresetLabel, getGlassDepthLabel } from '../../lib/studioLogic';
 import { StyleStudio } from '../studio/StyleStudio';
+import { SegmentedControl, type SegmentedOption } from '../SegmentedControl';
+import type { ShellWindowChromeContext } from '../ShellHostFrame';
+import {
+  ToolsSettingsPanel,
+  type ToolsSubSection,
+} from './settings/ToolsSettingsPanel';
 import { formatCityOptionSubtitle, formatIpcError } from '../../lib/flyoutLogic';
 import {
+  isTauri,
   openAccessibilitySettings,
+  openNewExplorerWindow,
+  openTaskManager,
   quitApp,
+  reconnectElevatedHelper,
   restoreAllBatteryDevices,
   restoreBatteryDevice,
+  saveExplorerSession,
   searchWeatherCities,
   setAltTabSettings,
   setAppearanceSettings,
   setClipboardSettings,
+  setExplorerRestoreTabs,
   setHotkeySettings,
   setMacSettings,
   setOsdSettings,
   setSpaceWidgets,
   setTaskbarWidgets,
+  setTaskManagerSettings,
+  unignoreMediaApp,
   type AltTabSettingsPatch,
+  type ClipboardAnchorMode,
   type ClipboardSettingsPatch,
   type ClockDateFormat,
   type ClockLayout,
+  type ExplorerSessionPatch,
+  type HelperStatusSnapshot,
   type HotkeySettingsPatch,
   type MacCommandKeyMode,
   type MacTerminalApp,
   type MacWindowPosition,
+  type OsdPosition,
   type OsdSettingsPatch,
+  type ProcessesViewMode,
   type SecondaryTaskbarMode,
+  type SensorTierMode,
   type SpaceWidgetId,
   type TaskbarWidgetId,
   type TaskbarWidgetsPosition,
+  type TaskManagerSettingsPatch,
   type TestBarConfig,
   type TileSize,
   type UpdateCheckResult,
@@ -59,11 +80,12 @@ import {
 } from '../../lib/clipboardLogic';
 import { useAnimatedPresence } from '../../lib/useAnimatedPresence';
 import {
-  AppsGridIcon,
-  BluetoothIcon,
-  CheckIcon,
+  ChevronDownIcon,
   CloseWindowIcon,
   DownloadIcon,
+  ExternalWindowIcon,
+  FolderSvg,
+  KeyboardIcon,
   LayoutBarIcon,
   MusicNoteIcon,
   NetworkSpeedIcon,
@@ -71,9 +93,11 @@ import {
   PeripheralDeviceIcon,
   RefreshIcon,
   RestoreWindowsIcon,
+  ScissorsIcon,
   SearchIcon,
   SettingsGearIcon,
   SlidersIcon,
+  SnapLeftIcon,
   TimerIcon,
   UploadIcon,
   WeatherConditionIcon,
@@ -81,15 +105,28 @@ import {
 } from '../Icons';
 
 export interface StartSettingsOverlayProps {
+  mode?: 'modal' | 'window';
+  windowChrome?: ShellWindowChromeContext;
   open: boolean;
   config: TestBarConfig | null;
+  onConfigChange?: (next: TestBarConfig) => void;
+  initialSection?: string | null;
+  initialSectionNonce?: number;
   themeProfile?: ThemeProfile | null;
   onThemeProfileChange?: (next: ThemeProfile) => void;
+  helperStatus?: HelperStatusSnapshot | null;
+  onReconnectHelper?: () => Promise<void>;
+  onOpenExplorer?: () => void;
+  onOpenTaskManager?: () => void;
   onClose: () => void;
   onSetBarMode: (mode: 'dock' | 'edge') => Promise<void>;
   onSetSecondaryMode: (mode: SecondaryTaskbarMode) => Promise<void>;
   onSetAutostart: (enable: boolean) => Promise<void>;
   onSetHotkeys?: (patch: HotkeySettingsPatch) => Promise<void>;
+  onSetExplorerRestoreTabs?: (enabled: boolean) => Promise<void>;
+  onSaveExplorerSession?: (patch: ExplorerSessionPatch) => Promise<void>;
+  onSetTaskManagerSettings?: (patch: TaskManagerSettingsPatch) => Promise<void>;
+  onUnignoreMediaApp?: (appId: string) => Promise<void>;
   onSetAltTabSettings?: (patch: AltTabSettingsPatch) => Promise<void>;
   onSetOsdSettings?: (patch: OsdSettingsPatch) => Promise<void>;
   onSetClipboardSettings?: (patch: ClipboardSettingsPatch) => Promise<void>;
@@ -123,50 +160,136 @@ export interface StartSettingsOverlayProps {
   onInstallUpdate?: () => Promise<void>;
 }
 
-type SettingsTabId = 'appearance' | 'bar' | 'start' | 'devices' | 'system';
+export type SettingsTabId =
+  | 'appearance'
+  | 'bar'
+  | 'apps'
+  | 'overlays'
+  | 'screenshots'
+  | 'snap'
+  | 'system';
 
-const SETTINGS_TABS: ReadonlyArray<{
+type SettingsNavCluster = 'design' | 'shell' | 'tools' | 'general';
+
+const CLUSTER_LABELS: Record<SettingsNavCluster, string> = {
+  design: 'Оформление',
+  shell: 'Оболочка',
+  tools: 'Инструменты',
+  general: 'Общее',
+};
+
+export function parseSettingsDeepLink(raw: string | null | undefined): {
+  tab: SettingsTabId;
+  toolsSubSection: ToolsSubSection;
+} | null {
+  if (!raw) return null;
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === 'appearance' || norm === 'studio' || norm === 'style') {
+    return { tab: 'appearance', toolsSubSection: null };
+  }
+  if (
+    norm === 'bar' ||
+    norm === 'taskbar' ||
+    norm === 'start' ||
+    norm === 'devices' ||
+    norm === 'tray'
+  ) {
+    return { tab: 'bar', toolsSubSection: null };
+  }
+  if (
+    norm === 'apps' ||
+    norm === 'explorer' ||
+    norm === 'task_manager' ||
+    norm === 'tasks'
+  ) {
+    return { tab: 'apps', toolsSubSection: null };
+  }
+  if (
+    norm === 'overlays' ||
+    norm === 'hotkeys' ||
+    norm === 'osd' ||
+    norm === 'alttab' ||
+    norm === 'clipboard'
+  ) {
+    return { tab: 'overlays', toolsSubSection: null };
+  }
+  if (norm === 'tools/screenshots' || norm === 'screenshots') {
+    return { tab: 'screenshots', toolsSubSection: 'screenshots' };
+  }
+  if (
+    norm === 'tools/snap' ||
+    norm === 'tools/window_snap' ||
+    norm === 'snap' ||
+    norm === 'tools'
+  ) {
+    return { tab: 'snap', toolsSubSection: 'snap' };
+  }
+  if (norm === 'system') {
+    return { tab: 'system', toolsSubSection: null };
+  }
+  return null;
+}
+
+interface SettingsTabDef {
   id: SettingsTabId;
+  cluster: SettingsNavCluster;
   label: string;
   title: string;
-  subtitle: string;
   tooltip?: string;
   icon: React.ReactNode;
-}> = [
+}
+
+const SETTINGS_TABS: ReadonlyArray<SettingsTabDef> = [
   {
     id: 'appearance',
+    cluster: 'design',
     label: 'Внешний вид',
-    title: 'Студия стиля',
-    subtitle: 'Профиль темы экосистемы, пресеты и живой предпросмотр',
+    title: 'Внешний вид',
     icon: <PaletteIcon className="ic14" />,
   },
   {
     id: 'bar',
-    label: 'Нижняя панель',
-    title: 'Нижняя панель',
-    subtitle: 'Форма панели, виджеты, погода, часы и второй монитор',
-    tooltip: 'Панель и мониторы',
+    cluster: 'shell',
+    label: 'Панель и Пуск',
+    title: 'Панель и Пуск',
+    tooltip: 'Панель задач, меню «Пуск», погода и скрытые значки',
     icon: <LayoutBarIcon className="ic14" />,
   },
   {
-    id: 'start',
-    label: 'Меню «Пуск»',
-    title: 'Меню «Пуск»',
-    subtitle: 'Плитки, пространства, индексация и горячие клавиши',
-    icon: <AppsGridIcon className="ic14" />,
+    id: 'apps',
+    cluster: 'shell',
+    label: 'Проводник и Задачи',
+    title: 'Проводник и Задачи',
+    tooltip: 'Obsidian Explorer и Диспетчер задач',
+    icon: <FolderSvg className="ic14" />,
   },
   {
-    id: 'devices',
-    label: 'Устройства и трей',
-    title: 'Устройства и трей',
-    subtitle: 'Управление скрытыми значками трея и батареями периферии',
-    icon: <BluetoothIcon className="ic14" />,
+    id: 'overlays',
+    cluster: 'shell',
+    label: 'Клавиши и оверлеи',
+    title: 'Клавиши и оверлеи',
+    icon: <KeyboardIcon className="ic14" />,
+  },
+  {
+    id: 'screenshots',
+    cluster: 'tools',
+    label: 'Скриншоты',
+    title: 'Скриншоты',
+    icon: <ScissorsIcon className="ic14" />,
+  },
+  {
+    id: 'snap',
+    cluster: 'tools',
+    label: 'Привязка окон',
+    title: 'Привязка окон',
+    icon: <SnapLeftIcon className="ic14" />,
   },
   {
     id: 'system',
+    cluster: 'general',
     label: 'Система',
     title: 'Система',
-    subtitle: 'Автозапуск, профиль конфигурации и возврат панели Windows',
     icon: <SettingsGearIcon className="ic14" />,
   },
 ];
@@ -174,75 +297,125 @@ const SETTINGS_TABS: ReadonlyArray<{
 const TASKBAR_WIDGET_ITEMS: ReadonlyArray<{
   id: TaskbarWidgetId;
   label: string;
-  desc: string;
   icon: React.ReactNode;
 }> = [
   {
     id: 'weather',
     label: 'Погода',
-    desc: 'Температура и прогноз',
     icon: <WeatherConditionIcon condition="partly-cloudy-day" className="ic14" />,
   },
   {
     id: 'telemetry',
     label: 'Монитор ПК',
-    desc: 'CPU, RAM и температура GPU',
     icon: <SlidersIcon className="ic14" />,
   },
   {
     id: 'batteries',
     label: 'Батареи',
-    desc: 'Заряд мыши и наушников',
     icon: <PeripheralDeviceIcon kind="mouse" className="ic14" />,
   },
   {
     id: 'network',
     label: 'Сеть',
-    desc: 'Скорость RX/TX и пинг',
     icon: <NetworkSpeedIcon className="ic14" />,
   },
   {
     id: 'media',
     label: 'Медиа',
-    desc: 'Текущий трек и пауза',
     icon: <MusicNoteIcon className="ic14" />,
   },
   {
     id: 'timer',
     label: 'Таймер',
-    desc: 'Фокус-отсчёт на панели',
     icon: <TimerIcon className="ic14" />,
   },
 ];
 
-const CLOCK_DATE_OPTIONS: ReadonlyArray<{
-  id: ClockDateFormat;
-  label: string;
-  hint: string;
-}> = [
-  { id: 'short', label: 'Краткий · 21 ноя', hint: 'Число и месяц' },
-  { id: 'numeric', label: 'Цифрами · 21.11.2026', hint: 'Полная дата' },
-  { id: 'none', label: 'Только время', hint: 'Компактный режим' },
+const BAR_MODE_OPTIONS: readonly SegmentedOption<'dock' | 'edge'>[] = [
+  { value: 'dock', label: 'Плавающий док' },
+  { value: 'edge', label: 'На всю ширину' },
 ];
 
-const CLOCK_LAYOUT_OPTIONS: ReadonlyArray<{
-  id: ClockLayout;
-  label: string;
-  hint: string;
-}> = [
-  { id: 'center', label: 'По центру', hint: '2 ровные строки' },
-  { id: 'right', label: 'По краю', hint: 'Правый край' },
-  { id: 'single', label: 'В одну строку', hint: 'Дата и время рядом' },
+const WIDGETS_SIDE_OPTIONS: readonly SegmentedOption<TaskbarWidgetsPosition>[] = [
+  { value: 'left', label: 'Слева' },
+  { value: 'right', label: 'Справа' },
 ];
 
-const TILE_SIZE_OPTIONS: ReadonlyArray<{
-  id: TileSize;
-  label: string;
-  hint: string;
-}> = [
-  { id: 'small', label: 'Маленький', hint: '6 в ряд' },
-  { id: 'compact', label: 'Средний', hint: '3 в ряд' },
-  { id: 'hero', label: 'Большой', hint: '2 в ряд' },
+const SECONDARY_MONITOR_OPTIONS: readonly SegmentedOption<SecondaryTaskbarMode>[] = [
+  { value: 'testbar', label: 'PrismBar' },
+  { value: 'native', label: 'Windows' },
+  { value: 'hidden', label: 'Скрывать' },
+];
+
+const WEATHER_UNIT_OPTIONS: readonly SegmentedOption<'c' | 'f'>[] = [
+  { value: 'c', label: '°C' },
+  { value: 'f', label: '°F' },
+];
+
+const CLOCK_DATE_OPTIONS: readonly SegmentedOption<ClockDateFormat>[] = [
+  { value: 'short', label: '21 ноя' },
+  { value: 'numeric', label: '21.11.2026' },
+  { value: 'none', label: 'Без даты' },
+];
+
+const CLOCK_LAYOUT_OPTIONS: readonly SegmentedOption<ClockLayout>[] = [
+  { value: 'center', label: 'По центру' },
+  { value: 'right', label: 'По краю' },
+  { value: 'single', label: 'В строку' },
+];
+
+const TILE_SIZE_OPTIONS: readonly SegmentedOption<TileSize>[] = [
+  { value: 'small', label: 'Маленький' },
+  { value: 'compact', label: 'Средний' },
+  { value: 'hero', label: 'Большой' },
+];
+
+const TM_POLL_OPTIONS: readonly SegmentedOption<'500' | '1000' | '2000' | '0'>[] = [
+  { value: '500', label: '0.5 с' },
+  { value: '1000', label: '1 с' },
+  { value: '2000', label: '2 с' },
+  { value: '0', label: 'Пауза' },
+];
+
+const TM_VIEW_OPTIONS: readonly SegmentedOption<ProcessesViewMode>[] = [
+  { value: 'grouped', label: 'Группы' },
+  { value: 'flat', label: 'Плоский' },
+];
+
+const TM_SENSOR_OPTIONS: readonly SegmentedOption<SensorTierMode>[] = [
+  { value: 'tier1', label: 'Базовый' },
+  { value: 'tier2', label: 'Расширенный' },
+  { value: 'tier3', label: 'Ядро' },
+];
+
+const ALTTAB_MONITOR_OPTIONS: readonly SegmentedOption<'all' | 'current'>[] = [
+  { value: 'all', label: 'Все мониторы' },
+  { value: 'current', label: 'Только текущий монитор' },
+];
+
+const ALTTAB_MODE_OPTIONS: readonly SegmentedOption<'grid' | 'compact'>[] = [
+  { value: 'grid', label: 'Сетка с превью' },
+  { value: 'compact', label: 'Компактный список' },
+];
+
+const MAC_COMMAND_KEY_OPTIONS: readonly SegmentedOption<MacCommandKeyMode>[] = [
+  { value: 'any', label: 'Любой ⌘' },
+  { value: 'left', label: 'Левый ⌘' },
+  { value: 'right', label: 'Правый ⌘' },
+  { value: 'disabled', label: 'Выкл' },
+];
+
+const MAC_WINDOW_POSITION_OPTIONS: readonly SegmentedOption<MacWindowPosition>[] = [
+  { value: 'center', label: 'По центру' },
+  { value: 'bottom', label: 'Над Dock' },
+];
+
+const MAC_TERMINAL_OPTIONS: readonly SegmentedOption<MacTerminalApp>[] = [
+  { value: 'auto', label: 'Авто' },
+  { value: 'terminal', label: 'Terminal' },
+  { value: 'iterm', label: 'iTerm' },
+  { value: 'warp', label: 'Warp' },
+  { value: 'ghostty', label: 'Ghostty' },
 ];
 
 const INLINE_SPACE_WIDGET_LABELS: ReadonlyArray<{ id: SpaceWidgetId; label: string }> = [
@@ -257,53 +430,26 @@ const INLINE_SPACE_WIDGET_LABELS: ReadonlyArray<{ id: SpaceWidgetId; label: stri
   { id: 'timer', label: 'Таймер' },
   { id: 'network', label: 'Сеть' },
   { id: 'quick_toggles', label: 'Переключатели' },
+  { id: 'game_combos', label: 'Игровые комбо' },
 ];
 
 const HOTKEY_ROWS: ReadonlyArray<{ keys: string[]; label: string }> = [
-  { keys: ['Win'], label: 'Открыть или закрыть «Пуск»' },
-  { keys: ['Ctrl', '1–9'], label: 'Переход к пространству по номеру' },
-  { keys: ['Tab'], label: 'Переключение пространств' },
-  { keys: ['Shift'], label: 'Альтернативные действия на плитках' },
-  { keys: ['Ctrl', 'Alt', 'Shift', 'Esc'], label: 'Возврат штатной панели Windows' },
+  { keys: ['Win'], label: 'Открыть или закрыть меню «Пуск»' },
+  { keys: ['Win', 'E'], label: 'Открыть Obsidian Explorer' },
+  { keys: ['Ctrl', 'Shift', 'Esc'], label: 'Открыть Диспетчер задач' },
+  { keys: ['Alt', 'Tab'], label: 'Переключатель открытых окон' },
+  { keys: ['Win', 'V'], label: 'История буфера обмена' },
+  { keys: ['Home'], label: 'Снимок области или окна (по умолчанию)' },
+  { keys: ['Ctrl', '1–9'], label: 'Переход к пространству «Пуск» по номеру' },
+  { keys: ['Ctrl', 'Alt', 'Shift', 'Esc'], label: 'Аварийный возврат штатной панели Windows' },
 ];
 
 const MAC_HOTKEY_ROWS: ReadonlyArray<{ keys: string[]; label: string }> = [
   { keys: ['⌘'], label: 'Открыть или закрыть «Пуск»' },
   { keys: ['⌘ / Ctrl', '1–9'], label: 'Переход к пространству по номеру' },
   { keys: ['Tab'], label: 'Переключение пространств' },
-  { keys: ['Shift'], label: 'Альтернативные действия на плитках' },
-  { keys: ['Esc'], label: 'Закрыть окно или модалку' },
-];
-
-const MAC_COMMAND_KEY_OPTIONS: ReadonlyArray<{
-  id: MacCommandKeyMode;
-  label: string;
-  hint: string;
-}> = [
-  { id: 'any', label: 'Любой ⌘', hint: 'Левый или правый' },
-  { id: 'left', label: 'Левый ⌘', hint: 'Только левый' },
-  { id: 'right', label: 'Правый ⌘', hint: 'Только правый' },
-  { id: 'disabled', label: 'Выкл', hint: 'Не перехватывать' },
-];
-
-const MAC_WINDOW_POSITION_OPTIONS: ReadonlyArray<{
-  id: MacWindowPosition;
-  label: string;
-  hint: string;
-}> = [
-  { id: 'center', label: 'По центру', hint: 'Как Spotlight' },
-  { id: 'bottom', label: 'Снизу над Dock', hint: 'Классический вид' },
-];
-
-const MAC_TERMINAL_OPTIONS: ReadonlyArray<{
-  id: MacTerminalApp;
-  label: string;
-}> = [
-  { id: 'auto', label: 'Авто' },
-  { id: 'terminal', label: 'Terminal' },
-  { id: 'iterm', label: 'iTerm' },
-  { id: 'warp', label: 'Warp' },
-  { id: 'ghostty', label: 'Ghostty' },
+  { keys: ['Shift'], label: 'Дополнительные действия на плитках' },
+  { keys: ['Esc'], label: 'Закрыть окно' },
 ];
 
 const EN_TO_RU_MAP: Record<string, string> = {
@@ -336,6 +482,19 @@ function formatHiddenTrayLabel(rawKey: string): string {
   const norm = rawKey.trim().replace(/\//g, '\\');
   const base = norm.split('\\').pop() || norm;
   return base.replace(/\.exe$/i, '') || rawKey;
+}
+
+function formatIgnoredMediaAppLabel(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (!trimmed) return rawId;
+  const tail = trimmed.replace(/\//g, '\\').split('\\').pop() || trimmed;
+  const noBang = tail.includes('!') ? tail.split('!')[0] : tail;
+  const clean = noBang.replace(/\.exe$/i, '');
+  if (clean.includes('.')) {
+    const parts = clean.split('.').filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }
+  return clean || trimmed;
 }
 
 function formatHiddenBatteryLabel(rawId: string): string {
@@ -395,16 +554,101 @@ interface StudioBlock {
   render: () => React.ReactNode;
 }
 
+const TaskbarLivePreview: React.FC<{
+  barMode: 'dock' | 'edge';
+  widgetsPosition: TaskbarWidgetsPosition;
+  activeWidgets: TaskbarWidgetId[];
+  clockTime: string;
+  clockDate: string;
+  clockSingle: boolean;
+}> = ({ barMode, widgetsPosition, activeWidgets, clockTime, clockDate, clockSingle }) => {
+  const renderWidgetCluster = () => {
+    if (activeWidgets.length === 0) return null;
+    return (
+      <div className="stv-prev-widgets" aria-hidden="true">
+        {activeWidgets.includes('weather') && (
+          <span className="stv-prev-metric">
+            <WeatherConditionIcon condition="partly-cloudy-day" className="ic12" />
+            <span>18°</span>
+          </span>
+        )}
+        {activeWidgets.includes('telemetry') && (
+          <span className="stv-prev-metric is-mono">24%</span>
+        )}
+        {activeWidgets.includes('batteries') && (
+          <span className="stv-prev-metric">
+            <PeripheralDeviceIcon kind="mouse" className="ic12" />
+            <span className="is-mono">86%</span>
+          </span>
+        )}
+        {activeWidgets.includes('network') && (
+          <span className="stv-prev-metric is-mono">12 ms</span>
+        )}
+        {activeWidgets.includes('media') && (
+          <span className="stv-prev-metric">
+            <MusicNoteIcon className="ic12" />
+          </span>
+        )}
+        {activeWidgets.includes('timer') && (
+          <span className="stv-prev-metric is-mono">25:00</span>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="stv-preview-stage" aria-hidden="true">
+      <div className={`stv-preview-bar${barMode === 'edge' ? ' is-edge' : ' is-dock'}`}>
+        <div className="stv-prev-left">
+          <span className="stv-prev-start">
+            <span className="stv-prev-start-grid" />
+          </span>
+          {widgetsPosition === 'left' && renderWidgetCluster()}
+        </div>
+
+        <div className="stv-prev-apps">
+          <span className="stv-prev-app is-active" />
+          <span className="stv-prev-app" />
+          <span className="stv-prev-app" />
+          <span className="stv-prev-app" />
+        </div>
+
+        <div className="stv-prev-right">
+          {widgetsPosition === 'right' && renderWidgetCluster()}
+          <span className="stv-prev-tray-chev">^</span>
+          <span className={`stv-prev-clock${clockSingle ? ' is-single' : ''}`}>
+            <span className="stv-prev-clock-t">{clockTime}</span>
+            {clockDate && <span className="stv-prev-clock-d">{clockDate}</span>}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
+  mode = 'modal',
+  windowChrome,
   open,
   config,
+  onConfigChange,
+  initialSection = null,
+  initialSectionNonce = 0,
   themeProfile,
   onThemeProfileChange,
+  helperStatus = null,
+  onReconnectHelper,
+  onOpenExplorer,
+  onOpenTaskManager,
   onClose,
   onSetBarMode,
   onSetSecondaryMode,
   onSetAutostart,
   onSetHotkeys = (patch) => setHotkeySettings(patch).then(() => {}),
+  onSetExplorerRestoreTabs = (enabled) => setExplorerRestoreTabs(enabled),
+  onSaveExplorerSession = (patch) => saveExplorerSession(patch).then(() => {}),
+  onSetTaskManagerSettings = (patch) => setTaskManagerSettings(patch).then(() => {}),
+  onUnignoreMediaApp = (appId) => unignoreMediaApp(appId).then(() => {}),
   onSetAltTabSettings = (patch) => setAltTabSettings(patch).then(() => {}),
   onSetOsdSettings = (patch) => setOsdSettings(patch).then(() => {}),
   onSetClipboardSettings = (patch) => setClipboardSettings(patch).then(() => {}),
@@ -422,7 +666,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   onOpenAccessibilitySettings = openAccessibilitySettings,
   onSetMacSettings = (params) => setMacSettings(params).then(() => {}),
   onQuitApp,
-  appVersion = '3.4.0',
+  appVersion = '4.0.0',
   updateInfo = null,
   updateStatus = 'idle',
   updateProgress = null,
@@ -432,44 +676,84 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
 }) => {
   const effectivePlatform = platform ?? detectPlatform();
   const isMac = effectivePlatform === 'macos';
+  const isWindowMode = mode === 'window';
+
   const tabsList = useMemo(
     () =>
-      SETTINGS_TABS.filter((tab) => !(isMac && tab.id === 'bar')).map((tab) => {
+      SETTINGS_TABS.filter(
+        (tab) =>
+          !(
+            isMac &&
+            (tab.id === 'overlays' || tab.id === 'snap' || tab.id === 'screenshots')
+          ),
+      ).map((tab) => {
         if (!isMac) return tab;
-        if (tab.id === 'devices') {
+        if (tab.id === 'bar') {
           return {
             ...tab,
-            label: 'Устройства',
-            title: 'Устройства',
-            subtitle: 'Управление скрытыми устройствами и батареями периферии',
+            label: 'Меню «Пуск»',
+            title: 'Меню «Пуск»',
+            tooltip: 'Меню «Пуск», погода и устройства',
           };
         }
-        if (tab.id === 'system') {
+        if (tab.id === 'apps') {
           return {
             ...tab,
-            subtitle: 'Обновления, автозапуск, профиль конфигурации и выход из PrismBar',
+            label: 'Проводник',
+            title: 'Проводник',
+            tooltip: 'Obsidian Explorer',
           };
         }
         return tab;
       }),
     [isMac],
   );
+
   const { mounted, phase } = useAnimatedPresence(open, 115);
 
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('appearance');
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(() => {
+    const parsed = parseSettingsDeepLink(initialSection);
+    if (
+      parsed &&
+      !(
+        isMac &&
+        (parsed.tab === 'overlays' || parsed.tab === 'snap' || parsed.tab === 'screenshots')
+      )
+    ) {
+      return parsed.tab;
+    }
+    return 'appearance';
+  });
   const [searchQuery, setSearchQuery] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [cityOpen, setCityOpen] = useState(false);
   const [cityQuery, setCityQuery] = useState('');
   const [cityResults, setCityResults] = useState<WeatherCityOption[]>([]);
   const [citySearching, setCitySearching] = useState(false);
   const [citySearchError, setCitySearchError] = useState<string | null>(null);
   const [expandedSpaceId, setExpandedSpaceId] = useState<string | null>(null);
+  const [hiddenRecoveryOpen, setHiddenRecoveryOpen] = useState(false);
+
   const citySearchSeqRef = useRef(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const paneBodyRef = useRef<HTMLDivElement>(null);
+  const autoCheckedUpdatesRef = useRef(false);
 
   useEffect(() => {
     if (open) {
       setSettingsError(null);
+      const parsed = parseSettingsDeepLink(initialSection);
+      if (
+        parsed &&
+        !(
+          isMac &&
+          (parsed.tab === 'overlays' || parsed.tab === 'snap' || parsed.tab === 'screenshots')
+        )
+      ) {
+        setSearchQuery('');
+        setActiveTab(parsed.tab);
+      }
     } else {
       setSearchQuery('');
       setCityQuery('');
@@ -478,11 +762,46 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       setCitySearchError(null);
       setExpandedSpaceId(null);
     }
+  }, [open, initialSection, initialSectionNonce, isMac]);
+
+  useEffect(() => {
+    setSettingsError(null);
+    if (paneBodyRef.current) {
+      paneBodyRef.current.scrollTop = 0;
+    }
+  }, [activeTab]);
+
+  // Automatic silent update check once per window session when opening the System tab
+  useEffect(() => {
+    if (
+      open &&
+      activeTab === 'system' &&
+      updateStatus === 'idle' &&
+      onCheckForUpdates &&
+      isTauri() &&
+      !autoCheckedUpdatesRef.current
+    ) {
+      autoCheckedUpdatesRef.current = true;
+      void onCheckForUpdates().catch(() => {});
+    }
+  }, [open, activeTab, updateStatus, onCheckForUpdates]);
+
+  // Ctrl+F / Cmd+F focuses inline settings search
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, [open]);
 
   useEffect(() => {
-    const weatherTab: SettingsTabId = isMac ? 'start' : 'bar';
-    if (!open || (activeTab !== weatherTab && !searchQuery.trim())) return;
+    if (!open || (activeTab !== 'bar' && !searchQuery.trim())) return;
     const trimmed = cityQuery.trim();
     if (trimmed.length < 2) {
       citySearchSeqRef.current += 1;
@@ -512,7 +831,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
         });
     }, 260);
     return () => window.clearTimeout(timer);
-  }, [open, activeTab, searchQuery, cityQuery, isMac]);
+  }, [open, activeTab, searchQuery, cityQuery]);
 
   const effectiveTheme = useMemo(
     () => normalizeThemeProfile(themeProfile ?? DEFAULT_THEME_PROFILE),
@@ -541,6 +860,30 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
 
   const hiddenTrayKeys = config?.hiddenTrayKeys ?? [];
   const hiddenBatteryIds = config?.hiddenBatteryIds ?? [];
+  const ignoredMediaApps = config?.ignoredMediaApps ?? [];
+  const totalHiddenItems = (isMac ? 0 : hiddenTrayKeys.length) + hiddenBatteryIds.length;
+
+  const explorerCfg = config?.explorer;
+  const explorerRestoreTabsOnOpen = Boolean(explorerCfg?.restoreTabsOnOpen);
+  const explorerShowHidden = Boolean(explorerCfg?.showHidden);
+  const explorerShowFolderSizes = Boolean(explorerCfg?.showFolderSizes);
+  const explorerDualPane = Boolean(explorerCfg?.dualPane);
+
+  const tmCfg = config?.taskManager;
+  const tmRepeatPressHides = tmCfg?.repeatPressHides !== false;
+  const tmPollRaw = tmCfg?.pollIntervalMs ?? 1000;
+  const tmPollValue: '500' | '1000' | '2000' | '0' =
+    tmPollRaw === 500 || tmPollRaw === 2000 || tmPollRaw === 0
+      ? (String(tmPollRaw) as '500' | '2000' | '0')
+      : '1000';
+  const tmViewMode: ProcessesViewMode =
+    tmCfg?.processesViewMode === 'flat' ? 'flat' : 'grouped';
+  const tmBackgroundCollapsed = tmCfg?.backgroundCollapsed !== false;
+  const tmSensorTier: SensorTierMode =
+    tmCfg?.sensorTier === 'tier1' || tmCfg?.sensorTier === 'tier3'
+      ? tmCfg.sensorTier
+      : 'tier2';
+
   const tw = config?.taskbarWidgets;
   const legacyShowWeather = Boolean(tw?.showWeather);
   const legacyShowBatteries = tw?.showBatteries === true;
@@ -569,6 +912,8 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
     () => resolveConfiguredSpaces(config, effectivePlatform),
     [config, effectivePlatform],
   );
+
+  const hk = normalizeHotkeySettings(config?.hotkeys);
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     if (busyKey !== null) return;
@@ -601,6 +946,18 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
     );
   };
 
+  const previewClockTime = clockShowSeconds ? '22:41:08' : '22:41';
+  const previewClockDate =
+    clockDateFormat === 'none'
+      ? ''
+      : clockDateFormat === 'numeric'
+        ? clockShowWeekday
+          ? 'Сб, 21.11'
+          : '21.11.2026'
+        : clockShowWeekday
+          ? 'Сб, 21 ноя'
+          : '21 ноя';
+
   const studioBlocks: StudioBlock[] = [
     {
       id: 'appearance-studio',
@@ -608,572 +965,465 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       keywords:
         'студия стиля внешний вид тема обсидиан полночь эспрессо хвоя графит oled базальт аметист стекло прозрачность mica acrylic акцент палитра терракота кобальт изумруд янтарь гранат пресет скругления плотность шрифт движение анимация импорт экспорт сброс style studio theme glass opacity accent preset radius density font motion',
       render: () => (
-        <div className="studio-search-jump-card" key="appearance-studio">
-          <div className="studio-search-jump-meta">
-            <div className="studio-search-jump-title">Студия стиля</div>
-            <div className="studio-search-jump-sub">
-              {activeBaseLabel} · {activeGlassLabel} · {Math.round(effectiveTheme.glass.opacity * 100)}% ·{' '}
-              {effectiveTheme.resolvedTokens.accentHex}
-            </div>
-          </div>
-          <button
-            type="button"
-            className="ss-btn ss-btn-primary ss-btn-sm"
-            onClick={() => {
-              setSearchQuery('');
-              setActiveTab('appearance');
-            }}
-          >
-            Открыть Студию стиля
-          </button>
-        </div>
-      ),
-    },
-    {
-      id: 'bar-style',
-      section: 'bar',
-      keywords: 'стиль панели плавающий док на всю ширину dock edge taskbar',
-      render: () => (
-        <div className="set-group" key="bar-style">
-          <div className="set-group-title">Стиль панели</div>
-          <div className="layout-preview-grid">
-            <button
-              type="button"
-              className={`layout-preview-card ${barMode === 'dock' ? 'active' : ''}`}
-              aria-pressed={barMode === 'dock'}
-              disabled={busyKey === 'barMode'}
-              onClick={() => void runAction('barMode', () => onSetBarMode('dock'))}
-            >
-              {barMode === 'dock' && (
-                <span className="lp-check" aria-hidden="true">
-                  <CheckIcon size={10} />
-                </span>
-              )}
-              <div className="lp-screen">
-                <div className="lp-dock-pill">
-                  <i className="lp-dot accent" />
-                  <i className="lp-dot" />
-                  <i className="lp-dot" />
-                  <i className="lp-dot" />
-                  <span className="lp-sep" />
-                  <i className="lp-pill-mini" />
+        <section className="stv-section" key="appearance-studio">
+          <div className="stv-section-label">Внешний вид</div>
+          <div className="stv-list">
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Студия стиля</div>
+                <div className="stv-row-desc">
+                  {activeBaseLabel} · {activeGlassLabel} ·{' '}
+                  {Math.round(effectiveTheme.glass.opacity * 100)}% ·{' '}
+                  <span className="stv-mono">{effectiveTheme.resolvedTokens.accentHex}</span>
                 </div>
               </div>
-              <div className="lp-label">Плавающий док</div>
-            </button>
-
-            <button
-              type="button"
-              className={`layout-preview-card ${barMode === 'edge' ? 'active' : ''}`}
-              aria-pressed={barMode === 'edge'}
-              disabled={busyKey === 'barMode'}
-              onClick={() => void runAction('barMode', () => onSetBarMode('edge'))}
-            >
-              {barMode === 'edge' && (
-                <span className="lp-check" aria-hidden="true">
-                  <CheckIcon size={10} />
-                </span>
-              )}
-              <div className="lp-screen">
-                <div className="lp-edge-bar">
-                  <div className="lp-edge-group">
-                    <i className="lp-dot accent" />
-                    <i className="lp-dot" />
-                    <i className="lp-dot" />
-                  </div>
-                  <div className="lp-edge-group">
-                    <i className="lp-pill-mini" />
-                  </div>
-                </div>
-              </div>
-              <div className="lp-label">На всю ширину</div>
-            </button>
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'bar-widgets',
-      section: 'bar',
-      keywords:
-        'виджеты нижней панели расположение слева справа погода монитор пк батареи сеть медиа таймер widgets position left right weather telemetry batteries network media timer',
-      render: () => (
-        <div className="set-group" key="bar-widgets">
-          <div className="studio-group-head">
-            <span className="set-group-title">Виджеты на нижней панели</span>
-            <span className="studio-accent-name">
-              Активно: <strong>{activeTaskbarWidgets.length}</strong> из 6
-            </span>
-          </div>
-
-          <div className="studio-seg-2" role="radiogroup" aria-label="Расположение виджетов панели">
-            {(
-              [
-                ['left', 'Слева на панели', 'Отдельная группа слева от приложений'],
-                ['right', 'Справа у трея', 'Компактно рядом с часами и звуком'],
-              ] as const
-            ).map(([posKey, label, hint]) => (
-              <button
-                key={posKey}
-                type="button"
-                role="radio"
-                aria-checked={widgetsPosition === posKey}
-                disabled={busyKey === 'widgetsPosition'}
-                className={`set-seg-card ${widgetsPosition === posKey ? 'active' : ''}`}
-                onClick={() =>
-                  void runAction('widgetsPosition', () =>
-                    onSetTaskbarWidgets({ widgetsPosition: posKey }),
-                  )
-                }
-              >
-                <span className="set-seg-title">{label}</span>
-                <span className="set-seg-hint">{hint}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="studio-widget-grid">
-            {TASKBAR_WIDGET_ITEMS.map((item) => {
-              const enabled = activeTaskbarWidgets.includes(item.id);
-              return (
-                <div
-                  key={item.id}
-                  className={`studio-widget-card ${enabled ? 'active' : ''}`}
-                >
-                  <div className="studio-widget-card-meta">
-                    <span className="studio-widget-ic">{item.icon}</span>
-                    <div className="studio-widget-text">
-                      <div className="studio-widget-title">{item.label}</div>
-                      <div className="studio-widget-desc">{item.desc}</div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={enabled}
-                    aria-label={item.label}
-                    disabled={busyKey === `tw:${item.id}`}
-                    className={`glass-switch ${enabled ? 'on' : ''}`}
-                    onClick={() => toggleTaskbarWidget(item.id)}
-                  >
-                    <span className="glass-switch-thumb" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'bar-weather',
-      section: isMac ? 'start' : 'bar',
-      keywords:
-        'погода город поиск автоопределение цельсий фаренгейт температура градусы weather city units celsius fahrenheit',
-      render: () => (
-        <div className="set-group" key="bar-weather">
-          <div className="studio-group-head">
-            <span className="set-group-title">Погода и город</span>
-            <span className="studio-accent-name">
-              {isMac ? 'Для шапки и виджета «Погода»' : 'Для шапки «Пуска» и панели задач'}
-            </span>
-          </div>
-          <div className="set-weather-config">
-            <div className="set-weather-row">
-              <span className="set-weather-city-badge">
-                Город: <strong>{weatherCity || 'Автоопределение'}</strong>
-              </span>
-              <div className="set-unit-seg" role="radiogroup" aria-label="Единицы температуры">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={weatherUnits === 'c'}
-                  className={`set-unit-btn ${weatherUnits === 'c' ? 'active' : ''}`}
-                  disabled={busyKey === 'tw:units'}
-                  onClick={() =>
-                    void runAction('tw:units', () =>
-                      onSetTaskbarWidgets({ weatherUnits: 'c' }),
-                    )
-                  }
-                >
-                  °C
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={weatherUnits === 'f'}
-                  className={`set-unit-btn ${weatherUnits === 'f' ? 'active' : ''}`}
-                  disabled={busyKey === 'tw:units'}
-                  onClick={() =>
-                    void runAction('tw:units', () =>
-                      onSetTaskbarWidgets({ weatherUnits: 'f' }),
-                    )
-                  }
-                >
-                  °F
-                </button>
-              </div>
-            </div>
-
-            <div className="set-city-search-row">
-              <input
-                type="text"
-                className="weather-city-input"
-                value={cityQuery}
-                onChange={(e) => setCityQuery(e.target.value)}
-                placeholder="Выбрать город…"
-                aria-label="Поиск города для погоды"
-              />
               <button
                 type="button"
-                className="pin-any-btn"
-                disabled={busyKey === 'tw:autoCity' || (!weatherCity && tw?.weatherLat == null)}
+                className="stv-btn is-accent"
                 onClick={() => {
-                  setCityQuery('');
-                  setCityResults([]);
-                  void runAction('tw:autoCity', () =>
-                    onSetTaskbarWidgets({
-                      weatherCity: '',
-                      weatherLat: null,
-                      weatherLon: null,
-                    }),
-                  );
+                  setSearchQuery('');
+                  setActiveTab('appearance');
                 }}
               >
-                Автоопределение
+                Открыть
               </button>
             </div>
+          </div>
+        </section>
+      ),
+    },
+    {
+      id: 'bar-taskbar',
+      section: 'bar',
+      keywords:
+        'панель задач форма плавающий док на всю ширину dock edge виджеты сторона слева справа погода монитор пк батареи сеть медиа таймер второй монитор дисплей taskbar widgets position second monitor',
+      render: () => (
+        <section className="stv-section" key="bar-taskbar">
+          <TaskbarLivePreview
+            barMode={barMode}
+            widgetsPosition={widgetsPosition}
+            activeWidgets={activeTaskbarWidgets}
+            clockTime={previewClockTime}
+            clockDate={previewClockDate}
+            clockSingle={clockLayout === 'single'}
+          />
 
-            {citySearching && <div className="weather-city-msg">Поиск городов…</div>}
-            {citySearchError && (
-              <div className="weather-city-msg err" role="alert">
-                {citySearchError}
+          <div className="stv-section-label">Панель задач</div>
+          <div className="stv-list">
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Форма панели</div>
+                <div className="stv-row-desc">
+                  Компактный плавающий док или полоса от края до края экрана
+                </div>
               </div>
-            )}
-            {!citySearching &&
-              !citySearchError &&
-              cityQuery.trim().length >= 2 &&
-              cityResults.length === 0 && (
-                <div className="weather-city-msg">Город не найден</div>
-              )}
-            {cityResults.length > 0 && (
-              <div className="set-city-results">
-                {cityResults.map((opt, idx) => {
-                  const sub = formatCityOptionSubtitle(opt);
+              <SegmentedControl<'dock' | 'edge'>
+                options={BAR_MODE_OPTIONS}
+                value={barMode}
+                ariaLabel="Форма панели"
+                compact
+                disabled={busyKey === 'barMode'}
+                onChange={(next) => void runAction('barMode', () => onSetBarMode(next))}
+              />
+            </div>
+
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Сторона виджетов</div>
+                <div className="stv-row-desc">
+                  Расположение включённых модулей на панели задач
+                </div>
+              </div>
+              <SegmentedControl<TaskbarWidgetsPosition>
+                options={WIDGETS_SIDE_OPTIONS}
+                value={widgetsPosition}
+                ariaLabel="Сторона виджетов"
+                compact
+                disabled={busyKey === 'widgetsPosition'}
+                onChange={(next) =>
+                  void runAction('widgetsPosition', () =>
+                    onSetTaskbarWidgets({ widgetsPosition: next }),
+                  )
+                }
+              />
+            </div>
+
+            <div className="stv-row is-stacked">
+              <div className="stv-row-head">
+                <div className="stv-row-title">Модули на панели</div>
+                <span className="stv-row-meta stv-mono">
+                  {activeTaskbarWidgets.length} / {TASKBAR_WIDGET_ITEMS.length}
+                </span>
+              </div>
+              <div className="stv-widget-grid">
+                {TASKBAR_WIDGET_ITEMS.map((item) => {
+                  const enabled = activeTaskbarWidgets.includes(item.id);
                   return (
                     <button
-                      key={`${opt.name}-${opt.lat}-${opt.lon}-${idx}`}
+                      key={item.id}
                       type="button"
-                      className="weather-city-opt"
-                      disabled={busyKey === 'tw:city'}
-                      onClick={() => {
-                        setCityQuery('');
-                        setCityResults([]);
-                        void runAction('tw:city', () =>
-                          onSetTaskbarWidgets({
-                            weatherCity: opt.name,
-                            weatherLat: opt.lat,
-                            weatherLon: opt.lon,
-                          }),
-                        );
-                      }}
+                      role="switch"
+                      aria-checked={enabled}
+                      disabled={busyKey === `tw:${item.id}`}
+                      className={`stv-widget-pill${enabled ? ' is-active' : ''}`}
+                      onClick={() => toggleTaskbarWidget(item.id)}
                     >
-                      <span className="weather-city-opt-name">{opt.name}</span>
-                      {sub && <span className="weather-city-opt-sub">{sub}</span>}
+                      <span className="stv-widget-pill-ic">{item.icon}</span>
+                      <span className="stv-widget-pill-lbl">{item.label}</span>
                     </button>
                   );
                 })}
               </div>
-            )}
+            </div>
+
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Второй монитор</div>
+                <div className="stv-row-desc">
+                  Какую панель показывать на дополнительных экранах
+                </div>
+              </div>
+              <SegmentedControl<SecondaryTaskbarMode>
+                options={SECONDARY_MONITOR_OPTIONS}
+                value={secondaryMode}
+                ariaLabel="Режим второго монитора"
+                compact
+                disabled={busyKey === 'secondaryMode'}
+                onChange={(next) =>
+                  void runAction('secondaryMode', () => onSetSecondaryMode(next))
+                }
+              />
+            </div>
           </div>
-        </div>
+        </section>
       ),
     },
     {
-      id: 'bar-clock',
+      id: 'bar-weather-clock',
       section: 'bar',
       keywords:
-        'часы дата время формат краткий цифрами только время расположение по центру по краю в одну строку секунды день недели clock date time',
+        'погода город поиск автоопределение цельсий фаренгейт часы дата время формат краткий цифрами только время по центру по краю в строку секунды день недели weather city clock date time',
       render: () => (
-        <div className="set-group" key="bar-clock">
-          <div className="studio-group-head">
-            <span className="set-group-title">Часы и дата</span>
-            <span className="studio-clock-preview-pill">
-              {formatClockSamplePreview(
-                clockDateFormat,
-                clockLayout,
-                clockShowSeconds,
-                clockShowWeekday,
-              )}
-            </span>
+        <section className="stv-section" key="bar-weather-clock">
+          <div className="stv-section-label">
+            {isMac ? 'Погода' : 'Погода и часы'}
           </div>
-
-          <div className="studio-sublabel">Формат даты</div>
-          <div className="studio-seg-3" role="radiogroup" aria-label="Формат даты">
-            {CLOCK_DATE_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={clockDateFormat === opt.id}
-                disabled={busyKey === 'clockDateFormat'}
-                className={`set-seg-card ${clockDateFormat === opt.id ? 'active' : ''}`}
-                onClick={() =>
-                  void runAction('clockDateFormat', () =>
-                    onSetAppearance({ clockDateFormat: opt.id }),
-                  )
-                }
-              >
-                <span className="set-seg-title">{opt.label}</span>
-                <span className="set-seg-hint">{opt.hint}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="studio-sublabel">Выравнивание и вид</div>
-          <div className="studio-seg-3" role="radiogroup" aria-label="Расположение часов">
-            {CLOCK_LAYOUT_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={clockLayout === opt.id}
-                disabled={busyKey === 'clockLayout'}
-                className={`set-seg-card ${clockLayout === opt.id ? 'active' : ''}`}
-                onClick={() =>
-                  void runAction('clockLayout', () =>
-                    onSetAppearance({ clockLayout: opt.id }),
-                  )
-                }
-              >
-                <span className="set-seg-title">{opt.label}</span>
-                <span className="set-seg-hint">{opt.hint}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="set-toggle-list">
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">Секунды в часах</div>
-                <div className="set-row-desc">Показывать точное время с секундами</div>
+          <div className="stv-list">
+            <div className="stv-row is-stacked">
+              <div className="stv-row-head">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Город погоды</div>
+                  <div className="stv-row-desc">
+                    {weatherCity || 'Автоопределение по сети'}
+                  </div>
+                </div>
+                <div className="stv-row-controls">
+                  <SegmentedControl<'c' | 'f'>
+                    options={WEATHER_UNIT_OPTIONS}
+                    value={weatherUnits}
+                    ariaLabel="Единицы температуры"
+                    compact
+                    disabled={busyKey === 'tw:units'}
+                    onChange={(next) =>
+                      void runAction('tw:units', () =>
+                        onSetTaskbarWidgets({ weatherUnits: next }),
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    className={`stv-btn${cityOpen ? ' is-open' : ''}`}
+                    aria-expanded={cityOpen}
+                    onClick={() => setCityOpen((v) => !v)}
+                  >
+                    <span>{cityOpen ? 'Скрыть' : 'Изменить'}</span>
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={clockShowSeconds}
-                aria-label="Секунды в часах"
-                disabled={busyKey === 'clockShowSeconds'}
-                className={`glass-switch ${clockShowSeconds ? 'on' : ''}`}
-                onClick={() =>
-                  void runAction('clockShowSeconds', () =>
-                    onSetAppearance({ clockShowSeconds: !clockShowSeconds }),
-                  )
-                }
-              >
-                <span className="glass-switch-thumb" />
-              </button>
+
+              <div className={`stv-disclosure${cityOpen ? ' is-open' : ''}`}>
+                <div className="stv-disclosure-inner">
+                  <div className="stv-city-bar">
+                    <input
+                      type="text"
+                      className="stv-input"
+                      value={cityQuery}
+                      onChange={(e) => setCityQuery(e.target.value)}
+                      placeholder="Введите название города…"
+                      aria-label="Поиск города для погоды"
+                    />
+                    <button
+                      type="button"
+                      className="stv-btn"
+                      disabled={
+                        busyKey === 'tw:autoCity' || (!weatherCity && tw?.weatherLat == null)
+                      }
+                      onClick={() => {
+                        setCityQuery('');
+                        setCityResults([]);
+                        void runAction('tw:autoCity', () =>
+                          onSetTaskbarWidgets({
+                            weatherCity: '',
+                            weatherLat: null,
+                            weatherLon: null,
+                          }),
+                        );
+                      }}
+                    >
+                      Автоопределение
+                    </button>
+                  </div>
+
+                  {citySearching && <div className="stv-city-msg">Поиск городов…</div>}
+                  {citySearchError && (
+                    <div className="stv-city-msg is-err" role="alert">
+                      {citySearchError}
+                    </div>
+                  )}
+                  {!citySearching &&
+                    !citySearchError &&
+                    cityQuery.trim().length >= 2 &&
+                    cityResults.length === 0 && (
+                      <div className="stv-city-msg">Город не найден</div>
+                    )}
+                  {cityResults.length > 0 && (
+                    <div className="stv-city-results">
+                      {cityResults.map((opt, idx) => {
+                        const sub = formatCityOptionSubtitle(opt);
+                        return (
+                          <button
+                            key={`${opt.name}-${opt.lat}-${opt.lon}-${idx}`}
+                            type="button"
+                            className="stv-city-opt"
+                            disabled={busyKey === 'tw:city'}
+                            onClick={() => {
+                              setCityQuery('');
+                              setCityResults([]);
+                              setCityOpen(false);
+                              void runAction('tw:city', () =>
+                                onSetTaskbarWidgets({
+                                  weatherCity: opt.name,
+                                  weatherLat: opt.lat,
+                                  weatherLon: opt.lon,
+                                }),
+                              );
+                            }}
+                          >
+                            <span className="stv-city-opt-name">{opt.name}</span>
+                            {sub && <span className="stv-city-opt-sub">{sub}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
 
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">День недели</div>
-                <div className="set-row-desc">Короткое обозначение дня недели рядом с датой</div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={clockShowWeekday}
-                aria-label="День недели"
-                disabled={busyKey === 'clockShowWeekday'}
-                className={`glass-switch ${clockShowWeekday ? 'on' : ''}`}
-                onClick={() =>
-                  void runAction('clockShowWeekday', () =>
-                    onSetAppearance({ clockShowWeekday: !clockShowWeekday }),
-                  )
-                }
-              >
-                <span className="glass-switch-thumb" />
-              </button>
-            </div>
+            {!isMac && (
+              <>
+                <div className="stv-row">
+                  <div className="stv-row-text">
+                    <div className="stv-row-title">Формат даты</div>
+                    <div className="stv-row-desc stv-mono">
+                      {formatClockSamplePreview(
+                        clockDateFormat,
+                        clockLayout,
+                        clockShowSeconds,
+                        clockShowWeekday,
+                      )}
+                    </div>
+                  </div>
+                  <SegmentedControl<ClockDateFormat>
+                    options={CLOCK_DATE_OPTIONS}
+                    value={clockDateFormat}
+                    ariaLabel="Формат даты"
+                    compact
+                    disabled={busyKey === 'clockDateFormat'}
+                    onChange={(next) =>
+                      void runAction('clockDateFormat', () =>
+                        onSetAppearance({ clockDateFormat: next }),
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="stv-row">
+                  <div className="stv-row-text">
+                    <div className="stv-row-title">Компоновка часов</div>
+                    <div className="stv-row-desc">
+                      Выравнивание времени и даты в правой части панели
+                    </div>
+                  </div>
+                  <SegmentedControl<ClockLayout>
+                    options={CLOCK_LAYOUT_OPTIONS}
+                    value={clockLayout}
+                    ariaLabel="Расположение часов"
+                    compact
+                    disabled={busyKey === 'clockLayout'}
+                    onChange={(next) =>
+                      void runAction('clockLayout', () =>
+                        onSetAppearance({ clockLayout: next }),
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="stv-row">
+                  <div className="stv-row-text">
+                    <div className="stv-row-title">Секунды в часах</div>
+                    <div className="stv-row-desc">Показывать точное время с секундами</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={clockShowSeconds}
+                    aria-label="Секунды в часах"
+                    disabled={busyKey === 'clockShowSeconds'}
+                    className={`glass-switch ${clockShowSeconds ? 'on' : ''}`}
+                    onClick={() =>
+                      void runAction('clockShowSeconds', () =>
+                        onSetAppearance({ clockShowSeconds: !clockShowSeconds }),
+                      )
+                    }
+                  >
+                    <span className="glass-switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="stv-row">
+                  <div className="stv-row-text">
+                    <div className="stv-row-title">День недели</div>
+                    <div className="stv-row-desc">Короткое название дня рядом с датой</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={clockShowWeekday}
+                    aria-label="День недели"
+                    disabled={busyKey === 'clockShowWeekday'}
+                    className={`glass-switch ${clockShowWeekday ? 'on' : ''}`}
+                    onClick={() =>
+                      void runAction('clockShowWeekday', () =>
+                        onSetAppearance({ clockShowWeekday: !clockShowWeekday }),
+                      )
+                    }
+                  >
+                    <span className="glass-switch-thumb" />
+                  </button>
+                </div>
+              </>
+            )}
           </div>
-        </div>
-      ),
-    },
-    {
-      id: 'bar-monitors',
-      section: 'bar',
-      keywords: 'второй монитор экран дисплей панель windows скрывать secondary monitor display',
-      render: () => (
-        <div className="set-group" key="bar-monitors">
-          <div className="set-group-title">Второй монитор</div>
-          <div className="set-seg-3" role="radiogroup" aria-label="Режим второго монитора">
-            {(
-              [
-                ['testbar', 'Панель PrismBar', 'Окна второго экрана'],
-                ['native', 'Штатная Windows', 'Панель Windows'],
-                ['hidden', 'Скрывать', 'Чистый экран'],
-              ] as const
-            ).map(([modeKey, label, hint]) => (
-              <button
-                key={modeKey}
-                type="button"
-                role="radio"
-                aria-checked={secondaryMode === modeKey}
-                className={`set-seg-card ${secondaryMode === modeKey ? 'active' : ''}`}
-                disabled={busyKey === 'secondaryMode'}
-                onClick={() =>
-                  void runAction('secondaryMode', () => onSetSecondaryMode(modeKey))
-                }
-              >
-                <span className="set-seg-title">{label}</span>
-                <span className="set-seg-hint">{hint}</span>
-              </button>
-            ))}
-          </div>
-        </div>
+        </section>
       ),
     },
     {
       id: 'mac-command-key',
-      section: 'start',
+      section: 'bar',
       keywords:
         'command cmd клавиша открытия универсальный доступ accessibility позиция окна по центру снизу dock терминал terminal iterm warp ghostty macos',
       render: () => (
-        <div className="set-group" key="mac-command-key">
-          <div className="set-group-title">Управление на Mac</div>
-          <div className="set-toggle-list">
-            <div>
-              <div className="set-row-title" style={{ marginBottom: 7 }}>
-                Клавиша открытия (⌘ Command)
+        <section className="stv-section" key="mac-command-key">
+          <div className="stv-section-label">Управление на Mac</div>
+          <div className="stv-list">
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Клавиша открытия (⌘ Command)</div>
+                <div className="stv-row-desc">Одиночное нажатие для вызова «Пуск»</div>
               </div>
-              <div
-                className="studio-seg-4"
-                role="radiogroup"
-                aria-label="Клавиша открытия Command"
-              >
-                {MAC_COMMAND_KEY_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={macCommandKey === opt.id}
-                    disabled={busyKey === 'mac:commandKey'}
-                    className={`set-seg-card ${macCommandKey === opt.id ? 'active' : ''}`}
-                    onClick={() =>
-                      void runAction('mac:commandKey', () =>
-                        onSetMacSettings({ macCommandKey: opt.id }),
-                      )
-                    }
-                  >
-                    <span className="set-seg-title">{opt.label}</span>
-                    <span className="set-seg-hint">{opt.hint}</span>
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<MacCommandKeyMode>
+                options={MAC_COMMAND_KEY_OPTIONS}
+                value={macCommandKey}
+                ariaLabel="Клавиша открытия Command"
+                compact
+                disabled={busyKey === 'mac:commandKey'}
+                onChange={(next) =>
+                  void runAction('mac:commandKey', () =>
+                    onSetMacSettings({ macCommandKey: next }),
+                  )
+                }
+              />
             </div>
 
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">Разрешение ⌘ (Универсальный доступ)</div>
-                <div className="set-row-desc">
-                  Нужно для одиночного нажатия ⌘ Command без удержания сочетаний
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Универсальный доступ</div>
+                <div className="stv-row-desc">
+                  Требуется для перехвата одиночного нажатия ⌘ Command
                 </div>
               </div>
-              <div className="mac-ax-status-controls">
+              <div className="stv-row-controls">
                 <span
-                  className={`mac-ax-status-pill ${accessibilityTrusted === true ? 'trusted' : 'pending'}`}
+                  className={`stv-status-pill ${accessibilityTrusted === true ? 'is-ok' : 'is-warn'}`}
                 >
                   {accessibilityTrusted === true ? 'Разрешено' : 'Нужен доступ'}
                 </span>
                 <button
                   type="button"
-                  className="pin-any-btn"
+                  className="stv-btn"
                   disabled={busyKey === 'mac:axSettings'}
                   onClick={() =>
                     void runAction('mac:axSettings', onOpenAccessibilitySettings)
                   }
                 >
-                  Открыть настройки
+                  Настройки macOS
                 </button>
               </div>
             </div>
 
-            <div>
-              <div className="set-row-title" style={{ marginBottom: 7 }}>
-                Позиция окна
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Позиция окна</div>
+                <div className="stv-row-desc">По центру как Spotlight или снизу над Dock</div>
               </div>
-              <div
-                className="studio-seg-2"
-                role="radiogroup"
-                aria-label="Позиция окна PrismBar"
-              >
-                {MAC_WINDOW_POSITION_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={macWindowPosition === opt.id}
-                    disabled={busyKey === 'mac:windowPosition'}
-                    className={`set-seg-card ${macWindowPosition === opt.id ? 'active' : ''}`}
-                    onClick={() =>
-                      void runAction('mac:windowPosition', () =>
-                        onSetMacSettings({ macWindowPosition: opt.id }),
-                      )
-                    }
-                  >
-                    <span className="set-seg-title">{opt.label}</span>
-                    <span className="set-seg-hint">{opt.hint}</span>
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<MacWindowPosition>
+                options={MAC_WINDOW_POSITION_OPTIONS}
+                value={macWindowPosition}
+                ariaLabel="Позиция окна PrismBar"
+                compact
+                disabled={busyKey === 'mac:windowPosition'}
+                onChange={(next) =>
+                  void runAction('mac:windowPosition', () =>
+                    onSetMacSettings({ macWindowPosition: next }),
+                  )
+                }
+              />
             </div>
 
-            <div>
-              <div className="set-row-title" style={{ marginBottom: 7 }}>
-                Терминал по умолчанию
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Терминал по умолчанию</div>
               </div>
-              <div
-                className="studio-seg-5"
-                role="radiogroup"
-                aria-label="Терминал по умолчанию"
-              >
-                {MAC_TERMINAL_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={macTerminalApp === opt.id}
-                    disabled={busyKey === 'mac:terminalApp'}
-                    className={`set-seg-card ${macTerminalApp === opt.id ? 'active' : ''}`}
-                    onClick={() =>
-                      void runAction('mac:terminalApp', () =>
-                        onSetMacSettings({ macTerminalApp: opt.id }),
-                      )
-                    }
-                  >
-                    <span className="set-seg-title">{opt.label}</span>
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<MacTerminalApp>
+                options={MAC_TERMINAL_OPTIONS}
+                value={macTerminalApp}
+                ariaLabel="Терминал по умолчанию"
+                compact
+                disabled={busyKey === 'mac:terminalApp'}
+                onChange={(next) =>
+                  void runAction('mac:terminalApp', () =>
+                    onSetMacSettings({ macTerminalApp: next }),
+                  )
+                }
+              />
             </div>
           </div>
-        </div>
+        </section>
       ),
     },
     {
-      id: 'start-behavior',
-      section: 'start',
-      keywords:
-        'пуск запоминать активное пространство размер плиток по умолчанию маленький средний большой индекс программ игр обновить start remember space tile size index refresh',
+      id: 'start-behavior-spaces',
+      section: 'bar',
+      keywords: `пуск запоминать активное пространство размер плиток маленький средний большой индекс программ игр обновить пространства вкладки виджеты игровые комбо start remember space tile size index refresh ${spacesList.map((s) => s.name).join(' ')}`,
       render: () => (
-        <div className="set-group" key="start-behavior">
-          <div className="set-group-title">Поведение и плитки</div>
-          <div className="set-toggle-list">
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">Запоминать активное пространство</div>
-                <div className="set-row-desc">
+        <section className="stv-section" key="start-behavior-spaces">
+          <div className="stv-section-label">Меню «Пуск» и пространства</div>
+          <div className="stv-list">
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Запоминать активное пространство</div>
+                <div className="stv-row-desc">
                   Открывать последнюю выбранную вкладку при нажатии {isMac ? '⌘' : 'Win'}
                 </div>
               </div>
@@ -1194,92 +1444,71 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
               </button>
             </div>
 
-            <div>
-              <div className="set-row-title" style={{ marginBottom: 7 }}>
-                Размер плиток по умолчанию
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Размер плиток по умолчанию</div>
+                <div className="stv-row-desc">Сетка закреплённых приложений в «Пуск»</div>
               </div>
-              <div
-                className="studio-seg-3"
-                role="radiogroup"
-                aria-label="Размер плиток по умолчанию"
-              >
-                {TILE_SIZE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={defaultTileSize === opt.id}
-                    disabled={busyKey === 'defaultTileSize'}
-                    className={`set-seg-card ${defaultTileSize === opt.id ? 'active' : ''}`}
-                    onClick={() =>
-                      void runAction('defaultTileSize', () =>
-                        onSetAppearance({ defaultTileSize: opt.id }),
-                      )
-                    }
-                  >
-                    <span className="set-seg-title">{opt.label}</span>
-                    <span className="set-seg-hint">{opt.hint}</span>
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<TileSize>
+                options={TILE_SIZE_OPTIONS}
+                value={defaultTileSize}
+                ariaLabel="Размер плиток по умолчанию"
+                compact
+                disabled={busyKey === 'defaultTileSize'}
+                onChange={(next) =>
+                  void runAction('defaultTileSize', () =>
+                    onSetAppearance({ defaultTileSize: next }),
+                  )
+                }
+              />
             </div>
 
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">
                   {isMac ? 'Индекс программ и файлов' : 'Индекс программ и игр'}
                 </div>
-                <div className="set-row-desc">
+                <div className="stv-row-desc">
                   {isMac
-                    ? 'Пересканировать установленные приложения и индексируемые папки'
-                    : 'Пересканировать установленные приложения и библиотеки'}
+                    ? 'Пересканировать установленные приложения и папки'
+                    : 'Обновить каталог программ, Steam и игровых библиотек'}
                 </div>
               </div>
               <button
                 type="button"
-                className="pin-any-btn"
+                className="stv-btn"
                 disabled={busyKey === 'refreshIndexes'}
                 onClick={() => void runAction('refreshIndexes', onRefreshIndexes)}
               >
-                <RefreshIcon className="ic14" />
+                <RefreshIcon className="ic12" />
                 <span>{busyKey === 'refreshIndexes' ? 'Обновление…' : 'Обновить'}</span>
               </button>
             </div>
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'start-spaces',
-      section: 'start',
-      keywords: `активные пространства вкладки настроить виджеты ${spacesList.map((s) => s.name).join(' ')}`,
-      render: () => (
-        <div className="set-group" key="start-spaces">
-          <div className="set-group-title">Активные пространства</div>
-          <div className="studio-spaces-list">
+
             {spacesList.map((sp) => {
               const headerCount = sp.headerWidgets?.length ?? 0;
               const sideCount = sp.widgets?.length ?? 0;
               const isExpanded = expandedSpaceId === sp.id;
               return (
-                <div key={sp.id} className="studio-space-row">
-                  <div className="studio-space-row-top">
-                    <div className="studio-space-info">
+                <div key={sp.id} className="stv-row is-stacked">
+                  <div className="stv-row-head">
+                    <div className="stv-space-lead">
                       <span
-                        className="studio-space-dot"
+                        className="stv-space-dot"
                         style={{ background: sp.accentHex || '#818CF8' }}
                       />
-                      <div style={{ minWidth: 0 }}>
-                        <div className="studio-space-name">{sp.name}</div>
-                        <div className="studio-space-counts">
-                          Элементов: {sp.items.length} · Виджетов справа: {sideCount}
-                          {headerCount > 0 ? ` · В шапке: ${headerCount}` : ''}
+                      <div className="stv-row-text">
+                        <div className="stv-row-title">{sp.name}</div>
+                        <div className="stv-row-desc stv-mono">
+                          Плиток: {sp.items.length} · Виджетов: {sideCount}
+                          {headerCount > 0 ? ` · Шапка: ${headerCount}` : ''}
                         </div>
                       </div>
                     </div>
                     <button
                       type="button"
-                      className="pin-any-btn"
+                      className={`stv-btn${!onOpenSpaceWidgets && isExpanded ? ' is-open' : ''}`}
+                      aria-expanded={!onOpenSpaceWidgets ? isExpanded : undefined}
                       onClick={() => {
                         if (onOpenSpaceWidgets) {
                           onOpenSpaceWidgets?.(sp.id);
@@ -1288,335 +1517,543 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                         }
                       }}
                     >
-                      <SlidersIcon className="ic14" />
-                      <span>Настроить виджеты</span>
+                      <SlidersIcon className="ic12" />
+                      <span>{!onOpenSpaceWidgets && isExpanded ? 'Свернуть' : 'Виджеты'}</span>
                     </button>
                   </div>
 
-                  {!onOpenSpaceWidgets && isExpanded && (
-                    <div className="studio-space-widget-chips">
-                      {supportedSpaceWidgetLabels.map((w) => {
-                        const active = sp.widgets.includes(w.id);
-                        return (
-                          <button
-                            key={w.id}
-                            type="button"
-                            disabled={busyKey === `spw:${sp.id}:${w.id}`}
-                            className={`studio-space-chip ${active ? 'active' : ''}`}
-                            onClick={() => {
-                              const nextWidgets = active
-                                ? sp.widgets.filter((id) => id !== w.id)
-                                : [...sp.widgets, w.id];
-                              void runAction(`spw:${sp.id}:${w.id}`, () =>
-                                setSpaceWidgets(sp.id, nextWidgets).then(() => {}),
-                              );
-                            }}
-                          >
-                            {w.label}
-                          </button>
-                        );
-                      })}
+                  {!onOpenSpaceWidgets && (
+                    <div className={`stv-disclosure${isExpanded ? ' is-open' : ''}`}>
+                      <div className="stv-disclosure-inner">
+                        <div className="stv-chip-wrap">
+                          {supportedSpaceWidgetLabels.map((w) => {
+                            const active = sp.widgets.includes(w.id);
+                            return (
+                              <button
+                                key={w.id}
+                                type="button"
+                                disabled={busyKey === `spw:${sp.id}:${w.id}`}
+                                className={`stv-chip${active ? ' is-active' : ''}`}
+                                onClick={() => {
+                                  const nextWidgets = active
+                                    ? sp.widgets.filter((id) => id !== w.id)
+                                    : [...sp.widgets, w.id];
+                                  void runAction(`spw:${sp.id}:${w.id}`, () =>
+                                    setSpaceWidgets(sp.id, nextWidgets).then(() => {}),
+                                  );
+                                }}
+                              >
+                                {w.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
-        </div>
+        </section>
       ),
     },
     {
-      id: 'start-hotkeys',
-      section: 'start',
-      keywords: 'горячие клавиши сочетания win cmd ctrl tab shift esc hotkeys shortcuts',
-      render: () => (
-        <div className="set-group" key="start-hotkeys">
-          <div className="set-group-title">Горячие клавиши</div>
-          <div className="hotkey-table">
-            {(isMac ? MAC_HOTKEY_ROWS : HOTKEY_ROWS).map((row) => (
-              <div key={row.label} className="hotkey-row">
-                <span className="hotkey-desc">{row.label}</span>
-                <span className="hotkey-keys">
-                  {row.keys.map((k) => (
-                    <span key={k} className="kbd">
-                      {k}
-                    </span>
-                  ))}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'devices-tray',
-      section: 'devices',
-      keywords: `скрытые значки трея показать все восстановить tray hidden ${hiddenTrayKeys.join(' ')}`,
-      render: () => (
-        <div className="set-group" key="devices-tray">
-          <div className="sec-row" style={{ marginBottom: 4 }}>
-            <span className="set-group-title" style={{ marginBottom: 0 }}>
-              Скрытые значки трея{hiddenTrayKeys.length > 0 ? ` (${hiddenTrayKeys.length})` : ''}
-            </span>
-            {hiddenTrayKeys.length > 0 && (
-              <button
-                type="button"
-                className="sec-act"
-                disabled={busyKey === 'restoreAllTray'}
-                onClick={() => void runAction('restoreAllTray', onRestoreAllTrayApps)}
-              >
-                Показать все
-              </button>
-            )}
-          </div>
-          {hiddenTrayKeys.length === 0 ? (
-            <div className="set-row-desc">Все фоновые значки отображаются в трее</div>
-          ) : (
-            <div className="tray-hidden-chips">
-              {hiddenTrayKeys.map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  className="tray-hidden-chip"
-                  title={`Вернуть ${key}`}
-                  disabled={busyKey === `tray:${key}`}
-                  onClick={() => void runAction(`tray:${key}`, () => onRestoreTrayApp(key))}
-                >
-                  <span>{formatHiddenTrayLabel(key)}</span>
-                  <XIcon10 />
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      ),
-    },
-    {
-      id: 'devices-batteries',
-      section: 'devices',
-      keywords: `скрытые устройства батарей беспроводные мышь наушники геймпад bluetooth razer logitech playstation xbox battery ${hiddenBatteryIds.join(' ')}`,
-      render: () => (
-        <div className="set-group" key="devices-batteries">
-          <div className="sec-row" style={{ marginBottom: 4 }}>
-            <span className="set-group-title" style={{ marginBottom: 0 }}>
-              Скрытые устройства батарей
-              {hiddenBatteryIds.length > 0 ? ` (${hiddenBatteryIds.length})` : ''}
-            </span>
-            {hiddenBatteryIds.length > 0 && (
-              <button
-                type="button"
-                className="sec-act"
-                disabled={busyKey === 'restoreAllBatteries'}
-                onClick={() =>
-                  void runAction('restoreAllBatteries', async () => {
-                    await restoreAllBatteryDevices();
-                  })
-                }
-              >
-                Показать все
-              </button>
-            )}
-          </div>
-          {hiddenBatteryIds.length === 0 ? (
-            <div className="set-row-desc">Нет скрытых устройств</div>
-          ) : (
-            <div className="tray-hidden-chips">
-              {hiddenBatteryIds.map((id) => {
-                const label = formatHiddenBatteryLabel(id);
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className="tray-hidden-chip"
-                    title={`Показать ${label}`}
-                    aria-label={`Показать ${label}`}
-                    disabled={busyKey === `battery:${id}`}
-                    onClick={() =>
-                      void runAction(`battery:${id}`, async () => {
-                        await restoreBatteryDevice(id);
-                      })
-                    }
-                  >
-                    <span>{label}</span>
-                    <XIcon10 />
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ),
-    },
-    {
-      id: 'system-updates',
-      section: 'system',
-      keywords:
-        'обновление версия скачать проверить актуальная релиз update version check download',
+      id: 'bar-hidden-recovery',
+      section: 'bar',
+      keywords: `скрытые значки трея скрытые устройства батарей беспроводные мышь наушники геймпад bluetooth razer logitech playstation xbox tray battery hidden restore ${hiddenTrayKeys.join(' ')} ${hiddenBatteryIds.join(' ')}`,
       render: () => {
-        const isChecking = updateStatus === 'checking';
-        const isDownloading = updateStatus === 'downloading';
-        const isInstalling = updateStatus === 'installing';
-        const isUpdating = isChecking || isDownloading || isInstalling;
-        const pct = updateProgress?.percent ?? null;
-        const statusText = isInstalling
-          ? 'Устанавливаю обновление и перезапускаю...'
-          : isDownloading
-            ? `Скачивание обновления v${updateInfo?.version ?? ''}${pct != null ? ` (${pct}%)` : '...'}`
-            : isChecking
-              ? 'Проверяю наличие обновлений...'
-              : updateStatus === 'available' && updateInfo?.version
-                ? `Доступна новая версия v${updateInfo.version}`
-                : updateStatus === 'up-to-date'
-                  ? 'Установлена актуальная версия'
-                  : updateStatus === 'error'
-                    ? updateError || 'Не удалось проверить обновления'
-                    : 'Облачные обновления из GitHub Releases';
-        const statusToneClass =
-          updateStatus === 'available'
-            ? 'available'
-            : updateStatus === 'error'
-              ? 'error'
-              : '';
-
+        const expanded = hiddenRecoveryOpen || totalHiddenItems > 0;
         return (
-          <div className="set-group" key="system-updates">
-            <div className="set-group-title">Обновления</div>
-            <div className="studio-update-card">
-              <div className="studio-update-head">
-                <div>
-                  <div className="studio-update-version">PrismBar v{appVersion || '3.4.0'}</div>
-                  <div className={`studio-update-status ${statusToneClass}`.trim()}>
-                    {statusText}
+          <section className="stv-section" key="bar-hidden-recovery">
+            <div className="stv-section-label">
+              {isMac ? 'Скрытые устройства' : 'Скрытые значки и устройства'}
+            </div>
+            <div className="stv-list">
+              <div className="stv-row is-stacked">
+                <button
+                  type="button"
+                  className="stv-row-collapse-btn"
+                  aria-expanded={expanded}
+                  onClick={() => setHiddenRecoveryOpen((v) => !v)}
+                >
+                  <div className="stv-row-text">
+                    <div className="stv-row-title">
+                      {isMac
+                        ? 'Скрытые устройства батарей'
+                        : 'Скрытые значки трея и батареи'}
+                    </div>
+                    <div className="stv-row-desc">
+                      {totalHiddenItems > 0
+                        ? `Скрыто элементов: ${totalHiddenItems}`
+                        : 'Все значки и устройства сейчас отображаются'}
+                    </div>
                   </div>
-                </div>
-                <div className="studio-update-actions">
-                  <button
-                    type="button"
-                    className="pin-any-btn"
-                    disabled={isUpdating || !onCheckForUpdates}
-                    onClick={() => {
-                      if (onCheckForUpdates) {
-                        void runAction('updates:check', onCheckForUpdates);
-                      }
-                    }}
-                  >
-                    <RefreshIcon className="ic14" />
-                    <span>{isChecking ? 'Проверка...' : 'Проверить'}</span>
-                  </button>
-                  {updateInfo?.available && updateInfo.version && onInstallUpdate && (
-                    <button
-                      type="button"
-                      className="start-update-banner-btn"
-                      disabled={isUpdating}
-                      onClick={() => {
-                        void runAction('updates:install', onInstallUpdate);
-                      }}
-                    >
-                      {isInstalling
-                        ? 'Установка...'
-                        : isDownloading
-                          ? 'Загрузка...'
-                          : 'Обновить и перезапустить'}
-                    </button>
-                  )}
+                  <ChevronDownIcon
+                    className={`ic14 stv-chevron${expanded ? ' is-open' : ''}`}
+                  />
+                </button>
+
+                <div className={`stv-disclosure${expanded ? ' is-open' : ''}`}>
+                  <div className="stv-disclosure-inner stv-hidden-recovery-body">
+                    {!isMac && (
+                      <div className="stv-hidden-sub">
+                        <div className="stv-hidden-sub-head">
+                          <span className="stv-hidden-sub-title">
+                            Скрытые значки трея
+                            {hiddenTrayKeys.length > 0 ? ` (${hiddenTrayKeys.length})` : ''}
+                          </span>
+                          {hiddenTrayKeys.length > 0 && (
+                            <button
+                              type="button"
+                              className="stv-link-btn"
+                              disabled={busyKey === 'restoreAllTray'}
+                              onClick={() =>
+                                void runAction('restoreAllTray', onRestoreAllTrayApps)
+                              }
+                            >
+                              Показать все
+                            </button>
+                          )}
+                        </div>
+                        {hiddenTrayKeys.length === 0 ? (
+                          <div className="stv-row-desc">Нет скрытых значков в трее</div>
+                        ) : (
+                          <div className="stv-chip-wrap">
+                            {hiddenTrayKeys.map((key) => (
+                              <button
+                                key={key}
+                                type="button"
+                                className="stv-chip is-removable"
+                                title={`Вернуть ${key}`}
+                                disabled={busyKey === `tray:${key}`}
+                                onClick={() =>
+                                  void runAction(`tray:${key}`, () => onRestoreTrayApp(key))
+                                }
+                              >
+                                <span>{formatHiddenTrayLabel(key)}</span>
+                                <XIcon10 />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="stv-hidden-sub">
+                      <div className="stv-hidden-sub-head">
+                        <span className="stv-hidden-sub-title">
+                          Скрытые устройства батарей
+                          {hiddenBatteryIds.length > 0 ? ` (${hiddenBatteryIds.length})` : ''}
+                        </span>
+                        {hiddenBatteryIds.length > 0 && (
+                          <button
+                            type="button"
+                            className="stv-link-btn"
+                            disabled={busyKey === 'restoreAllBatteries'}
+                            onClick={() =>
+                              void runAction('restoreAllBatteries', async () => {
+                                await restoreAllBatteryDevices();
+                              })
+                            }
+                          >
+                            Показать все
+                          </button>
+                        )}
+                      </div>
+                      {hiddenBatteryIds.length === 0 ? (
+                        <div className="stv-row-desc">Нет скрытых беспроводных устройств</div>
+                      ) : (
+                        <div className="stv-chip-wrap">
+                          {hiddenBatteryIds.map((id) => {
+                            const label = formatHiddenBatteryLabel(id);
+                            return (
+                              <button
+                                key={id}
+                                type="button"
+                                className="stv-chip is-removable"
+                                title={`Показать ${label}`}
+                                aria-label={`Показать ${label}`}
+                                disabled={busyKey === `battery:${id}`}
+                                onClick={() =>
+                                  void runAction(`battery:${id}`, async () => {
+                                    await restoreBatteryDevice(id);
+                                  })
+                                }
+                              >
+                                <span>{label}</span>
+                                <XIcon10 />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
-              {(isDownloading || isInstalling) && (
-                <div className="studio-update-progress">
-                  <div className="studio-update-progress-meta">
-                    <span>
-                      {isInstalling ? 'Установка новой версии...' : 'Загрузка обновления...'}
-                    </span>
-                    <span>{pct != null ? `${pct}%` : ''}</span>
-                  </div>
-                  <div className="studio-update-bar">
-                    <div
-                      className={`studio-update-bar-fill ${pct == null && !isInstalling ? 'indeterminate' : ''}`.trim()}
-                      style={
-                        pct != null || isInstalling
-                          ? ({ '--pct': (isInstalling ? 100 : pct ?? 0) / 100 } as React.CSSProperties)
-                          : undefined
-                      }
-                    />
-                  </div>
-                </div>
-              )}
             </div>
-          </div>
+          </section>
         );
       },
     },
     {
-      id: 'system-autostart',
-      section: 'system',
+      id: 'apps-explorer',
+      section: 'apps',
       keywords:
-        'автозапуск windows резервная копия профиля экспорт импорт конфигурация autostart export import backup config',
+        'проводник obsidian explorer win+e файловый менеджер по умолчанию папки вкладки восстанавливать скрытые файлы размер папок две панели dual pane tabs hidden folder sizes',
       render: () => (
-        <div className="set-group" key="system-autostart">
-          <div className="set-group-title">Запуск и конфигурация</div>
-          <div className="set-toggle-list">
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">
-                  {isMac ? 'Автозапуск PrismBar' : 'Автозапуск с Windows'}
+        <section className="stv-section" key="apps-explorer">
+          <div className="stv-section-head">
+            <span className="stv-section-label">Obsidian Explorer</span>
+            <button
+              type="button"
+              className="stv-link-btn"
+              onClick={() => {
+                if (onOpenExplorer) {
+                  onOpenExplorer();
+                } else if (isTauri()) {
+                  void openNewExplorerWindow().catch(() => {});
+                }
+              }}
+            >
+              <ExternalWindowIcon className="ic12" />
+              <span>Открыть Проводник</span>
+            </button>
+          </div>
+          <div className="stv-list">
+            {!isMac && (
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Файловый менеджер по умолчанию</div>
+                  <div className="stv-row-desc">
+                    Открывать Obsidian Explorer по <span className="stv-kbd-inline">Win+E</span> и
+                    при команде «Показать в папке» из других программ
+                  </div>
                 </div>
-                <div className="set-row-desc">
-                  Запускать PrismBar автоматически при входе в систему
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={hk.winE}
+                  aria-label="Файловый менеджер по умолчанию"
+                  disabled={busyKey === 'hotkey:winE'}
+                  className={`glass-switch ${hk.winE ? 'on' : ''}`}
+                  onClick={() =>
+                    void runAction('hotkey:winE', () => onSetHotkeys({ winE: !hk.winE }))
+                  }
+                >
+                  <span className="glass-switch-thumb" />
+                </button>
+              </div>
+            )}
+
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Восстанавливать вкладки при открытии</div>
+                <div className="stv-row-desc">
+                  Возвращать открытые папки после закрытия окна Проводника
                 </div>
               </div>
               <button
                 type="button"
                 role="switch"
-                aria-checked={autostart}
-                aria-label={isMac ? 'Автозапуск PrismBar' : 'Автозапуск с Windows'}
-                disabled={busyKey === 'autostart'}
-                className={`glass-switch ${autostart ? 'on' : ''}`}
-                onClick={() => void runAction('autostart', () => onSetAutostart(!autostart))}
+                aria-checked={explorerRestoreTabsOnOpen}
+                aria-label="Восстанавливать вкладки при открытии"
+                disabled={busyKey === 'explorer:restoreTabs'}
+                className={`glass-switch ${explorerRestoreTabsOnOpen ? 'on' : ''}`}
+                onClick={() =>
+                  void runAction('explorer:restoreTabs', () =>
+                    onSetExplorerRestoreTabs(!explorerRestoreTabsOnOpen),
+                  )
+                }
               >
                 <span className="glass-switch-thumb" />
               </button>
             </div>
 
-            <div className="set-toggle-row">
-              <div>
-                <div className="set-row-title">Резервная копия профиля</div>
-                <div className="set-row-desc">
-                  Сохранить или восстановить все плитки, пространства и настройки
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Показывать скрытые файлы</div>
+                <div className="stv-row-desc">
+                  Отображать системные и скрытые файлы в списке папок
                 </div>
               </div>
-              <div className="set-io-row">
-                <button
-                  type="button"
-                  className="pin-any-btn"
-                  disabled={busyKey === 'exportConfig'}
-                  onClick={() => void runAction('exportConfig', onExportConfig)}
-                >
-                  <DownloadIcon className="ic14" />
-                  <span>Экспорт</span>
-                </button>
-                <button
-                  type="button"
-                  className="pin-any-btn"
-                  disabled={busyKey === 'importConfig'}
-                  onClick={() => void runAction('importConfig', onImportConfig)}
-                >
-                  <UploadIcon className="ic14" />
-                  <span>Импорт</span>
-                </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={explorerShowHidden}
+                aria-label="Показывать скрытые файлы"
+                disabled={busyKey === 'explorer:showHidden'}
+                className={`glass-switch ${explorerShowHidden ? 'on' : ''}`}
+                onClick={() =>
+                  void runAction('explorer:showHidden', () =>
+                    onSaveExplorerSession({ showHidden: !explorerShowHidden }),
+                  )
+                }
+              >
+                <span className="glass-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Вычислять размеры папок</div>
+                <div className="stv-row-desc">
+                  Асинхронно подсчитывать занятый объём каталогов в таблице
+                </div>
               </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={explorerShowFolderSizes}
+                aria-label="Вычислять размеры папок"
+                disabled={busyKey === 'explorer:showFolderSizes'}
+                className={`glass-switch ${explorerShowFolderSizes ? 'on' : ''}`}
+                onClick={() =>
+                  void runAction('explorer:showFolderSizes', () =>
+                    onSaveExplorerSession({ showFolderSizes: !explorerShowFolderSizes }),
+                  )
+                }
+              >
+                <span className="glass-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Двухпанельный режим</div>
+                <div className="stv-row-desc">
+                  Открывать две независимые файловые панели рядом
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={explorerDualPane}
+                aria-label="Двухпанельный режим"
+                disabled={busyKey === 'explorer:dualPane'}
+                className={`glass-switch ${explorerDualPane ? 'on' : ''}`}
+                onClick={() =>
+                  void runAction('explorer:dualPane', () =>
+                    onSaveExplorerSession({ dualPane: !explorerDualPane }),
+                  )
+                }
+              >
+                <span className="glass-switch-thumb" />
+              </button>
             </div>
           </div>
-        </div>
+        </section>
       ),
     },
     {
-      id: 'system-hotkeys',
-      section: 'system',
+      id: 'apps-task-manager',
+      section: 'apps',
       keywords:
-        'горячие клавиши hotkeys маршрутизатор win+e explorer проводник ctrl+shift+esc диспетчер задач task manager alt+tab переключатель win+v буфер обмена win+x',
+        'диспетчер задач task manager ctrl+shift+esc процессы интервал обновления частота датчики сенсоры помощник helper elevated',
       render: () => {
-        const hk = normalizeHotkeySettings(config?.hotkeys);
+        const helperConnected = Boolean(helperStatus?.connected && !helperStatus.versionMismatch);
+        const helperPid = helperStatus?.helperPid ?? null;
+        return (
+          <section className="stv-section" key="apps-task-manager">
+            <div className="stv-section-head">
+              <span className="stv-section-label">Obsidian Task Manager</span>
+              <button
+                type="button"
+                className="stv-link-btn"
+                onClick={() => {
+                  if (onOpenTaskManager) {
+                    onOpenTaskManager();
+                  } else if (isTauri()) {
+                    void openTaskManager().catch(() => {});
+                  }
+                }}
+              >
+                <ExternalWindowIcon className="ic12" />
+                <span>Открыть Диспетчер</span>
+              </button>
+            </div>
+            <div className="stv-list">
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Заменять Ctrl+Shift+Esc</div>
+                  <div className="stv-row-desc">
+                    Открывать Диспетчер задач PrismBar вместо системного
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={hk.ctrlShiftEsc}
+                  aria-label="Заменять Ctrl+Shift+Esc"
+                  disabled={busyKey === 'hotkey:ctrlShiftEsc'}
+                  className={`glass-switch ${hk.ctrlShiftEsc ? 'on' : ''}`}
+                  onClick={() =>
+                    void runAction('hotkey:ctrlShiftEsc', () =>
+                      onSetHotkeys({ ctrlShiftEsc: !hk.ctrlShiftEsc }),
+                    )
+                  }
+                >
+                  <span className="glass-switch-thumb" />
+                </button>
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Повторное нажатие скрывает окно</div>
+                  <div className="stv-row-desc">
+                    Если Диспетчер уже открыт, повторный Ctrl+Shift+Esc закроет его
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={tmRepeatPressHides}
+                  aria-label="Повторное нажатие скрывает окно"
+                  disabled={busyKey === 'tm:repeatPressHides'}
+                  className={`glass-switch ${tmRepeatPressHides ? 'on' : ''}`}
+                  onClick={() =>
+                    void runAction('tm:repeatPressHides', () =>
+                      onSetTaskManagerSettings({ repeatPressHides: !tmRepeatPressHides }),
+                    )
+                  }
+                >
+                  <span className="glass-switch-thumb" />
+                </button>
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Интервал обновления</div>
+                  <div className="stv-row-desc">Частота опроса процессов и графиков</div>
+                </div>
+                <SegmentedControl<'500' | '1000' | '2000' | '0'>
+                  options={TM_POLL_OPTIONS}
+                  value={tmPollValue}
+                  ariaLabel="Интервал обновления Диспетчера задач"
+                  compact
+                  disabled={busyKey === 'tm:pollIntervalMs'}
+                  onChange={(next) =>
+                    void runAction('tm:pollIntervalMs', () =>
+                      onSetTaskManagerSettings({ pollIntervalMs: Number(next) }),
+                    )
+                  }
+                />
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Вид списка процессов</div>
+                  <div className="stv-row-desc">
+                    Группировать дочерние процессы или показывать плоским списком
+                  </div>
+                </div>
+                <SegmentedControl<ProcessesViewMode>
+                  options={TM_VIEW_OPTIONS}
+                  value={tmViewMode}
+                  ariaLabel="Вид списка процессов"
+                  compact
+                  disabled={busyKey === 'tm:processesViewMode'}
+                  onChange={(next) =>
+                    void runAction('tm:processesViewMode', () =>
+                      onSetTaskManagerSettings({ processesViewMode: next }),
+                    )
+                  }
+                />
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Сворачивать фоновые процессы</div>
+                  <div className="stv-row-desc">
+                    Держать системные службы свёрнутыми по умолчанию
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={tmBackgroundCollapsed}
+                  aria-label="Сворачивать фоновые процессы"
+                  disabled={busyKey === 'tm:backgroundCollapsed'}
+                  className={`glass-switch ${tmBackgroundCollapsed ? 'on' : ''}`}
+                  onClick={() =>
+                    void runAction('tm:backgroundCollapsed', () =>
+                      onSetTaskManagerSettings({
+                        backgroundCollapsed: !tmBackgroundCollapsed,
+                      }),
+                    )
+                  }
+                >
+                  <span className="glass-switch-thumb" />
+                </button>
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Уровень датчиков</div>
+                  <div className="stv-row-desc">
+                    Глубина чтения температур CPU, GPU и накопителей
+                  </div>
+                </div>
+                <SegmentedControl<SensorTierMode>
+                  options={TM_SENSOR_OPTIONS}
+                  value={tmSensorTier}
+                  ariaLabel="Уровень датчиков"
+                  compact
+                  disabled={busyKey === 'tm:sensorTier'}
+                  onChange={(next) =>
+                    void runAction('tm:sensorTier', () =>
+                      onSetTaskManagerSettings({ sensorTier: next }),
+                    )
+                  }
+                />
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Привилегированный помощник</div>
+                  <div className="stv-row-desc">
+                    {helperConnected
+                      ? `Подключён${helperPid ? ` · PID ${helperPid}` : ''} — доступны окна администратора, датчики и закрытие процессов`
+                      : 'Отключён — часть действий с окнами администратора ограничена'}
+                  </div>
+                </div>
+                <div className="stv-row-controls">
+                  <span
+                    className={`stv-status-pill ${helperConnected ? 'is-ok' : 'is-warn'}`}
+                  >
+                    {helperConnected ? 'Активен' : 'Не активен'}
+                  </span>
+                  <button
+                    type="button"
+                    className="stv-btn"
+                    disabled={busyKey === 'tm:reconnectHelper'}
+                    onClick={() =>
+                      void runAction('tm:reconnectHelper', async () => {
+                        if (onReconnectHelper) {
+                          await onReconnectHelper();
+                        } else {
+                          await reconnectElevatedHelper();
+                        }
+                      })
+                    }
+                  >
+                    <RefreshIcon className="ic12" />
+                    <span>Переподключить</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        );
+      },
+    },
+    {
+      id: 'overlays-hotkeys',
+      section: 'overlays',
+      keywords:
+        'горячие клавиши hotkeys win+e explorer проводник ctrl+shift+esc диспетчер задач task manager alt+tab переключатель win+v буфер обмена win+x',
+      render: () => {
         const items: ReadonlyArray<{
           key: keyof typeof hk;
           chord: string;
@@ -1626,63 +2063,56 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           {
             key: 'winStart',
             chord: 'Win',
-            title: 'Меню «Пуск» PrismBar',
-            desc: 'Перехват одиночного нажатия клавиши Windows',
+            title: 'Меню «Пуск»',
+            desc: 'Открывать «Пуск» PrismBar одиночным нажатием клавиши Win',
           },
           {
             key: 'winX',
             chord: 'Win+X',
-            title: 'Системное меню Power User',
-            desc: 'Быстрое меню системных инструментов у кнопки «Пуск»',
+            title: 'Меню быстрых команд',
+            desc: 'Системные инструменты и управление питанием у кнопки «Пуск»',
           },
           {
             key: 'winE',
             chord: 'Win+E',
-            title: 'Obsidian Explorer',
-            desc: 'Открывать встроенное окно проводника вместо explorer.exe',
+            title: 'Проводник PrismBar',
+            desc: 'Открывать Obsidian Explorer и обрабатывать папки по умолчанию',
           },
           {
             key: 'ctrlShiftEsc',
             chord: 'Ctrl+Shift+Esc',
-            title: 'Obsidian Task Manager',
-            desc: 'Открывать встроенный диспетчер задач поверх рабочего стола',
+            title: 'Диспетчер задач',
+            desc: 'Открывать Obsidian Task Manager поверх рабочего стола',
           },
           {
             key: 'altTab',
             chord: 'Alt+Tab',
             title: 'Переключатель окон',
-            desc: 'Быстрый переключатель окон PrismBar без размытия фона',
+            desc: 'Быстрое переключение между открытыми окнами',
           },
           {
             key: 'winV',
             chord: 'Win+V',
             title: 'Буфер обмена',
-            desc: 'Открывать всплывающую историю буфера обмена PrismBar',
+            desc: 'Открывать историю скопированного текста и снимков',
           },
         ];
 
         return (
-          <div className="set-group" key="system-hotkeys">
-            <div>
-              <div className="set-group-title">Горячие клавиши PrismBar 2.0</div>
-              <div className="set-row-desc">
-                Глобальный маршрутизатор клавиатуры. Аварийный выход Ctrl+Alt+Shift+Esc всегда активен.
-              </div>
-            </div>
-            <div className="set-toggle-list">
+          <section className="stv-section" key="overlays-hotkeys">
+            <div className="stv-section-label">Системные сочетания клавиш</div>
+            <div className="stv-list">
               {items.map((item) => {
                 const enabled = hk[item.key];
                 const busyId = `hotkey:${item.key}`;
                 return (
-                  <div className="set-toggle-row" key={item.key}>
-                    <div>
-                      <div className="set-row-title">
-                        <span style={{ fontFamily: 'var(--font-mono)', marginRight: 8 }}>
-                          {item.chord}
-                        </span>
-                        {item.title}
+                  <div className="stv-row" key={item.key}>
+                    <div className="stv-row-text">
+                      <div className="stv-row-title">
+                        <span className="stv-kbd-inline">{item.chord}</span>
+                        <span>{item.title}</span>
                       </div>
-                      <div className="set-row-desc">{item.desc}</div>
+                      <div className="stv-row-desc">{item.desc}</div>
                     </div>
                     <button
                       type="button"
@@ -1701,94 +2131,71 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                 );
               })}
             </div>
-          </div>
+          </section>
         );
       },
     },
     {
-      id: 'system-alttab',
-      section: 'system',
+      id: 'overlays-alttab',
+      section: 'overlays',
       keywords:
         'переключатель окон alt+tab монитор текущий все мониторы компактный список сетка превью миниатюры alttab compact monitor',
       render: () => {
         const { currentMonitorOnly, compactMode } = normalizeAltTabSettings(config?.alttab);
         return (
-          <div className="set-group" key="system-alttab">
-            <div>
-              <div className="set-group-title">Переключатель окон (Alt+Tab)</div>
-              <div className="set-row-desc">
-                Область выбора окон и режим отображения карточек.
+          <section className="stv-section" key="overlays-alttab">
+            <div className="stv-section-label">Переключатель окон (Alt+Tab)</div>
+            <div className="stv-list">
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Область окон</div>
+                  <div className="stv-row-desc">
+                    Показывать окна со всех экранов или только с активного
+                  </div>
+                </div>
+                <SegmentedControl<'all' | 'current'>
+                  options={ALTTAB_MONITOR_OPTIONS}
+                  value={currentMonitorOnly ? 'current' : 'all'}
+                  ariaLabel="Мониторы в переключателе окон"
+                  compact
+                  disabled={busyKey === 'alttab:monitor'}
+                  onChange={(next) =>
+                    void runAction('alttab:monitor', () =>
+                      onSetAltTabSettings({ currentMonitorOnly: next === 'current' }),
+                    )
+                  }
+                />
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Режим отображения</div>
+                  <div className="stv-row-desc">
+                    Живые миниатюры окон или компактный список по названиям
+                  </div>
+                </div>
+                <SegmentedControl<'grid' | 'compact'>
+                  options={ALTTAB_MODE_OPTIONS}
+                  value={compactMode ? 'compact' : 'grid'}
+                  ariaLabel="Режим отображения переключателя окон"
+                  compact
+                  disabled={busyKey === 'alttab:mode'}
+                  onChange={(next) =>
+                    void runAction('alttab:mode', () =>
+                      onSetAltTabSettings({ compactMode: next === 'compact' }),
+                    )
+                  }
+                />
               </div>
             </div>
-
-            <div
-              className="studio-seg-2"
-              role="radiogroup"
-              aria-label="Мониторы в переключателе окон"
-            >
-              {(
-                [
-                  [false, 'Все мониторы', 'Показывать окна со всех дисплеев'],
-                  [true, 'Только текущий монитор', 'Фильтровать по активному монитору'],
-                ] as const
-              ).map(([onlyCurrent, label, hint]) => (
-                <button
-                  key={String(onlyCurrent)}
-                  type="button"
-                  role="radio"
-                  aria-checked={currentMonitorOnly === onlyCurrent}
-                  disabled={busyKey === 'alttab:monitor'}
-                  className={`set-seg-card ${currentMonitorOnly === onlyCurrent ? 'active' : ''}`}
-                  onClick={() =>
-                    void runAction('alttab:monitor', () =>
-                      onSetAltTabSettings({ currentMonitorOnly: onlyCurrent }),
-                    )
-                  }
-                >
-                  <span className="set-seg-title">{label}</span>
-                  <span className="set-seg-hint">{hint}</span>
-                </button>
-              ))}
-            </div>
-
-            <div
-              className="studio-seg-2"
-              role="radiogroup"
-              aria-label="Режим отображения переключателя окон"
-            >
-              {(
-                [
-                  [false, 'Сетка с превью', 'Живые DWM-миниатюры окон'],
-                  [true, 'Компактный список', 'Иконка и заголовок без превью'],
-                ] as const
-              ).map(([compact, label, hint]) => (
-                <button
-                  key={String(compact)}
-                  type="button"
-                  role="radio"
-                  aria-checked={compactMode === compact}
-                  disabled={busyKey === 'alttab:mode'}
-                  className={`set-seg-card ${compactMode === compact ? 'active' : ''}`}
-                  onClick={() =>
-                    void runAction('alttab:mode', () =>
-                      onSetAltTabSettings({ compactMode: compact }),
-                    )
-                  }
-                >
-                  <span className="set-seg-title">{label}</span>
-                  <span className="set-seg-hint">{hint}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+          </section>
         );
       },
     },
     {
-      id: 'system-osd',
-      section: 'system',
-      keywords:
-        'системные плашки osd громкость яркость раскладка caps lock num lock медиа позиция размещение уведомления индикатор volume brightness layout media',
+      id: 'overlays-osd',
+      section: 'overlays',
+      keywords: `системные плашки osd экранные индикаторы громкость яркость раскладка caps lock num lock медиа позиция размещение уведомления индикатор скрытые источники volume brightness layout media ignored ${ignoredMediaApps.join(' ')}`,
       render: () => {
         const osd = normalizeOsdSettings(config?.osd);
         const categoryItems: Array<{
@@ -1799,45 +2206,46 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
           {
             key: 'volume',
             title: 'Громкость',
-            desc: 'Клавиши громкости, системный микшер и прокрутка на панели',
+            desc: 'Клавиши громкости, микшер и прокрутка на панели',
           },
           {
             key: 'brightness',
             title: 'Яркость',
-            desc: 'Изменение яркости встроенного дисплея и совместимых мониторов',
+            desc: 'Изменение яркости экрана и совместимых мониторов',
           },
           {
             key: 'layout',
             title: 'Раскладка',
-            desc: 'Переключение языка ввода в текущем активном окне',
+            desc: 'Смена языка ввода в активном окне',
           },
           {
             key: 'lockKeys',
             title: 'Caps / Num Lock',
-            desc: 'Индикация включения и выключения Caps Lock и Num Lock',
+            desc: 'Переключение режимов Caps Lock и Num Lock',
           },
           {
             key: 'media',
             title: 'Медиа',
-            desc: 'Смена трека с мини-обложкой из системного проигрывателя',
+            desc: 'Смена трека с обложкой из системного плеера',
           },
         ];
 
-        return (
-          <div className="set-group" key="system-osd">
-            <div>
-              <div className="set-group-title">Системные плашки (OSD)</div>
-              <div className="set-row-desc">
-                Неактивируемые индикаторы поверх окон и игр без перехвата фокуса.
-              </div>
-            </div>
+        const osdPositionOptions: SegmentedOption<OsdPosition>[] = OSD_POSITION_OPTIONS.map(
+          (opt) => ({
+            value: opt.id,
+            label: opt.label,
+          }),
+        );
 
-            <div className="set-toggle-list">
-              <div className="set-toggle-row">
-                <div>
-                  <div className="set-row-title">Показывать системные плашки</div>
-                  <div className="set-row-desc">
-                    Включить или полностью отключить все индикаторы OSD
+        return (
+          <section className="stv-section" key="overlays-osd">
+            <div className="stv-section-label">Экранные индикаторы (OSD)</div>
+            <div className="stv-list">
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Показывать экранные индикаторы</div>
+                  <div className="stv-row-desc">
+                    Компактные плашки поверх окон и игр без перехвата фокуса
                   </div>
                 </div>
                 <button
@@ -1861,10 +2269,13 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                 const checked = osd[item.key];
                 const busyId = `osd:${item.key}`;
                 return (
-                  <div className="set-toggle-row" key={item.key}>
-                    <div>
-                      <div className="set-row-title">{item.title}</div>
-                      <div className="set-row-desc">{item.desc}</div>
+                  <div
+                    className={`stv-row${!osd.enabled ? ' is-dim' : ''}`}
+                    key={item.key}
+                  >
+                    <div className="stv-row-text">
+                      <div className="stv-row-title">{item.title}</div>
+                      <div className="stv-row-desc">{item.desc}</div>
                     </div>
                     <button
                       type="button"
@@ -1882,61 +2293,89 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                   </div>
                 );
               })}
-            </div>
 
-            <div
-              className="studio-seg-2"
-              role="radiogroup"
-              aria-label="Позиция системных плашек OSD"
-            >
-              {OSD_POSITION_OPTIONS.map((opt) => {
-                const active = osd.position === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    disabled={!osd.enabled || busyKey === 'osd:position'}
-                    className={`set-seg-card ${active ? 'active' : ''}`}
-                    onClick={() =>
-                      void runAction('osd:position', () =>
-                        onSetOsdSettings({ position: opt.id }),
-                      )
-                    }
-                  >
-                    <span className="set-seg-title">{opt.label}</span>
-                    <span className="set-seg-hint">{opt.hint}</span>
-                  </button>
-                );
-              })}
+              <div className={`stv-row is-stacked${!osd.enabled ? ' is-dim' : ''}`}>
+                <div className="stv-row-title">Позиция на экране</div>
+                <SegmentedControl<OsdPosition>
+                  options={osdPositionOptions}
+                  value={osd.position}
+                  ariaLabel="Позиция системных плашек OSD"
+                  compact
+                  disabled={!osd.enabled || busyKey === 'osd:position'}
+                  onChange={(next) =>
+                    void runAction('osd:position', () =>
+                      onSetOsdSettings({ position: next }),
+                    )
+                  }
+                />
+              </div>
+
+              {ignoredMediaApps.length > 0 && (
+                <div className="stv-row is-stacked">
+                  <div className="stv-row-title">
+                    Скрытые источники медиа ({ignoredMediaApps.length})
+                  </div>
+                  <div className="stv-chip-wrap">
+                    {ignoredMediaApps.map((appId) => {
+                      const label = formatIgnoredMediaAppLabel(appId);
+                      const busyId = `media:unignore:${appId}`;
+                      return (
+                        <button
+                          key={appId}
+                          type="button"
+                          className="stv-chip is-removable"
+                          title={`Вернуть источник: ${appId}`}
+                          aria-label={`Вернуть источник медиа ${label}`}
+                          disabled={busyKey === busyId}
+                          onClick={() =>
+                            void runAction(busyId, () => onUnignoreMediaApp(appId))
+                          }
+                        >
+                          <span>{label}</span>
+                          <XIcon10 />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
+          </section>
         );
       },
     },
     {
-      id: 'system-clipboard',
-      section: 'system',
+      id: 'overlays-clipboard',
+      section: 'overlays',
       keywords:
-        'буфер обмена win+v история скриншоты картинки лимит записей память курсор центр clipboard png history memory limit anchor',
+        'буфер обмена win+v история скриншоты картинки лимит записей память курсор центр clipboard history memory limit anchor',
       render: () => {
         const clipCfg = normalizeClipboardSettings(config?.clipboard);
-        return (
-          <div className="set-group" key="system-clipboard">
-            <div>
-              <div className="set-group-title">Буфер обмена (Win+V)</div>
-              <div className="set-row-desc">
-                История текста и PNG-скриншотов, позиция окна и лимиты памяти.
-              </div>
-            </div>
+        const anchorOptions: SegmentedOption<ClipboardAnchorMode>[] =
+          CLIPBOARD_ANCHOR_OPTIONS.map((opt) => ({
+            value: opt.id,
+            label: opt.label,
+          }));
+        const entriesOptions: SegmentedOption<string>[] = CLIPBOARD_MAX_ENTRIES_PRESETS.map(
+          (n) => ({
+            value: String(n),
+            label: `${n}`,
+          }),
+        );
+        const memOptions: SegmentedOption<string>[] = CLIPBOARD_MAX_MEMORY_PRESETS.map((mb) => ({
+          value: String(mb),
+          label: `${mb} МБ`,
+        }));
 
-            <div className="set-toggle-list">
-              <div className="set-toggle-row">
-                <div>
-                  <div className="set-row-title">Сохранять скриншоты и картинки</div>
-                  <div className="set-row-desc">
-                    Сжатие в PNG в памяти, закреплённые снимки хранятся отдельно от config.json
+        return (
+          <section className="stv-section" key="overlays-clipboard">
+            <div className="stv-section-label">Буфер обмена (Win+V)</div>
+            <div className="stv-list">
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Сохранять скриншоты и картинки</div>
+                  <div className="stv-row-desc">
+                    Запоминать скопированные изображения вместе с текстовой историей
                   </div>
                 </div>
                 <button
@@ -1955,104 +2394,290 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                   <span className="glass-switch-thumb" />
                 </button>
               </div>
-            </div>
 
-            <div
-              className="studio-seg-2"
-              role="radiogroup"
-              aria-label="Позиция окна буфера обмена"
-            >
-              {CLIPBOARD_ANCHOR_OPTIONS.map((opt) => {
-                const active = clipCfg.anchorMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    disabled={busyKey === 'clipboard:anchorMode'}
-                    className={`set-seg-card ${active ? 'active' : ''}`}
-                    onClick={() =>
-                      void runAction('clipboard:anchorMode', () =>
-                        onSetClipboardSettings({ anchorMode: opt.id }),
-                      )
-                    }
-                  >
-                    <span className="set-seg-title">{opt.label}</span>
-                    <span className="set-seg-hint">{opt.hint}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div>
-              <div className="set-row-title" style={{ marginBottom: 6 }}>
-                Лимит записей истории
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Где открывать окно</div>
+                  <div className="stv-row-desc">Рядом с курсором или по центру экрана</div>
+                </div>
+                <SegmentedControl<ClipboardAnchorMode>
+                  options={anchorOptions}
+                  value={clipCfg.anchorMode}
+                  ariaLabel="Позиция окна буфера обмена"
+                  compact
+                  disabled={busyKey === 'clipboard:anchorMode'}
+                  onChange={(next) =>
+                    void runAction('clipboard:anchorMode', () =>
+                      onSetClipboardSettings({ anchorMode: next }),
+                    )
+                  }
+                />
               </div>
-              <div
-                className="studio-seg-4"
-                role="radiogroup"
-                aria-label="Максимальное число записей буфера обмена"
-              >
-                {CLIPBOARD_MAX_ENTRIES_PRESETS.map((limit) => {
-                  const active = clipCfg.maxEntries === limit;
-                  return (
-                    <button
-                      key={limit}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      disabled={busyKey === 'clipboard:maxEntries'}
-                      className={`set-seg-card ${active ? 'active' : ''}`}
-                      onClick={() =>
-                        void runAction('clipboard:maxEntries', () =>
-                          onSetClipboardSettings({ maxEntries: limit }),
-                        )
-                      }
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Глубина истории</div>
+                  <div className="stv-row-desc">Максимальное число хранимых записей</div>
+                </div>
+                <SegmentedControl<string>
+                  options={entriesOptions}
+                  value={String(clipCfg.maxEntries)}
+                  ariaLabel="Максимальное число записей буфера обмена"
+                  compact
+                  disabled={busyKey === 'clipboard:maxEntries'}
+                  onChange={(next) =>
+                    void runAction('clipboard:maxEntries', () =>
+                      onSetClipboardSettings({ maxEntries: Number(next) }),
+                    )
+                  }
+                />
+              </div>
+
+              <div className="stv-row">
+                <div className="stv-row-text">
+                  <div className="stv-row-title">Лимит памяти для снимков</div>
+                  <div className="stv-row-desc">Ограничение кэша изображений в ОЗУ</div>
+                </div>
+                <SegmentedControl<string>
+                  options={memOptions}
+                  value={String(clipCfg.maxMemoryMb)}
+                  ariaLabel="Лимит памяти буфера обмена"
+                  compact
+                  disabled={busyKey === 'clipboard:maxMemoryMb'}
+                  onChange={(next) =>
+                    void runAction('clipboard:maxMemoryMb', () =>
+                      onSetClipboardSettings({ maxMemoryMb: Number(next) }),
+                    )
+                  }
+                />
+              </div>
+            </div>
+          </section>
+        );
+      },
+    },
+    {
+      id: 'tool-screenshots',
+      section: 'screenshots',
+      keywords:
+        'скриншоты screenshotter снимок экрана горячая клавиша редактор галерея история папка сохранения перекрестие лупа загрузка ссылка litterbox tmpfiles',
+      render: () => (
+        <div className="stv-tools-host" key="tool-screenshots">
+          <ToolsSettingsPanel
+            config={config}
+            onConfigChange={onConfigChange}
+            lockedSubView="screenshots"
+            initialSubSection="screenshots"
+            initialSubSectionNonce={initialSectionNonce}
+          />
+        </div>
+      ),
+    },
+    {
+      id: 'tool-snap',
+      section: 'snap',
+      keywords:
+        'привязка окон window snap windropper магнит центр отступ размеры пресеты варианты исключения окна администратора',
+      render: () => (
+        <div className="stv-tools-host" key="tool-snap">
+          <ToolsSettingsPanel
+            config={config}
+            onConfigChange={onConfigChange}
+            lockedSubView="snap"
+            initialSubSection="snap"
+            initialSubSectionNonce={initialSectionNonce}
+          />
+        </div>
+      ),
+    },
+    {
+      id: 'system-updates',
+      section: 'system',
+      keywords:
+        'обновление версия скачать проверить актуальная релиз update version check download',
+      render: () => {
+        const isChecking = updateStatus === 'checking';
+        const isDownloading = updateStatus === 'downloading';
+        const isInstalling = updateStatus === 'installing';
+        const isUpdating = isChecking || isDownloading || isInstalling;
+        const pct = updateProgress?.percent ?? null;
+        const statusText = isInstalling
+          ? 'Устанавливаю обновление и перезапускаю…'
+          : isDownloading
+            ? `Загрузка v${updateInfo?.version ?? ''}${pct != null ? ` (${pct}%)` : '…'}`
+            : isChecking
+              ? 'Проверяю наличие обновлений…'
+              : updateStatus === 'available' && updateInfo?.version
+                ? `Доступна новая версия v${updateInfo.version}`
+                : updateStatus === 'up-to-date'
+                  ? 'Установлена последняя версия'
+                  : updateStatus === 'error'
+                    ? updateError || 'Не удалось проверить обновления'
+                    : 'Проверка новых версий PrismBar';
+
+        return (
+          <section className="stv-section" key="system-updates">
+            <div className="stv-section-label">Обновления</div>
+            <div className="stv-list">
+              <div className="stv-row is-stacked">
+                <div className="stv-row-head">
+                  <div className="stv-row-text">
+                    <div className="stv-row-title">
+                      PrismBar <span className="stv-mono">v{appVersion || '4.0.0'}</span>
+                    </div>
+                    <div
+                      className={`stv-row-desc${
+                        updateStatus === 'available'
+                          ? ' is-accent-text'
+                          : updateStatus === 'error'
+                            ? ' is-danger-text'
+                            : ''
+                      }`}
                     >
-                      <span className="set-seg-title">{limit}</span>
-                      <span className="set-seg-hint">записей</span>
+                      {statusText}
+                    </div>
+                  </div>
+                  <div className="stv-row-controls">
+                    <button
+                      type="button"
+                      className="stv-btn"
+                      disabled={isUpdating || !onCheckForUpdates}
+                      onClick={() => {
+                        if (onCheckForUpdates) {
+                          void runAction('updates:check', onCheckForUpdates);
+                        }
+                      }}
+                    >
+                      <RefreshIcon className="ic12" />
+                      <span>{isChecking ? 'Проверка…' : 'Проверить'}</span>
                     </button>
-                  );
-                })}
+                    {updateInfo?.available && updateInfo.version && onInstallUpdate && (
+                      <button
+                        type="button"
+                        className="stv-btn is-accent"
+                        disabled={isUpdating}
+                        onClick={() => {
+                          void runAction('updates:install', onInstallUpdate);
+                        }}
+                      >
+                        {isInstalling
+                          ? 'Установка…'
+                          : isDownloading
+                            ? 'Загрузка…'
+                            : 'Обновить'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {(isDownloading || isInstalling) && (
+                  <div className="stv-progress-wrap">
+                    <div className="stv-progress-bar">
+                      <div
+                        className={`stv-progress-fill${pct == null && !isInstalling ? ' is-indeterminate' : ''}`}
+                        style={
+                          pct != null || isInstalling
+                            ? ({
+                                '--pct': (isInstalling ? 100 : pct ?? 0) / 100,
+                              } as React.CSSProperties)
+                            : undefined
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
-
-            <div>
-              <div className="set-row-title" style={{ marginBottom: 6 }}>
-                Лимит памяти для скриншотов
+          </section>
+        );
+      },
+    },
+    {
+      id: 'system-profile',
+      section: 'system',
+      keywords:
+        'автозапуск windows резервная копия профиля экспорт импорт конфигурация autostart export import backup config',
+      render: () => (
+        <section className="stv-section" key="system-profile">
+          <div className="stv-section-label">Запуск и резервная копия</div>
+          <div className="stv-list">
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">
+                  {isMac ? 'Автозапуск PrismBar' : 'Автозапуск с Windows'}
+                </div>
+                <div className="stv-row-desc">
+                  Запускать PrismBar автоматически при входе в систему
+                </div>
               </div>
-              <div
-                className="studio-seg-4"
-                role="radiogroup"
-                aria-label="Лимит памяти буфера обмена"
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autostart}
+                aria-label={isMac ? 'Автозапуск PrismBar' : 'Автозапуск с Windows'}
+                disabled={busyKey === 'autostart'}
+                className={`glass-switch ${autostart ? 'on' : ''}`}
+                onClick={() => void runAction('autostart', () => onSetAutostart(!autostart))}
               >
-                {CLIPBOARD_MAX_MEMORY_PRESETS.map((mb) => {
-                  const active = clipCfg.maxMemoryMb === mb;
-                  return (
-                    <button
-                      key={mb}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      disabled={busyKey === 'clipboard:maxMemoryMb'}
-                      className={`set-seg-card ${active ? 'active' : ''}`}
-                      onClick={() =>
-                        void runAction('clipboard:maxMemoryMb', () =>
-                          onSetClipboardSettings({ maxMemoryMb: mb }),
-                        )
-                      }
-                    >
-                      <span className="set-seg-title">{mb} МБ</span>
-                      <span className="set-seg-hint">RAM</span>
-                    </button>
-                  );
-                })}
+                <span className="glass-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="stv-row">
+              <div className="stv-row-text">
+                <div className="stv-row-title">Резервная копия настроек</div>
+                <div className="stv-row-desc">
+                  Сохранить в файл или восстановить пространства, плитки и параметры
+                </div>
+              </div>
+              <div className="stv-row-controls">
+                <button
+                  type="button"
+                  className="stv-btn"
+                  disabled={busyKey === 'exportConfig'}
+                  onClick={() => void runAction('exportConfig', onExportConfig)}
+                >
+                  <DownloadIcon className="ic12" />
+                  <span>Экспорт</span>
+                </button>
+                <button
+                  type="button"
+                  className="stv-btn"
+                  disabled={busyKey === 'importConfig'}
+                  onClick={() => void runAction('importConfig', onImportConfig)}
+                >
+                  <UploadIcon className="ic12" />
+                  <span>Импорт</span>
+                </button>
               </div>
             </div>
           </div>
-        );
-      },
+        </section>
+      ),
+    },
+    {
+      id: 'system-shortcuts-ref',
+      section: 'system',
+      keywords:
+        'горячие клавиши сочетания справка win cmd ctrl tab shift esc home hotkeys shortcuts',
+      render: () => (
+        <section className="stv-section" key="system-shortcuts-ref">
+          <div className="stv-section-label">Справка сочетаний</div>
+          <div className="stv-list">
+            {(isMac ? MAC_HOTKEY_ROWS : HOTKEY_ROWS).map((row) => (
+              <div key={row.label} className="stv-row is-compact">
+                <span className="stv-row-desc is-bright">{row.label}</span>
+                <span className="stv-kbd-group">
+                  {row.keys.map((k) => (
+                    <span key={k} className="stv-kbd">
+                      {k}
+                    </span>
+                  ))}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      ),
     },
     {
       id: 'system-recovery',
@@ -2061,43 +2686,51 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
         ? 'выход закрыть завершить приложение quit exit'
         : 'восстановление вернуть штатную панель windows закрыть выход recovery exit',
       render: () => (
-        <div className="set-recovery-row" key="system-recovery">
-          {isMac ? (
-            <>
-              <div className="set-recovery-meta">
-                <CloseWindowIcon className="ic14" />
-                <div>
-                  <div className="set-row-title">Выход из приложения</div>
-                  <div className="set-row-desc">Полностью завершить фоновую работу PrismBar</div>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="set-recovery-btn danger"
-                onClick={() => (onQuitApp ? onQuitApp() : void quitApp())}
-              >
-                Выйти из PrismBar
-              </button>
-            </>
-          ) : (
-            <>
-              <div className="set-recovery-meta">
-                <RestoreWindowsIcon className="ic14" />
-                <div>
-                  <div className="set-row-title">Восстановление</div>
-                  <div className="set-row-desc">Вернуть штатную панель Windows и закрыть PrismBar</div>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="set-recovery-btn"
-                onClick={onRestoreWindowsAndExit}
-              >
-                Вернуть Windows
-              </button>
-            </>
-          )}
-        </div>
+        <section className="stv-section" key="system-recovery">
+          <div className="stv-list is-danger-subtle">
+            <div className="stv-row">
+              {isMac ? (
+                <>
+                  <div className="stv-recovery-lead">
+                    <CloseWindowIcon className="ic14" />
+                    <div className="stv-row-text">
+                      <div className="stv-row-title">Выход из приложения</div>
+                      <div className="stv-row-desc">
+                        Полностью завершить фоновую работу PrismBar
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="stv-btn is-danger"
+                    onClick={() => (onQuitApp ? onQuitApp() : void quitApp())}
+                  >
+                    Выйти из PrismBar
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="stv-recovery-lead">
+                    <RestoreWindowsIcon className="ic14" />
+                    <div className="stv-row-text">
+                      <div className="stv-row-title">Восстановление панели Windows</div>
+                      <div className="stv-row-desc">
+                        Вернуть стандартную панель задач Windows и закрыть PrismBar
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="stv-btn is-danger"
+                    onClick={onRestoreWindowsAndExit}
+                  >
+                    Вернуть Windows
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </section>
       ),
     },
   ];
@@ -2105,12 +2738,11 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   const availableBlocks = isMac
     ? studioBlocks.filter(
         (block) =>
-          block.section !== 'bar' &&
-          block.id !== 'devices-tray' &&
-          block.id !== 'system-hotkeys' &&
-          block.id !== 'system-alttab' &&
-          block.id !== 'system-osd' &&
-          block.id !== 'system-clipboard',
+          block.id !== 'bar-taskbar' &&
+          block.id !== 'apps-task-manager' &&
+          block.section !== 'overlays' &&
+          block.section !== 'snap' &&
+          block.section !== 'screenshots',
       )
     : studioBlocks.filter((block) => block.id !== 'mac-command-key');
 
@@ -2120,176 +2752,204 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
     ? availableBlocks.filter((block) => matchesSearchKeywords(block.keywords, trimmedSearch))
     : availableBlocks.filter((block) => block.section === activeTab);
 
-  const matchCountsBySection = new Map<SettingsTabId, number>();
-  if (isSearching) {
-    for (const block of matchedBlocks) {
-      matchCountsBySection.set(
-        block.section,
-        (matchCountsBySection.get(block.section) ?? 0) + 1,
-      );
-    }
-  }
-
   const activeMeta = tabsList.find((t) => t.id === activeTab) ?? tabsList[0];
   const isStyleStudioActive = !isSearching && activeTab === 'appearance';
+  const helperConnected = Boolean(helperStatus?.connected && !helperStatus.versionMismatch);
 
-  if (!mounted) return null;
+  if (!isWindowMode && !mounted) return null;
 
-  return (
-    <div className="settings-backdrop" data-phase={phase} onClick={onClose}>
-      <div
-        className={`settings-modal studio-modal${isStyleStudioActive ? ' is-style-studio' : ''}`}
-        data-phase={phase}
-        role="dialog"
-        aria-label="Настройки PrismBar"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Sticky Left Navigation Sidebar */}
-        <aside className="set-sidebar" aria-label="Разделы настроек">
-          <div className="set-brand">
-            <div className="set-brand-title">Настройки</div>
-            <div className="set-brand-sub">PrismBar</div>
-          </div>
+  const searchField = (
+    <div className="stv-search-wrap" data-no-drag="true">
+      <SearchIcon className="ic12" />
+      <input
+        ref={searchInputRef}
+        type="text"
+        className="stv-search-input"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && searchQuery) {
+            e.preventDefault();
+            e.stopPropagation();
+            setSearchQuery('');
+          }
+        }}
+        placeholder="Поиск настроек…"
+        aria-label="Поиск настроек"
+      />
+      {searchQuery ? (
+        <button
+          type="button"
+          className="stv-search-clear"
+          aria-label="Очистить поиск"
+          onClick={() => setSearchQuery('')}
+        >
+          <XIcon10 />
+        </button>
+      ) : (
+        <span className="stv-search-kbd" aria-hidden="true">
+          {isMac ? '⌘F' : 'Ctrl+F'}
+        </span>
+      )}
+    </div>
+  );
 
-          <div className="studio-search-wrap">
-            <SearchIcon className="ic14" />
-            <input
-              type="text"
-              className="studio-search-input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape' && searchQuery) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setSearchQuery('');
-                }
-              }}
-              placeholder="Поиск настроек…"
-              aria-label="Поиск настроек"
-            />
-            {searchQuery && (
+  const content = (
+    <div
+      className={`settings-modal studio-modal${isWindowMode ? ' is-window-mode' : ''}${
+        isStyleStudioActive ? ' is-style-studio' : ''
+      }`}
+      data-phase={isWindowMode ? 'open' : phase}
+      role={isWindowMode ? 'region' : 'dialog'}
+      aria-label="Настройки PrismBar"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {/* Single Integrated 46px Top Chrome (ZERO double header) */}
+      <header className="stv-chrome">
+        <div
+          className="stv-chrome-left"
+          onMouseDown={windowChrome?.onDragMouseDown}
+          onDoubleClick={windowChrome?.onDoubleClickMaximize}
+        >
+          <span className="stv-brand-mark" aria-hidden="true">
+            <SettingsGearIcon className="ic14" />
+          </span>
+          <span className="stv-brand-title">Настройки</span>
+        </div>
+
+        <div
+          className="stv-chrome-right"
+          onMouseDown={windowChrome?.onDragMouseDown}
+          onDoubleClick={windowChrome?.onDoubleClickMaximize}
+        >
+          <h1 className="stv-chrome-section">
+            {isSearching ? `Поиск: «${trimmedSearch}»` : activeMeta?.title ?? 'Настройки'}
+          </h1>
+
+          <div className="stv-chrome-tools" data-no-drag="true">
+            {searchField}
+            {windowChrome ? (
+              <div className="shell-host-actions">{windowChrome.windowControls}</div>
+            ) : (
               <button
                 type="button"
-                className="studio-search-clear"
-                aria-label="Очистить поиск"
-                onClick={() => setSearchQuery('')}
+                className="shell-win-btn is-close"
+                aria-label="Закрыть настройки"
+                onClick={onClose}
               >
-                <XIcon10 />
+                <CloseWindowIcon className="ic12" />
               </button>
             )}
           </div>
+        </div>
+      </header>
 
-          <nav className="set-nav" role="tablist" aria-orientation="vertical">
-            {tabsList.map((tab) => {
+      {/* Main Split Workspace: Fixed 224px Rail + Scrollable Content Canvas */}
+      <div className="stv-body">
+        <aside className="stv-rail" aria-label="Разделы настроек">
+          <nav className="stv-nav" role="tablist" aria-orientation="vertical">
+            {tabsList.map((tab, idx) => {
               const isActive = !isSearching && tab.id === activeTab;
-              const hitCount = matchCountsBySection.get(tab.id) ?? 0;
+              const prevTab = idx > 0 ? tabsList[idx - 1] : null;
+              const showClusterHead = prevTab === null || prevTab.cluster !== tab.cluster;
+
               return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  title={tab.tooltip ?? tab.title}
-                  className={`set-nav-item ${isActive ? 'active' : ''}`}
-                  onClick={() => {
-                    setSearchQuery('');
-                    setActiveTab(tab.id);
-                  }}
-                >
-                  <span className="set-nav-ic">{tab.icon}</span>
-                  <span className="set-nav-lbl">{tab.label}</span>
-                  {isSearching && hitCount > 0 && (
-                    <span className="studio-nav-count">{hitCount}</span>
+                <React.Fragment key={tab.id}>
+                  {showClusterHead && (
+                    <div
+                      className={`stv-nav-cluster${idx === 0 ? ' is-first' : ''}`}
+                      aria-hidden="true"
+                    >
+                      {CLUSTER_LABELS[tab.cluster]}
+                    </div>
                   )}
-                </button>
+                  <button
+                    type="button"
+                    id={`stv-tab-${tab.id}`}
+                    role="tab"
+                    aria-selected={isActive}
+                    title={tab.tooltip ?? tab.title}
+                    className={`stv-nav-item${isActive ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setActiveTab(tab.id);
+                    }}
+                  >
+                    <span className="stv-nav-ic">{tab.icon}</span>
+                    <span className="stv-nav-lbl">{tab.label}</span>
+                  </button>
+                </React.Fragment>
               );
             })}
           </nav>
 
-          <div className="studio-sidebar-foot">
-            <span>{activeBaseLabel}</span>
-            <span>{activeGlassLabel}</span>
+          {/* Quiet typographic status footer (NO bordered box) */}
+          <div className="stv-rail-foot">
+            {!isMac ? (
+              <span className="stv-helper-line">
+                <span
+                  className={`stv-helper-dot${helperConnected ? ' is-on' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{helperConnected ? 'Помощник активен' : 'Без помощника'}</span>
+              </span>
+            ) : (
+              <span className="stv-helper-line">macOS</span>
+            )}
+            <span className="stv-foot-ver stv-mono">v{appVersion || '4.0.0'}</span>
           </div>
         </aside>
 
-        {/* Right Studio Content Pane */}
-        <section
-          className="set-pane"
+        <div
+          className="stv-canvas"
           role="tabpanel"
-          aria-label={isSearching ? 'Результаты поиска' : activeMeta.title}
+          aria-labelledby={isSearching ? undefined : `stv-tab-${activeTab}`}
         >
           {isStyleStudioActive ? (
             <StyleStudio
+              themeProfile={effectiveTheme}
               mode="embedded"
               platform={effectivePlatform}
-              themeProfile={effectiveTheme}
               onThemeProfileChange={onThemeProfileChange}
-              onClose={onClose}
             />
           ) : (
-            <>
-              <header className="set-pane-head">
-                <div>
-                  <h2 className="set-pane-title">
-                    {isSearching ? 'Результаты поиска' : activeMeta.title}
-                  </h2>
-                  <p className="set-pane-sub">
-                    {isSearching
-                      ? `Найдено разделов: ${matchedBlocks.length}`
-                      : activeMeta.subtitle}
-                  </p>
-                </div>
-                <div className="studio-head-actions">
-                  {isSearching && (
+            <div className="stv-scroll" ref={paneBodyRef}>
+              <div className="stv-column" key={isSearching ? 'search' : activeTab}>
+                {settingsError && (
+                  <div className="stv-error-banner" role="alert">
+                    {settingsError}
+                  </div>
+                )}
+
+                {matchedBlocks.length === 0 ? (
+                  <div className="stv-empty">
+                    <div>По запросу «{trimmedSearch}» ничего не найдено</div>
                     <button
                       type="button"
-                      className="pin-any-btn"
+                      className="stv-btn"
                       onClick={() => setSearchQuery('')}
                     >
                       Сбросить поиск
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="hdr-btn"
-                    aria-label="Закрыть настройки"
-                    onClick={onClose}
-                  >
-                    <CloseWindowIcon className="ic14" />
-                  </button>
-                </div>
-              </header>
-
-              {settingsError && (
-                <div className="set-error-banner" role="alert">
-                  {settingsError}
-                </div>
-              )}
-
-              <div className="set-pane-body" key={isSearching ? 'search' : activeTab}>
-                {isSearching && matchedBlocks.length === 0 ? (
-                  <div className="studio-search-empty">
-                    <div>По запросу «{trimmedSearch}» настройки не найдены</div>
-                    <button
-                      type="button"
-                      className="pin-any-btn"
-                      onClick={() => setSearchQuery('')}
-                    >
-                      Показать все настройки
-                    </button>
                   </div>
                 ) : (
                   matchedBlocks.map((block) => {
-                    if (!isSearching) {
-                      return block.render();
-                    }
-                    const tabMeta = tabsList.find((t) => t.id === block.section);
+                    const secMeta = tabsList.find((t) => t.id === block.section);
                     return (
-                      <div key={block.id} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                        {tabMeta && (
-                          <div>
-                            <span className="studio-search-section-badge">{tabMeta.label}</span>
+                      <div key={block.id} className="stv-block-wrap">
+                        {isSearching && secMeta && (
+                          <div className="stv-search-meta">
+                            <span className="stv-search-tag">{secMeta.label}</span>
+                            <button
+                              type="button"
+                              className="stv-link-btn"
+                              onClick={() => {
+                                setSearchQuery('');
+                                setActiveTab(block.section);
+                              }}
+                            >
+                              Перейти в раздел
+                            </button>
                           </div>
                         )}
                         {block.render()}
@@ -2298,10 +2958,25 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                   })
                 )}
               </div>
-            </>
+            </div>
           )}
-        </section>
+        </div>
       </div>
+    </div>
+  );
+
+  if (isWindowMode) {
+    return content;
+  }
+
+  return (
+    <div
+      className="settings-backdrop"
+      data-phase={phase}
+      onClick={onClose}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      {content}
     </div>
   );
 };

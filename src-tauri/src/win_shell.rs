@@ -15,10 +15,12 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
-    DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetWindowAttribute,
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DWM_BB_ENABLE, DWM_BLURBEHIND,
 };
+use windows::Win32::UI::Controls::MARGINS;
 #[cfg(test)]
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_NCRENDERING_ENABLED};
 use windows::Win32::Graphics::Gdi::{
@@ -1651,6 +1653,38 @@ pub fn restore_zoomed_window(hwnd_raw: isize) {
     }
 }
 
+/// Clears minimized (`WS_MINIMIZE` / `IsIconic`) state silently while hidden so subsequent
+/// `set_window_bounds_atomic` positions & sizes the real restored client area without showing a
+/// stale frame or leaving the window parked at `(-32000, -32000)`.
+pub fn clear_iconic_while_hidden(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool() {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            if IsIconic(hwnd).as_bool() {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let next_style =
+                    style & !(windows::Win32::UI::WindowsAndMessaging::WS_MINIMIZE.0 as isize);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DesktopRoundedRegionState {
     last_w: i32,
@@ -1859,15 +1893,20 @@ pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top:
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut _);
 
-        let strip_style = (WS_POPUP.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize;
+        // Strip `WS_CLIPCHILDREN` on owner-hosted desktop windows: WebView2's `WRY_WEBVIEW` child
+        // lacks `WS_EX_NOREDIRECTIONBITMAP` and fills 100% of the client area, so `WS_CLIPCHILDREN`
+        // clips away 100% of an owner-hosted `DesktopWindowTarget(owner, false)` `HostBackdropBrush`
+        // visual. WebView2 renders via D3D DComp (`WS_EX_NOREDIRECTIONBITMAP`) above our visual, and
+        // `WM_ERASEBKGND -> 1` keeps the parent GDI surface untouched.
+        let strip_style =
+            (WS_POPUP.0 | WS_BORDER.0 | WS_DLGFRAME.0 | WS_CLIPCHILDREN.0) as isize;
         let add_style = (WS_OVERLAPPED.0
             | WS_CAPTION.0
             | WS_THICKFRAME.0
             | WS_SYSMENU.0
             | WS_MINIMIZEBOX.0
             | WS_MAXIMIZEBOX.0
-            | WS_CLIPSIBLINGS.0
-            | WS_CLIPCHILDREN.0) as isize;
+            | WS_CLIPSIBLINGS.0) as isize;
         let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         style = (style & !strip_style) | add_style;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style);
@@ -1922,6 +1961,25 @@ pub fn style_desktop_window(hwnd_raw: isize, label: &'static str, always_on_top:
             &pref as *const _ as *const _,
             std::mem::size_of_val(&pref) as u32,
         );
+
+        // Replace `tao`'s legacy Vista `DwmEnableBlurBehindWindow(CreateRectRgn(0,0,-1,-1))`
+        // (which suppresses Win11 `HostBackdropBrush` on owner-hosted DComp targets) with a
+        // full-sheet `DwmExtendFrameIntoClientArea(-1)` so owner-hosted Gaussian blur composites
+        // cleanly behind WebView2 with 0-frame atomic DWM drag.
+        let disable_legacy_bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            fEnable: BOOL(0),
+            hRgnBlur: HRGN::default(),
+            fTransitionOnMaximized: BOOL(0),
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &disable_legacy_bb);
+        let sheet_margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &sheet_margins);
 
         let z_insert = if always_on_top {
             HWND_TOPMOST
@@ -2126,6 +2184,16 @@ pub fn style_osd_window(hwnd_raw: isize) {
 /// Registers a desktop window HWND (`explorer` / `task_manager`) with the borderless subclass so
 /// `WM_WINDOWPOSCHANGED` keeps its DComp underlay synchronized 1:1 during `startDragging` / custom
 /// resize and `WM_EXITSIZEMOVE` persists final monitor bounds (`AD-9` §3, §5).
+pub fn is_desktop_window_styled(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    desktop_subclass_labels()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&hwnd_raw)
+}
+
 pub fn install_desktop_window_subclass(hwnd_raw: isize, label: &'static str) {
     if hwnd_raw == 0 {
         return;
@@ -2282,6 +2350,54 @@ pub fn force_focus_window_verified(hwnd_raw: isize) -> bool {
 
 pub fn force_focus_window(hwnd_raw: isize) {
     let _ = force_focus_window_verified(hwnd_raw);
+}
+
+/// Grants foreground activation cleanly to a system-tray icon owner HWND WITHOUT ever calling
+/// `ShowWindow(SW_SHOW)` / `SW_RESTORE` / `BringWindowToTop` (tray owner windows are frequently
+/// hidden message-only/service HWNDs or minimized main windows — restoring/showing them breaks
+/// 1st-click native context menus).
+pub fn grant_tray_foreground_no_show(hwnd_raw: isize, target_pid: u32) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+        if cls_len > 0
+            && String::from_utf16_lossy(&cls_buf[..cls_len as usize]).starts_with("H.NotifyIcon_")
+        {
+            return true;
+        }
+        if SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null()
+            && IsWindow(fg).as_bool()
+            && !IsHungAppWindow(fg).as_bool()
+        {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool() {
+            let ok = SetForegroundWindow(hwnd).as_bool();
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            if ok || GetForegroundWindow() == hwnd {
+                return true;
+            }
+        }
+        GetForegroundWindow() == hwnd
+    }
 }
 
 /// Atomically applies physical pixel position, size, and optional topmost Z-order in a single
@@ -2835,8 +2951,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 crate::backdrop::set_visible(label, false);
             } else {
                 let wp = &*(lparam.0 as *const WINDOWPOS);
+                let size_changed = (wp.flags.0 & SWP_NOSIZE.0) == 0;
                 let moved_or_sized =
                     (wp.flags.0 & (SWP_NOMOVE.0 | SWP_NOSIZE.0)) != (SWP_NOMOVE.0 | SWP_NOSIZE.0);
+                let owner_hosted = crate::backdrop::is_owner_hosted_backdrop_label(label);
                 if moved_or_sized && wp.cx > 0 && wp.cy > 0 {
                     let zoomed = IsZoomed(hwnd).as_bool();
                     let prev_zoomed = desktop_zoomed_state()
@@ -2863,10 +2981,14 @@ unsafe extern "system" fn overlay_wnd_proc(
                         crate::backdrop::update_surface_radius(label, 0.0);
                         set_desktop_window_corner_preference(hwnd_raw, false);
                         apply_desktop_rounded_region_dims(hwnd, hwnd_raw, wp.cx, wp.cy, 0.0);
-                    } else if (wp.flags.0 & SWP_NOSIZE.0) == 0 || prev_zoomed || prev_iconic {
+                    } else if size_changed || prev_zoomed || prev_iconic {
                         refresh_desktop_window_rounded_region(hwnd, hwnd_raw, wp.cx, wp.cy);
                     }
-                    crate::backdrop::sync_bounds(label, hwnd_raw, rect);
+                    // Owner-hosted desktop windows move their DComp target atomically in DWM with
+                    // 0-frame lag; skip per-move IPC unless size/zoom/restore actually changed.
+                    if !owner_hosted || size_changed || prev_zoomed != zoomed || prev_iconic {
+                        crate::backdrop::sync_bounds(label, hwnd_raw, rect);
+                    }
                     if prev_zoomed != zoomed {
                         let cb = desktop_zoom_change_cb()
                             .lock()
@@ -2882,8 +3004,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                         crate::backdrop::sync_bounds(label, hwnd_raw, rect);
                     }
                     crate::backdrop::set_visible(label, true);
-                    crate::backdrop::sync_z_order(label, hwnd_raw);
-                } else if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
+                    if !owner_hosted {
+                        crate::backdrop::sync_z_order(label, hwnd_raw);
+                    }
+                } else if !owner_hosted && (wp.flags.0 & SWP_NOZORDER.0) == 0 {
                     crate::backdrop::sync_z_order(label, hwnd_raw);
                 }
                 if (wp.flags.0 & SWP_NOSIZE.0) == 0
@@ -2947,6 +3071,27 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 
     res
+}
+
+pub fn set_window_topmost_noactivate(hwnd_raw: isize, topmost: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
 }
 
 pub fn set_window_visible(hwnd_raw: isize, visible: bool, no_activate: bool) {
@@ -4000,6 +4145,7 @@ pub fn is_native_explorer_hwnd_allowed(hwnd_raw: isize) -> bool {
 #[derive(Debug, Clone)]
 struct RecentFastSelectEntry {
     dir_key: String,
+    target_path: Option<String>,
     explorer_hwnd: isize,
     saved_aot: bool,
     recorded_at_ms: u64,
@@ -4024,20 +4170,35 @@ fn normalize_fast_select_dir_key(path: &str) -> String {
     norm.trim_end_matches('\\').to_ascii_lowercase()
 }
 
-/// Records an already-surfaced Obsidian Explorer fast-select handoff (from a child `explorer.exe
-/// /select,"<file>"` launcher) so the trailing veiled `CabinetWClass` window ~700ms later closes
-/// silently without opening a duplicate tab or reloading the directory.
-pub fn record_recent_fast_select(dir_path: &str, explorer_hwnd: isize, saved_aot: bool) {
+/// Records an Obsidian Explorer fast-select handoff (from a child `explorer.exe /select,"<file>"`
+/// launcher). May be called with `explorer_hwnd = 0` BEFORE dispatching to the UI thread (`2e09dac1`)
+/// so a racing `NativeExplorerOpened` waits for the real HWND instead of emitting a wiping
+/// `select_file: None` handoff, and then updated with the surfaced `(explorer_hwnd, saved_aot)`.
+pub fn record_recent_fast_select_with_target(
+    dir_path: &str,
+    target_path: Option<&str>,
+    explorer_hwnd: isize,
+    saved_aot: bool,
+) {
     let dir_key = normalize_fast_select_dir_key(dir_path);
     if dir_key.is_empty() {
         return;
     }
+    let clean_target = target_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
     let now = now_unix_epoch_ms();
     if let Ok(mut guard) = recent_fast_select_store().lock() {
         guard.retain(|e| now.saturating_sub(e.recorded_at_ms) < 6_000);
         if let Some(existing) = guard.iter_mut().rev().find(|e| e.dir_key == dir_key) {
-            existing.explorer_hwnd = explorer_hwnd;
-            existing.saved_aot = saved_aot;
+            if explorer_hwnd != 0 || existing.explorer_hwnd == 0 {
+                existing.explorer_hwnd = explorer_hwnd;
+                existing.saved_aot = saved_aot;
+            }
+            if clean_target.is_some() {
+                existing.target_path = clean_target;
+            }
             existing.recorded_at_ms = now;
             return;
         }
@@ -4046,11 +4207,79 @@ pub fn record_recent_fast_select(dir_path: &str, explorer_hwnd: isize, saved_aot
         }
         guard.push(RecentFastSelectEntry {
             dir_key,
+            target_path: clean_target,
             explorer_hwnd,
             saved_aot,
             recorded_at_ms: now,
         });
     }
+}
+
+/// Convenience wrapper preserving the original 3-argument signature.
+pub fn record_recent_fast_select(dir_path: &str, explorer_hwnd: isize, saved_aot: bool) {
+    record_recent_fast_select_with_target(dir_path, None, explorer_hwnd, saved_aot);
+}
+
+/// Clears an in-flight pending fast-select marker (`explorer_hwnd == 0`) if UI dispatch failed so
+/// `NativeExplorerOpened` can still perform fallback handoff cleanly.
+pub fn clear_pending_fast_select(dir_path: &str) {
+    let dir_key = normalize_fast_select_dir_key(dir_path);
+    if dir_key.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = recent_fast_select_store().lock() {
+        guard.retain(|e| !(e.dir_key == dir_key && e.explorer_hwnd == 0));
+    }
+}
+
+/// Returns `true` if a recent (< 6s) fast-select handoff (pending or completed) exists for `dir_path`.
+pub fn has_recent_fast_select_for_dir(dir_path: &str) -> bool {
+    let dir_key = normalize_fast_select_dir_key(dir_path);
+    if dir_key.is_empty() {
+        return false;
+    }
+    let now = now_unix_epoch_ms();
+    let Ok(mut guard) = recent_fast_select_store().lock() else {
+        return false;
+    };
+    guard.retain(|e| now.saturating_sub(e.recorded_at_ms) < 6_000);
+    guard.iter().any(|e| e.dir_key == dir_key)
+}
+
+const RECENT_FAST_SELECT_TARGET_FALLBACK_TTL_MS: u64 = 3_000;
+
+/// Consumes the target path recorded for a recent (< 3s) fast-select in `dir_path`, if present.
+/// Consuming once prevents a later unrelated native Explorer window on the same folder from
+/// inheriting a stale selection (`LOW-6`).
+pub fn take_recent_fast_select_target_for_dir(dir_path: &str) -> Option<String> {
+    let dir_key = normalize_fast_select_dir_key(dir_path);
+    if dir_key.is_empty() {
+        return None;
+    }
+    let now = now_unix_epoch_ms();
+    let mut guard = recent_fast_select_store().lock().ok()?;
+    guard.retain(|e| now.saturating_sub(e.recorded_at_ms) < 6_000);
+    guard
+        .iter_mut()
+        .rev()
+        .find(|e| {
+            e.dir_key == dir_key
+                && now.saturating_sub(e.recorded_at_ms) < RECENT_FAST_SELECT_TARGET_FALLBACK_TTL_MS
+                && e.target_path.is_some()
+        })
+        .and_then(|e| e.target_path.take())
+}
+
+/// Returns `true` if ANY fast-select launch was recorded within `within_ms`.
+pub fn has_any_recent_fast_select(within_ms: u64) -> bool {
+    let now = now_unix_epoch_ms();
+    let Ok(mut guard) = recent_fast_select_store().lock() else {
+        return false;
+    };
+    guard.retain(|e| now.saturating_sub(e.recorded_at_ms) < 6_000);
+    guard
+        .iter()
+        .any(|e| now.saturating_sub(e.recorded_at_ms) <= within_ms)
 }
 
 /// Consumes a matching recent fast-select entry for `dir_path` (TTL 6s), returning the already
@@ -4069,6 +4298,41 @@ pub fn consume_recent_fast_select(dir_path: &str) -> Option<(isize, bool)> {
         .rposition(|e| e.dir_key == dir_key && e.explorer_hwnd != 0)?;
     let entry = guard.remove(idx);
     Some((entry.explorer_hwnd, entry.saved_aot))
+}
+
+/// Like [`consume_recent_fast_select`], but if an in-flight fast-select for `dir_path` was already
+/// pre-recorded (`explorer_hwnd == 0`), waits in short 20ms steps up to `max_wait_ms` for its UI
+/// dispatch to populate the surfaced HWND so `NativeExplorerOpened` never beats fast-select (`2e09dac1`).
+pub fn consume_recent_fast_select_wait(dir_path: &str, max_wait_ms: u64) -> Option<(isize, bool)> {
+    let dir_key = normalize_fast_select_dir_key(dir_path);
+    if dir_key.is_empty() {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_millis(max_wait_ms);
+    loop {
+        let now = now_unix_epoch_ms();
+        let has_pending = {
+            let mut guard = recent_fast_select_store().lock().ok()?;
+            guard.retain(|e| now.saturating_sub(e.recorded_at_ms) < 6_000);
+            if let Some(idx) = guard
+                .iter()
+                .rposition(|e| e.dir_key == dir_key && e.explorer_hwnd != 0)
+            {
+                let entry = guard.remove(idx);
+                return Some((entry.explorer_hwnd, entry.saved_aot));
+            }
+            guard.iter().any(|e| {
+                e.dir_key == dir_key
+                    && e.explorer_hwnd == 0
+                    && now.saturating_sub(e.recorded_at_ms) < 2_500
+            })
+        };
+        if !has_pending || started.elapsed() >= max_wait {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Pure parser for Windows `explorer.exe /select,"<target>"` command lines.
@@ -4594,6 +4858,28 @@ unsafe fn is_hwnd_cabinet_explorer(hwnd: HWND) -> bool {
     cls == "CabinetWClass"
 }
 
+/// Pure settle-pass planner for `inspect_native_explorer_hwnd` (`2e09dac1`):
+/// - Returns `0` immediately when `SelectedItems` is already populated or fast-select already
+///   captured this exact directory (0ms extra overhead on fast paths!).
+/// - Otherwise polls up to `12 × 25ms = 300ms` when `LocationURL` just resolved early or a recent
+///   `/select` launch occurred (or `8 × 25ms = 200ms` on late resolution) so Win11 XAML Explorer
+///   has time to commit `SelectedItems` before closing the native window.
+pub fn compute_selected_items_settle_passes(
+    delay_ms: u64,
+    has_selection: bool,
+    recent_select_launch: bool,
+    fast_select_already_captured_dir: bool,
+) -> usize {
+    if has_selection || fast_select_already_captured_dir {
+        return 0;
+    }
+    if recent_select_launch || delay_ms <= 150 {
+        12
+    } else {
+        8
+    }
+}
+
 /// Inspects a newly opened native Windows Explorer (`CabinetWClass`) window via STA COM
 /// `IShellWindows` (`AD-2`: zero DLL injection, zero `ReadProcessMemory` on `explorer.exe`),
 /// extracts its folder path and any genuinely selected file (`SelectedItems` only — never
@@ -4662,11 +4948,18 @@ pub fn inspect_native_explorer_hwnd(hwnd_raw: isize) -> Option<NativeExplorerInt
                     return None;
                 }
                 NativeExplorerLocationClass::FsFolder(ref fs_path) => {
-                    // Brief settlement read(s) when `/select` / `SHOpenFolderAndSelectItems` has
-                    // navigated to the parent folder and is still committing `SelectedItems`.
-                    let settle_passes = if delay <= 100 { 2 } else { 1 };
+                    // Extended settlement read(s) (~300ms max in 25ms steps) when `/select` or
+                    // `SHOpenFolderAndSelectItems` navigated to the parent folder and Win11 XAML
+                    // Explorer is still committing `SelectedItems`. Returns immediately (0ms extra)
+                    // as soon as `SelectedItems` is non-empty or fast-select already captured it!
+                    let settle_passes = compute_selected_items_settle_passes(
+                        delay,
+                        select_file.is_some(),
+                        has_any_recent_fast_select(2_500),
+                        has_recent_fast_select_for_dir(fs_path),
+                    );
                     for _ in 0..settle_passes {
-                        if select_file.is_some() {
+                        if select_file.is_some() || has_recent_fast_select_for_dir(fs_path) {
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -4678,6 +4971,9 @@ pub fn inspect_native_explorer_hwnd(hwnd_raw: isize) -> Option<NativeExplorerInt
                             return None;
                         }
                         select_file = read_selected_item_path(browser);
+                    }
+                    if select_file.is_none() {
+                        select_file = take_recent_fast_select_target_for_dir(fs_path);
                     }
                     // Re-read location after settlement sleep in case window navigated away.
                     let settled_class = read_browser_location_class(browser);
@@ -5171,6 +5467,7 @@ pub fn run_watchdog(args: WatchdogArgs) {
         Err(_) => None,
     };
     crate::default_explorer::unregister_default_file_manager();
+    crate::window_snap::recovery::restore_from_journal();
     restore_native_taskbar_internal(args.work_area, true);
 }
 
@@ -5514,6 +5811,16 @@ pub fn detect_fullscreen_per_monitor_with_fg() -> (MonitorFullscreenState, bool)
             )
         })
         .unwrap_or(false);
+    let fg_fullscreen = !fg_is_own
+        && snap.foreground.as_ref().is_some_and(|fg| {
+            crate::coordinator::classify_fullscreen_for_monitor(
+                snap.notification_state,
+                Some(fg),
+                fg.monitor_rect,
+                fg.monitor_rect == snap.primary_monitor,
+            )
+        });
+    crate::native_input::FG_FULLSCREEN.store(fg_fullscreen, Ordering::Release);
     (MonitorFullscreenState { primary, secondary }, fg_is_own)
 }
 
@@ -6787,6 +7094,7 @@ impl Drop for HookThreadGuard {
         let _ = HOOK_OSD_KEY_STATE.try_with(|state| state.set(OsdKeyObserverState::new()));
         HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         HOOK_THREAD_ACTIVE.store(false, Ordering::SeqCst);
+        crate::native_input::HOOK_THREAD_ACTIVE.store(false, Ordering::Release);
     }
 }
 
@@ -7814,6 +8122,7 @@ where
         .name("prismbar-ll-hooks".to_string())
         .spawn(move || unsafe {
             let _active_guard = HookThreadGuard;
+            crate::native_input::HOOK_THREAD_ACTIVE.store(true, Ordering::Release);
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             WIN_KEY_HELD_ATOMIC.store(false, Ordering::Release);
@@ -7959,10 +8268,34 @@ fn query_physical_keys() -> PhysicalKeySnapshot {
     }
 }
 
+static LAST_GLOBAL_MOUSE_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static LAST_GLOBAL_MOUSE_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static LAST_GLOBAL_MOUSE_MSG: AtomicU32 = AtomicU32::new(0);
+static LAST_GLOBAL_MOUSE_TICK_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn monotonic_tick_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Returns the most recent physical mouse-down `(x, y, wm_msg, tick_ms)` observed by `WH_MOUSE_LL`
+/// via lock-free atomics (zero IPC / zero allocations inside the low-level hook, `AD-3`).
+pub fn last_global_mouse_down() -> (i32, i32, u32, u64) {
+    let t = LAST_GLOBAL_MOUSE_TICK_MS.load(Ordering::Acquire);
+    let x = LAST_GLOBAL_MOUSE_X.load(Ordering::Relaxed);
+    let y = LAST_GLOBAL_MOUSE_Y.load(Ordering::Relaxed);
+    let m = LAST_GLOBAL_MOUSE_MSG.load(Ordering::Relaxed);
+    (x, y, m, t)
+}
+
 fn dispatch_ll_mouse_event(msg: u32, x: i32, y: i32, overlay_open: bool) {
     if msg != WM_LBUTTONDOWN && msg != WM_RBUTTONDOWN && msg != WM_MBUTTONDOWN {
         return;
     }
+    LAST_GLOBAL_MOUSE_X.store(x, Ordering::Relaxed);
+    LAST_GLOBAL_MOUSE_Y.store(y, Ordering::Relaxed);
+    LAST_GLOBAL_MOUSE_MSG.store(msg, Ordering::Relaxed);
+    LAST_GLOBAL_MOUSE_TICK_MS.store(monotonic_tick_ms(), Ordering::Release);
     // Any mouse click while Win is held (even when no TestBar overlay is open) marks
     // combo_used = true so Win+Click never falsely pops Start on Win release.
     if WIN_KEY_HELD_ATOMIC.load(Ordering::Acquire) {
@@ -7997,6 +8330,20 @@ fn dispatch_ll_mouse_event(msg: u32, x: i32, y: i32, overlay_open: bool) {
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         let msg = wparam.0 as u32;
+        if crate::native_input::any_mouse_mode() {
+            let swallow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let injected = (ms.flags & crate::native_input::LLMHF_INJECTED_MASK) != 0
+                    || ms.dwExtraInfo == TESTBAR_INJECTED_EXTRA_INFO;
+                let wheel = ((ms.mouseData >> 16) as u16) as i16;
+                crate::native_input::route_mouse_from_hook(msg, ms.pt.x, ms.pt.y, wheel, injected)
+                    == crate::native_input::HookVerdict::Swallow
+            }))
+            .unwrap_or(false);
+            if swallow {
+                return LRESULT(1);
+            }
+        }
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
@@ -8432,6 +8779,42 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         let suppress = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if kb.vkCode != VK_DUMMY_MASK as u32
+                && kb.dwExtraInfo != TESTBAR_INJECTED_EXTRA_INFO
+            {
+                if let Ok(vk) = u16::try_from(kb.vkCode) {
+                    if crate::native_input::any_key_mode() {
+                        let own_pid = GetCurrentProcessId();
+                        let verdict =
+                            crate::native_input::route_key_from_hook_with_fullscreen_probe(
+                                wparam.0 as u32,
+                                vk,
+                                kb.flags.0,
+                                is_foreground_elevated(),
+                                ALTTAB_SESSION_ACTIVE.load(Ordering::Acquire),
+                                || {
+                                    let rm = query_router_modifiers(kb.flags.0);
+                                    crate::native_input::NativeModifiers {
+                                        ctrl: rm.ctrl,
+                                        alt: rm.alt,
+                                        shift: rm.shift,
+                                        win: WIN_KEY_HELD_ATOMIC.load(Ordering::Acquire)
+                                            || is_vk_physically_down(VK_LWIN)
+                                            || is_vk_physically_down(VK_RWIN),
+                                    }
+                                },
+                                || {
+                                    crate::elevated_snap::is_foreground_fullscreen_fast_excluding_pid(
+                                        own_pid,
+                                    )
+                                },
+                            );
+                        if verdict == crate::native_input::HookVerdict::Swallow {
+                            return true;
+                        }
+                    }
+                }
+            }
             dispatch_ll_keyboard_event_routed(
                 wparam.0 as u32,
                 kb.vkCode,
@@ -8441,7 +8824,22 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 is_foreground_elevated(),
                 effective_ll_router_mask(),
                 query_physical_keys,
-                query_router_modifiers,
+                |f| {
+                    let rm = query_router_modifiers(f);
+                    // HIGH-1: Only merge hook-tracked modifiers while `SHOT_SESSION` is actively
+                    // swallowing key-DOWNs so missed key-UPs on Secure Desktop (`Win+L`,
+                    // `Ctrl+Alt+Del`, UAC) can NEVER pollute Start / Alt+Tab / hotkey routing.
+                    if crate::native_input::SHOT_SESSION.load(Ordering::Acquire) {
+                        let hm = crate::native_input::current_hook_modifiers();
+                        RouterModifiers {
+                            ctrl: rm.ctrl || hm.ctrl,
+                            alt: rm.alt || hm.alt,
+                            shift: rm.shift || hm.shift,
+                        }
+                    } else {
+                        rm
+                    }
+                },
                 send_win_chord_forward,
                 send_dummy_mask_tap,
                 send_masked_keyup,
@@ -12117,9 +12515,13 @@ mod tests {
                     | WS_SYSMENU.0
                     | WS_MINIMIZEBOX.0
                     | WS_MAXIMIZEBOX.0
-                    | WS_CLIPSIBLINGS.0
-                    | WS_CLIPCHILDREN.0;
+                    | WS_CLIPSIBLINGS.0;
                 assert_eq!(style & expected_bits, expected_bits);
+                assert_eq!(
+                    style & WS_CLIPCHILDREN.0,
+                    0,
+                    "style_desktop_window must strip WS_CLIPCHILDREN so owner-hosted DComp HostBackdropBrush renders behind WebView2"
+                );
                 assert_eq!(style & WS_POPUP.0, 0);
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
                 assert_ne!(ex & WS_EX_APPWINDOW.0, 0);
@@ -12573,5 +12975,46 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn fast_select_prerecord_waits_for_ui_hwnd_and_extends_selected_items_settle_window() {
+        // 1. Settle pass budget: 0ms overhead when selection already present or fast-select owns dir;
+        //    12 * 25ms = 300ms when empty on early LocationURL resolution or near /select launch.
+        assert_eq!(compute_selected_items_settle_passes(25, true, false, false), 0);
+        assert_eq!(compute_selected_items_settle_passes(25, false, true, true), 0);
+        assert_eq!(compute_selected_items_settle_passes(25, false, false, false), 12);
+        assert_eq!(compute_selected_items_settle_passes(250, false, true, false), 12);
+        assert_eq!(compute_selected_items_settle_passes(250, false, false, false), 8);
+
+        // 2. Pre-recording pending fast-select (hwnd = 0) before UI dispatch lets a racing consumer
+        //    wait until the UI thread populates the real HWND instead of missing and wiping selection!
+        let test_dir = r"C:\__prismbar_test_fastselect_race__";
+        let test_target = r"C:\__prismbar_test_fastselect_race__\shot.png";
+        record_recent_fast_select_with_target(test_dir, Some(test_target), 0, false);
+        assert!(has_recent_fast_select_for_dir(test_dir));
+        assert_eq!(
+            take_recent_fast_select_target_for_dir(test_dir).as_deref(),
+            Some(test_target)
+        );
+        // Consumed on first use so a later unrelated Explorer window cannot inherit stale selection
+        assert_eq!(take_recent_fast_select_target_for_dir(test_dir), None);
+
+        let dir_clone = test_dir.to_string();
+        let target_clone = test_target.to_string();
+        let updater = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(45));
+            record_recent_fast_select_with_target(&dir_clone, Some(&target_clone), 0xBEEF, true);
+        });
+        let consumed = consume_recent_fast_select_wait(test_dir, 400);
+        updater.join().unwrap();
+        assert_eq!(consumed, Some((0xBEEF, true)));
+
+        // 3. Failed UI dispatch clears pending entry so fallback does not stall
+        let fail_dir = r"C:\__prismbar_test_fastselect_fail__";
+        record_recent_fast_select_with_target(fail_dir, None, 0, false);
+        clear_pending_fast_select(fail_dir);
+        assert!(!has_recent_fast_select_for_dir(fail_dir));
+        assert_eq!(consume_recent_fast_select_wait(fail_dir, 100), None);
     }
 }

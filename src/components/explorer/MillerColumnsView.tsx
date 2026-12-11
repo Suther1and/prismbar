@@ -6,6 +6,7 @@ import {
   type DirectoryListing,
   type FileEntry,
 } from '../../lib/fileExplorerLogic';
+import { consumeZoomWheel } from '../../lib/explorerSessionLogic';
 import {
   deriveTabLabel,
   isVirtualLocation,
@@ -29,6 +30,8 @@ export interface MillerColumnRecord {
 }
 
 export interface MillerColumnsViewProps {
+  zoomPct?: number;
+  onWheelZoom?: (viewMode: 'columns', direction: -1 | 1) => void;
   trail: MillerTrailState;
   columnRecords: Record<string, MillerColumnRecord>;
   rowHeight: number;
@@ -103,6 +106,7 @@ interface MillerColumnPaneProps {
   isActiveCol: boolean;
   selectedPath: string | null;
   rowHeight: number;
+  zoomPct: number;
   thumbMap: Record<string, string>;
   failedThumbKeys?: ReadonlySet<string>;
   thumbsEnabled?: boolean;
@@ -210,6 +214,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   isActiveCol,
   selectedPath,
   rowHeight,
+  zoomPct,
   thumbMap,
   failedThumbKeys,
   thumbsEnabled = false,
@@ -316,6 +321,7 @@ const MillerColumnPane: React.FC<MillerColumnPaneProps> = ({
   return (
     <div
       className={`exp-miller-col${isActiveCol ? ' is-active-col' : ''}${isColDropTarget ? ' is-drop-target' : ''}`}
+      style={{ zoom: zoomPct / 100 }}
       data-miller-col={colIndex}
       data-miller-path={dirPath}
       data-drop-col-path={dirPath}
@@ -541,6 +547,8 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   trail,
   columnRecords,
   rowHeight,
+  zoomPct = 100,
+  onWheelZoom,
   thumbMap,
   failedThumbKeys,
   thumbsEnabled = false,
@@ -608,6 +616,21 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   const effectiveFilteredColIndex =
     filteredColIndex ?? Math.max(0, trail.columnPaths.length - 1);
 
+  const zoomWheelAccumRef = useRef(0);
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      const next = consumeZoomWheel(zoomWheelAccumRef.current, e.deltaY);
+      zoomWheelAccumRef.current = next.accumulated;
+      if (next.step !== 0) onWheelZoom?.('columns', next.step);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [onWheelZoom]);
+
   return (
     <div
       ref={wrapRef}
@@ -638,6 +661,7 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
             isActiveCol={trail.activeColIndex === idx}
             selectedPath={trail.selectedByCol[idx] ?? null}
             rowHeight={rowHeight}
+            zoomPct={zoomPct}
             thumbMap={thumbMap}
             failedThumbKeys={failedThumbKeys}
             thumbsEnabled={thumbsEnabled}

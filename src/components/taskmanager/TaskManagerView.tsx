@@ -48,8 +48,10 @@ import {
   tmSuspendResumeProcess,
   tmToggleStartupEntry,
   toggleMaximizeShellWindow,
+  toggleStart,
   uninstallTier3Sensor,
   unregisterElevatedHelper,
+  useStartSurfaceState,
   type HelperStatusSnapshot,
   type LockHolder,
   type LockScanProgressEvent,
@@ -93,6 +95,8 @@ import {
   createMockStartupSnapshot,
   DEFAULT_TASK_MANAGER_SETTINGS,
   defaultProcessSortDir,
+  readPersistedSystemCollapsed,
+  writePersistedSystemCollapsed,
   deriveHelperViewModel,
   findSelectableRowIndex,
   formatLockTargetLabel,
@@ -412,6 +416,9 @@ function actionLabelRu(op: PendingProcessOperation): string {
 
 export const TaskManagerView: React.FC = () => {
   const tauriEnv = isTauri();
+  const startSurface = useStartSurfaceState();
+  const styleStudioActive = startSurface.open && startSurface.mode === 'style_studio';
+  const styleStudioActiveOnDownRef = useRef(false);
   const previewDefaults = useMemo(() => readBrowserPreviewParams(), []);
   const initialMockElevated =
     !tauriEnv &&
@@ -565,7 +572,12 @@ export const TaskManagerView: React.FC = () => {
   const [filterChip, setFilterChip] = useState<ProcessFilterChip>('all');
   const [sortBy, setSortBy] = useState<ProcessSortColumn>('cpu');
   const [sortDir, setSortDir] = useState<ProcessSortDir>('desc');
-  const [systemCollapsed, setSystemCollapsed] = useState(false);
+  const [systemCollapsed, setSystemCollapsed] = useState<boolean>(() =>
+    readPersistedSystemCollapsed(),
+  );
+  useEffect(() => {
+    writePersistedSystemCollapsed(systemCollapsed);
+  }, [systemCollapsed]);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => {
     const s = new Set<string>();
     if (!tauriEnv && previewDefaults.expandGroup) {
@@ -4105,12 +4117,28 @@ export const TaskManagerView: React.FC = () => {
 
               <button
                 type="button"
-                className="shell-win-btn"
+                className={`shell-win-btn${styleStudioActive ? ' is-active' : ''}`}
+                aria-pressed={styleStudioActive}
                 title="Открыть Студию стиля"
                 aria-label="Студия стиля"
+                onMouseDown={() => {
+                  styleStudioActiveOnDownRef.current = styleStudioActive;
+                }}
+                onMouseLeave={() => {
+                  styleStudioActiveOnDownRef.current = false;
+                }}
                 onClick={() => {
-                  if (tauriEnv) void openStyleStudio('task_manager').catch(() => {});
-                  else showToast('Открытие Студии стиля');
+                  const wasActive = styleStudioActiveOnDownRef.current;
+                  styleStudioActiveOnDownRef.current = false;
+                  if (!tauriEnv) {
+                    showToast('Открытие Студии стиля');
+                    return;
+                  }
+                  if (wasActive || styleStudioActive) {
+                    void toggleStart(false).catch(() => {});
+                    return;
+                  }
+                  void openStyleStudio('task_manager', true).catch(() => {});
                 }}
               >
                 <PaletteIcon className="ic14" />

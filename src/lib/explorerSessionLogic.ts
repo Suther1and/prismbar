@@ -58,9 +58,14 @@ export const VIRTUAL_NETWORK_URI = 'explorer://network';
 export const VIRTUAL_TAG_PREFIX = 'tag:';
 
 export const GRID_TILE_MIN_PX = 92;
-export const GRID_TILE_MAX_PX = 156;
+export const GRID_TILE_MAX_PX = 252;
 export const GRID_TILE_DEFAULT_PX = 124;
-export const GRID_TILE_STEP_PX = 8;
+export const GRID_TILE_STEP_PX = 16;
+/** Ctrl+Wheel content zoom for the List and Columns views (percent). */
+export const LIST_ZOOM_STEPS_PCT: readonly number[] = [80, 90, 100, 115, 130, 150, 175, 200];
+export const LIST_ZOOM_DEFAULT_PCT = 100;
+/** A mouse notch reports ~100; touchpad pinch reports single digits that must add up. */
+export const ZOOM_WHEEL_THRESHOLD = 40;
 export const MAX_CLOSED_TAB_STACK = 24;
 export const MAX_TABS_PER_PANE = 64;
 export const MAX_FAVORITES = 64;
@@ -116,6 +121,7 @@ export interface ExplorerWorkspaceState {
   sidebarCollapsed: boolean;
   showHidden: boolean;
   gridTileSize: number;
+  listZoomPct: number;
   inspectorOpen: boolean;
   showFolderSizes: boolean;
   favorites: ExplorerFavorite[];
@@ -148,6 +154,46 @@ export interface PendingExplorerHandoffTx {
   isNewTab: boolean;
   selectPath: string | null;
   afterFetchSeq?: number;
+}
+
+export interface PendingTabSelection {
+  dirKey: string;
+  selectPath: string;
+  at: number;
+}
+
+export const SAME_DIR_PENDING_SELECT_GRACE_MS = 1500;
+
+/**
+ * Resolves the next pending reveal-selection record for a tab on `open_location` handoff:
+ * - A non-empty `selectPath` replaces any prior pending selection.
+ * - A null/empty `selectPath` preserves an active pending selection for the exact same normalized
+ *   directory within `graceMs` (1500ms) so late/fallback null handoffs never wipe a reveal target.
+ */
+export function resolvePendingSelectAfterHandoff(
+  existing: PendingTabSelection | undefined,
+  targetDirKey: string,
+  selectPath: string | null,
+  nowMs = Date.now(),
+  graceMs = SAME_DIR_PENDING_SELECT_GRACE_MS,
+): PendingTabSelection | null {
+  const cleanSel = selectPath?.trim() || null;
+  if (cleanSel) {
+    return {
+      dirKey: targetDirKey,
+      selectPath: cleanSel,
+      at: nowMs,
+    };
+  }
+  if (
+    existing &&
+    existing.dirKey === targetDirKey &&
+    nowMs >= existing.at &&
+    nowMs - existing.at <= graceMs
+  ) {
+    return existing;
+  }
+  return null;
 }
 
 export type ExplorerHandoffTxVerdict = 'pending' | 'ack_ok' | 'ack_fail';
@@ -677,6 +723,36 @@ export function stepGridTileSize(currentPx: number, wheelDeltaY: number): number
   return clampGridTileSize(currentPx + delta);
 }
 
+export function clampListZoomPct(pct: number): number {
+  if (!Number.isFinite(pct)) return LIST_ZOOM_DEFAULT_PCT;
+  const min = LIST_ZOOM_STEPS_PCT[0];
+  const max = LIST_ZOOM_STEPS_PCT[LIST_ZOOM_STEPS_PCT.length - 1];
+  return Math.max(min, Math.min(max, Math.round(pct)));
+}
+
+/** Next zoom stop in the wheel direction; scrolling up (negative delta) enlarges. */
+export function stepListZoomPct(currentPct: number, wheelDeltaY: number): number {
+  const current = clampListZoomPct(currentPct);
+  if (!Number.isFinite(wheelDeltaY) || wheelDeltaY === 0) return current;
+  if (wheelDeltaY < 0) {
+    return LIST_ZOOM_STEPS_PCT.find((s) => s > current) ?? current;
+  }
+  return [...LIST_ZOOM_STEPS_PCT].reverse().find((s) => s < current) ?? current;
+}
+
+/** Turns raw wheel deltas into at most one zoom step per event. */
+export function consumeZoomWheel(
+  accumulated: number,
+  deltaY: number,
+): { step: -1 | 0 | 1; accumulated: number } {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return { step: 0, accumulated };
+  // A direction change starts over so the first reversed notch reacts at once.
+  const base = Math.sign(accumulated) === -Math.sign(deltaY) ? 0 : accumulated;
+  const total = base + deltaY;
+  if (Math.abs(total) < ZOOM_WHEEL_THRESHOLD) return { step: 0, accumulated: total };
+  return { step: total < 0 ? -1 : 1, accumulated: 0 };
+}
+
 export function computeGridRowHeightForTileSize(tileWidthPx: number): number {
   const clamped = clampGridTileSize(tileWidthPx);
   // 16:10 thumbnail preview height + 2-line title + tabular size + vertical card padding + grid gap
@@ -972,6 +1048,7 @@ export function hydrateWorkspaceFromConfig(
     sidebarCollapsed: Boolean(configSession?.sidebarCollapsed),
     showHidden: Boolean(configSession?.showHidden),
     gridTileSize: clampGridTileSize(configSession?.gridTileSize ?? GRID_TILE_DEFAULT_PX),
+    listZoomPct: clampListZoomPct(configSession?.listZoomPct ?? LIST_ZOOM_DEFAULT_PCT),
     inspectorOpen: Boolean(configSession?.inspectorOpen),
     showFolderSizes: Boolean(configSession?.showFolderSizes),
     favorites,
@@ -997,15 +1074,20 @@ function serializePane(pane: ExplorerPaneState): ExplorerPaneSession {
   };
 }
 
-export function serializeWorkspaceToPatch(state: ExplorerWorkspaceState): ExplorerSessionPatch {
+export function serializeWorkspaceToPatch(
+  state: ExplorerWorkspaceState,
+  opts?: { clearPersistedTabs?: boolean },
+): ExplorerSessionPatch {
+  const clearTabs = Boolean(opts?.clearPersistedTabs);
   return {
-    leftPane: serializePane(state.left),
-    rightPane: serializePane(state.right),
-    dualPane: state.dualPane,
-    activePane: state.dualPane ? state.activePane : 'left',
+    leftPane: clearTabs ? { tabs: [], activeTabId: '' } : serializePane(state.left),
+    rightPane: clearTabs ? { tabs: [], activeTabId: '' } : serializePane(state.right),
+    dualPane: clearTabs ? false : state.dualPane,
+    activePane: clearTabs ? 'left' : state.dualPane ? state.activePane : 'left',
     sidebarCollapsed: state.sidebarCollapsed,
     showHidden: state.showHidden,
     gridTileSize: clampGridTileSize(state.gridTileSize),
+    listZoomPct: clampListZoomPct(state.listZoomPct),
     inspectorOpen: state.inspectorOpen,
     showFolderSizes: state.showFolderSizes,
     favorites: state.favorites.slice(0, MAX_FAVORITES).map((f) => ({
@@ -1020,6 +1102,60 @@ export function serializeWorkspaceToPatch(state: ExplorerWorkspaceState): Explor
     folderSortPrefs: state.folderSortPrefs,
     tagDefs: state.tagDefs,
     fileTags: state.fileTags,
+  };
+}
+
+/**
+ * Resets open workspace tabs & dual-pane back to a single clean tab when the primary Explorer
+ * window closes with `restoreTabsOnOpen === false`, while preserving all user preferences
+ * (`favorites`, `tagDefs`, `fileTags`, `folderSortPrefs`, `showHidden`, zoom, inspector, sidebar).
+ */
+export function resetWorkspaceTabsOnClose(
+  state: ExplorerWorkspaceState,
+  freshPath = VIRTUAL_NEWTAB_URI,
+): ExplorerWorkspaceState {
+  const cleanFresh = freshPath.trim() || VIRTUAL_NEWTAB_URI;
+  const targetKey = normalizeLocationKey(cleanFresh);
+  if (
+    !state.dualPane &&
+    state.activePane === 'left' &&
+    state.left.tabs.length === 1 &&
+    state.right.tabs.length === 0 &&
+    state.closedTabs.length === 0 &&
+    normalizeLocationKey(state.left.tabs[0].path) === targetKey &&
+    state.left.tabs[0].selectedPaths.length === 0 &&
+    state.left.tabs[0].history.entries.length <= 1
+  ) {
+    return state;
+  }
+  const activeTab = getActiveTab(state, state.activePane);
+  const preservedViewMode: ExplorerStandaloneViewMode =
+    state.dualPane && activeTab?.viewMode === 'columns'
+      ? 'list'
+      : (activeTab?.viewMode ?? 'list');
+  const sortPref = resolveFolderSortPref(state.folderSortPrefs, cleanFresh);
+  const freshTab = createExplorerTab(
+    cleanFresh,
+    {
+      viewMode: preservedViewMode,
+      sortBy: sortPref.sortBy,
+      sortDir: sortPref.sortDir,
+    },
+    state.tagDefs,
+  );
+  return {
+    ...state,
+    left: {
+      tabs: [freshTab],
+      activeTabId: freshTab.id,
+    },
+    right: {
+      tabs: [],
+      activeTabId: '',
+    },
+    dualPane: false,
+    activePane: 'left',
+    closedTabs: [],
   };
 }
 
@@ -1525,7 +1661,7 @@ export function applyOpenLocationHandoff(
     const pane = getPaneState(state, paneId);
     const match = pane.tabs.find((t) => normalizeLocationKey(t.path) === targetKey);
     if (match) {
-      const nextSel = cleanSelect ? [cleanSelect] : match.selectedPaths;
+      const nextSel = cleanSelect ? [cleanSelect] : [];
       const nextState = updateTabInPane(
         activateTab(state, paneId, match.id),
         paneId,
@@ -1533,9 +1669,9 @@ export function applyOpenLocationHandoff(
         (t) => ({
           ...t,
           path: cleanDir,
-          label: deriveTabLabel(cleanDir),
+          label: deriveTabLabel(cleanDir, state.tagDefs),
           selectedPaths: nextSel,
-          anchorPath: cleanSelect ?? t.anchorPath,
+          anchorPath: cleanSelect,
         }),
       );
       return {
@@ -1547,6 +1683,38 @@ export function applyOpenLocationHandoff(
         applied: true,
       };
     }
+  }
+
+  // Replace a sole clean `explorer://newtab` tab in-place so external reveals never leave a
+  // dangling empty New Tab beside the opened folder.
+  const targetPane = getPaneState(state, targetPaneId);
+  if (
+    !state.dualPane &&
+    targetPane.tabs.length === 1 &&
+    isNewTabLocation(targetPane.tabs[0].path) &&
+    !isNewTabLocation(cleanDir)
+  ) {
+    const soleTab = targetPane.tabs[0];
+    const folderSort = resolveFolderSortPref(state.folderSortPrefs, cleanDir);
+    const nextState = updateTabInPane(state, targetPaneId, soleTab.id, (t) => ({
+      ...t,
+      path: cleanDir,
+      label: deriveTabLabel(cleanDir, state.tagDefs),
+      history: createHistoryState(cleanDir),
+      sortBy: folderSort.sortBy,
+      sortDir: folderSort.sortDir,
+      scrollTop: 0,
+      selectedPaths: cleanSelect ? [cleanSelect] : [],
+      anchorPath: cleanSelect,
+    }));
+    return {
+      state: nextState,
+      pane: targetPaneId,
+      tabId: soleTab.id,
+      selectPath: cleanSelect,
+      reusedTab: false,
+      applied: true,
+    };
   }
 
   const opened = openNewTab(state, targetPaneId, cleanDir, {

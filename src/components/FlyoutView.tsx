@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import '../styles/widgets.css';
 import {
   buildCalendarMonthGrid,
@@ -44,11 +45,9 @@ import {
   reduceFlyoutHideStart,
   reduceFlyoutShow,
   removePreviewWindow,
-  resolveTrayHideKey,
   shouldShowAppContextActionSeparator,
   syncPreviewWindowsFromGroups,
   TRAY_CARD_WIDTH,
-  TRAY_CTX_OPEN_MIN_HEIGHT,
   type FlyoutAnimState,
 } from '../lib/flyoutLogic';
 import {
@@ -62,14 +61,15 @@ import {
   getPeripheralBatteries,
   getWeather,
   hideBatteryDevice,
-  hideTrayApp,
   iconCache,
+  ignoreMediaApp,
   ipc,
   isCacheIconKey,
   launchNewWindow,
   minimizeOtherWindows,
   onEvent,
   openNewExplorerWindow,
+  openStartSettings,
   openTaskManager,
   openTrayAppNativeMenu,
   refreshPeripheralBatteries,
@@ -83,6 +83,8 @@ import {
   surfaceCommitAck,
   surfaceExitAck,
   toggleWindowTopmost,
+  windowSnapExcludeHwnd,
+  windowSnapSavePresetForHwnd,
   type AppWindowGroup,
   type AudioMasterState,
   type AudioPeaksSnapshot,
@@ -97,13 +99,18 @@ import {
   type OpenWindowInfo,
   type PeripheralBattery,
   type SessionAlert,
+  type SnapPreset,
   type TelemetryState,
   type TestBarConfig,
   type TrayAppItem,
   type WeatherCityOption,
   type WeatherSnapshot,
+  type WindowVisibilityEvent,
   type WinXAction,
+  trayDragToTaskbar,
 } from '../lib/ipc';
+import { splitTrayApps, trayPinKey } from '../lib/trayPinLogic';
+import { hasExceededDragThreshold } from '../lib/startLogic';
 import { mergeAudioStateRespectingLocks } from '../lib/startLogic';
 import {
   buildPinFromAppContext,
@@ -116,6 +123,7 @@ import {
   OBSIDIAN_TASK_MANAGER_GROUP_KEY,
   PREVIEW_CARD_HEIGHT,
   PREVIEW_MAX_VISIBLE_CARDS,
+  shouldShowWindowSnapAppContextActions,
   type AppContextPayload,
   type BarContextPayload,
   type PreviewFlyoutPayload,
@@ -177,11 +185,82 @@ import {
   WifiIcon,
   WindIcon,
   XIcon10,
+  ChevronUpIcon,
 } from './Icons';
 import { ObsidianSlider } from './ObsidianSlider';
 import { UnifiedContextMenu, type UnifiedContextEntry } from './UnifiedContextMenu';
 
 const MAX_THUMB_CACHE_ENTRIES = 24;
+
+function blurFocusedSlider(): void {
+  if (typeof document === 'undefined') return;
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active.matches('[role="slider"], .obs-slider')) {
+    active.blur();
+  }
+}
+
+function resolveMediaSourceAppId(media: MediaState | null | undefined): string {
+  return (media?.sourceAppId || media?.activeSessionId || '').trim().replace(/#\d+$/, '');
+}
+
+function findWindowSnapPresetForApp(
+  presets: Record<string, SnapPreset> | null | undefined,
+  payload: AppContextPayload,
+  shellKey: string | null,
+): SnapPreset | null {
+  if (!presets) return null;
+  const entries = Object.entries(presets);
+  if (entries.length === 0) return null;
+
+  const lookupExact = (key: string): SnapPreset | null => {
+    const lower = key.toLowerCase();
+    if (presets[lower]) return presets[lower];
+    for (const [k, v] of entries) {
+      if (k.toLowerCase() === lower) return v;
+    }
+    return null;
+  };
+
+  if (shellKey) {
+    const hit = lookupExact(shellKey);
+    if (hit) return hit;
+  }
+
+  const aumid = payload.aumid?.trim().toLowerCase();
+  if (aumid) {
+    const hit = lookupExact(`aumid:${aumid}`);
+    if (hit) return hit;
+  }
+
+  const extractExe = (raw?: string | null): string | null => {
+    const cleaned = (raw ?? '').trim().replace(/^"+|"+$/g, '');
+    if (!cleaned) return null;
+    const base = cleaned.split(/[\\/]/).pop()?.trim().toLowerCase() ?? '';
+    if (!base || base === 'applicationframehost.exe') return null;
+    return base;
+  };
+
+  const exeCandidates = [extractExe(payload.matchExe), extractExe(payload.target)].filter(
+    (v): v is string => Boolean(v),
+  );
+  for (const exe of exeCandidates) {
+    const exact = lookupExact(`exe:${exe}`);
+    if (exact) return exact;
+    const prefix = `exe:${exe}#`;
+    for (const [k, v] of entries) {
+      if (k.toLowerCase().startsWith(prefix)) return v;
+    }
+  }
+  return null;
+}
+
+function formatSnapPresetHint(preset: SnapPreset | null): string | undefined {
+  if (!preset || preset.wBp <= 0 || preset.hBp <= 0) return undefined;
+  const wPct = Math.max(1, Math.min(100, Math.round(preset.wBp / 100)));
+  const hPct = Math.max(1, Math.min(100, Math.round(preset.hBp / 100)));
+  return `${wPct}%×${hPct}%`;
+}
 
 function formatCompactNetworkLabel(net: NetworkInfo | null): string {
   if (!net) return 'Сеть';
@@ -272,6 +351,17 @@ function measureCardHeight(el: HTMLElement, kind: FlyoutKind): number | null {
     });
   }
 
+  if (kind === 'tray') {
+    const rectH = el.getBoundingClientRect().height;
+    if (Number.isFinite(rectH) && rectH > 0) {
+      return Math.ceil(rectH);
+    }
+    return computeFlyoutCardHeight({
+      cardScrollHeight: el.scrollHeight,
+      borderY,
+    });
+  }
+
   return computeFlyoutCardHeight({
     cardScrollHeight: el.scrollHeight,
     borderY,
@@ -288,13 +378,19 @@ export const FlyoutView: React.FC = () => {
   const [trayHydrated, setTrayHydrated] = useState<boolean>(false);
   const [trayIconMap, setTrayIconMap] = useState<Record<string, string>>({});
   const [trayHover, setTrayHover] = useState<string>('');
-  const [trayCtxItem, setTrayCtxItem] = useState<TrayAppItem | null>(null);
   const [audio, setAudio] = useState<AudioState | null>(null);
   const [peaks, setPeaks] = useState<AudioPeaksSnapshot | null>(null);
   const [sessionIconMap, setSessionIconMap] = useState<Record<string, string>>({});
   const [media, setMedia] = useState<MediaState | null>(null);
   const [mediaNowMs, setMediaNowMs] = useState<number>(() => Date.now());
   const [scrubOverrideSec, setScrubOverrideSec] = useState<number | null>(null);
+  const [mediaCtx, setMediaCtx] = useState<{
+    x: number;
+    y: number;
+    sessionId: string;
+    appId: string;
+    label: string;
+  } | null>(null);
   const [devMenuOpen, setDevMenuOpen] = useState(false);
   const [segAnimReady, setSegAnimReady] = useState(false);
   const [net, setNet] = useState<NetworkInfo | null>(null);
@@ -338,8 +434,8 @@ export const FlyoutView: React.FC = () => {
   const activeFlyoutAnimsRef = useRef<Animation[]>([]);
   const previewCloseTimersRef = useRef<Map<number, number>>(new Map());
   const thumbCacheRef = useRef<Map<number, string>>(new Map());
-  const lastTrayCtxRef = useRef<TrayAppItem | null>(null);
   const nativeTrayMenuReqGenRef = useRef(0);
+  const nativeTrayMenuInFlightGenRef = useRef<number | null>(null);
 
   const renderSeqRef = useRef<number>(0);
   const activeKindRef = useRef<string>('');
@@ -350,8 +446,22 @@ export const FlyoutView: React.FC = () => {
   const lastResizedHeightRef = useRef<number>(0);
   const previewGroupKeyRef = useRef<string>('');
   const previewMonitorRef = useRef<'primary' | 'secondary' | undefined>(undefined);
-  const trayCtxItemRef = useRef<TrayAppItem | null>(null);
+  const trayConfigRef = useRef<TestBarConfig | null>(null);
   const devMenuOpenRef = useRef<boolean>(false);
+  const mediaCtxRef = useRef<{
+    x: number;
+    y: number;
+    sessionId: string;
+    appId: string;
+    label: string;
+  } | null>(null);
+  const lastMediaCtxRef = useRef<{
+    x: number;
+    y: number;
+    sessionId: string;
+    appId: string;
+    label: string;
+  } | null>(null);
   const weatherRef = useRef<WeatherSnapshot | null>(null);
   const weatherCityOpenRef = useRef<boolean>(false);
   const weatherCitySearchSeqRef = useRef<number>(0);
@@ -362,29 +472,56 @@ export const FlyoutView: React.FC = () => {
   const audioReqSeqRef = useRef<Map<string, number>>(new Map());
   const audioThrottleTimersRef = useRef<Map<string, number>>(new Map());
   const audioPendingSendRef = useRef<Map<string, () => void>>(new Map());
+  const [snapSaveState, setSnapSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const snapSaveTimerRef = useRef<number | null>(null);
   const reducedMotionRef = useRef<boolean>(reducedMotion);
   reducedMotionRef.current = reducedMotion;
 
-  if (trayCtxItem) {
-    lastTrayCtxRef.current = trayCtxItem;
+  if (mediaCtx) {
+    lastMediaCtxRef.current = mediaCtx;
   }
 
   renderSeqRef.current = anim.renderSeq;
   activeKindRef.current = anim.phase === 'closed' ? '' : (anim.req?.kind ?? '');
   phaseRef.current = anim.phase;
   previewGroupKeyRef.current = previewGroupKey;
-  trayCtxItemRef.current = trayCtxItem;
+  trayConfigRef.current = config;
   devMenuOpenRef.current = devMenuOpen;
+  mediaCtxRef.current = mediaCtx;
   weatherRef.current = weather;
   weatherCityOpenRef.current = weatherCityOpen;
 
-  const trayCtxPresence = useAnimatedPresence(Boolean(trayCtxItem), 110);
+  const mediaCtxPresence = useAnimatedPresence(Boolean(mediaCtx), 105);
   const devMenuPresence = useAnimatedPresence(devMenuOpen, 110);
   const weatherCityPresence = useAnimatedPresence(weatherCityOpen, 115);
 
   const clearPreviewCloseTimers = useCallback(() => {
     previewCloseTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
     previewCloseTimersRef.current.clear();
+  }, []);
+
+  const clearPendingAudioThrottle = useCallback((key?: string) => {
+    if (key !== undefined) {
+      const existing = audioThrottleTimersRef.current.get(key);
+      if (existing !== undefined) {
+        window.clearTimeout(existing);
+        audioThrottleTimersRef.current.delete(key);
+      }
+      audioPendingSendRef.current.delete(key);
+      return;
+    }
+    audioThrottleTimersRef.current.forEach((id) => window.clearTimeout(id));
+    audioThrottleTimersRef.current.clear();
+    audioPendingSendRef.current.clear();
+    draggingAudioKeysRef.current.clear();
+  }, []);
+
+  const clearSnapSaveFeedback = useCallback(() => {
+    if (snapSaveTimerRef.current !== null) {
+      window.clearTimeout(snapSaveTimerRef.current);
+      snapSaveTimerRef.current = null;
+    }
+    setSnapSaveState((prev) => (prev === 'idle' ? prev : 'idle'));
   }, []);
 
   const cancelFlyoutAnims = useCallback(() => {
@@ -433,6 +570,14 @@ export const FlyoutView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    // Window height follows the icons left behind the chevron, not the ones shown on the panel.
+    const behindChevron = (items: TrayAppItem[]) =>
+      splitTrayApps(
+        items,
+        trayConfigRef.current?.trayPinnedKeys,
+        trayConfigRef.current?.trayUnpinnedKeys,
+      ).overflow.length;
+
     ipc<TestBarConfig>('get_config')
       .then((next) => setConfig((prev) => applyConfigUpdate(prev, next)))
       .catch(() => {});
@@ -462,13 +607,6 @@ export const FlyoutView: React.FC = () => {
         if (!Array.isArray(items)) return;
         setTrayApps(items);
         setTrayHydrated(true);
-        if (activeKindRef.current === 'tray' && phaseRef.current === 'open') {
-          const nextH = computeTrayFlyoutHeight(items.length, Boolean(trayCtxItemRef.current));
-          if (Math.abs(nextH - lastResizedHeightRef.current) > 2) {
-            lastResizedHeightRef.current = nextH;
-            ipc('resize_flyout', { width: TRAY_CARD_WIDTH, height: nextH }).catch(() => {});
-          }
-        }
       }),
       onEvent<FlyoutRequest>('flyout-show', (r) => {
         if (exitTimerRef.current !== null) {
@@ -498,12 +636,14 @@ export const FlyoutView: React.FC = () => {
 
         setAnim((prev) => reduceFlyoutShow(prev, r));
 
+        nativeTrayMenuInFlightGenRef.current = null;
         nativeTrayMenuReqGenRef.current += 1;
-        setTrayCtxItem((prev) => (prev === null ? prev : null));
         setTrayHover((prev) => (prev === '' ? prev : ''));
         setDevMenuOpen((prev) => (prev ? false : prev));
+        setMediaCtx((prev) => (prev === null ? prev : null));
         setStartPowerOpen((prev) => (prev ? false : prev));
         setActionError((prev) => (prev === null ? prev : null));
+        clearSnapSaveFeedback();
         setJumpList((prev) => (prev.length === 0 ? prev : []));
         if (!isAppContextKind(r.kind)) {
           setJumpListReady((prev) => (prev ? prev : true));
@@ -529,28 +669,19 @@ export const FlyoutView: React.FC = () => {
         }
 
         if (r.kind === 'tray') {
-          const payload = (r.payload ?? {}) as { trayApps?: TrayAppItem[] };
+          const payload = (r.payload ?? {}) as {
+            trayApps?: TrayAppItem[];
+          };
           if (Array.isArray(payload.trayApps)) {
-            // Instant zero-flash hydration directly from Wave 2B Rust cached tray snapshot
+            // Instant zero-flash hydration directly from Wave 2B Rust cached tray snapshot.
+            // Exact DOM card height is measured synchronously in `useLayoutEffect` (`surfaceCommitAck`).
             setTrayApps(payload.trayApps);
             setTrayHydrated(true);
-            const nextH = computeTrayFlyoutHeight(payload.trayApps.length);
-            if (Math.abs(nextH - lastResizedHeightRef.current) > 2) {
-              lastResizedHeightRef.current = nextH;
-              ipc('resize_flyout', { width: TRAY_CARD_WIDTH, height: nextH }).catch(() => {});
-            }
           } else {
             ipc<TrayAppItem[]>('get_tray_apps')
               .then((items) => {
                 setTrayApps(items);
                 setTrayHydrated(true);
-                if (renderSeqRef.current !== nextSeq || activeKindRef.current !== 'tray') return;
-                const nextH = computeTrayFlyoutHeight(items.length);
-                lastResizedHeightRef.current = nextH;
-                ipc('resize_flyout', {
-                  width: TRAY_CARD_WIDTH,
-                  height: nextH,
-                }).catch(() => {});
               })
               .catch(() => {});
           }
@@ -715,6 +846,12 @@ export const FlyoutView: React.FC = () => {
         }
       }),
       onEvent<FlyoutHideEvent | void>('flyout-hide', (ev) => {
+        blurFocusedSlider();
+        clearPendingAudioThrottle();
+        clearSnapSaveFeedback();
+        nativeTrayMenuInFlightGenRef.current = null;
+        nativeTrayMenuReqGenRef.current += 1;
+        setMediaCtx(null);
         clearPreviewCloseTimers();
         clearPendingFlyoutEnter();
         if (exitTimerRef.current !== null) {
@@ -785,7 +922,6 @@ export const FlyoutView: React.FC = () => {
           setJumpListReady(true);
           setAnim((prev) => reduceFlyoutHideComplete(prev, hideSeq));
           nativeTrayMenuReqGenRef.current += 1;
-          setTrayCtxItem(null);
           setDevMenuOpen(false);
           setWeatherCityOpen(false);
           setActionError(null);
@@ -794,6 +930,10 @@ export const FlyoutView: React.FC = () => {
         }, exitMotion.durationMs);
       }),
       onEvent<FlyoutHideEvent | void>('flyout-hide-immediate', () => {
+        blurFocusedSlider();
+        clearPendingAudioThrottle();
+        clearSnapSaveFeedback();
+        setMediaCtx(null);
         clearPreviewCloseTimers();
         clearPendingFlyoutEnter();
         cancelFlyoutAnims();
@@ -806,8 +946,10 @@ export const FlyoutView: React.FC = () => {
         setPreviewGroupKey('');
         setEnterReady(false);
         setJumpListReady(true);
+        nativeTrayMenuInFlightGenRef.current = null;
         nativeTrayMenuReqGenRef.current += 1;
-        setTrayCtxItem(null);
+        activeKindRef.current = '';
+        phaseRef.current = 'closed';
         setDevMenuOpen(false);
         setWeatherCityOpen(false);
         setActionError(null);
@@ -833,9 +975,20 @@ export const FlyoutView: React.FC = () => {
           };
         });
       }),
+      onEvent<WindowVisibilityEvent>('window-visibility', (payload) => {
+        if ((!payload?.label || payload.label === 'flyout') && !payload?.visible) {
+          blurFocusedSlider();
+          clearPendingAudioThrottle();
+          clearSnapSaveFeedback();
+          setMediaCtx(null);
+        }
+      }),
       onEvent<MediaState>('media-updated', (m) => {
         setMedia(m);
         setMediaNowMs(Date.now());
+        if (!m?.hasSession) {
+          setMediaCtx(null);
+        }
       }),
       onEvent<NetworkInfo>('network-updated', setNet),
       onEvent<SessionAlert[]>('session-alerts-updated', setAlerts),
@@ -876,10 +1029,9 @@ export const FlyoutView: React.FC = () => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (e.key === 'Escape') {
-        if (trayCtxItemRef.current) {
+        if (mediaCtxRef.current) {
           e.preventDefault();
-          setActionError(null);
-          setTrayCtxItem(null);
+          setMediaCtx(null);
         } else if (devMenuOpenRef.current) {
           e.preventDefault();
           setDevMenuOpen(false);
@@ -902,9 +1054,8 @@ export const FlyoutView: React.FC = () => {
       if (segReadyRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(segReadyRafRef.current);
       }
-      audioThrottleTimersRef.current.forEach((id) => window.clearTimeout(id));
-      audioThrottleTimersRef.current.clear();
-      audioPendingSendRef.current.clear();
+      clearPendingAudioThrottle();
+      clearSnapSaveFeedback();
       clearPendingFlyoutEnter();
       cancelFlyoutAnims();
       clearPreviewCloseTimers();
@@ -913,8 +1064,10 @@ export const FlyoutView: React.FC = () => {
   }, [
     cacheThumb,
     cancelFlyoutAnims,
+    clearPendingAudioThrottle,
     clearPendingFlyoutEnter,
     clearPreviewCloseTimers,
+    clearSnapSaveFeedback,
   ]);
 
   // Single-step commit-then-spring entrance: measures final height, waits for `surfaceCommitAck`,
@@ -930,6 +1083,7 @@ export const FlyoutView: React.FC = () => {
       isAppContextKind(req.kind) ||
       isBarContextKind(req.kind) ||
       isStartContextKind(req.kind) ||
+      req.kind === 'tray' ||
       req.kind === 'sound' ||
       req.kind === 'quick' ||
       req.kind === 'calendar' ||
@@ -1178,6 +1332,93 @@ export const FlyoutView: React.FC = () => {
     };
   }, [audio?.sessions]);
 
+  // Icons pinned to the panel leave the `^` window, as in Windows.
+  const traySplit = useMemo(
+    () => splitTrayApps(trayApps, config?.trayPinnedKeys, config?.trayUnpinnedKeys),
+    [trayApps, config?.trayPinnedKeys, config?.trayUnpinnedKeys],
+  );
+  const trayOverflow = traySplit.overflow;
+
+  const [trayDragId, setTrayDragId] = useState<string | null>(null);
+  const trayClickSuppressRef = useRef(0);
+  /** Card height the open tray sheet needs to show every item. */
+  const trayDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => trayDragCleanupRef.current?.(), []);
+  // A window that is going away takes its unfinished drag with it.
+  useEffect(() => {
+    if (anim.phase !== 'open') trayDragCleanupRef.current?.();
+  }, [anim.phase]);
+
+  // Dragging an icon out of this window onto the panel. The pointer stays captured here, so the
+  // panel is told where the cursor is and draws the drop marker itself.
+  const handleTrayPointerDown = (e: React.PointerEvent<HTMLButtonElement>, item: TrayAppItem) => {
+    const key = trayPinKey(item);
+    if (e.button !== 0 || !key) return;
+    trayDragCleanupRef.current?.();
+    const cell = e.currentTarget;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let active = false;
+    let inFlight = false;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (!hasExceededDragThreshold(startX, startY, ev.clientX, ev.clientY)) return;
+        active = true;
+        try {
+          cell.setPointerCapture?.(pointerId);
+        } catch {
+          // Without capture the drag simply ends at the window edge.
+        }
+        setTrayDragId(item.id);
+        document.body.classList.add('is-reordering-pins');
+      }
+      if (inFlight) return;
+      inFlight = true;
+      trayDragToTaskbar(key, 'hover')
+        .catch(() => false)
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    const finish = (phase: 'drop' | 'cancel') => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('keydown', onKey, true);
+      cell.removeEventListener('lostpointercapture', onCancel);
+      trayDragCleanupRef.current = null;
+      try {
+        if (cell.hasPointerCapture?.(pointerId)) cell.releasePointerCapture(pointerId);
+      } catch {
+        // Already released.
+      }
+      if (!active) return;
+      trayClickSuppressRef.current = performance.now() + 240;
+      setTrayDragId(null);
+      setTrayHover('');
+      document.body.classList.remove('is-reordering-pins');
+      trayDragToTaskbar(key, phase).catch(() => {});
+    };
+    const onUp = () => finish('drop');
+    const onCancel = () => finish('cancel');
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      // Escape ends the drag only; the window stays open.
+      ev.preventDefault();
+      ev.stopPropagation();
+      finish('cancel');
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('keydown', onKey, true);
+    cell.addEventListener('lostpointercapture', onCancel);
+    trayDragCleanupRef.current = () => finish('cancel');
+  };
+
   // Lazy batch-fetch missing tray icon keys from Rust IconCache
   useEffect(() => {
     if (trayApps.length === 0) return;
@@ -1330,23 +1571,34 @@ export const FlyoutView: React.FC = () => {
     telemSnap?.disks?.length,
   ]);
 
-  // Dynamic compact tray height (128px min normally; stays expanded across the full closing
-  // animation via `trayCtxPresence.mounted` so bottom items never clip while fading out)
+  // Dynamic compact tray height: keeps the WebView2 window and DComp backdrop locked pixel-for-pixel
+  // to the rendered `.tray-card` DOM height without a continuous ResizeObserver feedback loop.
   useEffect(() => {
     if (!req || req.kind !== 'tray' || anim.phase !== 'open') return;
-    const ctxOpen = trayCtxPresence.mounted;
-    let targetH = computeTrayFlyoutHeight(trayApps.length, ctxOpen);
-    if (ctxOpen && cardRef.current) {
-      const sheet = cardRef.current.querySelector<HTMLElement>('.tray-ctx-sheet');
-      if (sheet && sheet.scrollHeight > 0) {
-        targetH = Math.max(targetH, Math.ceil(sheet.scrollHeight) + 18);
+    const syncTrayHeight = () => {
+      const el = cardRef.current;
+      let targetH = computeTrayFlyoutHeight(trayOverflow.length, false);
+      if (el) {
+        const measured = measureCardHeight(el, 'tray');
+        if (measured !== null && measured >= 48) {
+          targetH = measured;
+        }
       }
-    }
-    if (Math.abs(targetH - lastResizedHeightRef.current) > 2) {
-      lastResizedHeightRef.current = targetH;
-      ipc('resize_flyout', { width: TRAY_CARD_WIDTH, height: targetH }).catch(() => {});
-    }
-  }, [req?.kind, anim.phase, anim.renderSeq, trayApps.length, trayCtxPresence.mounted, actionError]);
+      if (Math.abs(targetH - lastResizedHeightRef.current) > 0.5) {
+        lastResizedHeightRef.current = targetH;
+        ipc('resize_flyout', { width: TRAY_CARD_WIDTH, height: targetH }).catch(() => {});
+      }
+    };
+
+    const rafId =
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame(syncTrayHeight) : null;
+    if (rafId === null) syncTrayHeight();
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [req?.kind, anim.phase, anim.renderSeq, trayOverflow.length]);
 
   const isCalendarOpen = anim.phase !== 'closed' && anim.req?.kind === 'calendar';
   const today = useMemo(() => new Date(), [anim.renderSeq]);
@@ -1392,128 +1644,44 @@ export const FlyoutView: React.FC = () => {
       .catch((err) => setActionError(formatIpcError(err)));
   };
 
-  // 1. COMPACT 6-COLUMN TRAY OVERFLOW (^) — NATIVE APP MENU + UNIFIED CONTEXT SHEET
+  // 1. COMPACT 6-COLUMN TRAY OVERFLOW (^) — NATIVE APP CONTEXT MENUS ONLY
   if (req.kind === 'tray') {
-    const headerLabel = formatTrayHeaderLabel(trayHover, trayApps.length);
-    const activeCtxTray = trayCtxItem ?? lastTrayCtxRef.current;
+    const headerLabel = formatTrayHeaderLabel(trayHover, trayOverflow.length);
 
-    const triggerNativeTrayMenu = (item: TrayAppItem) => {
+    const triggerNativeTrayMenu = (item: TrayAppItem, anchorEl?: HTMLElement | null) => {
       const myGen = nativeTrayMenuReqGenRef.current + 1;
       nativeTrayMenuReqGenRef.current = myGen;
+      nativeTrayMenuInFlightGenRef.current = myGen;
       setActionError(null);
+
+      let iconLocalRect: { left: number; top: number; right: number; bottom: number } | null = null;
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
+        const r = anchorEl.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          iconLocalRect = {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+          };
+        }
+      }
+
       openTrayAppNativeMenu({
         name: item.name,
         initialTooltip: item.initialTooltip ?? null,
         exePath: item.exePath ?? '',
         pid: item.pid ?? 0,
         trayIconId: item.trayIconId ?? null,
+        iconLocalRect,
       })
-        .then((matched) => {
-          if (nativeTrayMenuReqGenRef.current !== myGen) return;
-          if (matched) {
-            setTrayCtxItem(null);
-          } else {
-            // No live TraySpy callback -> seamlessly open PrismBar menu with zero Windows tray flash
-            setTrayCtxItem(item);
+        .catch(() => {})
+        .finally(() => {
+          if (nativeTrayMenuReqGenRef.current === myGen) {
+            nativeTrayMenuInFlightGenRef.current = null;
           }
-        })
-        .catch(() => {
-          if (nativeTrayMenuReqGenRef.current !== myGen) return;
-          setTrayCtxItem(item);
         });
     };
-
-    const trayCtxEntries: UnifiedContextEntry[] = activeCtxTray
-      ? [
-          ...(activeCtxTray.trayIconId
-            ? [
-                {
-                  kind: 'item' as const,
-                  id: 'native-menu',
-                  label: 'Меню приложения',
-                  icon: <NativeTrayIcon className="ic14" />,
-                  onSelect: () => triggerNativeTrayMenu(activeCtxTray),
-                },
-              ]
-            : [
-                {
-                  kind: 'item' as const,
-                  id: 'native-tray',
-                  label: 'Системный трей Windows',
-                  icon: <NativeTrayIcon className="ic14" />,
-                  onSelect: () => runActionAndClose(ipc('open_native_windows_tray')),
-                },
-              ]),
-          {
-            kind: 'item',
-            id: 'open',
-            label: 'Открыть',
-            icon: <ExternalWindowIcon />,
-            onSelect: () => {
-              setActionError(null);
-              ipc('activate_tray_app', {
-                hwnd: activeCtxTray.hwnd ?? null,
-                exePath: activeCtxTray.exePath,
-                trayIconId: activeCtxTray.trayIconId ?? null,
-                pid: activeCtxTray.pid ?? 0,
-                name: activeCtxTray.name,
-                doubleClick: false,
-              }).catch((err) => setActionError(formatIpcError(err)));
-            },
-          },
-          ...(canOpenFileLocation(activeCtxTray.exePath)
-            ? [
-                {
-                  kind: 'item' as const,
-                  id: 'open-location',
-                  label: 'Открыть расположение',
-                  icon: <FolderSvg className="ic14" />,
-                  onSelect: () =>
-                    runActionAndClose(ipc('open_location', { path: activeCtxTray.exePath })),
-                },
-              ]
-            : []),
-          {
-            kind: 'item',
-            id: 'hide',
-            label: 'Скрыть из списка',
-            icon: <EyeOffIcon className="ic14" />,
-            onSelect: () => {
-              setActionError(null);
-              const hideKey = resolveTrayHideKey(activeCtxTray);
-              hideTrayApp(hideKey)
-                .then(() => {
-                  setTrayApps((prev) => prev.filter((x) => x.id !== activeCtxTray.id));
-                  setTrayCtxItem(null);
-                })
-                .catch((err) => setActionError(formatIpcError(err)));
-            },
-          },
-          { kind: 'separator', id: 'sep-kill' },
-          {
-            kind: 'item',
-            id: 'kill',
-            label: 'Завершить задачу',
-            icon: <KillIcon />,
-            danger: true,
-            onSelect: () => {
-              setActionError(null);
-              const pids =
-                activeCtxTray.allPids.length > 0 ? activeCtxTray.allPids : [activeCtxTray.pid];
-              ipc('end_tray_app_task', { pids })
-                .then(() => {
-                  setTrayApps((prev) => prev.filter((x) => x.id !== activeCtxTray.id));
-                  setTrayCtxItem(null);
-                })
-                .catch((err) => setActionError(formatIpcError(err)));
-            },
-          },
-        ]
-      : [];
-
-    const trayCardStyle: React.CSSProperties | undefined = trayCtxPresence.mounted
-      ? { ...cardOriginStyle, minHeight: TRAY_CTX_OPEN_MIN_HEIGHT }
-      : cardOriginStyle;
 
     return (
       <div className="flyout-root" data-visible="true" onContextMenu={handleRootContextMenu}>
@@ -1523,7 +1691,7 @@ export const FlyoutView: React.FC = () => {
           className="flyout-card tray-card"
           data-phase={dataPhase}
           data-enter-ready={enterReady ? 'true' : 'false'}
-          style={trayCardStyle}
+          style={cardOriginStyle}
         >
           <div className="tray-head">
             <span className={`tray-tip-label ${trayHover ? 'hovering' : ''}`} title={headerLabel}>
@@ -1542,12 +1710,14 @@ export const FlyoutView: React.FC = () => {
           </div>
 
           <div className="tray-grid">
-            {trayApps.length === 0 ? (
+            {trayOverflow.length === 0 ? (
               trayHydrated ? (
-                <div className="tray-empty">Нет фоновых приложений</div>
+                <div className="tray-empty">
+                  {trayApps.length === 0 ? 'Нет фоновых приложений' : 'Все значки на панели'}
+                </div>
               ) : null
             ) : (
-              trayApps.map((t, idx) => {
+              trayOverflow.map((t, idx) => {
                 const iconUri =
                   (t.iconKey ? trayIconMap[t.iconKey] || iconCache.get(t.iconKey) : undefined) ||
                   t.iconData ||
@@ -1556,10 +1726,12 @@ export const FlyoutView: React.FC = () => {
                   <button
                     key={t.id || `tray-${t.pid ?? idx}-${t.name}-${idx}`}
                     type="button"
-                    className="tray-cell"
+                    className={`tray-cell${trayDragId === t.id ? ' is-dragging' : ''}`}
                     onMouseEnter={() => setTrayHover(t.name)}
                     onMouseLeave={() => setTrayHover('')}
+                    onPointerDown={(e) => handleTrayPointerDown(e, t)}
                     onClick={() => {
+                      if (performance.now() < trayClickSuppressRef.current) return;
                       ipc('activate_tray_app', {
                         hwnd: t.hwnd ?? null,
                         exePath: t.exePath,
@@ -1581,12 +1753,7 @@ export const FlyoutView: React.FC = () => {
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      if (e.shiftKey) {
-                        setActionError(null);
-                        setTrayCtxItem(t);
-                        return;
-                      }
-                      triggerNativeTrayMenu(t);
+                      triggerNativeTrayMenu(t, e.currentTarget);
                     }}
                   >
                     {iconUri ? (
@@ -1599,45 +1766,6 @@ export const FlyoutView: React.FC = () => {
               })
             )}
           </div>
-
-          {trayCtxPresence.mounted && activeCtxTray && (
-            <div
-              className="tray-ctx-overlay"
-              data-phase={trayCtxPresence.phase}
-              onClick={() => {
-                setActionError(null);
-                setTrayCtxItem(null);
-              }}
-            >
-              <div className="tray-ctx-sheet" onClick={(e) => e.stopPropagation()}>
-                <UnifiedContextMenu
-                  mode="embedded"
-                  resetKey={activeCtxTray.id}
-                  header={activeCtxTray.name}
-                  headerRight={
-                    <button
-                      type="button"
-                      className="tray-ctx-close"
-                      title="Закрыть меню"
-                      onClick={() => {
-                        setActionError(null);
-                        setTrayCtxItem(null);
-                      }}
-                    >
-                      <XIcon10 />
-                    </button>
-                  }
-                  entries={trayCtxEntries}
-                  error={actionError}
-                  keyboardEnabled={Boolean(trayCtxItem)}
-                  onClose={() => {
-                    setActionError(null);
-                    setTrayCtxItem(null);
-                  }}
-                />
-              </div>
-            </div>
-          )}
         </div>
       </div>
     );
@@ -1689,6 +1817,8 @@ export const FlyoutView: React.FC = () => {
       } else {
         draggingAudioKeysRef.current.delete(sliderKey);
         audioDragLocksRef.current.set(sliderKey, Date.now() + 280);
+        // Cancel any un-flushed 36ms throttle send if the drag aborted without committing
+        clearPendingAudioThrottle(sliderKey);
       }
     };
 
@@ -1853,7 +1983,23 @@ export const FlyoutView: React.FC = () => {
           </div>
 
           {media?.hasSession && (
-            <div className="qs-now-playing">
+            <div
+              className="qs-now-playing"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const sessionId = (media.activeSessionId || '').trim();
+                const appId = resolveMediaSourceAppId(media);
+                setDevMenuOpen(false);
+                setMediaCtx({
+                  x: e.clientX,
+                  y: e.clientY,
+                  sessionId,
+                  appId,
+                  label: media.source || appId || 'Медиа',
+                });
+              }}
+            >
               <div className="qs-np-top">
                 <div className="qs-np-art">
                   {media.thumbnail ? (
@@ -1938,6 +2084,8 @@ export const FlyoutView: React.FC = () => {
                       max={Math.max(1, Math.round(mediaDuration))}
                       step={1}
                       wheelStep={5}
+                      allowWheel={false}
+                      allowHomeEnd={false}
                       value={Math.round(livePosSec)}
                       magneticDetents={[]}
                       showCenterNotch={false}
@@ -2098,7 +2246,10 @@ export const FlyoutView: React.FC = () => {
               type="button"
               className="mix-mute"
               title={audio?.masterMuted ? 'Включить звук' : 'Выключить звук'}
-              onClick={() => setMaster(audio?.masterVolume ?? 0, !(audio?.masterMuted ?? false), true)}
+              onClick={() => {
+                if (!audio) return;
+                setMaster(audio.masterVolume, !audio.masterMuted, true);
+              }}
             >
               <VolIcon muted={audio?.masterMuted} level={audio?.masterVolume} />
             </button>
@@ -2107,6 +2258,8 @@ export const FlyoutView: React.FC = () => {
               value={audio?.masterVolume ?? 0}
               muted={audio?.masterMuted ?? false}
               peak={peaks ? peaks.masterPeak : 0}
+              allowWheel={false}
+              allowHomeEnd={false}
               noTransition={!segAnimReady}
               magneticDetents={[0, 50, 100]}
               ariaLabel="Общий звук"
@@ -2152,6 +2305,8 @@ export const FlyoutView: React.FC = () => {
                       value={s.volume}
                       muted={s.muted}
                       peak={livePeak}
+                      allowWheel={false}
+                      allowHomeEnd={false}
                       noTransition={!segAnimReady}
                       magneticDetents={[0, 50, 100]}
                       ariaLabel={`Громкость ${s.name}`}
@@ -2172,6 +2327,83 @@ export const FlyoutView: React.FC = () => {
             </div>
           )}
         </div>
+        {mediaCtxPresence.mounted &&
+          (mediaCtx ?? lastMediaCtxRef.current) &&
+          typeof document !== 'undefined' &&
+          (() => {
+            const activeMediaCtx = (mediaCtx ?? lastMediaCtxRef.current)!;
+            const entries: UnifiedContextEntry[] = [
+              {
+                kind: 'item',
+                id: 'dismiss-media',
+                label: 'Закрыть плеер',
+                icon: <CloseWindowIcon className="ic14" />,
+                dataAction: 'dismiss-media-session',
+                onSelect: () => {
+                  setMediaCtx(null);
+                  dismissMediaSession(activeMediaCtx.sessionId || media?.activeSessionId)
+                    .then((next) => {
+                      setMedia(next);
+                      setScrubOverrideSec(null);
+                    })
+                    .catch((err) => setActionError(formatIpcError(err)));
+                },
+              },
+            ];
+            if (activeMediaCtx.appId) {
+              entries.push(
+                { kind: 'separator', id: 'sep-media-source' },
+                {
+                  kind: 'item',
+                  id: 'ignore-media-source',
+                  label: 'Скрыть источник',
+                  icon: <EyeOffIcon className="ic14" />,
+                  danger: true,
+                  dataAction: 'ignore-media-app',
+                  onSelect: () => {
+                    const targetAppId = activeMediaCtx.appId;
+                    setMediaCtx(null);
+                    setActionError(null);
+                    ignoreMediaApp(targetAppId)
+                      .then(() => {
+                        setScrubOverrideSec(null);
+                        return ipc<MediaState>('get_media_state')
+                          .then((next) => {
+                            setMedia(next);
+                            setMediaNowMs(Date.now());
+                          })
+                          .catch(() => {});
+                      })
+                      .catch((err) => setActionError(formatIpcError(err)));
+                  },
+                },
+              );
+            }
+            return createPortal(
+              <UnifiedContextMenu
+                mode="floating"
+                phase={mediaCtxPresence.phase}
+                resetKey={`flyout-media:${activeMediaCtx.sessionId || activeMediaCtx.appId || activeMediaCtx.label}`}
+                header={activeMediaCtx.label}
+                entries={entries}
+                anchorX={activeMediaCtx.x}
+                anchorY={activeMediaCtx.y}
+                menuWidth={216}
+                viewportMargin={18}
+                slidingTrack
+                closeOnOutsideClick
+                keyboardEnabled={Boolean(mediaCtx)}
+                style={{ zIndex: 96, width: 216, minWidth: 216 }}
+                onClose={() => setMediaCtx(null)}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+              />,
+              document.body,
+            );
+          })()}
       </div>
     );
   }
@@ -3314,7 +3546,18 @@ export const FlyoutView: React.FC = () => {
     const isPrismBarTaskMgr =
       launchTargetLow === OBSIDIAN_TASK_MANAGER_GROUP_KEY ||
       p.id === `run-${OBSIDIAN_TASK_MANAGER_GROUP_KEY}`;
-    const isPrismBarShellWindow = isPrismBarExplorer || isPrismBarTaskMgr;
+    const isPrismBarScreenshotEditor =
+      launchTargetLow === 'prismbar:screenshot_editor' ||
+      launchTargetLow === 'screenshot_editor' ||
+      p.id === 'run-prismbar:screenshot_editor' ||
+      p.id === 'screenshot_editor';
+    const isPrismBarSettings =
+      launchTargetLow === 'prismbar:settings' ||
+      launchTargetLow === 'settings' ||
+      p.id === 'run-prismbar:settings' ||
+      p.id === 'settings';
+    const isPrismBarShellWindow =
+      isPrismBarExplorer || isPrismBarTaskMgr || isPrismBarScreenshotEditor || isPrismBarSettings;
     const isSecondaryMonitor = req.monitor === 'secondary';
     const showAdmin = !isPrismBarShellWindow && canRunAsAdmin(p.target);
     const showLocation = !isPrismBarShellWindow && canOpenFileLocation(p.target);
@@ -3390,7 +3633,11 @@ export const FlyoutView: React.FC = () => {
                 ? showShellWindow('explorer')
                 : isPrismBarTaskMgr
                   ? showShellWindow('task_manager')
-                  : ipc('launch_item', {
+                  : isPrismBarScreenshotEditor
+                    ? showShellWindow('screenshot_editor')
+                    : isPrismBarSettings
+                      ? openStartSettings(false)
+                      : ipc('launch_item', {
                       target: launchTarget,
                       args: p.args ?? null,
                       asAdmin: false,
@@ -3506,6 +3753,106 @@ export const FlyoutView: React.FC = () => {
         onSelect: () => runActionAndClose(minimizeOtherWindows(primaryWin.hwnd)),
       });
 
+      if (
+        shouldShowWindowSnapAppContextActions({
+          windowSnapEnabled: config?.windowSnap?.enabled,
+          snapOwnWindows: config?.windowSnap?.snapOwnWindows,
+          primaryWindow: primaryWin,
+          isOwnShellWindow: isPrismBarShellWindow,
+        })
+      ) {
+        const snapShellKey = isPrismBarExplorer
+          ? 'prismbar:explorer'
+          : isPrismBarTaskMgr
+            ? 'prismbar:task_manager'
+            : isPrismBarScreenshotEditor
+              ? 'prismbar:screenshot_editor'
+              : isPrismBarSettings
+                ? 'prismbar:settings'
+                : null;
+        const existingSnapPreset = findWindowSnapPresetForApp(
+          config?.windowSnap?.presets,
+          p,
+          snapShellKey,
+        );
+        const snapPresetHint = formatSnapPresetHint(existingSnapPreset);
+        const isSnapSaved = snapSaveState === 'saved';
+        const isSnapSaving = snapSaveState === 'saving';
+
+        entries.push({ kind: 'separator', id: 'sep-window-snap' });
+        entries.push({
+          kind: 'item',
+          id: 'window-snap-save-preset',
+          label: isSnapSaved
+            ? 'Размер сохранён'
+            : existingSnapPreset
+              ? 'Обновить размер'
+              : 'Запомнить размер и положение',
+          hint: snapPresetHint,
+          active: isSnapSaved,
+          disabled: isSnapSaving || isSnapSaved,
+          icon: isSnapSaved ? (
+            <CheckIcon className="ic14" />
+          ) : (
+            <svg
+              className="ic14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2" />
+              <path d="M5.5 6.2h5M8 6.2v4.2" />
+            </svg>
+          ),
+          onSelect: () => {
+            if (isSnapSaving || isSnapSaved) return;
+            setActionError(null);
+            setSnapSaveState('saving');
+            windowSnapSavePresetForHwnd(primaryWin.hwnd)
+              .then((nextCfg) => {
+                setConfig((prev) => applyConfigUpdate(prev, nextCfg));
+                setSnapSaveState('saved');
+                if (snapSaveTimerRef.current !== null) {
+                  window.clearTimeout(snapSaveTimerRef.current);
+                }
+                snapSaveTimerRef.current = window.setTimeout(() => {
+                  snapSaveTimerRef.current = null;
+                  close();
+                }, 650);
+              })
+              .catch((err) => {
+                setSnapSaveState('idle');
+                setActionError(formatIpcError(err));
+              });
+          },
+        });
+        entries.push({
+          kind: 'item',
+          id: 'window-snap-exclude-app',
+          label: 'Не привязывать это приложение',
+          icon: (
+            <svg
+              className="ic14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="8" cy="8" r="5.5" />
+              <path d="M4.3 4.3 11.7 11.7" />
+            </svg>
+          ),
+          onSelect: () => runActionAndClose(windowSnapExcludeHwnd(primaryWin.hwnd)),
+        });
+      }
+
       entries.push({ kind: 'separator', id: 'sep-close' });
 
       entries.push({
@@ -3585,7 +3932,7 @@ export const FlyoutView: React.FC = () => {
         label: 'Настройки PrismBar',
         icon: <SettingsGearIcon />,
         onSelect: () => {
-          ipc('open_start_settings').catch(() => {});
+          openStartSettings(false).catch(() => {});
         },
       },
       { kind: 'separator', id: 'sep-restore' },

@@ -570,7 +570,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
         const updated = await syncThemeProfile();
         commitResolvedProfile(updated);
       }
-      showStudioToast('Профиль theme.json синхронизирован по всей экосистеме');
+      showStudioToast('Тема применена ко всем окнам PrismBar');
     } catch (err) {
       showStudioToast(formatIpcError(err));
     } finally {
@@ -892,10 +892,6 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
             <LayersBrandIcon />
           </span>
           <h2 className="ss-title">Студия стиля</h2>
-          <span className="ss-rev-pill" title="Профиль темы экосистемы (%APPDATA%\ObsidianShell\theme.json)">
-            <span className="ss-status-dot" aria-hidden="true" />
-            <span>theme.json · r{draft.revision}</span>
-          </span>
         </div>
 
         <div className="ss-header-actions">
@@ -912,7 +908,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
             className="ss-btn ss-btn-ghost"
             onClick={() => void handleResetToDefault()}
             disabled={busyAction !== null}
-            title="Сбросить к эталону Architectural Obsidian"
+            title="Сбросить оформление по умолчанию"
           >
             <RefreshIcon className="ic12" />
             <span>Сбросить</span>
@@ -925,7 +921,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
           >
             <span>Применить ко всей экосистеме</span>
           </button>
-          {onClose && (
+          {onClose && mode !== 'embedded' && (
             <button
               type="button"
               className="ss-btn ss-btn-ghost ss-btn-icon"
@@ -1265,9 +1261,9 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
               <div className="ss-setting-row">
                 <div className="ss-setting-copy">
                   <span className="ss-setting-label">Подложка Windows</span>
-                  <span className="ss-setting-sub">Аппаратный композитор окон</span>
+                  <span className="ss-setting-sub">Тип размытия фона</span>
                 </div>
-                <div style={{ minWidth: 196 }}>
+                <div style={{ minWidth: 224 }}>
                   <SegmentedControl
                     compact
                     ariaLabel="Подложка Windows"
@@ -1808,26 +1804,26 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
               <div className="ss-pv-main">
                 <div className="ss-pv-topbar">
                   <div className="ss-pv-crumb">
-                    Projects <span>/</span> <strong>PrismBar</strong>
+                    <strong>Проекты</strong>
                   </div>
                   <div className="ss-pv-search">Поиск…</div>
                 </div>
                 <div className={`ss-pv-list${rt.scrimActive ? ' scrim-on' : ''}`}>
                   <div className="ss-pv-row selected">
-                    <span>theme.json</span>
-                    <span className="ss-pv-row-meta">4.2 КБ</span>
+                    <span>Презентация.pdf</span>
+                    <span className="ss-pv-row-meta">4.2 МБ</span>
                   </div>
                   <div className="ss-pv-row">
-                    <span>file_explorer.rs</span>
-                    <span className="ss-pv-row-meta">64.8 КБ</span>
+                    <span>Дизайн-макет.fig</span>
+                    <span className="ss-pv-row-meta">18.4 МБ</span>
                   </div>
                   <div className="ss-pv-row">
-                    <span>tokens.css</span>
-                    <span className="ss-pv-row-meta">28.1 КБ</span>
+                    <span>Снимок экрана.png</span>
+                    <span className="ss-pv-row-meta">1.6 МБ</span>
                   </div>
                   <div className="ss-pv-row">
-                    <span>StyleStudio.tsx</span>
-                    <span className="ss-pv-row-meta">19.4 КБ</span>
+                    <span>Заметки.md</span>
+                    <span className="ss-pv-row-meta">24 КБ</span>
                   </div>
                 </div>
               </div>
@@ -1917,7 +1913,7 @@ export const StyleStudio: React.FC<StyleStudioProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="ss-card-head">
-              <h3 className="ss-card-title">Профиль темы экосистемы (theme.json)</h3>
+              <h3 className="ss-card-title">Файл темы (theme.json)</h3>
               <button
                 type="button"
                 className="ss-btn ss-btn-ghost ss-btn-sm"

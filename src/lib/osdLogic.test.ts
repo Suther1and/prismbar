@@ -393,8 +393,8 @@ describe('OsdView SSR across all 6+ states, Architectural Obsidian CSS & Setting
     expect(themesPos).toBeLessThan(osdCssPos);
   });
 
-  it('renders «Системные плашки (OSD)» toggles and 4 screen placements in StartSettingsOverlay on Windows only', () => {
-    expect(startSettingsSrc).toContain('Системные плашки (OSD)');
+  it('renders «Экранные индикаторы (OSD)» toggles and 4 screen placements in StartSettingsOverlay on Windows only', () => {
+    expect(startSettingsSrc).toContain('Экранные индикаторы (OSD)');
     for (const label of [
       'Громкость',
       'Яркость',
@@ -429,6 +429,6 @@ describe('OsdView SSR across all 6+ states, Architectural Obsidian CSS & Setting
     const macHtml = renderToStaticMarkup(
       createElement(StartSettingsOverlay, { ...baseProps, platform: 'macos' }),
     );
-    expect(macHtml).not.toContain('Системные плашки (OSD)');
+    expect(macHtml).not.toContain('Экранные индикаторы (OSD)');
   });
 });

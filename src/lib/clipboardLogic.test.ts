@@ -221,11 +221,11 @@ describe('clipboardLogic — Story 4.3 Clipboard HUD (Win+V)', () => {
     expect(tokensCss).toContain('::-webkit-scrollbar');
     // Single crisp focus-visible ring (suppress tokens.css shadow so zero double rings occur)
     expect(css).toContain('box-shadow: none;');
-    // Shared segmented control & PNG tag tokens live in tokens.css; .studio-seg-4 stays solely in settings-studio.css
+    // Shared segmented control & PNG tag tokens live in tokens.css; Settings Variant A tokens stay in settings-studio.css
     expect(tokensCss).toContain('.k-seg-control');
     expect(tokensCss).toContain('.clip-kind-tag.k-image');
     expect(css).not.toContain('.studio-seg-4');
-    expect(settingsStudioCss).toContain('.studio-seg-4');
+    expect(settingsStudioCss).toContain('.stv-widget-grid');
     // Every font-size declaration respects >= 11px floor and scales via --font-scale
     const fontSizeLines = css.match(/font-size\s*:[^;]+;/gi) ?? [];
     expect(fontSizeLines.length).toBeGreaterThan(0);

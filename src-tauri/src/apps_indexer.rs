@@ -1,13 +1,15 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM,
 };
@@ -32,12 +34,18 @@ const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
     pid: 5,
 };
 
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const DRIVE_FIXED_TYPE: u32 = 3;
 const MAX_GAME_COVER_BYTES: usize = 1_800_000;
 
 pub const DEFAULT_USER_FILE_MAX_DEPTH: usize = 2;
 pub const DEFAULT_USER_FILE_CAP: usize = 400;
 pub const DEFAULT_USER_FILE_MAX_VISITED: usize = 4_000;
+const EXPANDED_USER_PATH_CAP: usize = 6_000;
+const EXPANDED_USER_PATH_CACHE_TTL: Duration = Duration::from_secs(120);
+const EXPANDED_USER_PATH_SHALLOW_SKIP_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -677,6 +685,30 @@ pub fn is_excluded_user_dir_name(name: &str) -> bool {
             | "appdata"
             | "system volume information"
             | "windowsapps"
+            | "windows"
+            | "programdata"
+            | "recovery"
+            | "perflogs"
+            | "msocache"
+    )
+}
+
+/// Returns true if a top-level folder on a fixed drive root (`C:\`, `D:\`, ...) is a Windows
+/// system/OS directory that should be skipped during user path indexing.
+pub fn is_excluded_drive_root_dir_name(name: &str) -> bool {
+    if is_excluded_user_dir_name(name) {
+        return true;
+    }
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "program files"
+            | "program files (x86)"
+            | "users"
+            | "windows.old"
+            | "documents and settings"
+            | "config.msi"
+            | "boot"
+            | "efi"
     )
 }
 
@@ -714,135 +746,258 @@ fn is_reparse_point_or_symlink(entry: &fs::DirEntry, path: &Path) -> Option<(boo
         return None;
     }
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    let attrs = meta.file_attributes();
+    if meta.file_type().is_symlink()
+        || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+            != 0
     {
         return None;
     }
     Some((ft.is_dir(), Some(meta)))
 }
 
-fn walk_user_files(
-    dir: &Path,
-    location: &str,
-    depth: usize,
-    max_depth: usize,
-    max_visited: usize,
-    visited: &mut usize,
-    out: &mut Vec<IndexedFile>,
+fn normalize_target_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+#[derive(Debug, Clone)]
+pub struct UserPathRoot {
+    pub location: String,
+    pub path: PathBuf,
+    pub max_depth: usize,
+    pub folders_only: bool,
+    pub drive_root: bool,
+    pub per_root_budget: usize,
+}
+
+fn walk_user_root_bfs(
+    root: &UserPathRoot,
+    skip_descend_keys: &HashSet<String>,
+    total_visited: &mut usize,
+    max_total_visited: usize,
+    out: &mut Vec<(usize, IndexedFile)>,
     seen_targets: &mut HashSet<String>,
 ) {
-    if depth > max_depth || *visited >= max_visited || !dir.exists() {
+    if !root.path.is_dir() || *total_visited >= max_total_visited || root.per_root_budget == 0 {
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *visited >= max_visited {
-            return;
-        }
-        *visited += 1;
+    let mut root_visited = 0usize;
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((root.path.clone(), 0));
 
-        let path = entry.path();
-        let Some(name_os) = path.file_name() else {
-            continue;
-        };
-        let name = name_os.to_string_lossy().trim().to_string();
-        if name.is_empty() {
-            continue;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > root.max_depth
+            || root_visited >= root.per_root_budget
+            || *total_visited >= max_total_visited
+        {
+            break;
         }
-        // Use `entry.file_type()` + `symlink_metadata` (never `entry.metadata()` which follows links)
-        // so Windows NTFS directory junctions (My Music / My Pictures / My Videos) & symlinks are skipped.
-        let Some((is_dir, meta_opt)) = is_reparse_point_or_symlink(&entry, &path) else {
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        if is_dir {
-            if is_excluded_user_dir_name(&name) {
+        for entry in entries.flatten() {
+            if root_visited >= root.per_root_budget || *total_visited >= max_total_visited {
+                break;
+            }
+            root_visited += 1;
+            *total_visited += 1;
+
+            let path = entry.path();
+            let Some(name_os) = path.file_name() else {
+                continue;
+            };
+            let name = name_os.to_string_lossy().trim().to_string();
+            if name.is_empty() {
                 continue;
             }
-        } else if is_excluded_user_file_name(&name) {
-            continue;
-        }
-
-        let target = path.to_string_lossy().to_string();
-        let target_key = target.replace('/', "\\").to_lowercase();
-        let modified_ts = meta_opt.as_ref().map(file_modified_ts).unwrap_or(0);
-        if seen_targets.insert(target_key) {
-            out.push(IndexedFile {
-                id: String::new(),
-                name,
-                kind: if is_dir {
-                    "folder".to_string()
+            // Use `entry.file_type()` + `symlink_metadata` (never `entry.metadata()` which follows links)
+            // so Windows NTFS directory junctions (My Music / My Pictures / My Videos) & symlinks are skipped.
+            let Some((is_dir, meta_opt)) = is_reparse_point_or_symlink(&entry, &path) else {
+                continue;
+            };
+            if is_dir {
+                let excluded = if root.drive_root && depth == 0 {
+                    is_excluded_drive_root_dir_name(&name)
                 } else {
-                    "file".to_string()
-                },
-                location: location.to_string(),
-                target,
-                modified_ts,
-            });
-        }
+                    is_excluded_user_dir_name(&name)
+                };
+                if excluded {
+                    continue;
+                }
+            } else if root.folders_only || is_excluded_user_file_name(&name) {
+                continue;
+            }
 
-        if is_dir && depth < max_depth && *visited < max_visited {
-            walk_user_files(
-                &path,
-                location,
-                depth + 1,
-                max_depth,
-                max_visited,
-                visited,
-                out,
-                seen_targets,
-            );
+            let target = path.to_string_lossy().to_string();
+            let target_key = normalize_target_key(&path);
+            let modified_ts = meta_opt.as_ref().map(file_modified_ts).unwrap_or(0);
+            if seen_targets.insert(target_key.clone()) {
+                out.push((
+                    depth,
+                    IndexedFile {
+                        id: String::new(),
+                        name,
+                        kind: if is_dir {
+                            "folder".to_string()
+                        } else {
+                            "file".to_string()
+                        },
+                        location: root.location.clone(),
+                        target,
+                        modified_ts,
+                    },
+                ));
+            }
+
+            if is_dir
+                && depth < root.max_depth
+                && !skip_descend_keys.contains(&target_key)
+                && root_visited < root.per_root_budget
+                && *total_visited < max_total_visited
+            {
+                queue.push_back((path, depth + 1));
+            }
         }
     }
 }
 
-/// Pure, testable user-files scanner across caller-specified root folders with a hard traversal cap.
+fn retain_with_folder_priority(
+    items: Vec<(usize, IndexedFile)>,
+    max_items: usize,
+) -> Vec<IndexedFile> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let sort_desc = |a: &IndexedFile, b: &IndexedFile| {
+        b.modified_ts
+            .cmp(&a.modified_ts)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    };
+
+    let mut final_items: Vec<IndexedFile> = if items.len() <= max_items {
+        let mut all: Vec<IndexedFile> = items.into_iter().map(|(_, f)| f).collect();
+        all.sort_by(sort_desc);
+        all
+    } else {
+        let mut top_folders: Vec<IndexedFile> = Vec::new();
+        let mut deep_folders: Vec<IndexedFile> = Vec::new();
+        let mut files: Vec<IndexedFile> = Vec::new();
+        for (depth, item) in items {
+            if item.kind == "folder" {
+                if depth == 0 {
+                    top_folders.push(item);
+                } else {
+                    deep_folders.push(item);
+                }
+            } else {
+                files.push(item);
+            }
+        }
+        top_folders.sort_by(sort_desc);
+        deep_folders.sort_by(sort_desc);
+        files.sort_by(sort_desc);
+
+        // Reserve up to half of `max_items` for folders (top-level root folders ALWAYS first!)
+        // so hundreds of newer files in Downloads can NEVER evict folders like `C:\Users\...\windropper`.
+        let folder_reserve = (max_items / 2).max(1);
+        let mut kept: Vec<IndexedFile> = Vec::with_capacity(max_items);
+        let mut overflow_folders: Vec<IndexedFile> = Vec::new();
+
+        for f in top_folders.into_iter().chain(deep_folders.into_iter()) {
+            if kept.len() < folder_reserve {
+                kept.push(f);
+            } else {
+                overflow_folders.push(f);
+            }
+        }
+
+        let file_slots = max_items.saturating_sub(kept.len());
+        kept.extend(files.into_iter().take(file_slots));
+
+        if kept.len() < max_items {
+            let remaining = max_items - kept.len();
+            kept.extend(overflow_folders.into_iter().take(remaining));
+        }
+
+        kept.sort_by(sort_desc);
+        kept
+    };
+
+    for (idx, item) in final_items.iter_mut().enumerate() {
+        item.id = format!("ufile-{idx}");
+    }
+    final_items
+}
+
+fn scan_user_path_roots_raw(
+    roots: &[UserPathRoot],
+    max_total_visited: usize,
+) -> Vec<(usize, IndexedFile)> {
+    let mut out = Vec::new();
+    let mut seen_targets = HashSet::new();
+    let mut total_visited = 0usize;
+
+    // Collect every dedicated root key so scanning `Home` never wastes its budget descending
+    // redundantly into `Desktop`, `Documents`, or `Downloads` (which have their own roots).
+    let root_keys: Vec<String> = roots.iter().map(|r| normalize_target_key(&r.path)).collect();
+
+    for (idx, root) in roots.iter().enumerate() {
+        if total_visited >= max_total_visited {
+            break;
+        }
+        let own_key = &root_keys[idx];
+        let skip_descend: HashSet<String> = root_keys
+            .iter()
+            .filter(|k| *k != own_key)
+            .cloned()
+            .collect();
+        walk_user_root_bfs(
+            root,
+            &skip_descend,
+            &mut total_visited,
+            max_total_visited,
+            &mut out,
+            &mut seen_targets,
+        );
+    }
+
+    out
+}
+
+/// Pure, testable user-files scanner across caller-specified root folders with fair per-root BFS
+/// budgets and top-level folder retention priority (`c5044120`, `0c634d11`).
 pub fn scan_user_files_in_roots_bounded(
     roots: &[(&str, PathBuf)],
     max_depth: usize,
     max_items: usize,
     max_visited: usize,
 ) -> Vec<IndexedFile> {
-    let mut out = Vec::new();
-    let mut seen_targets = HashSet::new();
-    let mut visited = 0usize;
-
-    for (location, root) in roots {
-        if visited >= max_visited {
-            break;
-        }
-        if root.is_dir() {
-            walk_user_files(
-                root,
-                location,
-                0,
-                max_depth,
-                max_visited,
-                &mut visited,
-                &mut out,
-                &mut seen_targets,
-            );
-        }
+    if roots.is_empty() || max_items == 0 || max_visited == 0 {
+        return Vec::new();
     }
-
-    out.sort_by(|a, b| {
-        b.modified_ts
-            .cmp(&a.modified_ts)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    if out.len() > max_items {
-        out.truncate(max_items);
-    }
-    for (idx, item) in out.iter_mut().enumerate() {
-        item.id = format!("ufile-{idx}");
-    }
-    out
+    let per_root = (max_visited / roots.len()).max(1);
+    let specs: Vec<UserPathRoot> = roots
+        .iter()
+        .map(|(location, path)| UserPathRoot {
+            location: (*location).to_string(),
+            path: path.clone(),
+            max_depth,
+            folders_only: false,
+            drive_root: false,
+            per_root_budget: per_root,
+        })
+        .collect();
+    let collected = scan_user_path_roots_raw(&specs, max_visited);
+    retain_with_folder_priority(collected, max_items)
 }
 
 /// Pure, testable user-files scanner across caller-specified root folders.
 /// Respects `max_depth`, excludes `node_modules`/`.git`/`target`/hidden/temp/junction entries,
-/// enforces a 4,000-entry traversal cap, sorts newest-modified first, and caps at `max_items`.
+/// uses fair per-root BFS traversal budgets, preserves top-level folders, and caps at `max_items`.
 pub fn scan_user_files_in_roots(
     roots: &[(&str, PathBuf)],
     max_depth: usize,
@@ -851,20 +1006,345 @@ pub fn scan_user_files_in_roots(
     scan_user_files_in_roots_bounded(roots, max_depth, max_items, DEFAULT_USER_FILE_MAX_VISITED)
 }
 
-/// Scans `Desktop`, `Documents`, and `Downloads` (depth <= 2, capped at 400 recent items)
-/// for instant type-anywhere search in TestBar Start Menu.
-pub fn scan_user_files() -> Vec<IndexedFile> {
-    let mut roots: Vec<(&str, PathBuf)> = Vec::with_capacity(3);
+fn enumerate_fixed_drive_roots() -> Vec<UserPathRoot> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for idx in 0..26u8 {
+        if (mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + idx) as char;
+        let root_str = format!("{letter}:\\");
+        let root_w = wide(&root_str);
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) };
+        if drive_type != DRIVE_FIXED_TYPE {
+            continue;
+        }
+        out.push(UserPathRoot {
+            location: format!("Диск {letter}:"),
+            path: PathBuf::from(root_str),
+            max_depth: 0,
+            folders_only: true,
+            drive_root: true,
+            per_root_budget: 250,
+        });
+    }
+    out
+}
+
+fn default_user_path_roots() -> Vec<UserPathRoot> {
+    let mut roots = Vec::with_capacity(8);
+    if let Some(home) = dirs::home_dir() {
+        roots.push(UserPathRoot {
+            location: "Домашняя папка".to_string(),
+            path: home,
+            max_depth: 1,
+            folders_only: false,
+            drive_root: false,
+            per_root_budget: 1_500,
+        });
+    }
     if let Some(desktop) = dirs::desktop_dir() {
-        roots.push(("Рабочий стол", desktop));
+        roots.push(UserPathRoot {
+            location: "Рабочий стол".to_string(),
+            path: desktop,
+            max_depth: DEFAULT_USER_FILE_MAX_DEPTH,
+            folders_only: false,
+            drive_root: false,
+            per_root_budget: 1_500,
+        });
     }
     if let Some(docs) = dirs::document_dir() {
-        roots.push(("Документы", docs));
+        roots.push(UserPathRoot {
+            location: "Документы".to_string(),
+            path: docs,
+            max_depth: DEFAULT_USER_FILE_MAX_DEPTH,
+            folders_only: false,
+            drive_root: false,
+            per_root_budget: 2_000,
+        });
     }
     if let Some(downloads) = dirs::download_dir() {
-        roots.push(("Загрузки", downloads));
+        roots.push(UserPathRoot {
+            location: "Загрузки".to_string(),
+            path: downloads,
+            max_depth: DEFAULT_USER_FILE_MAX_DEPTH,
+            folders_only: false,
+            drive_root: false,
+            per_root_budget: 2_000,
+        });
     }
-    scan_user_files_in_roots(&roots, DEFAULT_USER_FILE_MAX_DEPTH, DEFAULT_USER_FILE_CAP)
+    roots.extend(enumerate_fixed_drive_roots());
+    roots
+}
+
+static EXPANDED_USER_PATH_CACHE: OnceLock<Mutex<Option<(Instant, Vec<IndexedFile>)>>> =
+    OnceLock::new();
+static EXPANDED_USER_PATH_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+fn expanded_user_path_cache() -> &'static Mutex<Option<(Instant, Vec<IndexedFile>)>> {
+    EXPANDED_USER_PATH_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Pure stale-while-revalidate cache decision (`MEDIUM-4`):
+/// returns `(trigger_background_refresh, run_live_shallow_scan)`.
+/// - Cold cache (`None`): run fast depth-0 live scan NOW and trigger single-flight bg refresh.
+/// - Fresh cache (`age < shallow_skip`): serve cache directly with 0 disk I/O!
+/// - Warm cache (`shallow_skip <= age < ttl`): serve cache + fast depth-0 live scan.
+/// - Stale cache (`age >= ttl`): serve stale cache immediately + trigger single-flight bg refresh +
+///   fast depth-0 live scan (no synchronous thundering herd across rapid keystrokes!).
+pub fn decide_user_path_cache_strategy(
+    cache_age: Option<Duration>,
+    ttl: Duration,
+    shallow_skip: Duration,
+) -> (bool, bool) {
+    match cache_age {
+        None => (true, true),
+        Some(age) if age < shallow_skip => (false, false),
+        Some(age) if age < ttl => (false, true),
+        Some(_) => (true, true),
+    }
+}
+
+fn spawn_single_flight_expanded_cache_refresh() {
+    if EXPANDED_USER_PATH_REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("prismbar-path-cache-refresh".to_string())
+        .spawn(|| {
+            struct ResetGuard;
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    EXPANDED_USER_PATH_REFRESHING.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetGuard;
+            let roots = default_user_path_roots();
+            let total_budget: usize = roots
+                .iter()
+                .map(|r| r.per_root_budget)
+                .fold(0usize, usize::saturating_add)
+                .max(DEFAULT_USER_FILE_MAX_VISITED);
+            let collected = scan_user_path_roots_raw(&roots, total_budget);
+            let expanded = retain_with_folder_priority(collected, EXPANDED_USER_PATH_CAP);
+            *lock_unpoisoned(expanded_user_path_cache()) = Some((Instant::now(), expanded));
+        });
+    if spawned.is_err() {
+        EXPANDED_USER_PATH_REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+/// Bidirectional QWERTY <-> ЙЦУКЕН keyboard layout swapper for lowercase text (`0c634d11`, `c5044120`).
+pub fn swap_ru_en_layout(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            'q' => 'й', 'w' => 'ц', 'e' => 'у', 'r' => 'к', 't' => 'е', 'y' => 'н', 'u' => 'г',
+            'i' => 'ш', 'o' => 'щ', 'p' => 'з', '[' => 'х', ']' => 'ъ', 'a' => 'ф', 's' => 'ы',
+            'd' => 'в', 'f' => 'а', 'g' => 'п', 'h' => 'р', 'j' => 'о', 'k' => 'л', 'l' => 'д',
+            ';' => 'ж', '\'' => 'э', 'z' => 'я', 'x' => 'ч', 'c' => 'с', 'v' => 'м', 'b' => 'и',
+            'n' => 'т', 'm' => 'ь', ',' => 'б', '.' => 'ю', '`' => 'ё',
+            'й' => 'q', 'ц' => 'w', 'у' => 'e', 'к' => 'r', 'е' => 't', 'н' => 'y', 'г' => 'u',
+            'ш' => 'i', 'щ' => 'o', 'з' => 'p', 'х' => '[', 'ъ' => ']', 'ф' => 'a', 'ы' => 's',
+            'в' => 'd', 'а' => 'f', 'п' => 'g', 'р' => 'h', 'о' => 'j', 'л' => 'k', 'д' => 'l',
+            'ж' => ';', 'э' => '\'', 'я' => 'z', 'ч' => 'x', 'с' => 'c', 'м' => 'v', 'и' => 'b',
+            'т' => 'n', 'ь' => 'm', 'б' => ',', 'ю' => '.', 'ё' => '`',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn score_single_query_against_item(item: &IndexedFile, q: &str) -> Option<i64> {
+    if q.is_empty() {
+        return None;
+    }
+    let name_low = item.name.to_lowercase();
+    let stem_low = if item.kind == "file" {
+        Path::new(&name_low)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&name_low)
+    } else {
+        name_low.as_str()
+    };
+    let target_low = item.target.replace('/', "\\").to_lowercase();
+    let q_path = q.replace('/', "\\");
+
+    let base = if name_low == q || stem_low == q {
+        1_000
+    } else if name_low.starts_with(q) {
+        820
+    } else if let Some(pos) = name_low.find(q) {
+        let on_boundary = pos == 0
+            || name_low[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, ' ' | '-' | '_' | '.' | '(' | '['));
+        if on_boundary {
+            660
+        } else {
+            520
+        }
+    } else if target_low.contains(&q_path) {
+        260
+    } else {
+        let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+        if tokens.len() >= 2 && tokens.iter().all(|t| name_low.contains(t) || target_low.contains(t))
+        {
+            420
+        } else {
+            return None;
+        }
+    };
+
+    let folder_bonus = if item.kind == "folder" { 90 } else { 0 };
+    let depth_penalty = (target_low.matches('\\').count() as i64) * 6;
+    Some(base + folder_bonus - depth_penalty)
+}
+
+/// Scores an `IndexedFile` against `query`, supporting case-insensitive Latin/Cyrillic + RU<->EN
+/// layout-swapped matching, ranking exact name -> prefix -> folder -> substring.
+pub fn score_indexed_path_match(item: &IndexedFile, q_lower: &str, q_swapped: &str) -> Option<i64> {
+    let direct = score_single_query_against_item(item, q_lower).map(|s| s + 120);
+    let swapped = if !q_swapped.is_empty() && q_swapped != q_lower {
+        score_single_query_against_item(item, q_swapped)
+    } else {
+        None
+    };
+    match (direct, swapped) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn rank_indexed_path_candidates(
+    candidates: Vec<IndexedFile>,
+    query: &str,
+    limit: usize,
+) -> Vec<IndexedFile> {
+    let q_lower = query.trim().to_lowercase();
+    if q_lower.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let q_swapped = swap_ru_en_layout(&q_lower);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut scored: Vec<(i64, IndexedFile)> = Vec::new();
+
+    for item in candidates {
+        let key = normalize_target_key(Path::new(&item.target));
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(score) = score_indexed_path_match(&item, &q_lower, &q_swapped) {
+            scored.push((score, item));
+        }
+    }
+
+    scored.sort_by(|(sa, a), (sb, b)| {
+        sb.cmp(sa)
+            .then_with(|| b.modified_ts.cmp(&a.modified_ts))
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    scored
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(idx, (_, mut item))| {
+            item.id = format!("upath-{idx}");
+            item
+        })
+        .collect()
+}
+
+/// Pure, testable smart path searcher across caller-specified `UserPathRoot`s.
+pub fn search_user_paths_in_roots(
+    roots: &[UserPathRoot],
+    query: &str,
+    limit: usize,
+) -> Vec<IndexedFile> {
+    let max_total: usize = roots
+        .iter()
+        .map(|r| r.per_root_budget)
+        .fold(0usize, usize::saturating_add)
+        .max(1);
+    let raw = scan_user_path_roots_raw(roots, max_total);
+    let candidates: Vec<IndexedFile> = raw.into_iter().map(|(_, f)| f).collect();
+    rank_indexed_path_candidates(candidates, query, limit)
+}
+
+/// Scans `Home`, `Desktop`, `Documents`, `Downloads`, and top-level non-system folders on fixed
+/// drives with per-root BFS budgets and folder-priority retention. Also refreshes the expanded
+/// search cache used by [`search_user_paths`].
+pub fn scan_user_files() -> Vec<IndexedFile> {
+    let roots = default_user_path_roots();
+    let total_budget: usize = roots
+        .iter()
+        .map(|r| r.per_root_budget)
+        .fold(0usize, usize::saturating_add)
+        .max(DEFAULT_USER_FILE_MAX_VISITED);
+    let collected = scan_user_path_roots_raw(&roots, total_budget);
+    let expanded = retain_with_folder_priority(collected.clone(), EXPANDED_USER_PATH_CAP);
+    *lock_unpoisoned(expanded_user_path_cache()) = Some((Instant::now(), expanded));
+    retain_with_folder_priority(collected, DEFAULT_USER_FILE_CAP)
+}
+
+/// Fast on-demand filesystem search (`c5044120`, `0c634d11`) shared by Start Menu and Explorer New
+/// Tab Hub: serves the expanded cache via stale-while-revalidate (with single-flight background
+/// refresh to prevent thundering herd across rapid keystrokes) and skips redundant depth-0 disk
+/// scans while the cache is <15s fresh, while guaranteeing folders like `C:\Users\<user>\windropper`
+/// are found instantaneously even on a cold cache.
+pub fn search_user_paths(query: &str, limit: usize) -> Vec<IndexedFile> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let clamped_limit = limit.clamp(1, 100);
+
+    let (cache_age, cached_items) = {
+        let guard = lock_unpoisoned(expanded_user_path_cache());
+        match guard.as_ref() {
+            Some((ts, items)) => (Some(ts.elapsed()), items.clone()),
+            None => (None, Vec::new()),
+        }
+    };
+
+    let (trigger_bg_refresh, run_shallow_scan) = decide_user_path_cache_strategy(
+        cache_age,
+        EXPANDED_USER_PATH_CACHE_TTL,
+        EXPANDED_USER_PATH_SHALLOW_SKIP_TTL,
+    );
+
+    if trigger_bg_refresh {
+        spawn_single_flight_expanded_cache_refresh();
+    }
+
+    let mut combined = cached_items;
+    if run_shallow_scan {
+        // Bounded live depth-0 scan across Home/Desktop/Documents/Downloads/drives (~1-3ms)
+        // so brand-new folders/files appear immediately even on a cold or warm cache.
+        let shallow_roots: Vec<UserPathRoot> = default_user_path_roots()
+            .into_iter()
+            .map(|mut r| {
+                r.max_depth = 0;
+                r.per_root_budget = 300;
+                r
+            })
+            .collect();
+        let live_shallow = scan_user_path_roots_raw(&shallow_roots, 2_400);
+        combined.extend(live_shallow.into_iter().map(|(_, f)| f));
+    }
+
+    rank_indexed_path_candidates(combined, trimmed, clamped_limit)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3234,5 +3714,116 @@ mod tests {
         assert_eq!(deduped[0].launcher, "Steam");
         assert_eq!(deduped[0].last_played, 600);
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn home_folder_never_evicted_by_500_newer_downloads_and_found_by_prefix_and_ru_layout() {
+        let base = make_temp_dir("smart-path-search");
+        let home = base.join("Home");
+        let downloads = home.join("Downloads");
+        let windropper = home.join("windropper");
+        let appdata = home.join("AppData");
+        let drive_root = base.join("DriveD");
+        let games_dir = drive_root.join("Games");
+        let windows_dir = drive_root.join("Windows");
+
+        fs::create_dir_all(&windropper).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&games_dir).unwrap();
+        fs::create_dir_all(&windows_dir).unwrap();
+        fs::write(appdata.join("secret.txt"), b"skip").unwrap();
+        fs::write(windows_dir.join("sys.dll"), b"skip").unwrap();
+
+        // Populate Downloads with 500 newer files to stress-test retention & per-root budgets
+        for i in 0..500 {
+            fs::write(downloads.join(format!("recent-download-{i:04}.zip")), b"data").unwrap();
+        }
+        // Also add a file whose name contains "windropp" as a substring to verify folder/prefix ranking
+        fs::write(downloads.join("notes_about_windropper_old.txt"), b"notes").unwrap();
+
+        // 1. Even with a 400-item cap and 500 newer files in Downloads, `windropper` in Home MUST survive!
+        let indexed = scan_user_files_in_roots(
+            &[
+                ("Загрузки", downloads.clone()),
+                ("Домашняя папка", home.clone()),
+            ],
+            2,
+            400,
+        );
+        assert!(
+            indexed
+                .iter()
+                .any(|f| f.name == "windropper" && f.kind == "folder"),
+            "Home folder `windropper` must never be evicted by 500 newer Downloads files"
+        );
+        assert!(
+            !indexed.iter().any(|f| f.name.eq_ignore_ascii_case("AppData")),
+            "AppData must remain excluded"
+        );
+
+        // 2. Smart path search finds `windropper` first for prefix, uppercase, substring, and RU-layout swap
+        let roots = vec![
+            UserPathRoot {
+                location: "Домашняя папка".to_string(),
+                path: home.clone(),
+                max_depth: 1,
+                folders_only: false,
+                drive_root: false,
+                per_root_budget: 1_500,
+            },
+            UserPathRoot {
+                location: "Загрузки".to_string(),
+                path: downloads.clone(),
+                max_depth: 2,
+                folders_only: false,
+                drive_root: false,
+                per_root_budget: 1_500,
+            },
+            UserPathRoot {
+                location: "Диск D:".to_string(),
+                path: drive_root.clone(),
+                max_depth: 0,
+                folders_only: true,
+                drive_root: true,
+                per_root_budget: 250,
+            },
+        ];
+
+        let hits = search_user_paths_in_roots(&roots, "windropp", 10);
+        assert!(!hits.is_empty(), "prefix query `windropp` must find windropper");
+        assert_eq!(hits[0].name, "windropper");
+        assert_eq!(hits[0].kind, "folder");
+
+        // RU keyboard layout for "windropp" -> "цштвкщзз"
+        assert_eq!(swap_ru_en_layout("цштвкщзз"), "windropp");
+        let ru_hits = search_user_paths_in_roots(&roots, "ЦШТВКЩЗЗ", 10);
+        assert!(!ru_hits.is_empty(), "RU-layout-swapped query must find windropper");
+        assert_eq!(ru_hits[0].name, "windropper");
+
+        // Top-level non-system drive folder found; Windows OS folder skipped
+        let drive_hits = search_user_paths_in_roots(&roots, "games", 10);
+        assert_eq!(drive_hits.len(), 1);
+        assert_eq!(drive_hits[0].name, "Games");
+        assert!(search_user_paths_in_roots(&roots, "windows", 10).is_empty());
+
+        // Stale-while-revalidate & 15s shallow-scan skip strategy (MEDIUM-4)
+        let ttl = Duration::from_secs(120);
+        let skip = Duration::from_secs(15);
+        assert_eq!(decide_user_path_cache_strategy(None, ttl, skip), (true, true));
+        assert_eq!(
+            decide_user_path_cache_strategy(Some(Duration::from_secs(5)), ttl, skip),
+            (false, false)
+        );
+        assert_eq!(
+            decide_user_path_cache_strategy(Some(Duration::from_secs(30)), ttl, skip),
+            (false, true)
+        );
+        assert_eq!(
+            decide_user_path_cache_strategy(Some(Duration::from_secs(180)), ttl, skip),
+            (true, true)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

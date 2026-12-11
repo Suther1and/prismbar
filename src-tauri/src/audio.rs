@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::S_OK;
@@ -44,6 +47,10 @@ pub const PRISMBAR_VOLUME_EVENT_CTX_SILENT: GUID =
 /// dedicated non-activating `osd` overlay when Sound flyout is not open (`AD-13`).
 pub const PRISMBAR_VOLUME_EVENT_CTX_OSD: GUID =
     GUID::from_u128(0x9b4e_2f11_7c3a_4d8e_9120_6e4a_51c8_0002);
+
+/// WASAPI event context GUID tagging PrismBar's own user-driven per-app session mixer writes.
+pub const PRISMBAR_SESSION_EVENT_CTX: GUID =
+    GUID::from_u128(0x9b4e_2f11_7c3a_4d8e_9120_6e4a_51c8_0003);
 
 /// Returns `true` when a WASAPI `AUDIO_VOLUME_NOTIFICATION_DATA::guidEventContext` originated
 /// from a silent in-place PrismBar mixer control (Sound flyout / Start audio card).
@@ -527,8 +534,121 @@ unsafe fn read_device_friendly_name(dev: &IMMDevice) -> String {
     "Аудио устройство".to_string()
 }
 
-const AUDIO_WORKER_CHANNEL_CAPACITY: usize = 32;
+const AUDIO_WORKER_CHANNEL_CAPACITY: usize = 256;
 const AUDIO_WORKER_TIMEOUT: Duration = Duration::from_millis(1500);
+const AUDIO_WRITES_LOG_MAX_BYTES: usize = 64 * 1024;
+const AUDIO_WRITES_LOG_KEEP_BYTES: usize = 32 * 1024;
+
+// ======================= FORENSIC AUDIO WRITE LOG (CAPPED 64KB) =======================
+
+fn audio_writes_log_path() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    if local.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(local).join("PrismBar").join("audio-writes.log"))
+}
+
+fn format_utc_timestamp_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let rem_secs = total_secs % 86_400;
+    let hour = rem_secs / 3600;
+    let min = (rem_secs % 3600) / 60;
+    let sec = rem_secs % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+fn append_capped_log_line(path: &PathBuf, line: &str, max_bytes: usize, keep_bytes: usize) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let existing_len = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+    if existing_len.saturating_add(line.len()) > max_bytes {
+        if let Ok(existing) = fs::read(path) {
+            let mut start = existing.len().saturating_sub(keep_bytes);
+            if start > 0 && start < existing.len() {
+                if let Some(nl) = existing[start..].iter().position(|&b| b == b'\n') {
+                    start = (start + nl + 1).min(existing.len());
+                }
+            }
+            let mut next = Vec::with_capacity(existing.len().saturating_sub(start) + line.len());
+            next.extend_from_slice(&existing[start..]);
+            next.extend_from_slice(line.as_bytes());
+            let _ = fs::write(path, next);
+            return;
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn format_opt_vol(v: Option<f32>) -> String {
+    match v {
+        Some(x) => format!("{x:.3}"),
+        None => "-".to_string(),
+    }
+}
+
+fn format_opt_mute(m: Option<bool>) -> &'static str {
+    match m {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "-",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_audio_session_write(
+    caller_tag: &str,
+    target_key: &str,
+    sess_pid: u32,
+    sess_key: &str,
+    old_vol: Option<f32>,
+    new_vol: Option<f32>,
+    old_mute: Option<bool>,
+    new_mute: Option<bool>,
+    extra: Option<&str>,
+) {
+    let Some(path) = audio_writes_log_path() else {
+        return;
+    };
+    let ts = format_utc_timestamp_now();
+    let old_v = format_opt_vol(old_vol);
+    let new_v = format_opt_vol(new_vol);
+    let old_m = format_opt_mute(old_mute);
+    let new_m = format_opt_mute(new_mute);
+    let suffix = extra
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" {s}"))
+        .unwrap_or_default();
+    let line = format!(
+        "{ts} caller={caller_tag} target={target_key} pid={sess_pid} sess={sess_key} vol={old_v}->{new_v} mute={old_m}->{new_m}{suffix}\n"
+    );
+    append_capped_log_line(
+        &path,
+        &line,
+        AUDIO_WRITES_LOG_MAX_BYTES,
+        AUDIO_WRITES_LOG_KEEP_BYTES,
+    );
+}
+
 /// Coalesces rapid burst calls to `collect_audio_state_raw()` (e.g., repeated `Win` taps or
 /// concurrent Start/Sound/poller requests) without delaying external updates; invalidated
 /// immediately on every volume/mute/session/device mutation.
@@ -554,6 +674,7 @@ struct CachedRenderEndpoint {
 
 impl Drop for CachedRenderEndpoint {
     fn drop(&mut self) {
+        // CRITICAL AD-5 COM teardown order: unregister endpoint volume callback before ComGuard drop.
         if let (Some(vol), Some(cb)) = (self.endpoint_vol.as_ref(), self.volume_cb.take()) {
             unsafe {
                 let _ = vol.UnregisterControlChangeNotify(&cb);
@@ -702,6 +823,7 @@ enum AudioCommand {
         reply: mpsc::SyncSender<Result<(), String>>,
     },
     ApplySessionState {
+        caller_tag: &'static str,
         target_pids: HashSet<u32>,
         target_key: Option<String>,
         volume_scalar: Option<f32>,
@@ -823,6 +945,12 @@ impl AudioWorkerState {
                 return cached.clone();
             }
         }
+        self.resolve_pid_app_key_fresh(pid, now)
+    }
+
+    /// Queries the live executable key for `pid` directly (bypassing the 5s peak-polling cache)
+    /// so volume/mute writes can never hit a stale cached exe name after rapid Electron PID reuse.
+    fn resolve_pid_app_key_fresh(&mut self, pid: u32, now: Instant) -> String {
         let exe = process_exe_path(pid);
         let key = canonical_audio_app_key(exe.as_deref(), pid);
         if self.pid_app_keys.len() >= 128 {
@@ -888,7 +1016,7 @@ impl AudioWorkerState {
         });
         let meter = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
         let session_mgr = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok();
-        // Dropping previous `self.render` unregisters the old `IAudioEndpointVolumeCallback` cleanly.
+        // Dropping previous `self.render` unregisters old endpoint callbacks cleanly.
         self.render = Some(CachedRenderEndpoint {
             device_id,
             short_name,
@@ -1500,6 +1628,7 @@ impl AudioWorkerState {
 
     unsafe fn handle_apply_session_state(
         &mut self,
+        caller_tag: &'static str,
         target_pids: HashSet<u32>,
         target_key: Option<String>,
         volume_scalar: Option<f32>,
@@ -1538,6 +1667,11 @@ impl AudioWorkerState {
             found.ok_or(last_err)?
         };
 
+        let target_label = target_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or("pids");
+
         let count = sess_enum.GetCount().unwrap_or(0);
         let mut first_err: Option<String> = None;
 
@@ -1560,28 +1694,49 @@ impl AudioWorkerState {
                 continue;
             }
 
-            let mut matched = target_pids.contains(&sess_pid);
-            if !matched {
-                if let Some(ref want_key) = target_key {
-                    let sess_key = self.resolve_pid_app_key(sess_pid, now);
-                    matched = &sess_key == want_key;
-                }
-            }
+            let canonical_want = target_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty() && !k.to_ascii_lowercase().starts_with("pid:"));
+            let sess_key = self.resolve_pid_app_key_fresh(sess_pid, now);
+            let matched = if canonical_want.is_some() {
+                session_matches_target(sess_pid, &sess_key, &target_pids, canonical_want)
+            } else {
+                session_matches_target(sess_pid, "", &target_pids, target_key.as_deref())
+            };
 
             if matched {
                 if let Ok(svol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    let old_vol = svol.GetMasterVolume().ok();
+                    let old_mute = svol.GetMute().ok().map(|b| b.as_bool());
+                    let ctx_ptr = &PRISMBAR_SESSION_EVENT_CTX as *const GUID;
                     let res = apply_session_mutation(
                         volume_scalar,
                         muted,
                         |scalar| {
-                            svol.SetMasterVolume(scalar, std::ptr::null())
-                                .map_err(|err| format!("Не удалось изменить громкость приложения: {err}"))
+                            svol.SetMasterVolume(scalar, ctx_ptr).map_err(|err| {
+                                format!("Не удалось изменить громкость приложения: {err}")
+                            })
                         },
                         |m| {
-                            svol.SetMute(m, std::ptr::null())
-                                .map_err(|err| format!("Не удалось переключить звук приложения: {err}"))
+                            svol.SetMute(m, ctx_ptr).map_err(|err| {
+                                format!("Не удалось переключить звук приложения: {err}")
+                            })
                         },
                     );
+                    if res.is_ok() {
+                        log_audio_session_write(
+                            caller_tag,
+                            target_label,
+                            sess_pid,
+                            &sess_key,
+                            old_vol,
+                            volume_scalar.map(|v| v.clamp(0.0, 1.0)).or(old_vol),
+                            old_mute,
+                            muted.or(old_mute),
+                            None,
+                        );
+                    }
                     if let Err(err) = res {
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -1744,6 +1899,7 @@ fn audio_worker_main(
                     let _ = reply.send(state.handle_set_mic_muted(muted));
                 }
                 AudioCommand::ApplySessionState {
+                    caller_tag,
                     target_pids,
                     target_key,
                     volume_scalar,
@@ -1751,6 +1907,7 @@ fn audio_worker_main(
                     reply,
                 } => {
                     let _ = reply.send(state.handle_apply_session_state(
+                        caller_tag,
                         target_pids,
                         target_key,
                         volume_scalar,
@@ -2038,6 +2195,28 @@ pub fn set_mic_muted(muted: bool) -> Result<(), String> {
         .map_err(|_| "Превышено время ожидания переключения микрофона".to_string())?
 }
 
+/// Pure, testable session target matcher (`c66db8a3`):
+/// - When `target_key` is a canonical executable key (non-empty and not `pid:...`), match strictly
+///   by canonical exe key (`sess_key == want_key`, case-insensitive) so stale `target_pids` from
+///   multi-process Electron apps can NEVER mutate an unrelated app that recycled one of those PIDs.
+/// - Only fall back to `target_pids` when `target_key` is absent, empty, or a `pid:...` key.
+pub fn session_matches_target(
+    sess_pid: u32,
+    sess_key: &str,
+    target_pids: &HashSet<u32>,
+    target_key: Option<&str>,
+) -> bool {
+    let canonical_want = target_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && !k.to_ascii_lowercase().starts_with("pid:"));
+    if let Some(want_key) = canonical_want {
+        let sess_norm = sess_key.trim();
+        !sess_norm.is_empty() && sess_norm.eq_ignore_ascii_case(want_key)
+    } else {
+        target_pids.contains(&sess_pid)
+    }
+}
+
 /// Pure, testable session mutation applier:
 /// - Invokes `set_volume` ONLY when `volume` is `Some(v)` (clamped to `0.0..=1.0`).
 /// - Invokes `set_mute` ONLY when `muted` is `Some(m)` (never overwriting volume on mute-only toggle!).
@@ -2076,6 +2255,7 @@ where
 }
 
 fn apply_session_state_internal(
+    caller_tag: &'static str,
     pid: u32,
     pids: Option<&[u32]>,
     app_key: Option<&str>,
@@ -2126,6 +2306,7 @@ fn apply_session_state_internal(
     audio_worker()
         .tx
         .try_send(AudioCommand::ApplySessionState {
+            caller_tag,
             target_pids,
             target_key,
             volume_scalar,
@@ -2150,7 +2331,7 @@ pub fn set_session_state_for_app(
     if trimmed.is_empty() {
         return Err("Не указано приложение для изменения звука".to_string());
     }
-    apply_session_state_internal(0, None, Some(trimmed), volume, muted)
+    apply_session_state_internal("set_session_state", 0, None, Some(trimmed), volume, muted)
 }
 
 /// Optional-percentage variant of `set_session_state_for_app` supporting `pid`/`pids`/`app_key`
@@ -2163,7 +2344,7 @@ pub fn set_session_state_for_app_pct(
     muted: Option<bool>,
 ) -> Result<(), String> {
     let scalar = volume_pct.map(|pct| (pct.min(100) as f32) / 100.0);
-    apply_session_state_internal(pid, pids, app_key, scalar, muted)
+    apply_session_state_internal("set_session_state", pid, pids, app_key, scalar, muted)
 }
 
 /// Adjusts volume/mute for ALL live non-expired WASAPI sessions belonging to a single or
@@ -2175,7 +2356,8 @@ pub fn set_session_volume_for_app(
     volume_pct: u32,
     muted: Option<bool>,
 ) -> Result<(), String> {
-    set_session_state_for_app_pct(pid, pids, app_key, Some(volume_pct), muted)
+    let scalar = (volume_pct.min(100) as f32) / 100.0;
+    apply_session_state_internal("set_session_volume", pid, pids, app_key, Some(scalar), muted)
 }
 
 // Standard Windows IPolicyConfig COM interface (used by EarTrumpet / SoundSwitch)
@@ -2920,5 +3102,72 @@ mod tests {
         assert_eq!(compute_stepped_master_volume(20, true, 2), (22, false));
         assert_eq!(compute_stepped_master_volume(0, true, -2), (0, false));
         assert_eq!(compute_stepped_master_volume(34, true, 0), (34, true));
+    }
+
+    #[test]
+    fn session_matches_target_prevents_recycled_pid_cross_app_writes() {
+        let stale_pids: HashSet<u32> = [4100, 4101, 4102].into_iter().collect();
+
+        // Recycled PID 4101 now belongs to Yandex Music while caller targets T3 Code:
+        // canonical exe key MUST take strict precedence and reject the recycled PID.
+        assert!(!session_matches_target(
+            4101,
+            "yandexmusic.exe",
+            &stale_pids,
+            Some("t3code.exe")
+        ));
+        assert!(!session_matches_target(
+            4101,
+            "pid:4101",
+            &stale_pids,
+            Some("t3code.exe")
+        ));
+
+        // Newly spawned subprocess of T3 Code (PID 9999 not in stale_pids) matches by exe key.
+        assert!(session_matches_target(
+            9999,
+            "T3Code.exe",
+            &stale_pids,
+            Some("t3code.exe")
+        ));
+
+        // When target_key is `pid:...`, empty, or None, safely fall back to target_pids.
+        assert!(session_matches_target(
+            4101,
+            "pid:4101",
+            &stale_pids,
+            Some("pid:4101")
+        ));
+        assert!(session_matches_target(
+            4102,
+            "pid:4102",
+            &stale_pids,
+            Some("   ")
+        ));
+        assert!(session_matches_target(4100, "pid:4100", &stale_pids, None));
+        assert!(!session_matches_target(
+            7777,
+            "pid:7777",
+            &stale_pids,
+            Some("pid:4101")
+        ));
+    }
+
+    #[test]
+    fn capped_forensic_log_never_exceeds_max_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismbar_audio_log_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("audio-writes.log");
+        let _ = fs::remove_file(&path);
+        let sample = "2026-12-11T00:00:00.000Z caller=test target=app.exe pid=123 sess=app.exe vol=0.500->0.000 mute=false->false\n";
+        for _ in 0..80 {
+            append_capped_log_line(&path, sample, 2048, 1024);
+        }
+        let len = fs::metadata(&path).expect("log exists").len() as usize;
+        assert!(len <= 2048, "log size {len} exceeded cap 2048");
+        assert!(len >= 1024, "log size {len} should retain recent tail");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
