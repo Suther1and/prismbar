@@ -207,9 +207,72 @@ function resolveExtension(entry: Pick<FileEntry, 'extension' | 'name'>): string 
   return entry.name.slice(dot + 1).toLowerCase();
 }
 
+const EXTRACTABLE_ARCHIVE_COMPOUND_SUFFIXES = [
+  '.tar.gz',
+  '.tar.bz2',
+  '.tar.xz',
+  '.tar.zst',
+  '.tar.lz',
+  '.tar.lzma',
+  '.tar.br',
+] as const;
+
+const EXTRACTABLE_ARCHIVE_EXTENSIONS = new Set([
+  'zip',
+  '7z',
+  'rar',
+  'tar',
+  'tgz',
+  'tbz',
+  'tbz2',
+  'txz',
+  'tzst',
+  'cbz',
+  'jar',
+  'whl',
+]);
+
 export function isZipFile(entry: Pick<FileEntry, 'isDir' | 'extension' | 'name'>): boolean {
   if (entry.isDir) return false;
   return resolveExtension(entry) === 'zip';
+}
+
+export function isExtractableArchive(
+  entry: Pick<FileEntry, 'isDir' | 'extension' | 'name'>,
+): boolean {
+  if (entry.isDir) return false;
+  const lowName = entry.name.trim().toLowerCase();
+  if (EXTRACTABLE_ARCHIVE_COMPOUND_SUFFIXES.some((s) => lowName.endsWith(s))) {
+    return true;
+  }
+  return EXTRACTABLE_ARCHIVE_EXTENSIONS.has(resolveExtension(entry));
+}
+
+export function getArchiveExtractFolderName(archiveName: string): string {
+  const trimmed = archiveName.trim();
+  const low = trimmed.toLowerCase();
+  let stripped = trimmed;
+
+  let matchedCompound = false;
+  for (const suffix of EXTRACTABLE_ARCHIVE_COMPOUND_SUFFIXES) {
+    if (low.endsWith(suffix)) {
+      stripped = trimmed.slice(0, trimmed.length - suffix.length);
+      matchedCompound = true;
+      break;
+    }
+  }
+  if (!matchedCompound) {
+    for (const ext of EXTRACTABLE_ARCHIVE_EXTENSIONS) {
+      const suffix = `.${ext}`;
+      if (low.endsWith(suffix)) {
+        stripped = trimmed.slice(0, trimmed.length - suffix.length);
+        break;
+      }
+    }
+  }
+
+  const cleaned = stripped.trim().replace(/[. ]+$/, '');
+  return cleaned || 'Архив';
 }
 
 export function isExecutableOrScript(
@@ -523,7 +586,7 @@ export function buildExplorerContextMenuItems(
   const anyDriveRoot = entries.some((e) => isDriveRootPath(e.path));
   const isSingleDir = Boolean(single && single.isDir);
   const isSingleFile = Boolean(single && !single.isDir);
-  const isSingleZip = Boolean(single && isZipFile(single));
+  const isSingleArchive = Boolean(single && isExtractableArchive(single));
   const isSingleExe = Boolean(single && isExecutableOrScript(single));
   const isSingleCode = Boolean(single && isCodeOrTextFile(single));
 
@@ -667,11 +730,11 @@ export function buildExplorerContextMenuItems(
       label: 'Сжать в ZIP-архив',
       icon: 'zip',
     });
-    if (isSingleZip) {
+    if (isSingleArchive) {
       items.push({
         kind: 'action',
         id: 'zip-extract',
-        label: 'Распаковать архив сюда',
+        label: 'Распаковать в папку',
         icon: 'unzip',
       });
     }

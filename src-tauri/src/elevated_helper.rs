@@ -2618,10 +2618,21 @@ unsafe extern "system" fn helper_ll_keyboard_proc(
                 }
             }
 
+            // If Win UP arrived while Windows' Win+Space input switcher is visible (e.g. Win+Space
+            // transitioned across IL boundaries), never mask Win UP with 0xE8 so Windows commits
+            // the keyboard layout and closes its popup instead of stranding it over games.
+            let bypass_mask_for_input_switcher = decision
+                .masked_keyup_vk
+                .is_some_and(|mk| mk == VK_LWIN.0 || mk == VK_RWIN.0)
+                && crate::win_shell::is_input_switcher_visible();
+
             if let Some(tap_vk) = decision.forward_native_win_tap_vk {
                 let inputs = build_native_win_tap_inputs(tap_vk);
                 let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
             } else if let Some(mk_vk) = decision.masked_keyup_vk {
+                if bypass_mask_for_input_switcher {
+                    return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+                }
                 let extended = (flags & LLKHF_EXTENDED_FLAG) != 0
                     || mk_vk == VK_LWIN.0
                     || mk_vk == VK_RWIN.0
@@ -6396,7 +6407,7 @@ impl HelperRuntime {
                 desired_snap_mode: 0,
                 desired_screenshot_hotkey: 0,
                 desired_screenshot_session_active: false,
-                desired_screenshot_skip_fullscreen: true,
+                desired_screenshot_skip_fullscreen: false,
                 desired_etw_active: false,
                 detaching: false,
                 stopped: false,
@@ -8296,15 +8307,20 @@ mod tests {
         assert!(!alttab);
 
         // 7. disable_relay() clears mask, alttab, ctrl_shift_esc_held, and latched modifier state
-        HELPER_RELAY_MASK.store(mask, Ordering::Release);
-        HELPER_RELAY_ALTTAB_ACTIVE.store(true, Ordering::Release);
-        HELPER_CTRL_SHIFT_ESC_HELD.store(true, Ordering::Release);
-        HELPER_LATCHED_MODS.store(0, Ordering::Release);
-        ElevatedRelayHooks::disable_relay();
-        assert_eq!(HELPER_RELAY_MASK.load(Ordering::Acquire), 0);
-        assert!(!HELPER_RELAY_ALTTAB_ACTIVE.load(Ordering::Acquire));
-        assert!(!HELPER_CTRL_SHIFT_ESC_HELD.load(Ordering::Acquire));
-        assert_eq!(HELPER_LATCHED_MODS.load(Ordering::Acquire), 0);
+        {
+            let _tools_guard = crate::elevated_snap::HELPER_RELAY_TOOLS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            HELPER_RELAY_MASK.store(mask, Ordering::Release);
+            HELPER_RELAY_ALTTAB_ACTIVE.store(true, Ordering::Release);
+            HELPER_CTRL_SHIFT_ESC_HELD.store(true, Ordering::Release);
+            HELPER_LATCHED_MODS.store(0, Ordering::Release);
+            ElevatedRelayHooks::disable_relay();
+            assert_eq!(HELPER_RELAY_MASK.load(Ordering::Acquire), 0);
+            assert!(!HELPER_RELAY_ALTTAB_ACTIVE.load(Ordering::Acquire));
+            assert!(!HELPER_CTRL_SHIFT_ESC_HELD.load(Ordering::Acquire));
+            assert_eq!(HELPER_LATCHED_MODS.load(Ordering::Acquire), 0);
+        }
         // Verify modifier release batch includes Alt/Ctrl/Shift cleanly
         let rel = build_modifier_release_inputs(LATCHED_MOD_LALT | LATCHED_MOD_LCTRL | LATCHED_MOD_LSHIFT);
         assert_eq!(rel.len(), 3);
@@ -8558,6 +8574,9 @@ mod tests {
 
     #[test]
     fn real_overlapped_duplex_named_pipe_round_trip_self_pid_disconnect_cleanup_and_shutdown() {
+        let _tools_guard = crate::elevated_snap::HELPER_RELAY_TOOLS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let sid = current_user_sid_string().expect("current user SID");
         let exe = current_module_exe_path().expect("current exe path");
         let unique_pipe = format!(
@@ -9002,6 +9021,9 @@ mod tests {
 
     #[test]
     fn named_pipe_streams_lock_scan_results_and_supports_cancel() {
+        let _tools_guard = crate::elevated_snap::HELPER_RELAY_TOOLS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let sid = current_user_sid_string().expect("current user SID");
         let exe = current_module_exe_path().expect("current module exe");
         let unique_pipe = format!(
@@ -9115,6 +9137,9 @@ mod tests {
 
     #[test]
     fn named_pipe_startup_rpcs_enforce_allowlist_and_execute_real_validation() {
+        let _tools_guard = crate::elevated_snap::HELPER_RELAY_TOOLS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let sid = current_user_sid_string().expect("current user SID");
         let exe = current_module_exe_path().expect("current module exe");
         let unique_pipe = format!(

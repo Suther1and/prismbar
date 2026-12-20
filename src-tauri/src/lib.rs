@@ -428,6 +428,9 @@ pub struct AppState {
     pub osd_last_layout: Mutex<(isize, String)>,
     pub osd_last_volume_push_ms: Arc<AtomicU64>,
     pub osd_volume_step_seq: Arc<AtomicU64>,
+    pub osd_media_pending_seq: Arc<AtomicU64>,
+    pub alttab_prev_fg: Arc<AtomicIsize>,
+    pub overlay_prev_fg: Arc<AtomicIsize>,
     pub clipboard_prev_fg: Arc<AtomicIsize>,
     pub clipboard_open_seq: Arc<AtomicU64>,
     pub clipboard_opened_at_ms: Arc<AtomicU64>,
@@ -535,6 +538,65 @@ fn capture_external_foreground_hwnd(state: &AppState) -> isize {
         }
     }
     state.last_external_fg.load(Ordering::Acquire)
+}
+
+/// Captures the currently active desktop window (either an external app or one of PrismBar's own
+/// desktop windows such as Explorer/Task Manager, strictly excluding shell overlays & native Start)
+/// so dismissing Start, Flyout, or Alt+Tab can hand focus back cleanly when the overlay still owns it.
+fn capture_previous_desktop_foreground_hwnd(app: &AppHandle, st: &AppState) -> isize {
+    let excluded = excluded_shell_overlay_hwnds(app);
+    let live_fg = win_shell::current_foreground_hwnd();
+    if live_fg != 0
+        && !excluded.contains(&live_fg)
+        && !win_shell::is_hwnd_native_start_menu_raw(live_fg)
+        && win_shell::is_valid_focusable_window(live_fg)
+    {
+        return live_fg;
+    }
+    let last_desktop = windows_tracker::last_desktop_foreground_hwnd();
+    if last_desktop != 0
+        && !excluded.contains(&last_desktop)
+        && !win_shell::is_hwnd_native_start_menu_raw(last_desktop)
+        && win_shell::is_valid_focusable_window(last_desktop)
+    {
+        return last_desktop;
+    }
+    let last_ext = st.last_external_fg.load(Ordering::Acquire);
+    if last_ext != 0
+        && !excluded.contains(&last_ext)
+        && !win_shell::is_hwnd_native_start_menu_raw(last_ext)
+        && win_shell::is_valid_focusable_window(last_ext)
+    {
+        return last_ext;
+    }
+    0
+}
+
+/// Restores foreground focus to `saved_fg_slot` ONLY when `overlay_label` STILL holds foreground
+/// right before `SW_HIDE`, preventing dismissed overlays from dropping focus to hidden windows or
+/// the wrong desktop window without ever interfering when the user clicked into another app.
+fn restore_focus_if_overlay_foreground(
+    app: &AppHandle,
+    overlay_label: &str,
+    saved_fg_slot: &AtomicIsize,
+) {
+    let saved = saved_fg_slot.swap(0, Ordering::AcqRel);
+    if saved == 0 || !is_overlay_still_foreground(app, overlay_label) {
+        return;
+    }
+    let excluded = excluded_shell_overlay_hwnds(app);
+    if excluded.contains(&saved)
+        || win_shell::is_hwnd_native_start_menu_raw(saved)
+        || !win_shell::is_valid_focusable_window(saved)
+    {
+        return;
+    }
+    win_shell::allow_set_foreground_any();
+    if windows_tracker::lookup_own_desktop_window(saved).is_some() {
+        win_shell::force_focus_window(saved);
+    } else {
+        windows_tracker::focus_or_toggle_window(saved, false);
+    }
 }
 
 fn build_pid_to_hwnd_map(groups: &[AppWindowGroup]) -> HashMap<u32, isize> {
@@ -2398,6 +2460,7 @@ fn commit_pending_surface_exit(app: &AppHandle, surface: &str, gen: u64) {
                 return;
             }
             backdrop::set_visible("start", false);
+            restore_focus_if_overlay_foreground(app, "start", &st.overlay_prev_fg);
             if let Some(win) = app.get_webview_window("start") {
                 if let Some(hwnd) = win_hwnd(&win) {
                     win_shell::set_window_visible(hwnd, false, true);
@@ -2432,6 +2495,7 @@ fn commit_pending_surface_exit(app: &AppHandle, surface: &str, gen: u64) {
             }
             backdrop::set_visible("flyout", false);
             win_shell::set_flyout_non_activating(false);
+            restore_focus_if_overlay_foreground(app, "flyout", &st.overlay_prev_fg);
             if let Some(fly) = app.get_webview_window("flyout") {
                 if let Some(hwnd) = win_hwnd(&fly) {
                     win_shell::set_window_visible(hwnd, false, true);
@@ -2555,6 +2619,9 @@ fn apply_coordinator_actions(
         backdrop::set_visible("flyout", false);
         let _ = app.emit("flyout-hide-immediate", FlyoutHideEvent { gen: hide_gen });
         win_shell::set_flyout_non_activating(false);
+        if actions.start_visible != Some(true) {
+            restore_focus_if_overlay_foreground(app, "flyout", &st.overlay_prev_fg);
+        }
         if let Some(fly) = app.get_webview_window("flyout") {
             if let Some(hwnd) = win_hwnd(&fly) {
                 win_shell::set_window_visible(hwnd, false, true);
@@ -2634,6 +2701,9 @@ fn apply_coordinator_actions(
                 fullscreen_overlay: false,
             },
         );
+        if actions.flyout_visible != Some(true) {
+            restore_focus_if_overlay_foreground(app, "start", &st.overlay_prev_fg);
+        }
         if let Some(win) = app.get_webview_window("start") {
             if let Some(hwnd) = win_hwnd(&win) {
                 win_shell::set_window_visible(hwnd, false, true);
@@ -2872,6 +2942,10 @@ fn apply_coordinator_actions(
     if actions.start_visible == Some(true) {
         win_shell::clear_foreground_elevated_state();
         capture_external_foreground_hwnd(&st);
+        let prev_fg = capture_previous_desktop_foreground_hwnd(app, &st);
+        if prev_fg != 0 {
+            st.overlay_prev_fg.store(prev_fg, Ordering::Release);
+        }
         *lock_unpoisoned(&st.pending_start_exit) = None;
         let show_gen = actions
             .start_anim_gen
@@ -3102,6 +3176,12 @@ fn apply_coordinator_actions(
             .unwrap_or_else(|| st.flyout_anim_gen.fetch_add(1, Ordering::SeqCst) + 1);
         st.flyout_anim_gen.store(show_gen, Ordering::SeqCst);
         let non_activating = actions.flyout_non_activating.unwrap_or(false);
+        if !non_activating {
+            let prev_fg = capture_previous_desktop_foreground_hwnd(app, &st);
+            if prev_fg != 0 {
+                st.overlay_prev_fg.store(prev_fg, Ordering::Release);
+            }
+        }
 
         if let Some(req) = flyout_req {
             let mut enriched = req.clone();
@@ -3392,8 +3472,16 @@ fn apply_coordinator_actions(
     }
 }
 
-fn close_start_and_flyout(app: &AppHandle, close_start: bool, close_flyout: bool) {
+fn close_start_and_flyout_with_focus(
+    app: &AppHandle,
+    close_start: bool,
+    close_flyout: bool,
+    restore_prev_focus: bool,
+) {
     let state = app.state::<AppState>();
+    if !restore_prev_focus {
+        state.overlay_prev_fg.store(0, Ordering::Release);
+    }
     let now = monotonic_ms();
     let (start_act, flyout_act, next_surface) = {
         let mut coord = lock_unpoisoned(&state.coordinator);
@@ -3415,10 +3503,19 @@ fn close_start_and_flyout(app: &AppHandle, close_start: bool, close_flyout: bool
     emit_start_surface_state_if_changed(app, &state, next_surface);
 }
 
+/// Closes Start and/or Flyout for an intentional transition (app launch, Explorer/Task Manager open,
+/// tray action, Win+X). Clears `overlay_prev_fg` so the 140 ms exit fade never yanks foreground
+/// focus back to the previous app while the newly launched target is spawning.
+fn close_start_and_flyout(app: &AppHandle, close_start: bool, close_flyout: bool) {
+    close_start_and_flyout_with_focus(app, close_start, close_flyout, false);
+}
+
 /// Immediately hides Start Menu, Flyout, and their DComp blur underlays with zero exit animation
 /// delay (including cancelling any in-flight exit timers) so stale surfaces never linger behind `alttab`.
+/// Always clears `overlay_prev_fg` because callers immediately activate another target/surface.
 fn close_start_and_flyout_immediate(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state.overlay_prev_fg.store(0, Ordering::Release);
     let (start_act, flyout_act, next_surface) = {
         let mut coord = lock_unpoisoned(&state.coordinator);
         let s = coord.hide_start_immediate();
@@ -4151,7 +4248,9 @@ pub(crate) fn commit_reveal_screenshot_editor_main_thread(app: &AppHandle, rect:
     let Some(hwnd) = win_hwnd(&win) else {
         return;
     };
-    win_shell::set_desktop_window_visible(hwnd, true, false);
+    // Surface cleanly above fullscreen/borderless games (e.g. PoE 2) without leaving
+    // the editor pinned topmost afterwards (`AD-9`, `AD-11`).
+    win_shell::bring_desktop_window_over_fullscreen(hwnd, false);
     // Re-assert exact bounds in case SW_RESTORE from iconic modified placement.
     win_shell::set_window_bounds_atomic(
         hwnd,
@@ -4163,7 +4262,6 @@ pub(crate) fn commit_reveal_screenshot_editor_main_thread(app: &AppHandle, rect:
     );
     backdrop::set_visible(label, true);
     backdrop::sync_z_order(label, hwnd);
-    win_shell::force_focus_window(hwnd);
     let _ = win.set_focus();
     windows_tracker::record_window_mru(hwnd);
 }
@@ -4871,6 +4969,7 @@ fn show_shell_window_internal(app: &AppHandle, label: &str) -> Result<ShellWindo
             },
         );
         let ws = emit_shell_window_state(app, &st, label);
+        st.overlay_prev_fg.store(0, Ordering::Release);
         if label == "task_manager" || coordinator::is_explorer_window_label(label) {
             win_shell::bring_desktop_window_over_fullscreen(hwnd, saved_aot);
         } else {
@@ -5097,6 +5196,7 @@ fn open_clipboard_hud_internal(app: &AppHandle) -> Result<ShellWindowState, Stri
         st.last_external_fg.load(Ordering::Acquire)
     };
     st.clipboard_prev_fg.store(captured_prev, Ordering::Release);
+    st.overlay_prev_fg.store(0, Ordering::Release);
     close_start_and_flyout_immediate(app);
 
     let monitors = current_monitors_for_host();
@@ -5716,6 +5816,9 @@ fn handle_alttab_step(
         win_shell::set_alttab_helper_owns_session(true);
         let _ = st.helper.mark_alttab_relay_active(true);
     }
+    let captured_prev = capture_previous_desktop_foreground_hwnd(app, &st);
+    st.alttab_prev_fg.store(captured_prev, Ordering::Release);
+    st.overlay_prev_fg.store(0, Ordering::Release);
     close_start_and_flyout_immediate(app);
 
     let settings = lock_unpoisoned(&st.config).alttab.clone();
@@ -5849,6 +5952,7 @@ fn handle_alttab_commit(
     // When Helper itself originated this commit, Helper's hook thread already cleared
     // `HELPER_RELAY_ALTTAB_ACTIVE = false` synchronously — consume helper ownership here so
     // `hide_shell_window_internal("alttab")` does not spawn a redundant `SetElevatedHookRelay(false)` RPC.
+    st.alttab_prev_fg.store(0, Ordering::Release);
     lock_unpoisoned(&st.coordinator).clear_alttab_step_dedup();
     teardown_alttab_helper_and_thumbs(
         &st,
@@ -5857,22 +5961,35 @@ fn handle_alttab_commit(
 
     if let Some(hwnd) = target_hwnd {
         let own_desktop = windows_tracker::lookup_own_desktop_window(hwnd);
-        windows_tracker::record_window_mru(hwnd);
         win_shell::allow_set_foreground_any();
         if let Some(own) = own_desktop {
             let always_on_top = lock_unpoisoned(&st.coordinator)
                 .shell_window_state(&own.label)
                 .is_some_and(|s| s.always_on_top);
-            // Synchronous restore (`ShowWindow(SW_RESTORE)`) ensures `get_desktop_visible_pixel_rect`
-            // sees the restored non-iconic bounds immediately before syncing the backdrop.
-            win_shell::set_desktop_window_visible(hwnd, true, always_on_top);
+            // Synchronous restore + fullscreen-safe surfacing ensures own desktop windows
+            // (`explorer`, `task_manager`, `settings`) reliably gain foreground focus.
+            win_shell::bring_desktop_window_over_fullscreen(hwnd, always_on_top);
+            windows_tracker::record_window_mru(hwnd);
             if let Some(rect) = win_shell::get_desktop_visible_pixel_rect(hwnd) {
                 backdrop::sync_bounds(&own.label, hwnd, rect);
             }
             backdrop::set_visible(&own.label, true);
             backdrop::sync_z_order(&own.label, hwnd);
         } else {
-            windows_tracker::focus_or_toggle_window(hwnd, false);
+            let helper_for_focus = Arc::clone(&st.helper);
+            let helper_ok = helper_ready_for_rpc(&st);
+            let outcome = if helper_ok {
+                windows_tracker::focus_or_toggle_window_ex(
+                    hwnd,
+                    false,
+                    Some(&|target_hwnd| helper_for_focus.focus_window(target_hwnd).is_ok()),
+                )
+            } else {
+                windows_tracker::focus_or_toggle_window_ex(hwnd, false, None)
+            };
+            if outcome == windows_tracker::FocusWindowOutcome::Activated {
+                windows_tracker::record_window_mru(hwnd);
+            }
         }
     }
 
@@ -5908,8 +6025,10 @@ fn handle_alttab_cancel(
     let active = lock_unpoisoned(&st.alttab_session).is_active()
         || lock_unpoisoned(&st.coordinator).is_window_visible("alttab");
     if active {
+        restore_focus_if_overlay_foreground(app, "alttab", &st.alttab_prev_fg);
         let _ = hide_shell_window_internal(app, "alttab");
     } else {
+        st.alttab_prev_fg.store(0, Ordering::Release);
         teardown_alttab_helper_and_thumbs(&st, !from_helper);
     }
 }
@@ -6365,10 +6484,22 @@ fn trigger_osd_internal(app: &AppHandle, mut payload: OsdPayload, respect_config
     payload.position = OsdPosition::from_config_str(&osd_cfg.position);
 
     let monitors = current_monitors_for_host();
-    let mon = active_monitor_for_overlay(&monitors);
+    // Target the monitor hosting the active foreground app (not blindly the cursor monitor, which
+    // may drift to another display while playing a game) and check BOTH cached coordinator state
+    // AND a live fullscreen snapshot so OSD never pops over fullscreen or borderless games.
+    let mon = win_shell::monitor_work_area_for_foreground_external()
+        .unwrap_or_else(|| active_monitor_for_overlay(&monitors));
 
-    let suppressed_on_mon = lock_unpoisoned(&st.coordinator)
+    let cached_suppressed = lock_unpoisoned(&st.coordinator)
         .is_monitor_fullscreen_suppressed(mon.is_primary);
+    let (live_fs, fg_is_own) = win_shell::detect_fullscreen_per_monitor_with_fg();
+    let live_suppressed = !fg_is_own
+        && if mon.is_primary {
+            live_fs.primary
+        } else {
+            live_fs.secondary
+        };
+    let suppressed_on_mon = cached_suppressed || live_suppressed;
     if suppressed_on_mon {
         // Never show OSD over a fullscreen / borderless-fullscreen game (breaks DirectFlip / MPO).
         let osd_currently_visible = lock_unpoisoned(&st.osd_session).is_visible()
@@ -6388,6 +6519,7 @@ fn trigger_osd_internal(app: &AppHandle, mut payload: OsdPayload, respect_config
     let Some(hwnd) = win_hwnd(&win) else {
         return;
     };
+    win_shell::ensure_osd_non_activating_click_through(hwnd);
 
     let is_media = payload.category == OsdCategory::Media;
     let is_top = matches!(
@@ -8681,7 +8813,7 @@ fn animate_surface_out(
 
 #[tauri::command]
 fn dismiss_overlays(app: AppHandle) {
-    close_start_and_flyout(&app, true, true);
+    close_start_and_flyout_with_focus(&app, true, true, true);
 }
 
 #[tauri::command]
@@ -9410,7 +9542,10 @@ async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Res
         let _ = app.run_on_main_thread(move || {
             let should_min =
                 windows_tracker::should_minimize_on_taskbar_toggle(hwnd, effective_toggle);
-            close_start_and_flyout(&h, true, true);
+            h.state::<AppState>()
+                .overlay_prev_fg
+                .store(0, Ordering::Release);
+            close_start_and_flyout_immediate(&h);
             if should_min {
                 windows_tracker::clear_last_desktop_foreground_if(hwnd);
                 win_shell::minimize_window(hwnd);
@@ -9425,7 +9560,7 @@ async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Res
                         ws.as_ref().is_some_and(|s| s.maximized),
                     )
                 };
-                win_shell::set_desktop_window_visible(hwnd, true, aot);
+                win_shell::bring_desktop_window_over_fullscreen(hwnd, aot);
                 windows_tracker::record_window_mru(hwnd);
                 let maximized = coord_max || win_shell::is_window_zoomed(hwnd);
                 if let Some(rect) = win_shell::get_desktop_visible_pixel_rect(hwnd) {
@@ -9480,7 +9615,11 @@ async fn focus_window(app: AppHandle, hwnd: isize, toggle_minimize: bool) -> Res
                         windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
                     );
                 }
-                close_start_and_flyout(&h_pre, true, true);
+                h_pre
+                    .state::<AppState>()
+                    .overlay_prev_fg
+                    .store(0, Ordering::Release);
+                close_start_and_flyout_immediate(&h_pre);
                 let _ = closed_tx.send(());
             })
             .is_ok()
@@ -9671,6 +9810,9 @@ async fn launch_item(
     {
         win_shell::mark_native_explorer_bypass();
     }
+    app.state::<AppState>()
+        .overlay_prev_fg
+        .store(0, Ordering::Release);
     let launch_res = tauri::async_runtime::spawn_blocking(move || {
         windows_tracker::launch_target_with_args(&target, args.as_deref(), as_admin)
     })
@@ -9706,6 +9848,9 @@ async fn launch_new_window(
         }
         win_shell::mark_native_explorer_bypass();
     }
+    app.state::<AppState>()
+        .overlay_prev_fg
+        .store(0, Ordering::Release);
     win_shell::allow_set_foreground_any();
     let launch_res = tauri::async_runtime::spawn_blocking(move || {
         windows_tracker::launch_new_window_instance(&exe_path, args.as_deref())
@@ -9725,6 +9870,9 @@ async fn launch_new_window(
 async fn launch_combo(app: AppHandle, targets: Vec<String>) -> Result<(), String> {
     let has_target = targets.iter().any(|t| !t.trim().is_empty());
     if has_target {
+        app.state::<AppState>()
+            .overlay_prev_fg
+            .store(0, Ordering::Release);
         let h = app.clone();
         let _ = app.run_on_main_thread(move || {
             close_start_and_flyout(&h, true, false);
@@ -13761,6 +13909,9 @@ pub fn run(hide_native: bool) {
         osd_last_layout: Mutex::new(system_widgets::get_keyboard_layout_with_hwnd()),
         osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
         osd_volume_step_seq: Arc::new(AtomicU64::new(0)),
+        osd_media_pending_seq: Arc::new(AtomicU64::new(0)),
+        alttab_prev_fg: Arc::new(AtomicIsize::new(0)),
+        overlay_prev_fg: Arc::new(AtomicIsize::new(0)),
         clipboard_prev_fg: Arc::new(AtomicIsize::new(0)),
         clipboard_open_seq: Arc::new(AtomicU64::new(0)),
         clipboard_opened_at_ms: Arc::new(AtomicU64::new(0)),
@@ -14202,6 +14353,9 @@ pub fn run(hide_native: bool) {
                                             if let Some(win) = h.get_webview_window(label) {
                                                 if let Some(w_hwnd) = win_hwnd(&win) {
                                                     win_shell::reapply_overlay_dwm_attributes(w_hwnd);
+                                                    if label == "osd" {
+                                                        win_shell::ensure_osd_non_activating_click_through(w_hwnd);
+                                                    }
                                                 }
                                             }
                                         }
@@ -14521,6 +14675,10 @@ pub fn run(hide_native: bool) {
                 if let Some(win) = app.get_webview_window(overlay_label) {
                     if let Some(hwnd) = win_hwnd(&win) {
                         if overlay_label == "osd" {
+                            // Manage `osd` styles strictly via `style_osd_window` (never via
+                            // `win.set_ignore_cursor_events(true)`, which posts an async tao
+                            // `apply_diff` that overwrites `GWL_STYLE` / `GWL_EXSTYLE` back to
+                            // `WS_CAPTION | WS_SYSMENU | WS_EX_WINDOWEDGE` after setup finishes).
                             win_shell::style_osd_window(hwnd);
                         } else {
                             win_shell::style_overlay_window(hwnd, false);
@@ -14555,6 +14713,34 @@ pub fn run(hide_native: bool) {
                             let h = h_close.clone();
                             let _ = h_close.run_on_main_thread(move || {
                                 let _ = hide_shell_window_internal(&h, overlay_label);
+                            });
+                        }
+                        tauri::WindowEvent::Focused(true) if overlay_label == "osd" => {
+                            // Paranoid defense-in-depth: `osd` must NEVER hold foreground focus.
+                            // If Windows or WebView2 somehow activates it, hand focus straight back.
+                            let h = h_close.clone();
+                            let _ = h_close.run_on_main_thread(move || {
+                                if let Some(osd_hwnd) =
+                                    h.get_webview_window("osd").and_then(|w| win_hwnd(&w))
+                                {
+                                    win_shell::ensure_osd_non_activating_click_through(osd_hwnd);
+                                }
+                                let st = h.state::<AppState>();
+                                let restore_target = {
+                                    let last_d = windows_tracker::last_desktop_foreground_hwnd();
+                                    if last_d != 0 && win_shell::is_valid_focusable_window(last_d) {
+                                        last_d
+                                    } else {
+                                        st.last_external_fg.load(Ordering::Acquire)
+                                    }
+                                };
+                                if restore_target != 0
+                                    && win_shell::is_valid_focusable_window(restore_target)
+                                    && !excluded_shell_overlay_hwnds(&h).contains(&restore_target)
+                                {
+                                    win_shell::allow_set_foreground_any();
+                                    windows_tracker::focus_or_toggle_window(restore_target, false);
+                                }
                             });
                         }
                         tauri::WindowEvent::Focused(false) if overlay_label == "alttab" => {
@@ -15633,21 +15819,63 @@ pub fn run(hide_native: bool) {
             let h_media_osd = handle.clone();
             media::set_media_change_callback(move |prev, next, baseline_ready| {
                 emit_media_to_visible_surfaces(&h_media_osd, &next);
+                let st_media = h_media_osd.state::<AppState>();
+                if !next.has_session || !next.is_playing {
+                    // Playback stopped/paused/cleared: cancel any pending settle check and dismiss
+                    // any currently visible Media OSD so stale overlays never linger when silent.
+                    st_media
+                        .osd_media_pending_seq
+                        .fetch_add(1, Ordering::AcqRel);
+                    let h = h_media_osd.clone();
+                    let _ = h_media_osd.run_on_main_thread(move || {
+                        let is_media_osd = lock_unpoisoned(&h.state::<AppState>().osd_session)
+                            .current_visible_payload()
+                            .is_some_and(|p| p.category == OsdCategory::Media);
+                        if is_media_osd {
+                            force_hide_osd(&h);
+                        }
+                    });
+                    return;
+                }
                 match media::should_trigger_media_osd(baseline_ready, &prev, &next) {
                     MediaOsdDecision::Ignore => {}
                     MediaOsdDecision::ShowTrack => {
+                        let pending_seq = st_media
+                            .osd_media_pending_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
                         let h = h_media_osd.clone();
-                        let next_owned = next;
-                        let _ = h_media_osd.run_on_main_thread(move || {
-                            if lock_unpoisoned(&h.state::<AppState>().coordinator).active_flyout()
-                                != Some(FlyoutKind::Sound)
-                            {
-                                trigger_osd_internal(
-                                    &h,
-                                    build_media_osd_payload(&next_owned),
-                                    true,
-                                );
+                        let candidate = next;
+                        tauri::async_runtime::spawn(async move {
+                            // Brief 220ms settle window filters out transient tab-switch / page-load
+                            // / muted-autoplay SMTC `Playing` blips while also letting late cover art land.
+                            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                            let st_chk = h.state::<AppState>();
+                            if st_chk.osd_media_pending_seq.load(Ordering::Acquire) != pending_seq {
+                                return;
                             }
+                            let settled = media::get_media_snapshot();
+                            if !media::should_confirm_settled_media_osd(&candidate, &settled) {
+                                return;
+                            }
+                            let h_main = h.clone();
+                            let _ = h.run_on_main_thread(move || {
+                                let st_main = h_main.state::<AppState>();
+                                if st_main.osd_media_pending_seq.load(Ordering::Acquire)
+                                    != pending_seq
+                                {
+                                    return;
+                                }
+                                if lock_unpoisoned(&st_main.coordinator).active_flyout()
+                                    != Some(FlyoutKind::Sound)
+                                {
+                                    trigger_osd_internal(
+                                        &h_main,
+                                        build_media_osd_payload(&settled),
+                                        true,
+                                    );
+                                }
+                            });
                         });
                     }
                     MediaOsdDecision::UpdateThumbnailInPlace => {
@@ -16020,7 +16248,10 @@ mod integration_tests {
             osd_layout_hint_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
             osd_last_layout: Mutex::new((0, String::new())),
             osd_last_volume_push_ms: Arc::new(AtomicU64::new(TIMESTAMP_NONE)),
-        osd_volume_step_seq: Arc::new(AtomicU64::new(0)),
+            osd_volume_step_seq: Arc::new(AtomicU64::new(0)),
+            osd_media_pending_seq: Arc::new(AtomicU64::new(0)),
+            alttab_prev_fg: Arc::new(AtomicIsize::new(0)),
+            overlay_prev_fg: Arc::new(AtomicIsize::new(0)),
             clipboard_prev_fg: Arc::new(AtomicIsize::new(0)),
             clipboard_open_seq: Arc::new(AtomicU64::new(0)),
             clipboard_opened_at_ms: Arc::new(AtomicU64::new(0)),

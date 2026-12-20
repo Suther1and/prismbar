@@ -666,7 +666,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
   onOpenAccessibilitySettings = openAccessibilitySettings,
   onSetMacSettings = (params) => setMacSettings(params).then(() => {}),
   onQuitApp,
-  appVersion = '4.0.0',
+  appVersion = '4.1.0',
   updateInfo = null,
   updateStatus = 'idle',
   updateProgress = null,
@@ -2460,7 +2460,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
       id: 'tool-screenshots',
       section: 'screenshots',
       keywords:
-        'скриншоты screenshotter снимок экрана горячая клавиша редактор галерея история папка сохранения перекрестие лупа загрузка ссылка litterbox tmpfiles',
+        'скриншоты screenshotter снимок экрана горячая клавиша редактор галерея история папка сохранения перекрестие лупа загрузка ссылка litterbox tmpfiles игры полноэкранные fullscreen',
       render: () => (
         <div className="stv-tools-host" key="tool-screenshots">
           <ToolsSettingsPanel
@@ -2523,7 +2523,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
                 <div className="stv-row-head">
                   <div className="stv-row-text">
                     <div className="stv-row-title">
-                      PrismBar <span className="stv-mono">v{appVersion || '4.0.0'}</span>
+                      PrismBar <span className="stv-mono">v{appVersion || '4.1.0'}</span>
                     </div>
                     <div
                       className={`stv-row-desc${
@@ -2896,7 +2896,7 @@ export const StartSettingsOverlay: React.FC<StartSettingsOverlayProps> = ({
             ) : (
               <span className="stv-helper-line">macOS</span>
             )}
-            <span className="stv-foot-ver stv-mono">v{appVersion || '4.0.0'}</span>
+            <span className="stv-foot-ver stv-mono">v{appVersion || '4.1.0'}</span>
           </div>
         </aside>
 

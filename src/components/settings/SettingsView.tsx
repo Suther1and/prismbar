@@ -71,7 +71,7 @@ export const SettingsView: React.FC = () => {
   const [helperStatus, setHelperStatus] = useState<HelperStatusSnapshot | null>(null);
   const [section, setSection] = useState<string | null>(() => readInitialSectionFromLocation());
   const [sectionNonce, setSectionNonce] = useState(0);
-  const [appVersion, setAppVersion] = useState('4.0.0');
+  const [appVersion, setAppVersion] = useState('4.1.0');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateStatus, setUpdateStatus] = useState<
     'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'installing' | 'error'

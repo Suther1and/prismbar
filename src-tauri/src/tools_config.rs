@@ -676,7 +676,7 @@ pub struct ScreenshotSettings {
     pub crosshair: bool,
     #[serde(default)]
     pub loupe: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub skip_fullscreen_games: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_dir: Option<String>,
@@ -717,7 +717,7 @@ impl Default for ScreenshotSettings {
             copy_confirmation: true,
             crosshair: true,
             loupe: false,
-            skip_fullscreen_games: true,
+            skip_fullscreen_games: false,
             save_dir: None,
             keep_history: true,
             history_limit: SCREENSHOT_HISTORY_LIMIT_DEFAULT,
@@ -1316,7 +1316,7 @@ mod tests {
         assert!(shot.copy_confirmation);
         assert!(shot.crosshair);
         assert!(!shot.loupe);
-        assert!(shot.skip_fullscreen_games);
+        assert!(!shot.skip_fullscreen_games);
         assert_eq!(shot.save_dir, None);
         assert!(shot.keep_history);
         assert_eq!(shot.history_limit, 500);

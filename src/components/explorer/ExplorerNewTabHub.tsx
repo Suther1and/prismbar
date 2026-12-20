@@ -34,6 +34,7 @@ import { renderExplorerTabIcon, renderFileCategoryIcon } from './explorerIcons';
 
 export interface ExplorerNewTabHubProps {
   paneId: ExplorerPaneId;
+  activeTabId?: string;
   isActivePane: boolean;
   visitedFolders: readonly VisitedFolderEntry[];
   recentFiles: readonly FileEntry[];
@@ -303,6 +304,7 @@ function isDirectNavigableInput(
 
 export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
   paneId,
+  activeTabId,
   isActivePane,
   visitedFolders,
   recentFiles,
@@ -359,9 +361,12 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
     };
   }, [jumpQuery]);
 
-  // Focus command omnibar cleanly when hub opens in the active pane (without hijacking modals/inputs)
+  // Focus command omnibar cleanly when hub opens in the active pane (without hijacking modals/menus/inputs)
   useEffect(() => {
     if (!isActivePane || typeof document === 'undefined') return;
+    if (document.querySelector('[role="dialog"], [role="menu"], [data-explorer-context-menu="true"]')) {
+      return;
+    }
     const active = document.activeElement as HTMLElement | null;
     const insideEditable =
       active &&
@@ -371,10 +376,13 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
         active.isContentEditable);
     if (insideEditable && active !== jumpInputRef.current) return;
     const raf = requestAnimationFrame(() => {
+      if (document.querySelector('[role="dialog"], [role="menu"], [data-explorer-context-menu="true"]')) {
+        return;
+      }
       jumpInputRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
-  }, [isActivePane, paneId]);
+  }, [isActivePane, paneId, activeTabId]);
 
   const suggestions = useMemo(
     () =>
@@ -394,11 +402,18 @@ export const ExplorerNewTabHub: React.FC<ExplorerNewTabHubProps> = ({
 
   const availableRecentCategories = useMemo<RecentCategoryFilter[]>(() => {
     const present = new Set<RecentCategoryFilter>();
+    let hasOther = false;
     for (const f of recentFiles) {
       const cat = mapFileToRecentFilter(f.category);
-      if (cat !== 'all') present.add(cat);
+      if (cat !== 'all') {
+        present.add(cat);
+      } else {
+        hasOther = true;
+      }
     }
-    if (present.size < 2) return [];
+    // Show filter chips whenever switching a chip actually narrows the recent files list:
+    // at least 2 distinct mapped categories, OR 1 mapped category alongside uncategorized files.
+    if (present.size === 0 || (present.size === 1 && !hasOther)) return [];
     const ordered: RecentCategoryFilter[] = ['all', 'document', 'image', 'code', 'media', 'archive'];
     return ordered.filter((c) => c === 'all' || present.has(c));
   }, [recentFiles]);

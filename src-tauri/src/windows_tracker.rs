@@ -2321,7 +2321,10 @@ pub fn list_open_window_groups_cached_with_sources(
     let own_desktop_map = own_desktop_windows_snapshot();
     let raw_fg = unsafe { GetForegroundWindow() };
     let raw_fg_isize = raw_fg.0 as isize;
-    let effective_fg = if raw_fg_isize != 0 && is_taskbar_chrome_hwnd(raw_fg_isize) {
+    let fg_is_own_shell_chrome = raw_fg_isize != 0
+        && (is_taskbar_chrome_hwnd(raw_fg_isize)
+            || (is_own_process_hwnd(raw_fg_isize) && !own_desktop_map.contains_key(&raw_fg_isize)));
+    let effective_fg = if fg_is_own_shell_chrome {
         let last_fg = last_desktop_foreground_hwnd();
         if last_fg != 0 {
             let h = HWND(last_fg as *mut _);
@@ -2336,6 +2339,7 @@ pub fn list_open_window_groups_cached_with_sources(
     } else {
         if raw_fg_isize != 0
             && (!is_own_process_hwnd(raw_fg_isize) || own_desktop_map.contains_key(&raw_fg_isize))
+            && !crate::win_shell::is_hwnd_native_start_menu_raw(raw_fg_isize)
         {
             LAST_DESKTOP_FOREGROUND.store(raw_fg_isize, Ordering::SeqCst);
         }
@@ -3114,11 +3118,23 @@ pub fn list_alttab_windows_mru_with_sources(
     let own_desktop_map = own_desktop_windows_snapshot();
     let raw_fg = unsafe { GetForegroundWindow() };
     let raw_fg_isize = raw_fg.0 as isize;
-    let effective_fg = if raw_fg_isize != 0
+    let raw_fg_is_own_chrome = raw_fg_isize != 0
         && is_own_process_hwnd(raw_fg_isize)
-        && !own_desktop_map.contains_key(&raw_fg_isize)
-    {
-        0
+        && !own_desktop_map.contains_key(&raw_fg_isize);
+    let effective_fg = if raw_fg_isize == 0 || raw_fg_is_own_chrome {
+        let last_fg = last_desktop_foreground_hwnd();
+        if last_fg != 0 {
+            let h = HWND(last_fg as *mut _);
+            if unsafe {
+                IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+            } {
+                last_fg
+            } else {
+                0
+            }
+        } else {
+            0
+        }
     } else {
         raw_fg_isize
     };
@@ -3127,7 +3143,7 @@ pub fn list_alttab_windows_mru_with_sources(
         own_pid,
         own_desktop_map,
         fg_hwnd: if effective_fg != 0 {
-            raw_fg
+            HWND(effective_fg as *mut _)
         } else {
             HWND::default()
         },
@@ -5818,20 +5834,26 @@ mod tests {
 
     #[test]
     fn toggle_window_topmost_flips_flag_on_own_window() {
-        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_TOPMOST, WS_POPUP,
+        };
         let _z_lock = crate::WIN32_TOPMOST_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
         unsafe {
             let cls = wide("STATIC");
+            // Create the hidden offscreen test window in the topmost band (`WS_EX_TOPMOST`)
+            // so Windows 11 Build 26200's background-window topmost-promotion guard (active
+            // whenever a fullscreen game holds foreground) does not silently ignore initial
+            // `HWND_TOPMOST`, allowing deterministic off -> on -> off toggle verification.
             let hwnd = CreateWindowExW(
-                Default::default(),
+                WS_EX_TOPMOST,
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
-                0,
-                0,
+                -32_000,
+                -32_000,
                 100,
                 100,
                 HWND::default(),
@@ -5841,10 +5863,13 @@ mod tests {
             )
             .expect("CreateWindowExW STATIC failed");
             let raw = hwnd.0 as isize;
-            let on = toggle_window_topmost(raw).expect("toggle topmost on failed");
-            assert!(on);
+
             let off = toggle_window_topmost(raw).expect("toggle topmost off failed");
             assert!(!off);
+            let on = toggle_window_topmost(raw).expect("toggle topmost on failed");
+            assert!(on);
+            let off_again = toggle_window_topmost(raw).expect("toggle topmost off again failed");
+            assert!(!off_again);
             let _ = DestroyWindow(hwnd);
         }
     }

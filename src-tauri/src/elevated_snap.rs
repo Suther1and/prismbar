@@ -471,7 +471,7 @@ static HELPER_SNAP_MODE: AtomicU8 = AtomicU8::new(SNAP_MODE_OFF);
 static HELPER_SHOT_HOTKEY: AtomicU32 = AtomicU32::new(0);
 static HELPER_SHOT_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HELPER_SHOT_SESSION_STARTED_MS: AtomicU64 = AtomicU64::new(0);
-static HELPER_SHOT_SKIP_FULLSCREEN: AtomicBool = AtomicBool::new(true);
+static HELPER_SHOT_SKIP_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
 static HELPER_HOOK_MODS_MASK: AtomicU8 = AtomicU8::new(0);
 static HELPER_SHOT_SWALLOWED_DOWNS: [AtomicU64; 4] = [
@@ -649,7 +649,7 @@ pub fn reset_helper_relay_tools_state() {
     HELPER_SHOT_HOTKEY.store(0, Ordering::Release);
     HELPER_SHOT_SESSION_ACTIVE.store(false, Ordering::Release);
     HELPER_SHOT_SESSION_STARTED_MS.store(0, Ordering::Release);
-    HELPER_SHOT_SKIP_FULLSCREEN.store(true, Ordering::Release);
+    HELPER_SHOT_SKIP_FULLSCREEN.store(false, Ordering::Release);
     HELPER_HOOK_MODS_MASK.store(0, Ordering::Release);
     clear_helper_shot_swallowed_downs();
     HELPER_LATCH_SWALLOW_RBUTTONUP.store(false, Ordering::Release);
@@ -1977,6 +1977,12 @@ impl SnapHelperClient {
 
 // ======================= COMPREHENSIVE UNIT TESTS =======================
 
+/// Process-wide test lock serializing unit tests across `elevated_snap` and `elevated_helper`
+/// that mutate the global `HELPER_*` relay tool atomics (`reset_helper_relay_tools_state`,
+/// `set_helper_relay_tools_state*`, and `ElevatedRelayHooks::disable_relay`).
+#[cfg(test)]
+pub(crate) static HELPER_RELAY_TOOLS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1989,8 +1995,6 @@ mod tests {
     const VK_PRINTSCREEN: u16 = 0x2C;
     const VK_S: u16 = 0x53;
     const VK_A: u16 = 0x41;
-
-    static ATOMIC_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn sample_protected() -> HelperProtectedPids {
         HelperProtectedPids {
@@ -2736,7 +2740,7 @@ mod tests {
 
     #[test]
     fn atomic_helper_hook_entrypoints_preserve_latches_and_reset_cleanly() {
-        let _guard = ATOMIC_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HELPER_RELAY_TOOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_helper_relay_tools_state();
         assert!(!has_active_helper_tools_relay());
         assert!(!has_active_helper_mouse_tools_relay());
@@ -3218,7 +3222,7 @@ mod tests {
 
     #[test]
     fn helper_modifier_mask_scoped_to_shot_session_and_emergency_restore_escapes_elevated() {
-        let _guard = ATOMIC_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = HELPER_RELAY_TOOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_helper_relay_tools_state();
 
         let home_hk = HotkeyBinding::default().to_packed_u32();

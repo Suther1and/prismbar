@@ -9,6 +9,7 @@ import {
   consumeZoomWheel,
   stepListZoomPct,
   activateTab,
+  activateTabByIndex,
   addTagDef,
   applyOpenLocationHandoff,
   applySelectionClick,
@@ -1372,5 +1373,122 @@ describe('Obsidian Explorer view & Architectural Obsidian anti-slop invariants',
     expect(explorerCss).not.toMatch(/\.exp-tab\s*\{[^}]*min-width:\s*112px/);
     expect(explorerCss).not.toMatch(/transition:\s*all\b/);
     expect(explorerCss).not.toMatch(/(?<![\w-])ease-in(?![\w-])/);
+
+    // Regression guards: crisp zero-blur tab close/enter + unmistakable active tab hierarchy
+    expect(explorerCss).toMatch(/\.exp-tab-wrap\.is-closing\s*\{[^}]*overflow:\s*hidden;/);
+    expect(explorerCss).not.toMatch(/\.exp-tab-wrap\.is-closing\s*\{[^}]*transform:\s*scale/);
+    const expTabInBlock = explorerCss.match(/@keyframes expTabIn\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(expTabInBlock).toContain('transform: none;');
+    expect(expTabInBlock).not.toContain('scale(');
+    expect(explorerCss).not.toMatch(/\.exp-tab:active\s*\{[^}]*scale\(/);
+    expect(explorerCss).toMatch(/\.exp-tab\s*\{[^}]*background:\s*transparent;/);
+    expect(explorerCss).toMatch(/\.exp-tab\.is-active\s*\{[^}]*box-shadow:/);
+    expect(explorerCss).toContain('.exp-tab.is-active:not(.has-tag-color)::after');
+
+    const viewHtml = renderToStaticMarkup(React.createElement(ExplorerView));
+    expect(viewHtml).toContain('data-no-drag="true"');
+  });
+
+  it('supports Alt+1..9 direct tab activation via activateTabByIndex and keeps New Tab Hub filter chips intact across mixed/large recent sets', () => {
+    let ws = hydrateWorkspaceFromConfig(null, MOCK_DEFAULT_PATH);
+    ws = openNewTab(ws, 'left', 'C:\\Users\\Artyom\\Downloads');
+    ws = openNewTab(ws, 'left', 'D:\\Archive');
+    ws = openNewTab(ws, 'left', VIRTUAL_NEWTAB_URI);
+    expect(ws.left.tabs).toHaveLength(4);
+
+    ws = activateTabByIndex(ws, 'left', 0, false);
+    expect(ws.left.activeTabId).toBe(ws.left.tabs[0].id);
+
+    ws = activateTabByIndex(ws, 'left', 2, false);
+    expect(ws.left.activeTabId).toBe(ws.left.tabs[2].id);
+
+    // Alt+9 jumps directly to the last tab regardless of tab count
+    ws = activateTabByIndex(ws, 'left', 8, true);
+    expect(ws.left.activeTabId).toBe(ws.left.tabs[3].id);
+
+    // Out-of-bounds index leaves state unchanged cleanly
+    const same = activateTabByIndex(ws, 'left', 7, false);
+    expect(same.left.activeTabId).toBe(ws.left.tabs[3].id);
+
+    // Regression test for disappearing Recent Files filter chips (screenshot 75caceb1):
+    // 1) Mixed uncategorized (.log/.gitignore) + single category (.txt) still shows Все | Документы
+    const tagDefsMap = new Map(DEFAULT_EXPLORER_TAGS.map((t) => [t.id, t]));
+    const mockListing = getMockDirectoryListing(MOCK_DEFAULT_PATH);
+    const mixedTxtAndLog = [
+      { name: 'deploy.txt', path: 'C:\\Downloads\\deploy.txt', isDir: false, isHidden: false, sizeBytes: 1800, modifiedMs: 1000, extension: 'txt', category: 'document', hasPreview: false },
+      { name: '.gitignore', path: 'C:\\proj\\.gitignore', isDir: false, isHidden: false, sizeBytes: 2300, modifiedMs: 990, extension: '', category: 'file', hasPreview: false },
+      { name: 'handy.log', path: 'C:\\logs\\handy.log', isDir: false, isHidden: false, sizeBytes: 4200, modifiedMs: 980, extension: 'log', category: 'file', hasPreview: false },
+    ];
+    const mixedHtml = renderToStaticMarkup(
+      React.createElement(ExplorerNewTabHub, {
+        paneId: 'left',
+        activeTabId: 'tab-1',
+        isActivePane: true,
+        visitedFolders: [],
+        recentFiles: mixedTxtAndLog,
+        drives: mockListing.drives,
+        quickRoots: mockListing.quickRoots,
+        favorites: [],
+        tagDefs: DEFAULT_EXPLORER_TAGS,
+        tagDefsMap,
+        tagCountsMap: {},
+        fileTags: {},
+        onNavigate: () => {},
+        onOpenFile: () => {},
+        onRevealFileFolder: () => {},
+        onDismissVisitedFolder: () => {},
+      }),
+    );
+    expect(mixedHtml).toContain('exp-hub-filter-pills');
+    expect(mixedHtml).toContain('>Все<');
+    expect(mixedHtml).toContain('>Документы<');
+
+    // 2) Full recent list (>8 items where items 1..8 are .txt and item 9 is .png) MUST still show Изображения chip
+    const tenRecent = [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        name: `note-${i}.txt`,
+        path: `C:\\Downloads\\note-${i}.txt`,
+        isDir: false,
+        isHidden: false,
+        sizeBytes: 1024,
+        modifiedMs: 2000 - i,
+        extension: 'txt',
+        category: 'document' as const,
+        hasPreview: false,
+      })),
+      {
+        name: 'preview.png',
+        path: 'C:\\Pictures\\preview.png',
+        isDir: false,
+        isHidden: false,
+        sizeBytes: 240_000,
+        modifiedMs: 1500,
+        extension: 'png',
+        category: 'image' as const,
+        hasPreview: true,
+      },
+    ];
+    const deepHtml = renderToStaticMarkup(
+      React.createElement(ExplorerNewTabHub, {
+        paneId: 'left',
+        activeTabId: 'tab-2',
+        isActivePane: true,
+        visitedFolders: [],
+        recentFiles: tenRecent,
+        drives: mockListing.drives,
+        quickRoots: mockListing.quickRoots,
+        favorites: [],
+        tagDefs: DEFAULT_EXPLORER_TAGS,
+        tagDefsMap,
+        tagCountsMap: {},
+        fileTags: {},
+        onNavigate: () => {},
+        onOpenFile: () => {},
+        onRevealFileFolder: () => {},
+        onDismissVisitedFolder: () => {},
+      }),
+    );
+    expect(deepHtml).toContain('>Документы<');
+    expect(deepHtml).toContain('>Изображения<');
   });
 });

@@ -28,7 +28,7 @@ use windows::Win32::System::TaskScheduler::{
     TASK_RUNLEVEL_LUA, TASK_TRIGGER_LOGON,
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Locks a [`Mutex`] while recovering transparently from thread-panic poisoning.
 pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -4069,6 +4069,11 @@ pub fn normalize_and_migrate(cfg: &mut TestBarConfig) -> bool {
     }
 
     if normalize_taskbar_widgets(&mut cfg.taskbar_widgets) {
+        changed = true;
+    }
+
+    if prev_schema < 5 && cfg.screenshots.skip_fullscreen_games {
+        cfg.screenshots.skip_fullscreen_games = false;
         changed = true;
     }
 
@@ -10673,6 +10678,22 @@ mod tests {
             vec!["batteries", "weather"]
         );
         assert!(!normalize_and_migrate(&mut cfg));
+    }
+
+    #[test]
+    fn v4_to_v5_migration_enables_screenshots_in_fullscreen_games_once() {
+        let mut cfg = TestBarConfig::default();
+        cfg.schema_version = 4;
+        cfg.screenshots.skip_fullscreen_games = true;
+
+        assert!(normalize_and_migrate(&mut cfg));
+        assert_eq!(cfg.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(!cfg.screenshots.skip_fullscreen_games);
+
+        // Once on schema v5, explicit user opt-in to skip fullscreen games is preserved.
+        cfg.screenshots.skip_fullscreen_games = true;
+        assert!(!normalize_and_migrate(&mut cfg));
+        assert!(cfg.screenshots.skip_fullscreen_games);
     }
 
     #[test]

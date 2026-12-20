@@ -35,6 +35,7 @@ import {
 } from '../../lib/fileExplorerLogic';
 import {
   activateTab,
+  activateTabByIndex,
   addTagDef,
   applyOpenLocationHandoff,
   applySelectionClick,
@@ -334,6 +335,7 @@ const FAILED_THUMB_MAX = 800;
 const SESSION_SAVE_DEBOUNCE_MS = 350;
 const DRAG_THRESHOLD_PX = 5;
 const SUBSEARCH_DEBOUNCE_MS = 140;
+const HUB_RECENT_FILES_LIMIT = 120;
 
 const VIEW_MODE_META: Record<
   ExplorerStandaloneViewMode,
@@ -787,6 +789,7 @@ interface TabStripOverflowState {
 function useTabStripOverflow(
   listRef: React.RefObject<HTMLDivElement | null>,
   tabCount: number,
+  closingGhostCount: number,
   enabled: boolean,
 ): TabStripOverflowState {
   const [state, setState] = useState<TabStripOverflowState>(() => ({
@@ -818,10 +821,14 @@ function useTabStripOverflow(
     const recompute = () => {
       const cw = el.clientWidth;
       const sw = el.scrollWidth;
-      const sl = el.scrollLeft;
       const avgWidth = tabCount > 0 && cw > 0 ? cw / tabCount : 176;
       const isCompact = tabCount > 6 || (tabCount > 1 && avgWidth < 114);
-      const hasOverflow = sw - cw > 2;
+      // Never mask a single tab or a closing ghost transient: prevents stale blurred right-edge fades
+      const hasOverflow = tabCount > 1 && sw - cw > 3;
+      if (!hasOverflow && el.scrollLeft !== 0) {
+        el.scrollLeft = 0;
+      }
+      const sl = el.scrollLeft;
       const fadeLeft = hasOverflow && sl > 2;
       const fadeRight = hasOverflow && sl + cw < sw - 2;
       setState((prev) =>
@@ -834,7 +841,11 @@ function useTabStripOverflow(
     };
 
     recompute();
-    const raf = requestAnimationFrame(recompute);
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      recompute();
+      raf2 = requestAnimationFrame(recompute);
+    });
     el.addEventListener('scroll', recompute, { passive: true });
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
@@ -842,11 +853,12 @@ function useTabStripOverflow(
       ro.observe(el);
     }
     return () => {
-      cancelAnimationFrame(raf);
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
       el.removeEventListener('scroll', recompute);
       ro?.disconnect();
     };
-  }, [listRef, tabCount, enabled]);
+  }, [listRef, tabCount, closingGhostCount, enabled]);
 
   return state;
 }
@@ -1384,13 +1396,22 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
     }
   }, [showListHeader]);
 
-  const paneTabOverflow = useTabStripOverflow(paneTabListRef, paneTabs.length, isDual);
+  const paneTabOverflow = useTabStripOverflow(
+    paneTabListRef,
+    paneTabs.length,
+    closingTabGhosts.length,
+    isDual,
+  );
 
-  // Keep active tab scrolled into view in dual-pane per-pane tab strips
+  // Keep active tab scrolled into view in dual-pane per-pane tab strips (only when truly overflowing)
   useEffect(() => {
     if (!isDual) return;
     const listEl = paneTabListRef.current;
     if (!listEl) return;
+    if (listEl.scrollWidth <= listEl.clientWidth + 2) {
+      if (listEl.scrollLeft !== 0) listEl.scrollLeft = 0;
+      return;
+    }
     const escaped =
       typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
         ? CSS.escape(activeTab.id)
@@ -1424,6 +1445,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
               ref={paneTabListRef}
               className={`exp-tab-list${paneTabOverflow.isCompact ? ' is-compact' : ''}${paneTabOverflow.fadeLeft ? ' has-fade-left' : ''}${paneTabOverflow.fadeRight ? ' has-fade-right' : ''}`}
               role="tablist"
+              data-no-drag="true"
               aria-label={`Вкладки панели (${paneId === 'left' ? 'левая' : 'правая'})`}
               onWheel={(e) => {
                 if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
@@ -1504,9 +1526,19 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                           : undefined
                       }
                       title={display.tooltip}
-                      onClick={() => onActivateTab(paneId, tab.id)}
+                      onClick={() => {
+                        if (!isTabActive || !isActivePane) {
+                          onActivateTab(paneId, tab.id);
+                        }
+                      }}
                       onMouseDown={(e) => {
                         if (e.button === 1) {
+                          e.preventDefault();
+                        } else if (
+                          e.button === 0 &&
+                          !(e.target as HTMLElement | null)?.closest('.exp-tab-close')
+                        ) {
+                          // Prevent mouse clicks from trapping keyboard focus on the tab button
                           e.preventDefault();
                         }
                       }}
@@ -1534,6 +1566,13 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
                         className="exp-tab-close"
                         aria-label={`Закрыть вкладку ${display.label}`}
                         title="Закрыть вкладку (Ctrl+W)"
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          e.preventDefault();
+                        }}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
                           onCloseTab(paneId, tab.id);
@@ -1689,6 +1728,7 @@ const ExplorerPaneSurface: React.FC<ExplorerPaneSurfaceProps> = ({
           <ExplorerNewTabHub
             key={activeTab.id}
             paneId={paneId}
+            activeTabId={activeTab.id}
             isActivePane={isActivePane}
             visitedFolders={visitedFolders}
             recentFiles={hubRecentFiles}
@@ -2904,7 +2944,11 @@ export const ExplorerView: React.FC = () => {
       const norm = normalizeLocationKey(listing.currentPath);
       if (!norm) return;
       if (norm === VIRTUAL_RECENT_URI) {
-        setHubRecentFiles(listing.entries.filter((e) => !e.isDir).slice(0, 8));
+        const recentFiles = listing.entries
+          .filter((e) => !e.isDir)
+          .sort((a, b) => (b.modifiedMs || 0) - (a.modifiedMs || 0))
+          .slice(0, HUB_RECENT_FILES_LIMIT);
+        setHubRecentFiles(recentFiles);
         recentFetchedAtRef.current = Date.now();
         return;
       }
@@ -2977,7 +3021,9 @@ export const ExplorerView: React.FC = () => {
           showHidden: false,
         });
         if (!mountedRef.current) return;
-        setHubRecentFiles(res.entries.filter((e) => !e.isDir).slice(0, 8));
+        setHubRecentFiles(
+          res.entries.filter((e) => !e.isDir).slice(0, HUB_RECENT_FILES_LIMIT),
+        );
         if (res.drives.length > 0 || res.quickRoots.length > 0) {
           setSidebarMeta({ drives: res.drives, quickRoots: res.quickRoots });
           if (res.quickRoots.length > 0 && !workspaceRef.current.favoritesSeeded) {
@@ -5812,18 +5858,43 @@ export const ExplorerView: React.FC = () => {
     [closeContextMenu, closeAllAuxMenus, cancelSearchAndFolderWorkForNav, makeListingCacheKey, scheduleSessionSave],
   );
 
+  const blurStaleTabChromeFocus = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (!activeEl) return;
+    if (
+      activeEl === pathInputRef.current ||
+      activeEl === searchInputRef.current ||
+      Boolean(
+        activeEl.closest(
+          '.exp-tab, .exp-tab-strip, .exp-pane-tabstrip, .exp-toolbar, .exp-path-bar, .exp-hub-jump-box',
+        ),
+      )
+    ) {
+      activeEl.blur();
+    }
+  }, []);
+
   const handleActivateTabAction = useCallback(
     (pane: ExplorerPaneId, tabId: string) => {
+      const wsNow = workspaceRef.current;
+      const targetPane = getPaneState(wsNow, pane);
+      const effectiveActivePane: ExplorerPaneId = wsNow.dualPane ? wsNow.activePane : 'left';
+      const alreadyActive =
+        targetPane.activeTabId === tabId && effectiveActivePane === pane;
+
       closeContextMenu();
       setCreateMenuPos(null);
       setCrumbDropdown(null);
       setMoreMenuPos(null);
       setFilterPopoverPos(null);
       setPathEditing(false);
+      blurStaleTabChromeFocus();
+      if (alreadyActive) return;
       cancelSearchAndFolderWorkForNav();
       updateWorkspace((prev) => activateTab(prev, pane, tabId));
     },
-    [closeContextMenu, updateWorkspace, cancelSearchAndFolderWorkForNav],
+    [closeContextMenu, blurStaleTabChromeFocus, updateWorkspace, cancelSearchAndFolderWorkForNav],
   );
 
   const handleActivatePaneAction = useCallback(
@@ -6185,11 +6256,13 @@ export const ExplorerView: React.FC = () => {
     }
   }, [pathDraft, tauriEnv, getEffectiveCurrentPath, cancelSearchAndFolderWorkForNav, updateWorkspace, showToast]);
 
-  // Pointer-event drag-reorder for tabs (AD-9 §4) — StrictMode-pure with ref mirror & non-committing cancel
+  // Pointer-event drag-reorder for tabs (AD-9 §4) — StrictMode-pure with ref mirror & non-committing cancel.
+  // Also activates the pressed tab immediately on left-button down so rapid clicks with slight mouse drift are never swallowed.
   const handleTabPointerDown = useCallback(
     (pane: ExplorerPaneId, tabId: string, e: React.PointerEvent<HTMLButtonElement>) => {
       if (e.button !== 0) return;
       if ((e.target as HTMLElement | null)?.closest('.exp-tab-close')) return;
+      handleActivateTabAction(pane, tabId);
       const initial: TabDragState = {
         pane,
         fromId: tabId,
@@ -6202,7 +6275,7 @@ export const ExplorerView: React.FC = () => {
       tabDragRef.current = initial;
       setTabDrag(initial);
     },
-    [],
+    [handleActivateTabAction],
   );
 
   const isTabDragging = tabDrag !== null;
@@ -7427,10 +7500,15 @@ export const ExplorerView: React.FC = () => {
           });
           if (ev.status === 'completed' && ev.completedPaths.length > 0) {
             if (ev.operation === 'zip') {
-              const name = ev.completedPaths[0]?.split('\\').pop() || 'архив';
+              const name = ev.completedPaths[0]?.split(/[\\/]/).filter(Boolean).pop() || 'архив';
               showToast(`Архив создан: ${name}`);
             } else if (ev.operation === 'unzip') {
-              showToast(`Архив распакован: ${formatObjectCountRu(ev.completedPaths.length)}`);
+              const folderName = ev.completedPaths[0]?.split(/[\\/]/).filter(Boolean).pop();
+              if (ev.completedPaths.length === 1 && folderName) {
+                showToast(`Архив распакован в папку «${folderName}»`);
+              } else {
+                showToast(`Архив распакован: ${formatObjectCountRu(ev.completedPaths.length)}`);
+              }
             } else {
               const verb = ev.operation === 'move' ? 'Перемещено' : 'Скопировано';
               showToast(`${verb}: ${formatObjectCountRu(ev.completedPaths.length)}`);
@@ -9939,12 +10017,20 @@ export const ExplorerView: React.FC = () => {
           setCrumbDropdown(null);
           setMoreMenuPos(null);
           setFilterPopoverPos(null);
+          setPathEditing(false);
+          blurStaleTabChromeFocus();
           updateWorkspace((prev) => reopenLastClosedTab(prev));
           return;
         }
 
-        if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyW') {
+        if (
+          e.ctrlKey &&
+          !e.shiftKey &&
+          !e.altKey &&
+          (e.code === 'KeyW' || e.key === 'F4')
+        ) {
           e.preventDefault();
+          blurStaleTabChromeFocus();
           const ws = workspaceRef.current;
           const pane = ws.dualPane ? ws.activePane : 'left';
           const tab = getActiveTab(ws, pane);
@@ -9952,18 +10038,48 @@ export const ExplorerView: React.FC = () => {
           return;
         }
 
-        if (e.ctrlKey && !e.altKey && e.key === 'Tab') {
+        if (
+          e.ctrlKey &&
+          !e.altKey &&
+          (e.key === 'Tab' || e.key === 'PageDown' || e.key === 'PageUp')
+        ) {
           e.preventDefault();
           closeContextMenu();
           setCreateMenuPos(null);
           setCrumbDropdown(null);
           setMoreMenuPos(null);
           setFilterPopoverPos(null);
+          setPathEditing(false);
+          blurStaleTabChromeFocus();
           const ws = workspaceRef.current;
           const pane = ws.dualPane ? ws.activePane : 'left';
+          const delta: 1 | -1 =
+            e.key === 'PageUp' || (e.key === 'Tab' && e.shiftKey) ? -1 : 1;
           cancelSearchAndFolderWorkForNav();
-          updateWorkspace((prev) => cycleActiveTab(prev, pane, e.shiftKey ? -1 : 1));
+          updateWorkspace((prev) => cycleActiveTab(prev, pane, delta));
           return;
+        }
+
+        if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+          const digitMatch = /^(?:Digit|Numpad)([1-9])$/.exec(e.code);
+          if (digitMatch) {
+            const num = Number(digitMatch[1]);
+            e.preventDefault();
+            closeContextMenu();
+            setCreateMenuPos(null);
+            setCrumbDropdown(null);
+            setMoreMenuPos(null);
+            setFilterPopoverPos(null);
+            setPathEditing(false);
+            blurStaleTabChromeFocus();
+            const ws = workspaceRef.current;
+            const pane = ws.dualPane ? ws.activePane : 'left';
+            cancelSearchAndFolderWorkForNav();
+            updateWorkspace((prev) =>
+              activateTabByIndex(prev, pane, num - 1, num === 9),
+            );
+            return;
+          }
         }
       }
 
@@ -10470,6 +10586,7 @@ export const ExplorerView: React.FC = () => {
     handleRefreshActive,
     handleNewTabAction,
     handleCloseTabAction,
+    blurStaleTabChromeFocus,
     handleToggleHidden,
     handleGoBack,
     handleGoForward,
@@ -10765,17 +10882,28 @@ export const ExplorerView: React.FC = () => {
     }
   }, [crumbDropdown?.kind, effectiveVisibleCrumbStart]);
 
+  const leftClosingGhostCount = useMemo(
+    () => closingTabGhosts.filter((g) => g.pane === 'left').length,
+    [closingTabGhosts],
+  );
+
   const topTabOverflow = useTabStripOverflow(
     topTabListRef,
     workspace.left.tabs.length,
+    leftClosingGhostCount,
     !workspace.dualPane,
   );
 
   // Keep the active tab scrolled into view when opening or cycling many tabs in single-pane mode
+  // (strictly gated on genuine horizontal overflow so closing a tab never leaves fractional scrollLeft).
   useEffect(() => {
     if (workspace.dualPane) return;
     const listEl = topTabListRef.current;
     if (!listEl) return;
+    if (listEl.scrollWidth <= listEl.clientWidth + 2) {
+      if (listEl.scrollLeft !== 0) listEl.scrollLeft = 0;
+      return;
+    }
     const escaped =
       typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
         ? CSS.escape(leftActiveTab.id)
@@ -10784,7 +10912,66 @@ export const ExplorerView: React.FC = () => {
     if (activeEl && typeof activeEl.scrollIntoView === 'function') {
       activeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
     }
-  }, [workspace.dualPane, leftActiveTab.id, workspace.left.tabs.length]);
+  }, [workspace.dualPane, leftActiveTab.id, workspace.left.tabs.length, leftClosingGhostCount]);
+
+  // Clean, deterministic focus transfer whenever the active tab changes (click, Ctrl+Tab, Alt+1..9, Ctrl+W, Ctrl+T):
+  // never leaves focus trapped on a tab button (which would block Arrow/Space/Enter/type-ahead) or stale inputs.
+  const prevActiveTabFocusKeyRef = useRef<string>(`${activePaneId}:${activeTab.id}`);
+  useEffect(() => {
+    const nextKey = `${activePaneId}:${activeTab.id}`;
+    if (prevActiveTabFocusKeyRef.current === nextKey) return;
+    prevActiveTabFocusKeyRef.current = nextKey;
+
+    if (typeof document === 'undefined' || !winState.visible) return;
+    if (
+      quickLookEntry ||
+      permanentDeleteEntries ||
+      batchRenameEntries ||
+      propertiesPaths ||
+      emptyTrashConfirmOpen ||
+      renameStateRef.current ||
+      contextMenuRef.current ||
+      pathEditing
+    ) {
+      return;
+    }
+
+    blurStaleTabChromeFocus();
+    const targetPane = activePaneId;
+    const targetIsNewTab = isNewTabLocation(activeTab.path);
+    const raf = requestAnimationFrame(() => {
+      const rootEl = rootRef.current;
+      if (!rootEl) return;
+      if (document.querySelector('[role="dialog"], [role="menu"], [data-explorer-context-menu="true"]')) {
+        return;
+      }
+      if (targetIsNewTab) {
+        const hubInput = rootEl.querySelector<HTMLInputElement>(
+          `.exp-pane[data-pane="${targetPane}"] .exp-hub-jump-input`,
+        );
+        hubInput?.focus({ preventScroll: true });
+      } else {
+        const surface =
+          rootEl.querySelector<HTMLElement>(
+            `.exp-pane[data-pane="${targetPane}"] .exp-pane-viewport`,
+          ) ?? rootEl.querySelector<HTMLElement>('.exp-miller-wrap');
+        surface?.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    activePaneId,
+    activeTab.id,
+    activeTab.path,
+    winState.visible,
+    quickLookEntry,
+    permanentDeleteEntries,
+    batchRenameEntries,
+    propertiesPaths,
+    emptyTrashConfirmOpen,
+    pathEditing,
+    blurStaleTabChromeFocus,
+  ]);
 
   return (
     <div ref={rootRef} className="exp-root" data-shell-window="explorer" tabIndex={-1}>
@@ -11236,6 +11423,7 @@ export const ExplorerView: React.FC = () => {
                   ref={topTabListRef}
                   className={`exp-tab-list${topTabOverflow.isCompact ? ' is-compact' : ''}${topTabOverflow.fadeLeft ? ' has-fade-left' : ''}${topTabOverflow.fadeRight ? ' has-fade-right' : ''}`}
                   role="tablist"
+                  data-no-drag="true"
                   aria-label="Вкладки проводника"
                   onWheel={(e) => {
                     if (
@@ -11326,9 +11514,21 @@ export const ExplorerView: React.FC = () => {
                               : undefined
                           }
                           title={display.tooltip}
-                          onClick={() => handleActivateTabAction('left', tab.id)}
+                          onClick={() => {
+                            if (!isTabActive) {
+                              handleActivateTabAction('left', tab.id);
+                            }
+                          }}
                           onMouseDown={(e) => {
-                            if (e.button === 1) e.preventDefault();
+                            if (e.button === 1) {
+                              e.preventDefault();
+                            } else if (
+                              e.button === 0 &&
+                              !(e.target as HTMLElement | null)?.closest('.exp-tab-close')
+                            ) {
+                              // Keep keyboard focus out of the tab button on mouse click so Arrow/Space/Enter work immediately
+                              e.preventDefault();
+                            }
                           }}
                           onAuxClick={(e) => {
                             if (e.button === 1) {
@@ -11354,6 +11554,13 @@ export const ExplorerView: React.FC = () => {
                             className="exp-tab-close"
                             aria-label={`Закрыть вкладку ${display.label}`}
                             title="Закрыть вкладку (Ctrl+W)"
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              e.preventDefault();
+                            }}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                            }}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleCloseTabAction('left', tab.id);
@@ -12842,6 +13049,7 @@ export const ExplorerView: React.FC = () => {
                 disabled: !hasOther,
                 onSelect: () => {
                   setTabCtxMenu(null);
+                  clearClosingTabGhosts();
                   updateWorkspace((prev) => closeOtherTabs(prev, pane, tab.id));
                 },
               },
@@ -12852,6 +13060,7 @@ export const ExplorerView: React.FC = () => {
                 disabled: !hasLeft,
                 onSelect: () => {
                   setTabCtxMenu(null);
+                  clearClosingTabGhosts();
                   updateWorkspace((prev) => closeTabsToLeft(prev, pane, tab.id));
                 },
               },
@@ -12862,6 +13071,7 @@ export const ExplorerView: React.FC = () => {
                 disabled: !hasRight,
                 onSelect: () => {
                   setTabCtxMenu(null);
+                  clearClosingTabGhosts();
                   updateWorkspace((prev) => closeTabsToRight(prev, pane, tab.id));
                 },
               },

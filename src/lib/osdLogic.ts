@@ -87,6 +87,12 @@ export function clampOsdRatio(level?: number | null): number {
  *   `'exiting'` or `'hidden'` as well as strictly older out-of-order payloads (`nextGen < state.gen`).
  */
 export function reduceOsdShow(state: OsdViewState, payload: OsdPayload): OsdViewState {
+  // Defensive guard: never display a phantom media OSD with an empty/whitespace-only title
+  // (e.g., stale or closed background browser SMTC sessions).
+  if (payload.category === 'media' && !(payload.label ?? '').trim()) {
+    return state;
+  }
+
   const nextGen =
     typeof payload.gen === 'number' && Number.isFinite(payload.gen) && payload.gen >= 0
       ? Math.floor(payload.gen)

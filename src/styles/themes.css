@@ -523,7 +523,6 @@
 :root[data-glass-opaque="false"] .app-tile:not(.hero):not(.has-custom-color),
 :root[data-glass-opaque="false"] .folder-card,
 :root[data-glass-opaque="false"] .qlink:not(.has-custom-color),
-:root[data-glass-opaque="false"] .exp-tab:not(.is-active):not(.has-tag-color),
 :root[data-glass-opaque="false"] .exp-crumbs-wrap,
 :root[data-glass-opaque="false"] .exp-search-box,
 :root[data-glass-opaque="false"] .exp-btn-subtle:not(.is-active),
@@ -582,12 +581,33 @@
   border-color: rgba(244, 244, 246, 0.145);
 }
 
-:root[data-glass-opaque="false"] .exp-tab.is-active:not(.has-tag-color),
+/* Explorer tabs in opt-in glass mode: recessed inactive vs unmistakably elevated active tab */
+:root[data-glass-opaque="false"] .exp-tab:not(.is-active):not(.has-tag-color) {
+  background: transparent;
+  border-color: transparent;
+}
+
+:root[data-glass-opaque="false"] .exp-tab:hover:not(.has-tag-color) {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(244, 244, 246, 0.10);
+}
+
+:root[data-glass-opaque="false"] .exp-tab.is-active:not(.has-tag-color) {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(255, 255, 255, 0.09) 100%
+  );
+  border-color: rgba(244, 244, 246, 0.26);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 1px 4px rgba(0, 0, 0, 0.34);
+}
+
 :root[data-glass-opaque="false"] .ss-card:hover,
 :root[data-glass-opaque="false"] .app-tile:not(.hero):not(.has-custom-color):hover,
 :root[data-glass-opaque="false"] .folder-card:hover,
 :root[data-glass-opaque="false"] .qlink:not(.has-custom-color):hover,
-:root[data-glass-opaque="false"] .exp-tab:hover:not(.has-tag-color),
 :root[data-glass-opaque="false"] .exp-btn-subtle:hover,
 :root[data-glass-opaque="false"] .exp-sidebar-btn:hover,
 :root[data-glass-opaque="false"] .exp-drive-btn:hover,

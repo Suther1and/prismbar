@@ -72,10 +72,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     KillTimer, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, ShowWindowAsync, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
+    SetWindowsHookExW, ShowWindow, ShowWindowAsync, SwitchToThisWindow, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx,
     ASFW_ANY, CREATESTRUCTW, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, HC_ACTION, HHOOK, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE, MINMAXINFO, MONITORINFOF_PRIMARY,
+    GW_OWNER, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MA_NOACTIVATE,
+    MA_NOACTIVATEANDEAT, MINMAXINFO, MONITORINFOF_PRIMARY,
     MSG, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SHOW_WINDOW_CMD, SM_CXPADDEDBORDER, SM_CXSCREEN,
     SM_CXSIZEFRAME, SM_CYSCREEN, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION, SPI_GETWORKAREA,
     SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
@@ -84,7 +86,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETICON,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SETFOCUS, WM_SETICON,
     WM_SETTINGCHANGE, WM_SETTEXT, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGED, WM_SYSCOLORCHANGE,
     WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED,
     WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
@@ -1539,6 +1542,54 @@ pub fn monitor_work_area_for_hwnd(hwnd_raw: isize) -> Option<MonitorWorkArea> {
     monitor_work_area_from_hmonitor(hmon)
 }
 
+/// Resolves the `MonitorWorkArea` hosting the live external foreground window (ignoring PrismBar's
+/// own process, desktop shell classes, and Windows' transient `Win+Space` input switcher).
+pub fn monitor_work_area_for_foreground_external() -> Option<MonitorWorkArea> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindow(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(fg, &mut cls_buf);
+        if cls_len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Shell_InputSwitchTopLevelWindow"
+                    | "Shell_InputSwitchDismissOverlay"
+            ) {
+                return None;
+            }
+        }
+        monitor_work_area_for_hwnd(fg.0 as isize)
+    }
+}
+
+/// Returns `true` when `hwnd_raw` is an existing, visible, non-minimized, non-cloaked window
+/// safe to receive restored foreground focus when an overlay dismisses.
+pub fn is_valid_focusable_window(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        IsWindow(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && !is_window_cloaked_win32(hwnd)
+    }
+}
+
 /// Returns the live OS cursor position in physical screen coordinates.
 pub fn current_cursor_pos() -> Option<(i32, i32)> {
     unsafe {
@@ -2170,15 +2221,69 @@ pub fn bring_desktop_window_to_foreground_verified(hwnd_raw: isize, always_on_to
     }
 }
 
+/// Re-asserts strictly non-activating, OS-level cross-process click-through styles
+/// (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT`) on `osd`
+/// without calling `SetWindowPos(..., SWP_FRAMECHANGED)` so WebView2 never flickers (`AD-1`).
+///
+/// Setting `WS_EX_LAYERED | WS_EX_TRANSPARENT` + `SetLayeredWindowAttributes(..., 255, LWA_ALPHA)`
+/// ensures Win32 hit-testing skips BOTH the outer `Tauri Window` HWND AND its out-of-process
+/// `Chrome_WidgetWin_1` WebView2 child HWND so clicks over an OSD never steal game focus, while
+/// keeping the `DwmEnableBlurBehindWindow` window 100% visible with per-pixel alpha intact.
+pub fn ensure_osd_non_activating_click_through(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let strip = (WS_EX_APPWINDOW.0
+            | WS_EX_WINDOWEDGE.0
+            | WS_EX_DLGMODALFRAME.0
+            | WS_EX_CLIENTEDGE.0) as isize;
+        let required = (WS_EX_TOOLWINDOW.0
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_LAYERED.0
+            | WS_EX_TRANSPARENT.0) as isize;
+        let next = (current & !strip) | required;
+        if next != current {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+        let mut cur_alpha: u8 = 0;
+        let mut cur_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let lwa_ready = GetLayeredWindowAttributes(
+            hwnd,
+            None,
+            Some(&mut cur_alpha),
+            Some(&mut cur_flags),
+        )
+        .is_ok()
+            && (cur_flags.0 & LWA_ALPHA.0) != 0
+            && cur_alpha == 255;
+        if !lwa_ready {
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                255,
+                LWA_ALPHA,
+            );
+        }
+    }
+}
+
 /// Styles the dedicated `osd` overlay strictly as `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
-/// WS_EX_TRANSPARENT | WS_EX_TOPMOST` with permanent `WM_MOUSEACTIVATE -> MA_NOACTIVATE` (`AD-13`).
+/// WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST` with permanent
+/// `WM_MOUSEACTIVATE -> MA_NOACTIVATEANDEAT`, `WM_NCHITTEST -> HTTRANSPARENT`, and
+/// `WM_SETFOCUS -> 0` blocking (`AD-13`).
 pub fn style_osd_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
     OSD_SUBCLASSED_HWND.store(hwnd_raw, Ordering::SeqCst);
     style_overlay_window(hwnd_raw, true);
-    set_window_hit_transparent(hwnd_raw, true);
+    ensure_osd_non_activating_click_through(hwnd_raw);
 }
 
 /// Registers a desktop window HWND (`explorer` / `task_manager`) with the borderless subclass so
@@ -2344,6 +2449,13 @@ pub fn force_focus_window_verified(hwnd_raw: isize) -> bool {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
 
+        if is_desktop_window_visible_and_foreground(hwnd_raw) {
+            return true;
+        }
+
+        // Step 3: Alt-Tab semantic SwitchToThisWindow fallback (works even when the prior
+        // foreground window is elevated and UIPI rejected AttachThreadInput).
+        SwitchToThisWindow(hwnd, BOOL(1));
         is_desktop_window_visible_and_foreground(hwnd_raw)
     }
 }
@@ -2809,13 +2921,22 @@ unsafe extern "system" fn overlay_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let hwnd_raw = hwnd.0 as isize;
-    if msg == WM_MOUSEACTIVATE {
-        if hwnd_raw == OSD_SUBCLASSED_HWND.load(Ordering::SeqCst)
-            || (hwnd_raw == FLYOUT_SUBCLASSED_HWND.load(Ordering::SeqCst)
-                && FLYOUT_NON_ACTIVATING.load(Ordering::SeqCst))
-        {
-            return LRESULT(MA_NOACTIVATE as isize);
+    if hwnd_raw == OSD_SUBCLASSED_HWND.load(Ordering::SeqCst) {
+        match msg {
+            // Hard-block mouse hit-testing, click activation, and programmatic focus transfer
+            // (`wry::parent_subclass_proc` calls `MoveFocus` on `WM_SETFOCUS`) so `osd` can
+            // NEVER steal keyboard or mouse focus from windowed/borderless/fullscreen games.
+            WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATEANDEAT as isize),
+            WM_SETFOCUS => return LRESULT(0),
+            _ => {}
         }
+    }
+    if msg == WM_MOUSEACTIVATE
+        && hwnd_raw == FLYOUT_SUBCLASSED_HWND.load(Ordering::SeqCst)
+        && FLYOUT_NON_ACTIVATING.load(Ordering::SeqCst)
+    {
+        return LRESULT(MA_NOACTIVATE as isize);
     }
 
     let desktop_label = desktop_subclass_labels()
@@ -7210,14 +7331,38 @@ pub(crate) fn is_foreground_lock_screen() -> bool {
 }
 
 /// Returns `true` when Windows 11's `Win+Space` language/input switcher popup is currently visible
-/// so an orphan `Win UP` after an elevated `Win+Space` forward is never canceled by `0xE8` masking.
-fn is_input_switcher_visible() -> bool {
+/// or foreground so a `Win UP` across an IL or focus transition is never canceled by `0xE8` masking
+/// (which would otherwise leave Windows' layout switcher stranded on screen stealing game focus).
+pub(crate) fn is_input_switcher_visible() -> bool {
     unsafe {
-        let cls = wide("Shell_InputSwitchTopLevelWindow");
-        FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
-            .ok()
-            .filter(|h| !h.0.is_null())
-            .is_some_and(|h| IsWindowVisible(h).as_bool())
+        for class_name in [
+            "Shell_InputSwitchTopLevelWindow",
+            "Shell_InputSwitchDismissOverlay",
+        ] {
+            let cls = wide(class_name);
+            if FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+                .ok()
+                .filter(|h| !h.0.is_null())
+                .is_some_and(|h| IsWindowVisible(h).as_bool())
+            {
+                return true;
+            }
+        }
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && IsWindow(fg).as_bool() {
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(fg, &mut cls_buf);
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                if matches!(
+                    cls.as_str(),
+                    "Shell_InputSwitchTopLevelWindow" | "Shell_InputSwitchDismissOverlay"
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -8614,10 +8759,14 @@ where
                 fg_elevated,
                 effective_router_mask,
             );
-            // If an orphan Win UP arrived while Windows' Win+Space input switcher is visible
-            // (e.g. Win+Space started over an elevated window), never mask Win UP with 0xE8 so
-            // Windows commits the selected keyboard layout cleanly (AC-1).
-            if !win_down_before && dec.masked_keyup_vk.is_some() && is_input_switcher_visible() {
+            // If Win UP arrived while Windows' Win+Space input switcher is visible (e.g. Win+Space
+            // started over an elevated game or transitioned focus), never mask Win UP with 0xE8 so
+            // Windows commits the selected keyboard layout and closes its popup cleanly (AC-1).
+            if dec
+                .masked_keyup_vk
+                .is_some_and(|mk| mk == VK_LWIN.0 || mk == VK_RWIN.0)
+                && is_input_switcher_visible()
+            {
                 dec = WinHookDecision::PASS;
             }
             if dec.action == WinKeyAction::LockWorkstation
@@ -8852,6 +9001,45 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Detects when Windows 11's D3D/fullscreen Z-order policy is currently suppressing
+/// `SetWindowPos(hwnd, HWND_TOPMOST, SWP_NOACTIVATE)` promotion for background non-topmost
+/// windows (e.g. when a fullscreen DirectX/Vulkan game holds foreground on the test host).
+#[cfg(test)]
+pub(crate) fn os_blocks_background_topmost_promotion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+    unsafe {
+        let cls = wide("STATIC");
+        let Ok(probe) = CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            -32_000,
+            -32_000,
+            16,
+            16,
+            HWND::default(),
+            None,
+            None,
+            None,
+        ) else {
+            return false;
+        };
+        let _ = SetWindowPos(
+            probe,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let promoted = (GetWindowLongPtrW(probe, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        let _ = DestroyWindow(probe);
+        !promoted
+    }
 }
 
 #[cfg(test)]
@@ -9471,15 +9659,27 @@ mod tests {
         let _z_lock = crate::WIN32_TOPMOST_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let topmost_promotion_blocked = os_blocks_background_topmost_promotion();
+        // Match real Tauri overlay windows (`"alwaysOnTop": true` => created with WS_EX_TOPMOST)
+        // while also testing non-topmost promotion whenever the host desktop allows it.
+        let initial_ex = if topmost_promotion_blocked {
+            WS_EX_APPWINDOW
+                | WS_EX_WINDOWEDGE
+                | WS_EX_CLIENTEDGE
+                | WS_EX_DLGMODALFRAME
+                | WS_EX_TOPMOST
+        } else {
+            WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME
+        };
         let hwnd = unsafe {
             let cls = wide("STATIC");
             CreateWindowExW(
-                WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME,
+                initial_ex,
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_OVERLAPPED | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
-                10,
-                10,
+                -32_000,
+                -32_000,
                 100,
                 100,
                 HWND::default(),
@@ -9541,6 +9741,82 @@ mod tests {
             assert_eq!(ex & WS_EX_NOACTIVATE.0, 0);
             assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
             assert_ne!(ex & WS_EX_TOPMOST.0, 0);
+        }
+    }
+
+    #[test]
+    fn style_osd_window_enforces_click_through_layered_noactivate_and_blocks_focus() {
+        let _sub_lock = SUBCLASS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _z_lock = crate::WIN32_TOPMOST_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hwnd = unsafe {
+            let cls = wide("STATIC");
+            CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_TOPMOST,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                -32_000,
+                -32_000,
+                248,
+                48,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW STATIC failed")
+        };
+        let _guard = TestWindowGuard {
+            hwnd,
+            reset_subclass_statics: true,
+        };
+
+        style_osd_window(hwnd.0 as isize);
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            assert_eq!(ex & WS_EX_APPWINDOW.0, 0);
+            assert_eq!(ex & WS_EX_WINDOWEDGE.0, 0);
+            assert_eq!(ex & WS_EX_DLGMODALFRAME.0, 0);
+            assert_eq!(ex & WS_EX_CLIENTEDGE.0, 0);
+            assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
+            assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);
+            assert_ne!(
+                ex & WS_EX_LAYERED.0,
+                0,
+                "OSD must include WS_EX_LAYERED alongside WS_EX_TRANSPARENT for real cross-process click-through"
+            );
+            assert_ne!(ex & WS_EX_TRANSPARENT.0, 0);
+            assert_ne!(ex & WS_EX_TOPMOST.0, 0);
+
+            // LWA_ALPHA=255 must be initialized so the layered DwmEnableBlurBehindWindow HWND
+            // stays 100% visible (not uninitialized 0-alpha invisible on Win11 Build 26200).
+            let mut alpha: u8 = 0;
+            let mut lwa_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            assert!(
+                GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut lwa_flags))
+                    .is_ok(),
+                "GetLayeredWindowAttributes must succeed after style_osd_window"
+            );
+            assert_eq!(alpha, 255);
+            assert_ne!(lwa_flags.0 & LWA_ALPHA.0, 0);
+
+            // Mouse activation, hit-testing, and WM_SETFOCUS must all be hard-blocked on OSD
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0,
+                MA_NOACTIVATEANDEAT as isize
+            );
+            assert_eq!(
+                SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(0)).0,
+                HTTRANSPARENT as isize
+            );
+            assert_eq!(
+                SendMessageW(hwnd, WM_SETFOCUS, WPARAM(0), LPARAM(0)).0,
+                0
+            );
         }
     }
 

@@ -6,10 +6,12 @@ import {
   clampContextMenuPosition,
   computeSlidingTrackOffset,
   firstEnabledMenuIndex,
+  getArchiveExtractFolderName,
   getParentDir,
   isCodeOrTextFile,
   isDriveRootPath,
   isExecutableOrScript,
+  isExtractableArchive,
   isRealFsPath,
   isZipFile,
   lastEnabledMenuIndex,
@@ -713,5 +715,33 @@ describe('Story 2.4: SSR Craft, Anti-Slop & CSS Invariants', () => {
     expect(
       actionIds({ ...BASE_CTX, dirPath: makeTagLocation('red'), entries: [driveRoot] }),
     ).not.toContain('open-location');
+  });
+
+  it('classifies compound & multi-format archives, derives clean folder stems, and labels extract action «Распаковать в папку»', () => {
+    for (const name of [
+      'release.zip',
+      'backup.tar.gz',
+      'backup.TAR.BZ2',
+      'bundle.tar.xz',
+      'pack.7z',
+      'mod.rar',
+      'archive.tgz',
+    ]) {
+      const entry = mkEntry({ name, path: `C:\\Users\\loki2\\Downloads\\${name}`, category: 'archive' });
+      expect(isExtractableArchive(entry), name).toBe(true);
+      const extractAction = findAction({ ...BASE_CTX, entries: [entry] }, 'zip-extract');
+      expect(extractAction?.label).toBe('Распаковать в папку');
+    }
+
+    expect(isExtractableArchive(mkEntry({ name: 'folder.zip', path: 'D:\\folder.zip', isDir: true }))).toBe(false);
+    expect(isExtractableArchive(mkEntry({ name: 'report.pdf', path: 'D:\\report.pdf', category: 'document' }))).toBe(false);
+
+    expect(getArchiveExtractFolderName('downloads.zip')).toBe('downloads');
+    expect(getArchiveExtractFolderName('backup.tar.gz')).toBe('backup');
+    expect(getArchiveExtractFolderName('backup.TAR.BZ2')).toBe('backup');
+    expect(getArchiveExtractFolderName('release.2026.tar.xz')).toBe('release.2026');
+    expect(getArchiveExtractFolderName('pack.7z')).toBe('pack');
+    expect(getArchiveExtractFolderName('mod.rar')).toBe('mod');
+    expect(getArchiveExtractFolderName('.zip')).toBe('Архив');
   });
 });

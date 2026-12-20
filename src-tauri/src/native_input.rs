@@ -83,8 +83,9 @@ pub static SHOT_SESSION: AtomicBool = AtomicBool::new(false);
 /// Packed Screenshots hotkey: `vk | (mods << 16) | (enabled << 31)`. `0` = disabled.
 pub static SHOT_HOTKEY: AtomicU32 = AtomicU32::new(0);
 
-/// When `true`, Screenshots hotkey passes through if `FG_FULLSCREEN` is `true`.
-pub static SHOT_SKIP_FULLSCREEN: AtomicBool = AtomicBool::new(true);
+/// When `true`, Screenshots hotkey passes through if `FG_FULLSCREEN` is `true` (opt-in; defaults to `false`
+/// so screenshots work inside borderless/fullscreen games like Path of Exile out of the box).
+pub static SHOT_SKIP_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
 /// Fed by `WindowCoordinator` fullscreen classifier.
 pub static FG_FULLSCREEN: AtomicBool = AtomicBool::new(false);

@@ -41,6 +41,7 @@ impl ImportedScreenshotSettings {
             custom_upload_url: self.custom_upload_url.clone(),
             custom_upload_field: self.custom_upload_field.clone(),
             beautify: self.beautify,
+            skip_fullscreen_games: Some(false),
             ..ScreenshotSettingsPatch::default()
         }
     }

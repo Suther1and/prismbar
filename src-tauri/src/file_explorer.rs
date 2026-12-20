@@ -6223,6 +6223,20 @@ struct ZipExtractJobParams {
     job_id: String,
     archive_norm: String,
     target_dir: String,
+    dest_folder_path: String,
+    strip_single_root: Option<String>,
+    skip_macosx: bool,
+    ctrl: Arc<TransferJobControl>,
+    folder_sizes: Arc<ExplorerFolderSizeManager>,
+    visibility_threshold: Duration,
+}
+
+struct TarExtractJobParams {
+    job_id: String,
+    archive_norm: String,
+    target_dir: String,
+    archive_stem: String,
+    total_items: usize,
     ctrl: Arc<TransferJobControl>,
     folder_sizes: Arc<ExplorerFolderSizeManager>,
     visibility_threshold: Duration,
@@ -7684,6 +7698,202 @@ pub fn sanitize_zip_entry_relative_path(raw_name: &str) -> Result<Option<PathBuf
     Ok(Some(out))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveExtractPlan {
+    pub desired_folder_name: String,
+    pub strip_single_root: Option<String>,
+    pub skip_macosx: bool,
+}
+
+const COMPOUND_ARCHIVE_SUFFIXES: &[&str] = &[
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tar.br",
+];
+
+const SINGLE_ARCHIVE_SUFFIXES: &[&str] = &[
+    ".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".gz", ".bz2",
+    ".xz", ".zst", ".cbz", ".jar", ".war", ".apk", ".whl",
+];
+
+/// Derives a safe Windows folder name from an archive filename, stripping compound suffixes
+/// like `.tar.gz`/`.tar.bz2`/`.tar.xz` as well as `.zip`/`.7z`/`.rar`.
+pub fn archive_extract_folder_stem(archive_name: &str) -> String {
+    let trimmed = archive_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut stripped = trimmed;
+
+    let mut matched_compound = false;
+    for suffix in COMPOUND_ARCHIVE_SUFFIXES {
+        if lower.ends_with(suffix) && trimmed.len() >= suffix.len() {
+            stripped = &trimmed[..trimmed.len() - suffix.len()];
+            matched_compound = true;
+            break;
+        }
+    }
+    if !matched_compound {
+        for suffix in SINGLE_ARCHIVE_SUFFIXES {
+            if lower.ends_with(suffix) && trimmed.len() >= suffix.len() {
+                stripped = &trimmed[..trimmed.len() - suffix.len()];
+                break;
+            }
+        }
+    }
+
+    let cleaned = stripped.trim().trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        return "Архив".to_string();
+    }
+    validate_windows_filename(cleaned).unwrap_or_else(|_| "Архив".to_string())
+}
+
+/// Returns `true` when `archive_path` should be extracted via Windows built-in `tar.exe` (libarchive)
+/// instead of the native Rust `zip` crate.
+pub fn is_tar_handled_archive_path(archive_path: &str) -> bool {
+    let low = archive_path.trim().to_ascii_lowercase();
+    COMPOUND_ARCHIVE_SUFFIXES.iter().any(|s| low.ends_with(s))
+        || [
+            ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".7z", ".rar",
+        ]
+        .iter()
+        .any(|s| low.ends_with(s))
+}
+
+fn is_macosx_meta_component(seg: &str) -> bool {
+    seg.eq_ignore_ascii_case("__MACOSX")
+}
+
+/// Computes smart subfolder extraction layout from pre-sanitized archive entries `(rel_path, is_dir)`:
+/// - If ALL non-`__MACOSX` entries live inside a single top-level directory, unwrap that root folder
+///   directly into `<parent>/<root_dir>` (or deduplicated `<root_dir> (2)`) to avoid `foo/foo/` double-nesting.
+/// - Otherwise (flat files, single loose file, multiple top-level folders, or empty archive), create a
+///   dedicated subfolder named after `archive_extract_folder_stem(archive_name)` so loose files NEVER dump into parent.
+pub fn plan_archive_extract_layout(
+    archive_name: &str,
+    entries: &[(Option<PathBuf>, bool)],
+) -> ArchiveExtractPlan {
+    let fallback_stem = archive_extract_folder_stem(archive_name);
+    let mut saw_macosx = false;
+    let mut single_root_key: Option<String> = None;
+    let mut single_root_display: Option<String> = None;
+    let mut can_unwrap = true;
+    let mut saw_non_macosx = false;
+
+    for (rel_opt, is_dir) in entries {
+        let Some(rel) = rel_opt else {
+            continue;
+        };
+        let mut comps = rel.components();
+        let Some(first) = comps.next() else {
+            continue;
+        };
+        let first_str = first.as_os_str().to_string_lossy().to_string();
+        if is_macosx_meta_component(&first_str) {
+            saw_macosx = true;
+            continue;
+        }
+        saw_non_macosx = true;
+        let has_nested = comps.next().is_some();
+        // A single loose file at archive root MUST NOT be unwrapped directly into the parent folder!
+        if !has_nested && !*is_dir {
+            can_unwrap = false;
+            break;
+        }
+        let key = first_str.to_lowercase();
+        match &single_root_key {
+            None => {
+                single_root_key = Some(key);
+                single_root_display = Some(first_str);
+            }
+            Some(existing) if existing == &key => {}
+            Some(_) => {
+                can_unwrap = false;
+                break;
+            }
+        }
+    }
+
+    if can_unwrap && saw_non_macosx {
+        if let Some(root_name) = single_root_display {
+            let safe_folder =
+                validate_windows_filename(&root_name).unwrap_or_else(|_| fallback_stem.clone());
+            return ArchiveExtractPlan {
+                desired_folder_name: safe_folder,
+                strip_single_root: Some(root_name),
+                skip_macosx: saw_macosx,
+            };
+        }
+    }
+
+    ArchiveExtractPlan {
+        desired_folder_name: fallback_stem,
+        strip_single_root: None,
+        skip_macosx: false,
+    }
+}
+
+fn resolve_windows_tar_exe() -> PathBuf {
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let candidate = PathBuf::from(sys_root).join("System32").join("tar.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("tar.exe")
+}
+
+fn validate_raw_tar_listing_line(raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+    }
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err("Архив содержит небезопасный абсолютный путь (Zip-Slip)".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err("Архив содержит небезопасный путь с буквой диска (Zip-Slip)".to_string());
+    }
+    for seg in trimmed.split(|c| c == '/' || c == '\\') {
+        if seg == ".." {
+            return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn verify_extracted_tree_confined(dir: &Path, canonical_root: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Не удалось проверить распакованные файлы: {e}"))?;
+    for item in entries {
+        let item = item.map_err(|e| format!("Ошибка чтения распакованного файла: {e}"))?;
+        let p = item.path();
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("Не удалось проверить атрибуты файла: {e}"))?;
+        let is_reparse = (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if is_reparse || meta.file_type().is_symlink() {
+            if !canonical_path_is_inside_dir(&p, canonical_root) {
+                return Err("Архив содержит небезопасную ссылку за пределы папки (Zip-Slip)".to_string());
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            if !canonical_path_is_inside_dir(&p, canonical_root) {
+                return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+            }
+            verify_extracted_tree_confined(&p, canonical_root)?;
+        }
+    }
+    Ok(())
+}
+
 /// Resolves Windows MUI indirect strings (`@dll,-id`) and strips Win32 mnemonic `&` / hotkey tabs.
 pub fn parse_mui_verb_label(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -8154,8 +8364,10 @@ impl ExplorerTransferManager {
         Ok(job_id)
     }
 
-    /// Safely extracts a `.zip` archive into `target_dir` (or archive's parent folder)
-    /// with strict Zip-Slip protection, atomic temp-file writes, and interactive conflict resolution.
+    /// Safely extracts an archive (`.zip` natively, or `.tar.*`/`.7z`/`.rar` via Windows `tar.exe`)
+    /// into a dedicated deduplicated subfolder inside `target_dir` (or archive's parent folder)
+    /// with smart single-root unwrap (no `foo/foo/` double-nesting, never dumping loose files into Downloads),
+    /// strict Zip-Slip protection, and atomic writes.
     pub fn start_zip_extract<F>(
         &self,
         req: ZipExtractRequest,
@@ -8174,7 +8386,7 @@ impl ExplorerTransferManager {
         let archive_meta = fs::metadata(&archive_norm)
             .map_err(|e| format!("Архив не найден ({archive_norm}): {e}"))?;
         if archive_meta.is_dir() {
-            return Err("Указанный путь является папкой, а не ZIP-архивом".to_string());
+            return Err("Указанный путь является папкой, а не архивом".to_string());
         }
 
         let target_dir = if let Some(ref td) = req.target_dir {
@@ -8190,7 +8402,93 @@ impl ExplorerTransferManager {
             return Err(format!("Папка назначения не найдена: {target_dir}"));
         }
 
-        // Upfront archive open & full Zip-Slip pre-scan so corrupt or malicious archives fail immediately
+        let archive_file_name = Path::new(&archive_norm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Архив")
+            .to_string();
+
+        if is_tar_handled_archive_path(&archive_norm) {
+            let tar_exe = resolve_windows_tar_exe();
+            let list_out = std::process::Command::new(&tar_exe)
+                .arg("-tf")
+                .arg(&archive_norm)
+                .creation_flags(0x0800_0000)
+                .output()
+                .map_err(|e| format!("Не удалось запустить системный распаковщик архивов: {e}"))?;
+            if !list_out.status.success() {
+                let stderr = String::from_utf8_lossy(&list_out.stderr);
+                let low = stderr.to_ascii_lowercase();
+                if low.contains("passphrase") || low.contains("password") || low.contains("encrypted") {
+                    return Err("Архив защищён паролем — распаковка не поддерживается".to_string());
+                }
+                return Err("Файл повреждён или формат архива не поддерживается".to_string());
+            }
+            let listing = String::from_utf8_lossy(&list_out.stdout);
+            let mut total_items = 0usize;
+            for line in listing.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                total_items += 1;
+                if total_items > ZIP_EXTRACT_MAX_ENTRIES {
+                    return Err("Архив содержит слишком много записей для безопасной распаковки".to_string());
+                }
+                validate_raw_tar_listing_line(line)?;
+            }
+
+            let archive_stem = archive_extract_folder_stem(&archive_file_name);
+            let job_id = format!(
+                "unzip-{}",
+                self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1
+            );
+            let ctrl = Arc::new(TransferJobControl::new());
+            lock_unpoisoned(&self.jobs).insert(job_id.clone(), Arc::clone(&ctrl));
+
+            let jobs_arc = Arc::clone(&self.jobs);
+            let folder_sizes_arc = Arc::clone(&self.folder_sizes);
+            let job_id_thread = job_id.clone();
+            let vis_threshold = Duration::from_millis(
+                self.visibility_threshold_ms.load(AtomicOrdering::Acquire),
+            );
+
+            thread::Builder::new()
+                .name(format!("explorer-{job_id_thread}"))
+                .spawn(move || {
+                    struct JobCleanup {
+                        map: Arc<Mutex<HashMap<String, Arc<TransferJobControl>>>>,
+                        id: String,
+                    }
+                    impl Drop for JobCleanup {
+                        fn drop(&mut self) {
+                            lock_unpoisoned(&self.map).remove(&self.id);
+                        }
+                    }
+                    let _cleanup = JobCleanup {
+                        map: jobs_arc,
+                        id: job_id_thread.clone(),
+                    };
+
+                    run_tar_extract_job(
+                        TarExtractJobParams {
+                            job_id: job_id_thread,
+                            archive_norm,
+                            target_dir,
+                            archive_stem,
+                            total_items,
+                            ctrl,
+                            folder_sizes: folder_sizes_arc,
+                            visibility_threshold: vis_threshold,
+                        },
+                        emit,
+                    );
+                })
+                .map_err(|e| format!("Не удалось запустить распаковку архива: {e}"))?;
+
+            return Ok(job_id);
+        }
+
+        // Upfront archive open, full Zip-Slip pre-scan, and smart single-root layout planning
         let file = open_file_non_locking(Path::new(&archive_norm))
             .map_err(|e| format!("Не удалось открыть архив «{archive_norm}»: {e}"))?;
         let mut archive = zip::ZipArchive::new(file).map_err(format_zip_error)?;
@@ -8198,17 +8496,25 @@ impl ExplorerTransferManager {
         if entry_count > ZIP_EXTRACT_MAX_ENTRIES {
             return Err("Архив содержит слишком много записей для безопасной распаковки".to_string());
         }
+        let mut scanned_entries: Vec<(Option<PathBuf>, bool)> = Vec::with_capacity(entry_count);
         for i in 0..entry_count {
             let entry = archive.by_index_raw(i).map_err(format_zip_error)?;
             if entry.enclosed_name().is_none() {
                 return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
             }
             let raw_name = entry.name().map_err(format_zip_error)?;
-            if sanitize_zip_entry_relative_path(raw_name.as_ref())?.is_none() && !entry.is_dir() {
+            let sanitized = sanitize_zip_entry_relative_path(raw_name.as_ref())?;
+            if sanitized.is_none() && !entry.is_dir() {
                 return Err("Архив содержит некорректный путь".to_string());
             }
+            scanned_entries.push((sanitized, entry.is_dir()));
         }
         drop(archive);
+
+        let plan = plan_archive_extract_layout(&archive_file_name, &scanned_entries);
+        let final_folder_name =
+            generate_unique_child_name(Path::new(&target_dir), &plan.desired_folder_name, true)?;
+        let dest_folder_path = join_windows_child(&target_dir, &final_folder_name);
 
         let job_id = format!(
             "unzip-{}",
@@ -8246,6 +8552,9 @@ impl ExplorerTransferManager {
                         job_id: job_id_thread,
                         archive_norm,
                         target_dir,
+                        dest_folder_path,
+                        strip_single_root: plan.strip_single_root,
+                        skip_macosx: plan.skip_macosx,
                         ctrl,
                         folder_sizes: folder_sizes_arc,
                         visibility_threshold: vis_threshold,
@@ -8622,6 +8931,145 @@ where
     );
 }
 
+fn run_tar_extract_job<F>(params: TarExtractJobParams, emit: F)
+where
+    F: Fn(TransferProgressEvent) + Send + Sync + 'static,
+{
+    let TarExtractJobParams {
+        job_id,
+        archive_norm,
+        target_dir,
+        archive_stem,
+        total_items,
+        ctrl,
+        folder_sizes,
+        visibility_threshold,
+    } = params;
+    let started_at = Instant::now();
+    let source_dir = compute_parent_path(&archive_norm).unwrap_or_else(|| target_dir.clone());
+    let affected_dirs = vec![target_dir.clone()];
+    let target_dir_path = Path::new(&target_dir);
+    let pid = std::process::id();
+    let staging_name = format!(".__prismbar_extract_{pid}_{job_id}");
+    let staging_path = target_dir_path.join(&staging_name);
+
+    let emit_terminal = |status: &str, completed_paths: Vec<String>, error: Option<String>| {
+        let became_visible = started_at.elapsed() >= visibility_threshold || error.is_some();
+        emit(TransferProgressEvent {
+            job_id: job_id.clone(),
+            operation: "unzip".to_string(),
+            status: status.to_string(),
+            visible: became_visible,
+            current_item: archive_stem.clone(),
+            source_dir: source_dir.clone(),
+            target_dir: target_dir.clone(),
+            total_items: total_items.max(1),
+            completed_items: if status == "completed" {
+                total_items.max(1)
+            } else {
+                0
+            },
+            total_bytes: 0,
+            transferred_bytes: 0,
+            speed_bytes_per_sec: 0,
+            eta_seconds: None,
+            conflict: None,
+            completed_paths,
+            affected_dirs: affected_dirs.clone(),
+            error,
+        });
+    };
+
+    if ctrl.is_canceled() {
+        emit_terminal("canceled", Vec::new(), None);
+        return;
+    }
+
+    if let Err(e) = fs::create_dir_all(&staging_path) {
+        emit_terminal(
+            "error",
+            Vec::new(),
+            Some(format!("Не удалось создать папку распаковки: {e}")),
+        );
+        return;
+    }
+
+    let tar_exe = resolve_windows_tar_exe();
+    let res: Result<String, String> = (|| {
+        let out = std::process::Command::new(&tar_exe)
+            .arg("-xf")
+            .arg(&archive_norm)
+            .arg("-C")
+            .arg(&staging_path)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Не удалось запустить распаковку архива: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let low = stderr.to_ascii_lowercase();
+            if low.contains("passphrase") || low.contains("password") || low.contains("encrypted") {
+                return Err("Архив защищён паролем — распаковка не поддерживается".to_string());
+            }
+            return Err("Не удалось распаковать архив: файл повреждён или формат не поддерживается".to_string());
+        }
+        let canonical_staging = fs::canonicalize(&staging_path)
+            .map_err(|e| format!("Папка распаковки недоступна: {e}"))?;
+        verify_extracted_tree_confined(&staging_path, &canonical_staging)?;
+
+        let mut top_entries: Vec<(String, PathBuf, bool)> = Vec::new();
+        for entry in fs::read_dir(&staging_path)
+            .map_err(|e| format!("Не удалось прочитать распакованную папку: {e}"))?
+        {
+            let entry = entry.map_err(|e| format!("Ошибка чтения распакованной папки: {e}"))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let is_dir = fs::symlink_metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            top_entries.push((name, path, is_dir));
+        }
+
+        let non_macosx: Vec<&(String, PathBuf, bool)> = top_entries
+            .iter()
+            .filter(|(name, _, _)| !is_macosx_meta_component(name))
+            .collect();
+
+        if non_macosx.len() == 1 && non_macosx[0].2 {
+            // Smart single-root unwrap: move the single top-level folder directly to parent
+            let (root_name, root_path, _) = non_macosx[0];
+            let safe_name =
+                validate_windows_filename(root_name).unwrap_or_else(|_| archive_stem.clone());
+            let final_name = generate_unique_child_name(target_dir_path, &safe_name, true)?;
+            let final_path = target_dir_path.join(&final_name);
+            fs::rename(root_path, &final_path)
+                .map_err(|e| format!("Не удалось переместить распакованную папку: {e}"))?;
+            let _ = fs::remove_dir_all(&staging_path);
+            Ok(join_windows_child(&target_dir, &final_name))
+        } else {
+            let final_name = generate_unique_child_name(target_dir_path, &archive_stem, true)?;
+            let final_path = target_dir_path.join(&final_name);
+            fs::rename(&staging_path, &final_path)
+                .map_err(|e| format!("Не удалось переименовать распакованную папку: {e}"))?;
+            Ok(join_windows_child(&target_dir, &final_name))
+        }
+    })();
+
+    folder_sizes.invalidate_path_and_ancestors(&target_dir);
+    match res {
+        Ok(final_folder) => {
+            if ctrl.is_canceled() {
+                emit_terminal("canceled", vec![final_folder], None);
+            } else {
+                emit_terminal("completed", vec![final_folder], None);
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_path);
+            emit_terminal("error", Vec::new(), Some(err));
+        }
+    }
+}
+
 fn run_zip_extract_job<F>(params: ZipExtractJobParams, emit: F)
 where
     F: Fn(TransferProgressEvent) + Send + Sync + 'static,
@@ -8630,6 +9078,9 @@ where
         job_id,
         archive_norm,
         target_dir,
+        dest_folder_path,
+        strip_single_root,
+        skip_macosx,
         ctrl,
         folder_sizes,
         visibility_threshold,
@@ -8642,10 +9093,34 @@ where
     let source_dir = compute_parent_path(&archive_norm).unwrap_or_else(|| target_dir.clone());
     let affected_dirs = vec![target_dir.clone()];
 
-    let target_dir_path = Path::new(&target_dir);
-    let canonical_root = match fs::canonicalize(target_dir_path) {
+    let dest_dir_path = Path::new(&dest_folder_path);
+    if let Err(e) = fs::create_dir_all(dest_dir_path) {
+        emit(TransferProgressEvent {
+            job_id,
+            operation: "unzip".to_string(),
+            status: "error".to_string(),
+            visible: true,
+            current_item: String::new(),
+            source_dir,
+            target_dir,
+            total_items: 0,
+            completed_items: 0,
+            total_bytes: 0,
+            transferred_bytes: 0,
+            speed_bytes_per_sec: 0,
+            eta_seconds: None,
+            conflict: None,
+            completed_paths: Vec::new(),
+            affected_dirs,
+            error: Some(format!("Не удалось создать папку распаковки: {e}")),
+        });
+        return;
+    }
+
+    let canonical_root = match fs::canonicalize(dest_dir_path) {
         Ok(c) => c,
         Err(e) => {
+            let _ = fs::remove_dir(&dest_dir_path);
             emit(TransferProgressEvent {
                 job_id,
                 operation: "unzip".to_string(),
@@ -8672,6 +9147,7 @@ where
     let file = match open_file_non_locking(Path::new(&archive_norm)) {
         Ok(f) => f,
         Err(e) => {
+            let _ = fs::remove_dir(&dest_dir_path);
             emit(TransferProgressEvent {
                 job_id,
                 operation: "unzip".to_string(),
@@ -8698,6 +9174,7 @@ where
     let mut archive = match zip::ZipArchive::new(file) {
         Ok(a) => a,
         Err(e) => {
+            let _ = fs::remove_dir(&dest_dir_path);
             emit(TransferProgressEvent {
                 job_id,
                 operation: "unzip".to_string(),
@@ -8734,8 +9211,7 @@ where
     let mut completed_items = 0usize;
     let mut transferred_bytes = 0u64;
     let mut current_item = String::new();
-    let mut top_level_created: Vec<String> = Vec::new();
-    let mut seen_top_level: HashSet<String> = HashSet::new();
+    let completed_folder_paths: Vec<String> = vec![dest_folder_path.clone()];
     let mut apply_all_decision: Option<ConflictDecision> = None;
 
     let mut emit_state = |status: &str,
@@ -8788,6 +9264,7 @@ where
     let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
     let mut was_canceled = false;
     let mut extract_err: Option<String> = None;
+    let mut wrote_any_entry = false;
 
     for idx in 0..total_items {
         let now = Instant::now();
@@ -8806,7 +9283,7 @@ where
                     transferred_bytes,
                     active_duration,
                     None,
-                    &top_level_created,
+                    &completed_folder_paths,
                     None,
                 );
             } else {
@@ -8819,7 +9296,7 @@ where
                     transferred_bytes,
                     active_duration,
                     None,
-                    &top_level_created,
+                    &completed_folder_paths,
                     None,
                 );
             }
@@ -8848,7 +9325,7 @@ where
                 break;
             }
         };
-        let rel_path = match sanitize_zip_entry_relative_path(raw_entry_name.as_ref()) {
+        let sanitized_rel = match sanitize_zip_entry_relative_path(raw_entry_name.as_ref()) {
             Ok(Some(p)) => p,
             Ok(None) if entry.is_dir() => {
                 completed_items += 1;
@@ -8864,16 +9341,38 @@ where
             }
         };
 
-        let entry_display_name = rel_path.to_string_lossy().to_string();
-        current_item = entry_display_name.clone();
-
-        let top_seg = rel_path
+        let first_seg = sanitized_rel
             .components()
             .next()
             .map(|c| c.as_os_str().to_string_lossy().to_string())
             .unwrap_or_default();
 
-        let mut out_path = target_dir_path.join(&rel_path);
+        if skip_macosx && is_macosx_meta_component(&first_seg) {
+            completed_items += 1;
+            continue;
+        }
+
+        let rel_path = if let Some(ref root_prefix) = strip_single_root {
+            if first_seg.eq_ignore_ascii_case(root_prefix)
+                || first_seg.to_lowercase() == root_prefix.to_lowercase()
+            {
+                let stripped: PathBuf = sanitized_rel.components().skip(1).collect();
+                if stripped.as_os_str().is_empty() {
+                    completed_items += 1;
+                    continue;
+                }
+                stripped
+            } else {
+                sanitized_rel
+            }
+        } else {
+            sanitized_rel
+        };
+
+        let entry_display_name = rel_path.to_string_lossy().to_string();
+        current_item = entry_display_name.clone();
+
+        let mut out_path = dest_dir_path.join(&rel_path);
         if entry.is_dir() {
             if let Err(e) = fs::create_dir_all(&out_path) {
                 extract_err = Some(format!(
@@ -8886,17 +9385,12 @@ where
                 extract_err = Some("Архив содержит небезопасный путь (Zip-Slip)".to_string());
                 break;
             }
-            if !top_seg.is_empty() && top_level_created.len() < 32 {
-                let top_full = join_windows_child(&target_dir, &top_seg);
-                if seen_top_level.insert(top_full.to_lowercase()) {
-                    top_level_created.push(top_full);
-                }
-            }
+            wrote_any_entry = true;
             completed_items += 1;
             continue;
         }
 
-        let parent_dir = out_path.parent().unwrap_or(target_dir_path).to_path_buf();
+        let parent_dir = out_path.parent().unwrap_or(dest_dir_path).to_path_buf();
         if let Err(e) = fs::create_dir_all(&parent_dir) {
             extract_err = Some(format!(
                 "Не удалось создать папку «{}»: {e}",
@@ -8917,7 +9411,7 @@ where
         let entry_size = entry.size();
         let entry_mtime_ms = zip_datetime_to_unix_ms(entry.last_modified());
 
-        // Safe interactive conflict resolution (never silently overwrite existing files)
+        // Safe interactive conflict resolution (handles intra-archive duplicate filenames safely)
         let mut replace_existing = false;
         if out_path.exists() || fs::symlink_metadata(&out_path).is_ok() {
             let decision = if let Some(d) = apply_all_decision {
@@ -8954,7 +9448,7 @@ where
                     transferred_bytes,
                     active_duration,
                     Some(conflict_info),
-                    &top_level_created,
+                    &completed_folder_paths,
                     None,
                 );
                 let (dec, all) = ctrl.wait_for_conflict_decision();
@@ -8981,7 +9475,7 @@ where
                         transferred_bytes,
                         active_duration,
                         None,
-                        &top_level_created,
+                        &completed_folder_paths,
                         None,
                     );
                     continue;
@@ -9033,7 +9527,7 @@ where
                         transferred_bytes,
                         active_duration,
                         None,
-                        &top_level_created,
+                        &completed_folder_paths,
                         None,
                     );
                 } else {
@@ -9046,7 +9540,7 @@ where
                         transferred_bytes,
                         active_duration,
                         None,
-                        &top_level_created,
+                        &completed_folder_paths,
                         None,
                     );
                 }
@@ -9079,7 +9573,7 @@ where
                         transferred_bytes,
                         active_duration,
                         None,
-                        &top_level_created,
+                        &completed_folder_paths,
                         None,
                     );
                 }
@@ -9123,20 +9617,7 @@ where
             cache.invalidate_path(&out_path.to_string_lossy());
         }
 
-        let created_top = if rel_path.components().count() == 1 {
-            out_path.to_string_lossy().to_string()
-        } else if !top_seg.is_empty() {
-            join_windows_child(&target_dir, &top_seg)
-        } else {
-            String::new()
-        };
-        if !created_top.is_empty()
-            && top_level_created.len() < 32
-            && seen_top_level.insert(created_top.to_lowercase())
-        {
-            top_level_created.push(created_top);
-        }
-
+        wrote_any_entry = true;
         completed_items += 1;
         emit_state(
             "running",
@@ -9146,7 +9627,7 @@ where
             transferred_bytes,
             active_duration,
             None,
-            &top_level_created,
+            &completed_folder_paths,
             None,
         );
     }
@@ -9156,6 +9637,9 @@ where
     active_duration += final_now.saturating_duration_since(last_tick);
 
     if was_canceled {
+        if !wrote_any_entry {
+            let _ = fs::remove_dir(&dest_dir_path);
+        }
         emit_state(
             "canceled",
             true,
@@ -9164,10 +9648,13 @@ where
             transferred_bytes,
             active_duration,
             None,
-            &top_level_created,
+            if wrote_any_entry { &completed_folder_paths } else { &[] },
             None,
         );
     } else if let Some(err) = extract_err {
+        if !wrote_any_entry {
+            let _ = fs::remove_dir(&dest_dir_path);
+        }
         emit_state(
             "error",
             true,
@@ -9176,7 +9663,7 @@ where
             transferred_bytes,
             active_duration,
             None,
-            &top_level_created,
+            if wrote_any_entry { &completed_folder_paths } else { &[] },
             Some(err),
         );
     } else {
@@ -9188,7 +9675,7 @@ where
             total_bytes.max(transferred_bytes),
             active_duration,
             None,
-            &top_level_created,
+            &completed_folder_paths,
             None,
         );
     }
@@ -13227,7 +13714,7 @@ mod tests {
         }
         assert!(bundle_zip.ends_with("src.zip"));
 
-        // 3) Extract multi-entry archive into out_dir
+        // 3) Extract multi-entry flat archive (`src.zip`) into out_dir -> MUST create dedicated `src/` subfolder
         let (tx4, rx4) = mpsc::channel::<TransferProgressEvent>();
         services
             .transfers
@@ -13241,24 +13728,32 @@ mod tests {
                 },
             )
             .unwrap();
+        let mut extracted_bundle_paths = Vec::new();
         while let Ok(ev) = rx4.recv_timeout(Duration::from_secs(5)) {
             if ev.status == "completed" {
                 assert_eq!(ev.operation, "unzip");
+                extracted_bundle_paths = ev.completed_paths;
                 break;
             }
         }
+        assert_eq!(extracted_bundle_paths.len(), 1);
+        assert!(
+            !out_dir.join("alpha.txt").exists(),
+            "loose archive files MUST NOT dump directly into parent directory"
+        );
+        let extracted_src_dir = out_dir.join("src");
+        assert!(extracted_src_dir.is_dir());
         assert_eq!(
-            fs::read_to_string(out_dir.join("alpha.txt")).unwrap(),
+            fs::read_to_string(extracted_src_dir.join("alpha.txt")).unwrap(),
             "hello-obsidian-zip"
         );
         assert_eq!(
-            fs::read_to_string(out_dir.join("sub").join("beta.md")).unwrap(),
+            fs::read_to_string(extracted_src_dir.join("sub").join("beta.md")).unwrap(),
             "# nested payload"
         );
-        assert!(out_dir.join("sub").join("empty_sub").is_dir());
+        assert!(extracted_src_dir.join("sub").join("empty_sub").is_dir());
 
-        // 4) Re-extract into same out_dir triggers conflict -> synchronous keep_both resolves without deadlock
-        let svc_cb = Arc::clone(&services);
+        // 4) Single loose-file archive (`alpha.zip`) extracts into `alpha/`, and re-extract deduplicates to `alpha (2)/`
         let (tx5, rx5) = mpsc::channel::<TransferProgressEvent>();
         services
             .transfers
@@ -13268,19 +13763,81 @@ mod tests {
                     target_dir: Some(out_dir.to_string_lossy().to_string()),
                 },
                 move |ev| {
+                    let _ = tx5.send(ev);
+                },
+            )
+            .unwrap();
+        let mut first_alpha_paths = Vec::new();
+        while let Ok(ev) = rx5.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                first_alpha_paths = ev.completed_paths;
+                break;
+            }
+        }
+        assert_eq!(first_alpha_paths.len(), 1);
+        assert!(out_dir.join("alpha").join("alpha.txt").is_file());
+        assert!(!out_dir.join("alpha.txt").exists());
+
+        let (tx5b, rx5b) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: zip1_path.clone(),
+                    target_dir: Some(out_dir.to_string_lossy().to_string()),
+                },
+                move |ev| {
+                    let _ = tx5b.send(ev);
+                },
+            )
+            .unwrap();
+        let mut second_alpha_paths = Vec::new();
+        while let Ok(ev) = rx5b.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                second_alpha_paths = ev.completed_paths;
+                break;
+            }
+        }
+        assert_eq!(second_alpha_paths.len(), 1);
+        assert!(second_alpha_paths[0].ends_with("alpha (2)"));
+        assert!(out_dir.join("alpha (2)").join("alpha.txt").is_file());
+
+        // 4b) Intra-archive duplicate entry inside a single ZIP still resolves conflicts via keep_both without deadlock
+        let dup_zip = root.join("dup_inside.zip");
+        {
+            let zf = fs::File::create(&dup_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(zf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("same.txt", opts).unwrap();
+            writer.write_all(b"first").unwrap();
+            writer.start_file("SAME.TXT", opts).unwrap();
+            writer.write_all(b"second").unwrap();
+            writer.finish().unwrap();
+        }
+        let svc_cb = Arc::clone(&services);
+        let (tx5c, rx5c) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: dup_zip.to_string_lossy().to_string(),
+                    target_dir: Some(out_dir.to_string_lossy().to_string()),
+                },
+                move |ev| {
                     if ev.status == "conflict" {
                         svc_cb
                             .transfers
                             .resolve_conflict(&ev.job_id, "keep_both", false)
                             .unwrap();
                     }
-                    let _ = tx5.send(ev);
+                    let _ = tx5c.send(ev);
                 },
             )
             .unwrap();
         let mut saw_conflict = false;
         let mut completed_conflict = false;
-        while let Ok(ev) = rx5.recv_timeout(Duration::from_secs(5)) {
+        while let Ok(ev) = rx5c.recv_timeout(Duration::from_secs(5)) {
             if ev.status == "conflict" {
                 saw_conflict = true;
             } else if ev.status == "completed" {
@@ -13290,7 +13847,8 @@ mod tests {
         }
         assert!(saw_conflict);
         assert!(completed_conflict);
-        assert!(out_dir.join("alpha (2).txt").is_file());
+        assert!(out_dir.join("dup_inside").join("same.txt").is_file());
+        assert!(out_dir.join("dup_inside").join("same (2).txt").is_file());
 
         // 5) Corrupt non-ZIP file is rejected cleanly
         let bad_file = root.join("corrupt.zip");
@@ -13858,5 +14416,216 @@ mod tests {
         assert_eq!(classify_quicklook_kind_and_mime(false, "mkd", "guide.mkd").0, "text");
         assert_eq!(detect_code_language("mdx", "guide.mdx"), "markdown");
         assert_eq!(detect_code_language("mkd", "guide.mkd"), "markdown");
+    }
+
+    #[test]
+    fn archive_extract_folder_stem_and_smart_single_root_plan() {
+        // Stem parsing handles compound & single extensions + invalid/reserved names
+        assert_eq!(archive_extract_folder_stem("downloads.zip"), "downloads");
+        assert_eq!(archive_extract_folder_stem("backup.tar.gz"), "backup");
+        assert_eq!(archive_extract_folder_stem("backup.TAR.BZ2"), "backup");
+        assert_eq!(archive_extract_folder_stem("release.2026.tar.xz"), "release.2026");
+        assert_eq!(archive_extract_folder_stem("pack.7z"), "pack");
+        assert_eq!(archive_extract_folder_stem("mod.rar"), "mod");
+        assert_eq!(archive_extract_folder_stem("CON.zip"), "Архив");
+        assert_eq!(archive_extract_folder_stem(".zip"), "Архив");
+
+        // Flat multi-file archive -> dedicated stem subfolder, no unwrap
+        let flat = plan_archive_extract_layout(
+            "photos.zip",
+            &[
+                (Some(PathBuf::from("a.png")), false),
+                (Some(PathBuf::from("b.png")), false),
+            ],
+        );
+        assert_eq!(flat.desired_folder_name, "photos");
+        assert_eq!(flat.strip_single_root, None);
+        assert!(!flat.skip_macosx);
+
+        // Single loose file -> MUST still create subfolder (never dump loose file into parent)
+        let single_file = plan_archive_extract_layout(
+            "notes.zip",
+            &[(Some(PathBuf::from("readme.txt")), false)],
+        );
+        assert_eq!(single_file.desired_folder_name, "notes");
+        assert_eq!(single_file.strip_single_root, None);
+
+        // Single top-level folder -> smart unwrap to avoid `foo/foo/` double-nesting
+        let wrapped = plan_archive_extract_layout(
+            "bundle.zip",
+            &[
+                (Some(PathBuf::from("my-app")), true),
+                (Some(PathBuf::from("my-app").join("index.html")), false),
+                (Some(PathBuf::from("my-app").join("assets").join("logo.svg")), false),
+            ],
+        );
+        assert_eq!(wrapped.desired_folder_name, "my-app");
+        assert_eq!(wrapped.strip_single_root.as_deref(), Some("my-app"));
+        assert!(!wrapped.skip_macosx);
+
+        // Single top-level folder + macOS `__MACOSX` sidecar -> unwrap and skip `__MACOSX`
+        let with_macosx = plan_archive_extract_layout(
+            "mac_bundle.zip",
+            &[
+                (Some(PathBuf::from("AppDir").join("run.exe")), false),
+                (Some(PathBuf::from("__MACOSX").join("AppDir").join("._run.exe")), false),
+            ],
+        );
+        assert_eq!(with_macosx.desired_folder_name, "AppDir");
+        assert_eq!(with_macosx.strip_single_root.as_deref(), Some("AppDir"));
+        assert!(with_macosx.skip_macosx);
+
+        // Multiple top-level folders -> dedicated stem subfolder
+        let multi_dir = plan_archive_extract_layout(
+            "multi.zip",
+            &[
+                (Some(PathBuf::from("dirA").join("a.txt")), false),
+                (Some(PathBuf::from("dirB").join("b.txt")), false),
+            ],
+        );
+        assert_eq!(multi_dir.desired_folder_name, "multi");
+        assert_eq!(multi_dir.strip_single_root, None);
+    }
+
+    #[test]
+    fn archive_extract_smart_unwrap_dedup_macosx_and_tar_gz() {
+        let root = unique_test_dir("archive_smart_extract");
+        let downloads = root.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+
+        // 1) ZIP with single root folder + `__MACOSX` sidecar -> extracts to `Downloads\MyApp\...` (no double nesting, no `__MACOSX`)
+        let wrapped_zip = downloads.join("MyApp-v2.zip");
+        {
+            let f = fs::File::create(&wrapped_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.add_directory("MyApp/", opts).unwrap();
+            w.start_file("MyApp/app.txt", opts).unwrap();
+            w.write_all(b"v2-payload").unwrap();
+            w.start_file("__MACOSX/MyApp/._app.txt", opts).unwrap();
+            w.write_all(b"mac-fork").unwrap();
+            w.finish().unwrap();
+        }
+
+        let services = ExplorerRuntimeServices::new();
+        let (tx1, rx1) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: wrapped_zip.to_string_lossy().to_string(),
+                    target_dir: None,
+                },
+                move |ev| {
+                    let _ = tx1.send(ev);
+                },
+            )
+            .unwrap();
+        let mut first_completed = Vec::new();
+        while let Ok(ev) = rx1.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                first_completed = ev.completed_paths;
+                break;
+            }
+        }
+        assert_eq!(first_completed.len(), 1);
+        assert!(first_completed[0].ends_with("MyApp"));
+        assert_eq!(
+            fs::read_to_string(downloads.join("MyApp").join("app.txt")).unwrap(),
+            "v2-payload"
+        );
+        assert!(
+            !downloads.join("MyApp").join("MyApp").exists(),
+            "smart unwrap MUST NOT double-nest MyApp/MyApp"
+        );
+        assert!(
+            !downloads.join("__MACOSX").exists(),
+            "__MACOSX sidecar MUST NOT litter Downloads"
+        );
+
+        // 2) Extracting the same single-root archive again deduplicates to `MyApp (2)` without double-nesting
+        let (tx2, rx2) = mpsc::channel::<TransferProgressEvent>();
+        services
+            .transfers
+            .start_zip_extract(
+                ZipExtractRequest {
+                    archive_path: wrapped_zip.to_string_lossy().to_string(),
+                    target_dir: None,
+                },
+                move |ev| {
+                    let _ = tx2.send(ev);
+                },
+            )
+            .unwrap();
+        let mut second_completed = Vec::new();
+        while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(5)) {
+            if ev.status == "completed" {
+                second_completed = ev.completed_paths;
+                break;
+            }
+        }
+        assert_eq!(second_completed.len(), 1);
+        assert!(second_completed[0].ends_with("MyApp (2)"));
+        assert_eq!(
+            fs::read_to_string(downloads.join("MyApp (2)").join("app.txt")).unwrap(),
+            "v2-payload"
+        );
+        assert!(!downloads.join("MyApp (2)").join("MyApp").exists());
+
+        // 3) `.tar.gz` with loose files -> creates `tar_pack/` folder cleanly (via built-in Windows tar.exe)
+        let tar_src = root.join("tar_src");
+        fs::create_dir_all(&tar_src).unwrap();
+        fs::write(tar_src.join("one.txt"), "1").unwrap();
+        fs::write(tar_src.join("two.txt"), "2").unwrap();
+        let tar_gz = downloads.join("tar_pack.tar.gz");
+        let tar_exe = resolve_windows_tar_exe();
+        let created_tar = std::process::Command::new(&tar_exe)
+            .arg("-czf")
+            .arg(&tar_gz)
+            .arg("-C")
+            .arg(&tar_src)
+            .arg("one.txt")
+            .arg("two.txt")
+            .creation_flags(0x0800_0000)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if created_tar {
+            let (tx3, rx3) = mpsc::channel::<TransferProgressEvent>();
+            services
+                .transfers
+                .start_zip_extract(
+                    ZipExtractRequest {
+                        archive_path: tar_gz.to_string_lossy().to_string(),
+                        target_dir: None,
+                    },
+                    move |ev| {
+                        let _ = tx3.send(ev);
+                    },
+                )
+                .unwrap();
+            let mut tar_completed = Vec::new();
+            while let Ok(ev) = rx3.recv_timeout(Duration::from_secs(10)) {
+                if ev.status == "completed" {
+                    tar_completed = ev.completed_paths;
+                    break;
+                }
+            }
+            assert_eq!(tar_completed.len(), 1);
+            assert!(tar_completed[0].ends_with("tar_pack"));
+            assert!(!downloads.join("one.txt").exists(), "tar.gz MUST NOT dump loose files into Downloads");
+            assert_eq!(fs::read_to_string(downloads.join("tar_pack").join("one.txt")).unwrap(), "1");
+            assert_eq!(fs::read_to_string(downloads.join("tar_pack").join("two.txt")).unwrap(), "2");
+        }
+
+        // 4) Raw tar listing Zip-Slip validation rejects traversal and absolute paths
+        assert!(validate_raw_tar_listing_line("../evil.txt").is_err());
+        assert!(validate_raw_tar_listing_line("sub/../../evil.txt").is_err());
+        assert!(validate_raw_tar_listing_line("/etc/passwd").is_err());
+        assert!(validate_raw_tar_listing_line(r"C:\Windows\win.ini").is_err());
+        assert!(validate_raw_tar_listing_line("safe/sub/file.txt").is_ok());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

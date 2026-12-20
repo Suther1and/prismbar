@@ -239,7 +239,7 @@ export const DEFAULT_SCREENSHOT_SETTINGS: ScreenshotSettings = {
   copyConfirmation: true,
   crosshair: true,
   loupe: false,
-  skipFullscreenGames: true,
+  skipFullscreenGames: false,
   saveDir: null,
   keepHistory: true,
   historyLimit: 500,

@@ -1,5 +1,12 @@
 import React, { useEffect, useId, useState } from 'react';
-import { getOsdState, isTauri, subscribeWindowEvents, type OsdPayload } from '../../lib/ipc';
+import {
+  getOsdState,
+  isTauri,
+  subscribeWindowEvents,
+  type OsdPayload,
+  type WindowVisibilityEvent,
+} from '../../lib/ipc';
+import { shouldApplyWindowVisibility } from '../../lib/shellHostLogic';
 import {
   clampOsdLevel,
   clampOsdRatio,
@@ -320,6 +327,15 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
           setState((prev) => reduceOsdHidden(prev, gen));
         },
       },
+      {
+        event: 'window-visibility',
+        handler: (payload) => {
+          const vis = payload as WindowVisibilityEvent | null | undefined;
+          if (shouldApplyWindowVisibility('osd', vis) && vis?.visible === false) {
+            setState((prev) => reduceOsdHidden(prev));
+          }
+        },
+      },
     ]);
 
     return () => {
@@ -329,7 +345,11 @@ export const OsdView: React.FC<OsdViewProps> = ({ initialPayload }) => {
   }, [tauriEnv, initialPayload]);
 
   const payload = state.payload;
-  if (!payload || state.phase === 'hidden') {
+  if (
+    !payload ||
+    state.phase === 'hidden' ||
+    (payload.category === 'media' && !(payload.label ?? '').trim())
+  ) {
     return <div className="osd-root" data-shell-window="osd" data-phase="hidden" />;
   }
 

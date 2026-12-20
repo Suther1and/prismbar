@@ -1446,6 +1446,34 @@ export function cycleActiveTab(
   });
 }
 
+/**
+ * Jumps directly to a 0-based tab index (`Alt+1..8`), or to the last tab when `jumpToLast` is true (`Alt+9`).
+ */
+export function activateTabByIndex(
+  state: ExplorerWorkspaceState,
+  pane: ExplorerPaneId,
+  index: number,
+  jumpToLast = false,
+): ExplorerWorkspaceState {
+  const targetPane = getPaneState(state, pane);
+  if (targetPane.tabs.length === 0) return state;
+  const targetIdx = jumpToLast
+    ? targetPane.tabs.length - 1
+    : Math.trunc(index);
+  if (targetIdx < 0 || targetIdx >= targetPane.tabs.length) return state;
+  const targetTab = targetPane.tabs[targetIdx];
+  if (!targetTab || targetPane.activeTabId === targetTab.id) {
+    return {
+      ...state,
+      activePane: state.dualPane ? pane : 'left',
+    };
+  }
+  return {
+    ...withPane(state, pane, { ...targetPane, activeTabId: targetTab.id }),
+    activePane: state.dualPane ? pane : 'left',
+  };
+}
+
 export function reorderTabs(
   state: ExplorerWorkspaceState,
   pane: ExplorerPaneId,
@@ -4350,6 +4378,49 @@ export function mockCompressToZip(
   return jobId;
 }
 
+function extractMockArchiveStem(fileName: string): string {
+  const trimmed = fileName.trim();
+  const low = trimmed.toLowerCase();
+  const compound = ['.tar.gz', '.tar.bz2', '.tar.xz', '.tar.zst', '.tar.lz', '.tar.lzma', '.tar.br'];
+  for (const suffix of compound) {
+    if (low.endsWith(suffix)) {
+      return trimmed.slice(0, trimmed.length - suffix.length).trim().replace(/[. ]+$/, '') || 'Архив';
+    }
+  }
+  const single = ['.zip', '.7z', '.rar', '.tar', '.tgz', '.tbz', '.tbz2', '.txz', '.tzst', '.cbz', '.jar', '.whl'];
+  for (const suffix of single) {
+    if (low.endsWith(suffix)) {
+      return trimmed.slice(0, trimmed.length - suffix.length).trim().replace(/[. ]+$/, '') || 'Архив';
+    }
+  }
+  return trimmed || 'Архив';
+}
+
+function isMockExtractableArchiveName(fileName: string): boolean {
+  const low = fileName.trim().toLowerCase();
+  return [
+    '.tar.gz',
+    '.tar.bz2',
+    '.tar.xz',
+    '.tar.zst',
+    '.tar.lz',
+    '.tar.lzma',
+    '.tar.br',
+    '.zip',
+    '.7z',
+    '.rar',
+    '.tar',
+    '.tgz',
+    '.tbz',
+    '.tbz2',
+    '.txz',
+    '.tzst',
+    '.cbz',
+    '.jar',
+    '.whl',
+  ].some((suffix) => low.endsWith(suffix));
+}
+
 export function mockExtractZip(
   req: ZipExtractRequest,
   onProgress: (ev: TransferProgressEvent) => void,
@@ -4358,8 +4429,8 @@ export function mockExtractZip(
     throw new Error('Распаковка недоступна для виртуального раздела');
   }
   const archiveEntry = findMockEntryByPath(req.archivePath);
-  if (!archiveEntry || archiveEntry.isDir || !archiveEntry.name.toLowerCase().endsWith('.zip')) {
-    throw new Error('Выбранный файл не является ZIP-архивом');
+  if (!archiveEntry || archiveEntry.isDir || !isMockExtractableArchiveName(archiveEntry.name)) {
+    throw new Error('Выбранный файл не является поддерживаемым архивом');
   }
 
   const overlay = ensureMockOverlay();
@@ -4373,7 +4444,7 @@ export function mockExtractZip(
     throw new Error(`Папка назначения не найдена: ${targetDir}`);
   }
 
-  const stem = archiveEntry.name.replace(/\.zip$/i, '') || 'archive';
+  const stem = extractMockArchiveStem(archiveEntry.name);
   mockTransferSeq += 1;
   const jobId = `mock-unzip-${mockTransferSeq}`;
   const handle: MockTransferHandle = {

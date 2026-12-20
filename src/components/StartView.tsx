@@ -262,7 +262,7 @@ export const StartView: React.FC = () => {
   const isMac = platform === 'macos';
   const [accessibilityTrusted, setAccessibilityTrusted] = useState<boolean | null>(null);
   const [accessBannerDismissed, setAccessBannerDismissed] = useState(false);
-  const [appVersion, setAppVersion] = useState<string>('4.0.0');
+  const [appVersion, setAppVersion] = useState<string>('4.1.0');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateStatus, setUpdateStatus] = useState<
     'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'installing' | 'error'

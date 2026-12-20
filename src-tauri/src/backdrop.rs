@@ -76,10 +76,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, GWL_EXSTYLE, GWL_STYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG, PM_NOREMOVE, PM_REMOVE, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    WM_APP, WM_DWMCOMPOSITIONCHANGED, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATEANDEAT, MSG, PM_NOREMOVE,
+    PM_REMOVE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DWMCOMPOSITIONCHANGED, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WM_QUIT, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -1045,13 +1046,19 @@ unsafe extern "system" fn backdrop_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_DWMCOMPOSITIONCHANGED {
-        let _ = PostThreadMessageW(
-            GetCurrentThreadId(),
-            WM_APP_BACKDROP_DWM_RECOVER,
-            WPARAM(0),
-            LPARAM(0),
-        );
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATEANDEAT as isize),
+        WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+        WM_SETFOCUS => return LRESULT(0),
+        WM_DWMCOMPOSITIONCHANGED => {
+            let _ = PostThreadMessageW(
+                GetCurrentThreadId(),
+                WM_APP_BACKDROP_DWM_RECOVER,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }

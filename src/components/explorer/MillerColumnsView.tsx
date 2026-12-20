@@ -634,6 +634,7 @@ export const MillerColumnsView: React.FC<MillerColumnsViewProps> = ({
   return (
     <div
       ref={wrapRef}
+      tabIndex={-1}
       className="exp-miller-wrap"
       data-view-mode="columns"
       onContextMenu={(e) => {

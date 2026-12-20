@@ -234,22 +234,117 @@ pub fn is_media_app_ignored(raw_app_id: &str, session_id: &str, ignored_apps: &[
     false
 }
 
-/// Returns `true` for short non-music notification clips (`0 < duration <= 15s`, empty artist,
-/// no cover art) such as T3 Code / Electron alert chimes (`701d5dad`).
+/// Returns `true` for generic/placeholder or app-name-only SMTC sessions with no artist
+/// (e.g. Zen/Firefox/Chrome autoplaying an unlabeled `<video>` titled `"Video"`, or an app
+/// publishing empty metadata that falls back to its own name like `"Zen Browser"` / `"T3 Code"`).
+pub fn is_generic_placeholder_media(state: &MediaState) -> bool {
+    if !state.artist.trim().is_empty() {
+        return false;
+    }
+    let title_low = state.title.trim().to_lowercase();
+    if title_low.is_empty() {
+        return true;
+    }
+    if matches!(
+        title_low.as_str(),
+        "video"
+            | "audio"
+            | "media"
+            | "playback"
+            | "sound"
+            | "notification"
+            | "untitled"
+            | "видео"
+            | "аудио"
+            | "медиа"
+            | "воспроизведение"
+            | "без названия"
+    ) {
+        return true;
+    }
+    let source_low = state.source.trim().to_lowercase();
+    if !source_low.is_empty() && title_low == source_low {
+        return true;
+    }
+    let clean_app_low = clean_source_name(&state.source_app_id)
+        .trim()
+        .to_lowercase();
+    if !clean_app_low.is_empty() && title_low == clean_app_low {
+        return true;
+    }
+    let clean_sess_low = clean_source_name(strip_session_disambiguator(&state.active_session_id))
+        .trim()
+        .to_lowercase();
+    !clean_sess_low.is_empty() && title_low == clean_sess_low
+}
+
+/// Returns `true` for short or zero-duration non-music notification clips (`0 <= duration <= 15s`,
+/// empty artist, no cover art) such as T3 Code / Electron alert chimes or WebAudio pings (`701d5dad`).
 pub fn is_short_notification_media(state: &MediaState) -> bool {
-    state.duration_sec > 0.0
-        && state.duration_sec <= SHORT_NOTIFICATION_MAX_DURATION_SEC
+    state.duration_sec <= SHORT_NOTIFICATION_MAX_DURATION_SEC
         && state.artist.trim().is_empty()
         && state.thumbnail.is_none()
 }
 
+/// Returns `true` when `cmd` represents a live playback or transport transition that may legitimately
+/// trigger a Media OSD popup (never administrative `InitSubscriptions`, `DismissSession`, `RefreshNow`,
+/// or manual `SelectSession` tab clicks).
+pub fn command_may_trigger_media_osd(cmd: &MediaCommand) -> bool {
+    matches!(
+        cmd,
+        MediaCommand::EventPush
+            | MediaCommand::Poll
+            | MediaCommand::PlayPause
+            | MediaCommand::Next
+            | MediaCommand::Prev
+            | MediaCommand::Seek(_)
+    )
+}
+
+/// Returns `true` when `a` and `b` represent the same logical track on the same application session
+/// (ignoring `#2`/`#3` session-index churn caused by closing unrelated background browser tabs).
+pub fn is_same_media_track(a: &MediaState, b: &MediaState) -> bool {
+    strip_session_disambiguator(&a.active_session_id)
+        .eq_ignore_ascii_case(strip_session_disambiguator(&b.active_session_id))
+        && a.title == b.title
+        && a.artist == b.artist
+}
+
+/// Confirms after a brief settle window (`~220 ms`) that a candidate SMTC `ShowTrack` transition
+/// is still genuinely playing the same non-ignored, non-placeholder, non-notification track
+/// (eliminating transient tab-switch / page-load / notification-chime `Playing` blips).
+pub fn should_confirm_settled_media_osd_with_ignored(
+    candidate: &MediaState,
+    settled: &MediaState,
+    ignored_apps: &[String],
+) -> bool {
+    if !settled.has_session || !settled.is_playing {
+        return false;
+    }
+    if !is_same_media_track(candidate, settled) {
+        return false;
+    }
+    if settled.title.trim().is_empty() && settled.artist.trim().is_empty() {
+        return false;
+    }
+    if is_generic_placeholder_media(settled) || is_short_notification_media(settled) {
+        return false;
+    }
+    !is_media_app_ignored(&settled.source_app_id, &settled.active_session_id, ignored_apps)
+}
+
+pub fn should_confirm_settled_media_osd(candidate: &MediaState, settled: &MediaState) -> bool {
+    let ignored = get_ignored_media_apps();
+    should_confirm_settled_media_osd_with_ignored(candidate, settled, &ignored)
+}
+
 /// Pure SMTC Media OSD detector (`AD-13`, `701d5dad`) parameterized by `ignored_apps`:
 /// - Skips initial startup baseline (`!baseline_ready`), empty/idle sessions (`!next.has_session`),
-///   paused/stopped zombie sessions (`!next.is_playing`), short non-music notification chimes,
-///   and any user-ignored SMTC app IDs.
-/// - Fires `ShowTrack` when a real actively-playing track starts after idle or `(active_session_id, title, artist)` changes.
+///   paused/stopped zombie sessions (`!next.is_playing`), generic placeholder/app-name-only sessions,
+///   short/zero-duration non-music notification chimes, and any user-ignored SMTC app IDs.
+/// - Fires `ShowTrack` when a real actively-playing track starts after idle or `(base_session_id, title, artist)` changes.
 /// - Fires `UpdateThumbnailInPlace` when cover art arrives late for the exact same actively-playing track.
-/// - Ignores timeline ticks, play/pause-only flips, and duplicate events.
+/// - Ignores timeline ticks, play/pause-only flips, unrelated tab-index `#2` shifts, and duplicate events.
 pub fn should_trigger_media_osd_with_ignored(
     baseline_ready: bool,
     prev: &MediaState,
@@ -262,6 +357,9 @@ pub fn should_trigger_media_osd_with_ignored(
     if next.title.trim().is_empty() && next.artist.trim().is_empty() {
         return MediaOsdDecision::Ignore;
     }
+    if is_generic_placeholder_media(next) {
+        return MediaOsdDecision::Ignore;
+    }
     if is_short_notification_media(next) {
         return MediaOsdDecision::Ignore;
     }
@@ -271,10 +369,7 @@ pub fn should_trigger_media_osd_with_ignored(
     if !prev.has_session {
         return MediaOsdDecision::ShowTrack;
     }
-    let same_track = prev.active_session_id == next.active_session_id
-        && prev.title == next.title
-        && prev.artist == next.artist;
-    if !same_track {
+    if !is_same_media_track(prev, next) {
         return MediaOsdDecision::ShowTrack;
     }
     if prev.thumbnail != next.thumbnail && next.thumbnail.is_some() {
@@ -968,6 +1063,7 @@ impl MediaWorker {
                         event_pending_worker.store(false, Ordering::Release);
                     }
                     let is_init = msg.cmd == MediaCommand::InitSubscriptions;
+                    let cmd_allows_osd = command_may_trigger_media_osd(&msg.cmd);
                     let prev = lock_unpoisoned(&snap_worker).clone();
                     let was_baseline_ready = backend.baseline_ready;
                     let result = backend.execute(msg.cmd, &prev);
@@ -977,7 +1073,11 @@ impl MediaWorker {
                             backend.baseline_ready = true;
                         }
                         if !is_init && updated != &prev {
-                            notify_media_change(&prev, updated, was_baseline_ready);
+                            notify_media_change(
+                                &prev,
+                                updated,
+                                was_baseline_ready && cmd_allows_osd,
+                            );
                         }
                     }
                     if backend.is_subscribed() {
@@ -1505,20 +1605,29 @@ impl WinrtSmtcBackend {
             let Ok(sess) = list.GetAt(i as u32) else {
                 continue;
             };
+            let playback_info = sess.GetPlaybackInfo().ok();
+            let playback_status = playback_info
+                .as_ref()
+                .and_then(|info| info.PlaybackStatus().ok());
+            // Skip dead/closed SMTC sessions so closed browser tabs or exited players never
+            // linger as phantom sessions or shift `#2` session disambiguators.
+            if playback_status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed)
+            {
+                continue;
+            }
             let raw_id = sess
                 .SourceAppUserModelId()
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             raw_app_ids.push(raw_id.clone());
-            raw_sessions.push((raw_id, sess));
+            raw_sessions.push((raw_id, sess, playback_info));
         }
 
         let ids = assign_session_ids(&raw_app_ids);
         let mut out = Vec::with_capacity(raw_sessions.len());
         let mut os_current_idx: Option<usize> = None;
 
-        for ((raw_app_id, session), id) in raw_sessions.into_iter().zip(ids.into_iter()) {
-            let playback_info = session.GetPlaybackInfo().ok();
+        for ((raw_app_id, session, playback_info), id) in raw_sessions.into_iter().zip(ids.into_iter()) {
             let is_playing = playback_info
                 .as_ref()
                 .and_then(|i| i.PlaybackStatus().ok())
@@ -3128,5 +3237,128 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn media_osd_filters_phantom_generic_zero_duration_tab_shift_and_transient_blips() {
+        let idle = MediaState::default();
+
+        // 1. Browser unlabeled `<video>` ("Video" with empty artist, even WITH a video-frame thumbnail!)
+        let zen_generic_video = MediaState {
+            has_session: true,
+            title: "Video".into(),
+            artist: "".into(),
+            source: "Zen Browser".into(),
+            is_playing: true,
+            duration_sec: 30.0,
+            thumbnail: Some("data:image/png;base64,FRAME".into()),
+            active_session_id: "f0dc299d809b9700".into(),
+            source_app_id: "F0DC299D809B9700".into(),
+            ..MediaState::default()
+        };
+        assert!(is_generic_placeholder_media(&zen_generic_video));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &zen_generic_video, &[]),
+            MediaOsdDecision::Ignore
+        );
+
+        // 2. Empty metadata that read_state_checked substituted with source/app name or "Воспроизведение"
+        let zen_app_title = MediaState {
+            title: "Zen Browser".into(),
+            ..zen_generic_video.clone()
+        };
+        assert!(is_generic_placeholder_media(&zen_app_title));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &zen_app_title, &[]),
+            MediaOsdDecision::Ignore
+        );
+        let fallback_title = MediaState {
+            title: "Воспроизведение".into(),
+            ..zen_generic_video.clone()
+        };
+        assert!(is_generic_placeholder_media(&fallback_title));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &fallback_title, &[]),
+            MediaOsdDecision::Ignore
+        );
+
+        // 3. Zero-duration WebAudio/Electron notification chime (duration == 0, empty artist, no art)
+        let zero_dur_chime = MediaState {
+            has_session: true,
+            title: "New notification".into(),
+            artist: "".into(),
+            source: "Telegram".into(),
+            is_playing: true,
+            duration_sec: 0.0,
+            thumbnail: None,
+            active_session_id: "telegram.exe".into(),
+            source_app_id: "telegram.exe".into(),
+            ..MediaState::default()
+        };
+        assert!(is_short_notification_media(&zero_dur_chime));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &zero_dur_chime, &[]),
+            MediaOsdDecision::Ignore
+        );
+
+        // 4. Real livestream (duration == 0, WITH cover art or artist/channel) STILL triggers cleanly
+        let livestream = MediaState {
+            has_session: true,
+            title: "Lofi Hip Hop Radio 24/7".into(),
+            artist: "Lofi Girl".into(),
+            source: "Zen Browser".into(),
+            is_playing: true,
+            duration_sec: 0.0,
+            thumbnail: None,
+            active_session_id: "zen.exe#2".into(),
+            source_app_id: "zen.exe".into(),
+            ..MediaState::default()
+        };
+        assert!(!is_generic_placeholder_media(&livestream));
+        assert!(!is_short_notification_media(&livestream));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &idle, &livestream, &[]),
+            MediaOsdDecision::ShowTrack
+        );
+
+        // 5. Closing an unrelated browser tab shifts `zen.exe#2` -> `zen.exe`: MUST NOT re-pop OSD!
+        let livestream_reindexed = MediaState {
+            active_session_id: "zen.exe".into(),
+            ..livestream.clone()
+        };
+        assert!(is_same_media_track(&livestream, &livestream_reindexed));
+        assert_eq!(
+            should_trigger_media_osd_with_ignored(true, &livestream, &livestream_reindexed, &[]),
+            MediaOsdDecision::Ignore
+        );
+
+        // 6. Settle confirmation rejects transient `Playing` blips that pause/stop/clear within 220ms
+        let paused_after_blip = MediaState {
+            is_playing: false,
+            ..livestream.clone()
+        };
+        assert!(!should_confirm_settled_media_osd_with_ignored(
+            &livestream,
+            &paused_after_blip,
+            &[]
+        ));
+        assert!(!should_confirm_settled_media_osd_with_ignored(
+            &livestream,
+            &idle,
+            &[]
+        ));
+        assert!(should_confirm_settled_media_osd_with_ignored(
+            &livestream,
+            &livestream_reindexed,
+            &[]
+        ));
+
+        // 7. Administrative commands never trigger passive Media OSD
+        assert!(!command_may_trigger_media_osd(&MediaCommand::InitSubscriptions));
+        assert!(!command_may_trigger_media_osd(&MediaCommand::DismissSession("zen.exe".into())));
+        assert!(!command_may_trigger_media_osd(&MediaCommand::RefreshNow));
+        assert!(!command_may_trigger_media_osd(&MediaCommand::SelectSession("zen.exe".into())));
+        assert!(command_may_trigger_media_osd(&MediaCommand::EventPush));
+        assert!(command_may_trigger_media_osd(&MediaCommand::Next));
     }
 }

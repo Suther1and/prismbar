@@ -3961,6 +3961,156 @@ pub struct OpenWithInvokeRequest {
     pub exe_path: Option<String>,
 }
 
+const MAC_COMPOUND_ARCHIVE_SUFFIXES: &[&str] = &[
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tar.br",
+];
+
+const MAC_SINGLE_ARCHIVE_SUFFIXES: &[&str] = &[
+    ".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".gz", ".bz2",
+    ".xz", ".zst", ".cbz", ".jar", ".war", ".apk", ".whl",
+];
+
+fn mac_archive_extract_folder_stem(archive_name: &str) -> String {
+    let trimmed = archive_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut stripped = trimmed;
+    let mut matched = false;
+    for suffix in MAC_COMPOUND_ARCHIVE_SUFFIXES {
+        if lower.ends_with(suffix) && trimmed.len() >= suffix.len() {
+            stripped = &trimmed[..trimmed.len() - suffix.len()];
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        for suffix in MAC_SINGLE_ARCHIVE_SUFFIXES {
+            if lower.ends_with(suffix) && trimmed.len() >= suffix.len() {
+                stripped = &trimmed[..trimmed.len() - suffix.len()];
+                break;
+            }
+        }
+    }
+    let cleaned = stripped.trim().trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains('/') {
+        "Архив".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn mac_is_tar_handled_archive(archive_path: &str) -> bool {
+    let low = archive_path.trim().to_ascii_lowercase();
+    MAC_COMPOUND_ARCHIVE_SUFFIXES.iter().any(|s| low.ends_with(s))
+        || [
+            ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".7z", ".rar",
+        ]
+        .iter()
+        .any(|s| low.ends_with(s))
+}
+
+fn mac_posix_unique_folder(target_dir: &str, desired_name: &str) -> String {
+    let first = if target_dir == "/" {
+        format!("/{desired_name}")
+    } else {
+        format!("{target_dir}/{desired_name}")
+    };
+    if fs::symlink_metadata(&first).is_err() {
+        first
+    } else {
+        posix_unique_child(target_dir, desired_name, true)
+    }
+}
+
+fn mac_plan_single_root(
+    archive_name: &str,
+    entries: &[(Option<PathBuf>, bool)],
+) -> (String, Option<String>, bool) {
+    let fallback_stem = mac_archive_extract_folder_stem(archive_name);
+    let mut saw_macosx = false;
+    let mut single_root_key: Option<String> = None;
+    let mut single_root_display: Option<String> = None;
+    let mut can_unwrap = true;
+    let mut saw_non_macosx = false;
+
+    for (rel_opt, is_dir) in entries {
+        let Some(rel) = rel_opt else {
+            continue;
+        };
+        let mut comps = rel.components();
+        let Some(first) = comps.next() else {
+            continue;
+        };
+        let first_str = first.as_os_str().to_string_lossy().to_string();
+        if first_str.eq_ignore_ascii_case("__MACOSX") {
+            saw_macosx = true;
+            continue;
+        }
+        saw_non_macosx = true;
+        let has_nested = comps.next().is_some();
+        if !has_nested && !*is_dir {
+            can_unwrap = false;
+            break;
+        }
+        let key = first_str.to_lowercase();
+        match &single_root_key {
+            None => {
+                single_root_key = Some(key);
+                single_root_display = Some(first_str);
+            }
+            Some(existing) if existing == &key => {}
+            Some(_) => {
+                can_unwrap = false;
+                break;
+            }
+        }
+    }
+
+    if can_unwrap && saw_non_macosx {
+        if let Some(root_name) = single_root_display {
+            return (root_name.clone(), Some(root_name), saw_macosx);
+        }
+    }
+    (fallback_stem, None, false)
+}
+
+fn mac_verify_tree_confined(dir: &Path, canonical_root: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Не удалось проверить распакованные файлы: {e}"))?;
+    for item in entries {
+        let item = item.map_err(|e| format!("Ошибка чтения распакованного файла: {e}"))?;
+        let p = item.path();
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("Не удалось проверить атрибуты файла: {e}"))?;
+        if meta.file_type().is_symlink() {
+            let resolved = fs::canonicalize(&p).map_err(|_| {
+                "Архив содержит небезопасную ссылку за пределы папки (Zip-Slip)".to_string()
+            })?;
+            if !resolved.starts_with(canonical_root) {
+                return Err(
+                    "Архив содержит небезопасную ссылку за пределы папки (Zip-Slip)".to_string(),
+                );
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            let resolved = fs::canonicalize(&p).map_err(|_| {
+                "Архив содержит небезопасный путь (Zip-Slip)".to_string()
+            })?;
+            if !resolved.starts_with(canonical_root) {
+                return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+            }
+            mac_verify_tree_confined(&p, canonical_root)?;
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_posix_zip_rel(raw_name: &str) -> Result<Option<PathBuf>, String> {
     if raw_name.is_empty() {
         return Err("Архив содержит запись с пустым путём".to_string());
@@ -4216,6 +4366,11 @@ impl ExplorerTransferManager {
             _ => compute_posix_parent_path(&archive_norm)
                 .ok_or_else(|| "Не удалось определить папку назначения".to_string())?,
         };
+        let archive_file_name = Path::new(&archive_norm)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Архив")
+            .to_string();
         let job_id = format!("unzip-{}", self.seq.fetch_add(1, AtomicOrdering::Relaxed) + 1);
         let ctrl = Arc::new(MacTransferControl {
             state: Mutex::new((false, false, false, None)),
@@ -4227,16 +4382,118 @@ impl ExplorerTransferManager {
         let fsize = Arc::clone(&self.folder_sizes);
         thread::spawn(move || {
             let pid = std::process::id();
-            let mut extracted = Vec::new();
+            let mut extracted_count = 0usize;
+            let mut completed_paths: Vec<String> = Vec::new();
             let mut was_canceled = false;
             let mut apply_all: Option<String> = None;
             let res: Result<(), String> = (|| {
+                if mac_is_tar_handled_archive(&archive_norm) {
+                    let list_out = std::process::Command::new("/usr/bin/tar")
+                        .arg("-tf")
+                        .arg(&archive_norm)
+                        .output()
+                        .map_err(|e| format!("Не удалось запустить распаковщик архивов: {e}"))?;
+                    if !list_out.status.success() {
+                        return Err("Повреждённый или неподдерживаемый архив".to_string());
+                    }
+                    let listing = String::from_utf8_lossy(&list_out.stdout);
+                    let mut entry_count = 0usize;
+                    for line in listing.lines() {
+                        if line.contains('\0') {
+                            return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+                        }
+                        let t = line.trim_end_matches(['\r', '\n']);
+                        if t.trim().is_empty() {
+                            continue;
+                        }
+                        entry_count += 1;
+                        if entry_count > 100_000 {
+                            return Err(
+                                "Архив содержит слишком много записей для безопасной распаковки"
+                                    .to_string(),
+                            );
+                        }
+                        if t.starts_with('/')
+                            || t.starts_with('\\')
+                            || t.split(|c| c == '/' || c == '\\').any(|s| s == "..")
+                        {
+                            return Err("Архив содержит небезопасный путь (Zip-Slip)".to_string());
+                        }
+                    }
+                    let staging_path = if target_dir == "/" {
+                        format!("/.__prismbar_extract_{pid}_{jid}")
+                    } else {
+                        format!("{target_dir}/.__prismbar_extract_{pid}_{jid}")
+                    };
+                    fs::create_dir_all(&staging_path)
+                        .map_err(|e| format!("Ошибка создания папки распаковки: {e}"))?;
+                    let stage_res: Result<String, String> = (|| {
+                        let extract_out = std::process::Command::new("/usr/bin/tar")
+                            .arg("-xf")
+                            .arg(&archive_norm)
+                            .arg("-C")
+                            .arg(&staging_path)
+                            .output()
+                            .map_err(|e| format!("Не удалось распаковать архив: {e}"))?;
+                        if !extract_out.status.success() {
+                            return Err("Повреждённый или неподдерживаемый архив".to_string());
+                        }
+                        let canonical_staging = fs::canonicalize(&staging_path)
+                            .map_err(|e| format!("Папка распаковки недоступна: {e}"))?;
+                        mac_verify_tree_confined(Path::new(&staging_path), &canonical_staging)?;
+
+                        let mut top_entries: Vec<(String, PathBuf, bool)> = Vec::new();
+                        for entry in fs::read_dir(&staging_path)
+                            .map_err(|e| format!("Ошибка чтения папки распаковки: {e}"))?
+                        {
+                            let entry = entry.map_err(|e| format!("Ошибка чтения папки: {e}"))?;
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            let path = entry.path();
+                            let is_dir = fs::symlink_metadata(&path)
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false);
+                            top_entries.push((name, path, is_dir));
+                        }
+                        let non_macosx: Vec<&(String, PathBuf, bool)> = top_entries
+                            .iter()
+                            .filter(|(n, _, _)| !n.eq_ignore_ascii_case("__MACOSX"))
+                            .collect();
+                        if non_macosx.len() == 1 && non_macosx[0].2 {
+                            let dest = mac_posix_unique_folder(&target_dir, &non_macosx[0].0);
+                            fs::rename(&non_macosx[0].1, &dest).map_err(|e| {
+                                format!("Ошибка перемещения распакованной папки: {e}")
+                            })?;
+                            let _ = fs::remove_dir_all(&staging_path);
+                            Ok(dest)
+                        } else {
+                            let stem = mac_archive_extract_folder_stem(&archive_file_name);
+                            let dest = mac_posix_unique_folder(&target_dir, &stem);
+                            fs::rename(&staging_path, &dest).map_err(|e| {
+                                format!("Ошибка сохранения распакованной папки: {e}")
+                            })?;
+                            Ok(dest)
+                        }
+                    })();
+                    let final_dest = match stage_res {
+                        Ok(dest) => dest,
+                        Err(err) => {
+                            let _ = fs::remove_dir_all(&staging_path);
+                            return Err(err);
+                        }
+                    };
+                    extracted_count = entry_count.max(1);
+                    completed_paths.push(final_dest);
+                    return Ok(());
+                }
+
                 let file = fs::File::open(&archive_norm)
                     .map_err(|e| format!("Не удалось открыть архив: {e}"))?;
                 let mut archive = zip::ZipArchive::new(file)
                     .map_err(|e| format!("Повреждённый или неподдерживаемый ZIP-архив: {e}"))?;
                 let total_entries = archive.len();
                 let mut rels: Vec<(usize, Option<PathBuf>, bool, u64)> =
+                    Vec::with_capacity(total_entries);
+                let mut plan_input: Vec<(Option<PathBuf>, bool)> =
                     Vec::with_capacity(total_entries);
                 for idx in 0..total_entries {
                     let entry = archive
@@ -4252,24 +4509,58 @@ impl ExplorerTransferManager {
                     if rel.is_none() && !entry.is_dir() {
                         return Err("Архив содержит некорректный путь".to_string());
                     }
+                    plan_input.push((rel.clone(), entry.is_dir()));
                     rels.push((idx, rel, entry.is_dir(), entry.size()));
                 }
+                let (desired_folder, strip_root, skip_macosx) =
+                    mac_plan_single_root(&archive_file_name, &plan_input);
+                let dest_folder_path = mac_posix_unique_folder(&target_dir, &desired_folder);
+                fs::create_dir_all(&dest_folder_path)
+                    .map_err(|e| format!("Ошибка создания папки распаковки: {e}"))?;
+
+                let mut wrote_any = false;
                 for (pos, (idx, rel_opt, is_dir, entry_size)) in rels.into_iter().enumerate() {
                     if ctrl.wait_if_paused() || ctrl.is_canceled() {
                         was_canceled = true;
+                        if !wrote_any {
+                            let _ = fs::remove_dir(&dest_folder_path);
+                        }
                         return Ok(());
                     }
-                    let Some(rel) = rel_opt else {
+                    let Some(raw_rel) = rel_opt else {
                         continue;
                     };
-                    let mut out_path = Path::new(&target_dir).join(&rel);
+                    let first_seg = raw_rel
+                        .components()
+                        .next()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if skip_macosx && first_seg.eq_ignore_ascii_case("__MACOSX") {
+                        continue;
+                    }
+                    let rel = if let Some(ref root_prefix) = strip_root {
+                        if first_seg.to_lowercase() == root_prefix.to_lowercase() {
+                            let stripped: PathBuf = raw_rel.components().skip(1).collect();
+                            if stripped.as_os_str().is_empty() {
+                                continue;
+                            }
+                            stripped
+                        } else {
+                            raw_rel
+                        }
+                    } else {
+                        raw_rel
+                    };
+
+                    let mut out_path = Path::new(&dest_folder_path).join(&rel);
                     if is_dir {
                         let _ = fs::create_dir_all(&out_path);
+                        wrote_any = true;
                         continue;
                     }
                     let parent = out_path
                         .parent()
-                        .unwrap_or_else(|| Path::new(&target_dir))
+                        .unwrap_or_else(|| Path::new(&dest_folder_path))
                         .to_path_buf();
                     fs::create_dir_all(&parent)
                         .map_err(|e| format!("Ошибка создания папки: {e}"))?;
@@ -4309,13 +4600,13 @@ impl ExplorerTransferManager {
                                 source_dir: target_dir.clone(),
                                 target_dir: target_dir.clone(),
                                 total_items: total_entries,
-                                completed_items: extracted.len(),
+                                completed_items: extracted_count,
                                 total_bytes: 0,
                                 transferred_bytes: 0,
                                 speed_bytes_per_sec: 0,
                                 eta_seconds: None,
                                 conflict: Some(conflict),
-                                completed_paths: extracted.clone(),
+                                completed_paths: vec![dest_folder_path.clone()],
                                 affected_dirs: vec![target_dir.clone()],
                                 error: None,
                             });
@@ -4371,8 +4662,10 @@ impl ExplorerTransferManager {
                         let _ = fs::remove_file(&tmp_path);
                         return Err(format!("Ошибка сохранения файла: {e}"));
                     }
-                    extracted.push(out_path.to_string_lossy().to_string());
+                    wrote_any = true;
+                    extracted_count += 1;
                 }
+                completed_paths.push(dest_folder_path);
                 Ok(())
             })();
             fsize.invalidate_path_and_ancestors(&target_dir);
@@ -4391,14 +4684,14 @@ impl ExplorerTransferManager {
                 current_item: String::new(),
                 source_dir: target_dir.clone(),
                 target_dir: target_dir.clone(),
-                total_items: extracted.len(),
-                completed_items: extracted.len(),
+                total_items: extracted_count.max(1),
+                completed_items: extracted_count,
                 total_bytes: 0,
                 transferred_bytes: 0,
                 speed_bytes_per_sec: 0,
                 eta_seconds: None,
                 conflict: None,
-                completed_paths: extracted,
+                completed_paths,
                 affected_dirs: vec![target_dir],
                 error: if was_canceled { None } else { res.err() },
             });
