@@ -228,7 +228,25 @@ fn looks_like_utf16le_no_bom(bytes: &[u8]) -> bool {
     odd_zeros * 100 >= sample_pairs * 35 && even_zeros * 100 <= sample_pairs * 5
 }
 
+fn looks_like_cp1251_cyrillic(bytes: &[u8]) -> bool {
+    let mut run = 0usize;
+    for &b in bytes {
+        if matches!(b, 0xC0..=0xFF | 0xA8 | 0xB8) {
+            run += 1;
+            if run >= 3 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 fn decode_legacy_ansi(bytes: &[u8]) -> String {
+    if looks_like_cp1251_cyrillic(bytes) {
+        return decode_cp1251_fallback(bytes);
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(decoded) = decode_windows_cp_acp(bytes) {
@@ -1073,6 +1091,8 @@ Excluded=0
         let mut cp1251 = b"[Preset-440641724be0267e-L]\r\nSaved=1\r\nName=".to_vec();
         cp1251.extend_from_slice(&[207, 240, 238, 226, 238, 228, 237, 232, 234]); // Проводник
         cp1251.extend_from_slice(b"\r\nX=4180\r\nY=1518\r\nW=3810\r\nH=6990\r\n");
+        assert!(looks_like_cp1251_cyrillic(&cp1251));
+        assert!(!looks_like_cp1251_cyrillic(b"Name=Caf\xE9\r\n"));
         let r_cp1251 = parse_windropper_ini_bytes(&cp1251);
         assert_eq!(
             r_cp1251.presets["exe:explorer.exe"].display_name,
